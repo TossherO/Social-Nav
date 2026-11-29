@@ -1,6 +1,8 @@
 """Ordered reference actions and projection onto a single action."""
 import numpy as np
+from navigation.kinematics import advance
 from .footprint import wrap
+from .motion import twists
 
 
 def distinct_reference_indices(poses):
@@ -68,6 +70,44 @@ def shared_suffix(previous,current):
     same=(np.linalg.norm(difference[:,:2],axis=1)<1e-6)&(abs(wrap(difference[:,2]))<1e-6)
     mismatch=np.flatnonzero(~same)
     return count if not len(mismatch) else count-1-int(mismatch[-1])
+
+
+def verified_translation_tail(poses, index, pose):
+    """Project onto a confirmed translation edge and keep its arc and later actions."""
+    poses=np.asarray(poses,dtype=float)
+    tail=poses[index:]
+    if len(tail)<2:return None
+    following=1
+    if np.linalg.norm(tail[1,:2]-tail[0,:2])<=1e-7 and abs(wrap(tail[1,2]-tail[0,2]))<=1e-7:
+        indices=distinct_reference_indices(tail)
+        if len(indices)<2:return None
+        following=indices[1]
+    delta=tail[following,:2]-tail[0,:2]
+    length_sq=delta@delta
+    if length_sq<1e-14:return None
+    origin=tail[0]
+    travel,lateral,turn=twists(tail[[0,following]],1.)[0]
+    if abs(lateral)>1e-6 or abs(travel)<1e-7:return None
+    offset=np.asarray(pose[:2])-origin[:2]
+    if abs(turn)>1e-8:
+        c,s=np.cos(origin[2]),np.sin(origin[2])
+        forward=c*offset[0]+s*offset[1]
+        sideways=-s*offset[0]+c*offset[1]
+        curvature=turn/travel
+        # Express the pose relative to the arc center in the edge's start frame.
+        fraction=np.arctan2(curvature*forward,1.-curvature*sideways)/turn
+        if not 0.<=fraction<=1.:
+            # Outside the arc the nearest point is one of the two endpoints.
+            end_offset=offset-delta
+            fraction=float(end_offset@end_offset<offset@offset)
+    else:
+        fraction=np.clip(offset@delta/length_sq,0.,1.)
+    projected=advance(origin,(travel,turn),fraction)
+    if np.linalg.norm(projected[:2]-pose[:2])>.25 or abs(wrap(projected[2]-pose[2]))>.4:
+        return None
+    # Leave the final edge until the controller confirms the next action.
+    if fraction<=0. or (1.-fraction)*np.sqrt(length_sq)<=1e-7:return tail
+    return np.vstack((projected,tail[following:]))
 
 
 def segments(reference):

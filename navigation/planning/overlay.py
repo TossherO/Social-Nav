@@ -25,15 +25,19 @@ def overlap_states(points, rotation, target_resolution, local, raw, *, after=Non
     return free&~hit,hit
 
 
-def projection(prior, local, transform):
+def projection(prior, local, transform, *, bounds=None):
     """Bound target cells to the projected local window."""
     m,pm=local.metadata,prior.metadata
     origin=np.asarray(m['origin_xy']);size=np.asarray(m['shape'])[::-1]*m['resolution']
     corners=origin+np.array([[0,0],[1,0],[1,1],[0,1]])*size
     rotation=transform[:2,:2]
     mapped=(corners-transform[:2,2])@rotation
-    lo=np.maximum(0,np.floor((mapped.min(0)-pm['origin_xy'])/pm['resolution']).astype(int))
-    hi=np.minimum(np.asarray(pm['shape'])[::-1],np.ceil((mapped.max(0)-pm['origin_xy'])/pm['resolution']).astype(int))
+    lower,upper=mapped.min(0),mapped.max(0)
+    if bounds is not None:
+        lower=np.maximum(lower,bounds[0])
+        upper=np.minimum(upper,bounds[1])
+    lo=np.maximum(0,np.floor((lower-pm['origin_xy'])/pm['resolution']).astype(int))
+    hi=np.minimum(np.asarray(pm['shape'])[::-1],np.ceil((upper-pm['origin_xy'])/pm['resolution']).astype(int))
     y,x=np.mgrid[lo[1]:max(lo[1],hi[1]),lo[0]:max(lo[0],hi[0])]
     x=x.ravel();y=y.ravel()
     xy=np.c_[x+.5,y+.5]*pm['resolution']+pm['origin_xy']
@@ -217,6 +221,8 @@ def retain_obstacles(prior, blocked):
 
 def near_hits(points, rotation, resolution, metadata, occupied):
     """Find potential occupied overlaps before testing exact intersections."""
+    if not len(points) or not occupied.any():
+        return np.empty(0,np.intp)
     from scipy.ndimage import maximum_filter
     r=metadata['resolution']
     radius=np.ceil((resolution/2*np.abs(rotation).sum(axis=1)+r/2)/r).astype(int)+1
@@ -228,11 +234,13 @@ def near_hits(points, rotation, resolution, metadata, occupied):
     return np.flatnonzero(possible&near[clipped[:,1],clipped[:,0]])
 
 
-def reference_overlay_cells(prior, local, raw, local_from_map):
+def reference_overlay_cells(prior, local, raw, local_from_map, *, bounds=None):
     """Return the mapped window and occupancy changes without copying the static raster."""
     m,pm=local.metadata,prior.metadata
     rotation=local_from_map[:2,:2]
-    y,x,points=projection(prior,local,local_from_map)
+    y,x,points=projection(prior,local,local_from_map,bounds=bounds)
+    if not len(x):
+        return y,x,points,np.zeros(0,bool),np.zeros(0,bool),0
     rows=near_hits(points,rotation,pm['resolution'],m,local.layers['occupancy']==100)
     ij=np.floor((points-m['origin_xy'])/m['resolution']).astype(int)
     shape=np.asarray(m['shape'])[::-1]
@@ -253,6 +261,33 @@ def reference_overlay_cells(prior, local, raw, local_from_map):
     return y,x,points,hit,free,int(np.sum(rejected))
 
 
+def mapped_people_background(people, contact, local):
+    """Only a delegated person's verified free background can support a route."""
+    if people.delegated:
+        cells=contact.layers['occupancy']
+        timed=(cells==100)&(local.layers['occupancy']==0)
+        if timed.any():
+            occupancy=cells.copy()
+            occupancy[timed]=0
+            occupancy.flags.writeable=False
+            return GridSnapshot(contact.metadata,dict(occupancy=occupancy))
+
+
+def add_unsupported_people_contact(prior, local, contact, raw, transform, y, x, points, hit, free):
+    rotation=transform[:2,:2]
+    resolution=prior.metadata['resolution']
+    foreground=(contact.layers['occupancy']==100)&(local.layers['occupancy']!=100)
+    rows=near_hits(points,rotation,resolution,local.metadata,foreground)
+    rows=rows[~hit[rows]]
+    if len(rows):
+        _,contact_hit=overlap_states(points[rows],rotation.T,resolution,contact,raw)
+        rows=rows[contact_hit]
+    supported=prior.layers['occupancy'][y[rows],x[rows]]==0
+    hit[rows[~supported]]=True
+    free[rows]=False
+    return int(supported.sum())
+
+
 def reference_overlay(prior, local, raw, local_from_map, scene, *, people_contact=None):
     """Caller checks scene/association/asset first; reuse the planner's base SE2."""
     transform=np.asarray(local_from_map)
@@ -269,18 +304,8 @@ def reference_overlay(prior, local, raw, local_from_map, scene, *, people_contac
     if people_contact is not None:
         # Only verified free background can support a route behind a tracked person.
         # Keep contact evidence over every unknown, conditional wall and retained hit.
-        rotation=transform[:2,:2]
-        resolution=prior.metadata['resolution']
-        foreground=(people_contact.layers['occupancy']==100)&(local.layers['occupancy']!=100)
-        rows=near_hits(points,rotation,resolution,local.metadata,foreground)
-        rows=rows[~hit[rows]]
-        if len(rows):
-            _,contact_hit=overlap_states(points[rows],rotation.T,resolution,people_contact,raw)
-            rows=rows[contact_hit]
-        supported=prior.layers['occupancy'][y[rows],x[rows]]==0
-        report['timed_people_cells']=int(supported.sum())
-        hit[rows[~supported]]=True
-        free[rows]=False
+        report['timed_people_cells']=add_unsupported_people_contact(
+            prior,local,people_contact,raw,transform,y,x,points,hit,free)
     if not len(x):return prior,dict(report,status='outside_prior')
     changed_hit=hit&(prior.layers['occupancy'][y,x]!=100)
     conditional=prior.layers.get('conditional_obstacle')

@@ -280,7 +280,7 @@ class LocalEnvironmentMap:
         self.support_observation = None
         self.identity, self.last_stamp, self.last_pose = None, None, None
         self.frame=None
-        self.ground_z, self.ground_seen, self.origin = None, None, None
+        self.ground_z = self.ground_seen = self.ground_trusted = self.origin = None
         self.obstacles = ObstacleMemory()
         self.obstacle_timing = {k:self.config.get(k,v) for k,v in OBSTACLE_TIMING_DEFAULTS.items()}
         self.snapshots = OrderedDict()
@@ -311,7 +311,7 @@ class LocalEnvironmentMap:
         self.close()
         self.support_observation=None
         self.snapshots.clear()
-        self.ground_z = self.ground_seen = self.origin = None
+        self.ground_z = self.ground_seen = self.ground_trusted = self.origin = None
         self.obstacles = ObstacleMemory()
         self.last_stamp = self.last_pose = None
         self.identity=None;self.frame=None
@@ -324,6 +324,7 @@ class LocalEnvironmentMap:
         if self.origin is None:
             self.ground_z = np.full((size,size), np.nan, dtype=np.float32)
             self.ground_seen = np.full((size,size), -np.inf, dtype=np.float64)
+            self.ground_trusted = np.zeros((size,size), dtype=bool)
             self.ground_conflicts=np.zeros((size,size),bool)
             self.ground_conflict_heights=np.full((size,size),np.nan,np.float32)
         else:
@@ -331,33 +332,52 @@ class LocalEnvironmentMap:
             if dx or dy:
                 self.ground_z = shift_array(self.ground_z,dx,dy,np.nan)
                 self.ground_seen = shift_array(self.ground_seen,dx,dy,-np.inf)
+                self.ground_trusted = shift_array(self.ground_trusted,dx,dy,False)
                 self.ground_conflicts=shift_array(self.ground_conflicts,dx,dy,False)
                 self.ground_conflict_heights=shift_array(self.ground_conflict_heights,dx,dy,np.nan)
         was_pending=self.ground_tracker.history_suspended
         plane,status = self.ground_tracker.fit(world,sensor,config)
+        tracked=status['status']!='disabled'
+        live = (stamp-self.ground_seen <= config['voxel_ttl_s']) & np.isfinite(self.ground_z)
+        trusted = live & self.ground_trusted
         observations=[]
+        history_cells=None
         for observed,verified in ((self.ground_tracker.observed_ground,True),(self.ground_tracker.floor_samples,False)):
             if observed is None or not len(observed):continue
             ij=np.floor((observed[:,:2]-origin)/resolution).astype(int)
             inside=((ij>=0)&(ij<size)).all(1)
-            observations.append((ij[inside],observed[inside],verified))
-        if plane is None:
-            old_floor,old_support=self._ground_support(stamp)
-        elif observations:
-            # A fitted plane will refresh the full support field. The previous
-            # field is needed here only at cells checked for a ground conflict.
-            cells=np.concatenate([ij for ij,_,_ in observations],axis=0)
-            old_heights,_=self._ground_support(stamp,cells=(cells[:,1],cells[:,0]))
+            ij,observed=ij[inside],observed[inside]
+            observations.append((ij,observed,verified))
+            if verified:history_cells=ij
+        comparison_cells=[ij for ij,_,_ in observations]
+        if plane is not None:
+            # Plane-consistent returns outside the spatial fit remain eligible
+            # for occupancy projection. Only fit inliers seed conflict history.
+            ground = np.abs(world[:,2]-(np.c_[world[:,:2],np.ones(len(world))] @ plane)) <= config['ground_tolerance_m']
+            ground_points=world[ground]
+            ij=np.floor((ground_points[:,:2]-origin)/resolution).astype(int)
+            inside=((ij>=0)&(ij<size)).all(1)
+            projection_cells,projection_z=ij[inside],ground_points[inside,2]
+            if tracked:
+                current_trusted=np.zeros((size,size),bool)
+                if history_cells is not None:
+                    x,y=history_cells.T
+                    current_trusted[y,x]=True
+                x,y=projection_cells.T
+                weak=~current_trusted[y,x]
+                projection_cells,projection_z=projection_cells[weak],projection_z[weak]
+                comparison_cells.append(projection_cells)
+        if comparison_cells:
+            cells=np.concatenate(comparison_cells,axis=0)
+            x,y=cells.T
+            old_heights,_=self._ground_support(trusted,cells=(y,x))
+            references=np.where(self.ground_conflicts[y,x],self.ground_conflict_heights[y,x],old_heights)
         compared=0;localized=False
         offset=0
         for ij,observed,verified in observations:
             x,y=ij.T
-            if plane is None:
-                previous=old_floor[y,x]
-            else:
-                previous=old_heights[offset:offset+len(ij)]
-                offset+=len(ij)
-            reference=np.where(self.ground_conflicts[y,x],self.ground_conflict_heights[y,x],previous)
+            reference=references[offset:offset+len(ij)]
+            offset+=len(ij)
             known=np.isfinite(reference)
             if verified:
                 compared=int(known.sum())
@@ -378,23 +398,37 @@ class LocalEnvironmentMap:
         elif not pending and plane is not None:self.ground_global_suspended=False
         if status.get('clear_ground_history'):
             self.ground_z.fill(np.nan);self.ground_seen.fill(-np.inf)
+            self.ground_trusted.fill(False)
             # Confirming another plane does not prove an observed drop became
             # traversable. Keep its old height until it is actually reobserved.
             self.ground_global_suspended=False
             if self.near_field:self.near_field.reset()
-        indices = np.floor((world[:,:2]-origin)/resolution).astype(int)
-        inside = (indices >= 0).all(axis=1) & (indices < size).all(axis=1)
-        if plane is not None:
-            ground = np.abs(world[:,2]-(np.c_[world[:,:2],np.ones(len(world))] @ plane)) <= config['ground_tolerance_m']
-            chosen = np.flatnonzero(ground & inside)
-            x,y = indices[chosen].T
-            self.ground_z[y,x], self.ground_seen[y,x] = world[chosen,2], stamp
-        floor,support=self._ground_support(stamp) if plane is not None else (old_floor,old_support)
         if self.ground_global_suspended:
             blocked=np.ones((size,size),bool)
         elif self.ground_conflicts.any():
             blocked=cv2.dilate(self.ground_conflicts.astype(np.uint8),self.ground_conflict_kernel).astype(bool)
         else:blocked=np.zeros((size,size),bool)
+        if plane is not None:
+            x,y=projection_cells.T
+            if tracked:
+                # A lower weak return can veto projection for this scan, but
+                # cannot replace live trusted data or latch a conflict.
+                lower=projection_z < old_heights[offset:]-config['ground_tracking']['height_tolerance_m']
+                blocked[y[lower],x[lower]]=True
+                writable=~trusted[y,x]&~blocked[y,x]
+                x,y,projection_z=x[writable],y[writable],projection_z[writable]
+            self.ground_z[y,x],self.ground_seen[y,x]=projection_z,stamp
+            self.ground_trusted[y,x]=False
+            if history_cells is not None:
+                # Evaluate the plane at each observed cell's center, giving
+                # all inliers in one cell the same stored height.
+                x,y=history_cells.T
+                centers=origin+(history_cells+.5)*resolution
+                self.ground_z[y,x]=centers @ plane[:2] + plane[2]
+                self.ground_seen[y,x]=stamp
+                self.ground_trusted[y,x]=True
+            live = (stamp-self.ground_seen <= config['voxel_ttl_s']) & np.isfinite(self.ground_z)
+        floor,support=self._ground_support(live)
         support&=~blocked
         self.ground_conflict_view=blocked
         status.update(reference_pending=pending,history_suspended=self.ground_global_suspended,
@@ -403,9 +437,8 @@ class LocalEnvironmentMap:
             compared_ground_points=compared)
         return floor,support,status
 
-    def _ground_support(self,stamp,*,cells=None):
+    def _ground_support(self,supported,*,cells=None):
         config=self.config
-        supported = (stamp-self.ground_seen <= config['voxel_ttl_s']) & np.isfinite(self.ground_z)
         if supported.any() and (cells is None or len(cells[0])):
             distances, nearest = nearest_support(supported,cells=cells)
             support = distances*config['resolution'] <= config['ground_support_radius_m']

@@ -12,7 +12,7 @@ from .footprint import footprint_status, footprint_details, goal_obstruction, pa
 from .inputs import (association_status, scene_status, cell_of, validate_grid, request_status,
                      validate_map_keepout_circle, navigation_grid, navigation_binding, outside)
 from .curvature import motion_valid,reference_tails
-from .rollout import distinct_reference_indices,project_action,reference_actions,shared_suffix
+from .rollout import distinct_reference_indices,project_action,reference_actions,shared_suffix,verified_translation_tail
 
 
 def se2(pose):
@@ -413,14 +413,9 @@ class Planner:
             reference_begin=time.perf_counter()
             local_from_map=se2(local_pose)@np.linalg.inv(se2(start))
             background=None
-            if people.delegated and people_detour is None and not follow_last_position:
-                cells=contact_grid.layers['occupancy']
-                timed=(cells==100)&(local_grid.layers['occupancy']==0)
-                if timed.any():
-                    occupancy=cells.copy()
-                    occupancy[timed]=0
-                    occupancy.flags.writeable=False
-                    background=GridSnapshot(contact_grid.metadata,dict(occupancy=occupancy))
+            if people_detour is None and not follow_last_position:
+                from .overlay import mapped_people_background
+                background=mapped_people_background(people,contact_grid,local_grid)
             (measured_grid,grid,overlay),reused=self._mapped_reference(
                 scene,asset,contact_grid,local_from_map,reference_obstacles,follow_last_position,timing,background)
             out['prior_revision']=copy.deepcopy(measured_grid.metadata['prior_revision'])
@@ -536,19 +531,24 @@ class Planner:
                 previous_path=previous['path']
                 if mapped_local:previous_path=transform_poses(previous_path,map_from_local)
                 if local_approach:previous_path=transform_poses(previous_path,np.linalg.inv(map_from_local))
-                start_index=0
+                remaining=previous_path
                 cursor=verified_reference_cursor or {}
                 if (self.retain_reference_prefix and cursor.get('result_binding')==previous['source_result'] and
                         type(cursor.get('path_index')) is int):
                     indices=distinct_reference_indices(previous['path'])
                     _,_,cuts=reference_actions(previous['path'])
-                    if cursor['path_index'] in indices[cuts[:-1]]:start_index=cursor['path_index']
-                tails=reference_tails(previous_path[start_index:],start,self.config['motion_constraints'],
+                    index=cursor['path_index']
+                    if index in indices[:-1]:
+                        tail=verified_translation_tail(previous_path,index,start)
+                        if tail is not None:remaining=tail
+                        elif index in indices[cuts[:-1]]:remaining=previous_path[index:]
+                tails=reference_tails(remaining,start,self.config['motion_constraints'],
                     preserve_start=self.retain_reference_prefix or not self.require_actual_start) if (
                     np.linalg.norm(np.asarray(previous_path[-1])[:2]-goal[:2])<=1e-6) else ()
                 for candidate in tails:
                     actual_start=bool(np.linalg.norm(candidate[0,:2]-start[:2])<1e-6 and abs(wrap(candidate[0,2]-start[2]))<1e-6)
                     if self.require_actual_start and not (actual_start or self.retain_reference_prefix):continue
+                    if not motion_valid(candidate,self.config['motion_constraints']):continue
                     if swept_check(grid,self.geometry,candidate,self.config['safety_margin_m']+.002,
                             self.config['max_path_samples'],prefix=False)['status']=='free':
                         poses=candidate
@@ -586,6 +586,7 @@ class Planner:
         if check['status']!='free' and self.config['search_geometry']=='footprint' and self.config['pose_search']['enabled']:
             from .pose_grid import PoseGrid
             attempts.append(dict(backend=out['search_backend'],footprint_check=check))
+            out.pop('reference_continuity',None)
             pose_binding=(cost_binding,mode)
             began=time.perf_counter()
             reused=pose_binding==self._pose_binding

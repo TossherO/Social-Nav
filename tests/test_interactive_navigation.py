@@ -210,6 +210,20 @@ class PlaybackTests(unittest.TestCase):
         config=dict(map='map',static_map='prior',coverage=None,motion_config='motion')
         self.assertIn('--test-person-extraction',runtime_command(args,config,[0.]*6))
 
+    def test_fixed_map_replay_is_opt_in_and_rejected_for_live_or_unmapped_input(self):
+        from runtime.__main__ import _runtime_inputs, parser as runtime_parser
+        from runtime.interactive import parser, runtime_command
+        opts = ['--bag', '/tmp/recorded.bag', '--output', '/tmp/example']
+        config = dict(map='map', static_map='prior', coverage=None, motion_config='motion')
+        for extra in ([], ['--replay-fixed-map']):
+            args = parser().parse_args(opts + extra)
+            self.assertEqual('--replay-fixed-map' in runtime_command(args, config, [0.]*6), bool(extra))
+        for source in (['--live', '--static-map', 'prior'], ['--bag', 'bag'],
+                       ['--bag', 'bag', '--execute', '--static-map', 'prior'],
+                       ['--bag', 'bag', '--mode', 'mapping', '--static-map', 'prior']):
+            with self.subTest(source=source), self.assertRaisesRegex(ValueError, 'replay-fixed-map'):
+                _runtime_inputs(runtime_parser().parse_args(['--output', '/tmp/example', '--replay-fixed-map'] + source))
+
     def test_session_and_child_use_same_static_annotation_catalog(self):
         from perception.environment.layers import GridSnapshot
         from perception.environment.storage import content_hash
@@ -323,6 +337,18 @@ class PlaybackTests(unittest.TestCase):
         self.assertEqual(session_notice(status,selected=True)[0],'map_association_unavailable')
         status['observation']['prior']['valid']=True
         self.assertEqual(session_notice(status,selected=True)[0],'paused_ready')
+
+    def test_goal_reached_notice_only_for_latest_direct_selection(self):
+        from runtime.interactive import session_notice
+        request=dict(task_id='rviz-session',goal_revision=3)
+        status=dict(live=True,observation=dict(localization=dict(health=0,has_map_pose=True),prior=dict(valid=True)),
+                    goal_intent=None,direct_goal_completion=dict(request=request))
+        def stage(revision):
+            return session_notice(status,selected=True,latest_selection=('rviz-session',revision))[0]
+        self.assertEqual(stage(3),'goal_reached')
+        self.assertEqual(stage(4),'ready')
+        status['goal_intent']=dict(task_id='agent')
+        self.assertEqual(stage(3),'ready')
 
     def test_pause_holds_source_time_and_resume_reanchors_wall_clock(self):
         parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)

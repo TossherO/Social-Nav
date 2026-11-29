@@ -1,6 +1,6 @@
 """Direct perception/navigation; shadow by default, explicitly armed live tests optional."""
 import argparse
-from collections import deque
+from collections import Counter, deque
 from contextlib import ExitStack
 import json
 import os
@@ -37,6 +37,8 @@ def parser():
     p.add_argument('--sensor-session',help='Bag-bound clock-session JSON; defaults to BAG.clock.json')
     p.add_argument('--output',required=True);p.add_argument('--gpu',help='Physical visible-device selection; otherwise preserve CUDA_VISIBLE_DEVICES');p.add_argument('--duration',type=float)
     p.add_argument('--rate',type=float,default=1.);p.add_argument('--static-map');p.add_argument('--goal',nargs='+',type=float)
+    p.add_argument('--replay-fixed-map', action='store_true',
+                   help='Bag localization only: use the selected static map as a retrospective test fixture, including later survey observations')
     p.add_argument('--catalog',help='Fixed annotation catalog for the selected static map navigation window')
     p.add_argument('--goal-frame',default='odom');p.add_argument('--coverage');p.add_argument('--record-views',action='store_true')
     p.add_argument('--record-planning',action='store_true',help='Bounded asynchronous planning evidence: 2 Hz maps plus footprint/ground/budget failure snapshots; preserves normal map scheduling')
@@ -92,6 +94,8 @@ def load_command_schedule(path):
 
 
 def _runtime_inputs(args):
+    if args.replay_fixed_map and (args.live or args.execute or not args.static_map):
+        raise ValueError('--replay-fixed-map requires nonexecuting bag playback and --static-map')
     if args.catalog and not args.static_map:
         raise ValueError('--catalog requires --static-map')
     if args.execute and (not args.live or not args.interactive_session or not args.vehicle_profile or not args.chassis_port):
@@ -140,6 +144,8 @@ def _runtime_inputs(args):
         args.coverage=run.get('association_coverage')
     if args.duration is None and source is not None and not args.live:args.duration=run.get('duration')
     mode=args.mode or run.get('mode','odometry')
+    if args.replay_fixed_map and mode != 'localization':
+        raise ValueError('--replay-fixed-map requires --mode localization')
     if args.live and (args.start or args.rate!=1. or args.pose_file):raise ValueError('Live input uses ROS time; bag offset/rate/pose file are not applicable')
     if args.live and mode=='localization' and args.pose is None:raise ValueError('Live map localization requires an explicit current --pose')
     if args.live and args.bag:raise ValueError('Select either bag or live input')
@@ -177,6 +183,8 @@ def _runtime_inputs(args):
     settings=runtime_settings(args.runtime_config)
     from perception.environment.layers import load_config as environment_config
     env_config=environment_config();env_config['compute'].update(backend='cuda',device=0)
+    if args.replay_fixed_map and not env_config.get('navigation_support', {}).get('enabled'):
+        raise ValueError('--replay-fixed-map requires enabled static background support')
     if args.commissioning_request is not None and not env_config.get('navigation_support',{}).get('enabled'):
         raise ValueError('Commissioning requires enabled static background support')
     if args.test_person_extraction:
@@ -329,7 +337,12 @@ def _run(args, resources, handles):
     from perception.environment.navigation import CAPSULE_FIELDS, safety_capsule
     from perception.environment.support import NavigationSupport, finalize
     from perception.environment.free_memory import ConfirmedFreeMemory
-    navigation_support=NavigationSupport(env_config,library=ROOT/settings['environment_library'])
+    navigation_support=NavigationSupport(env_config,library=ROOT/settings['environment_library'],
+                                         replay_fixed_map=args.replay_fixed_map)
+    support_counts = Counter()
+    map_time_policy = 'retrospective_fixed_map' if args.replay_fixed_map else 'as_of_scan'
+    if args.replay_fixed_map:
+        print('[静态地图] 使用选定的固定地图进行回顾性功能测试。后采地图证据保留原始时间，本次结果仅适用于该地图假设。', flush=True)
     free_memory=ConfirmedFreeMemory() if support_enabled and asset is not None else None
     route_replay=None
     if args.route:
@@ -381,7 +394,7 @@ def _run(args, resources, handles):
         start_check=None if commissioning is None else CommissioningStartCheck(commissioning,asset,geometry,motion,planning)
         interactive = resources['interactive_session'] = InteractiveSession(live=args.live,safety=safety,output=output,
             execute=args.execute,bag_shadow=bag_shadow,commissioning=start_check,
-            commissioning_vehicle_limits=commissioning_vehicle_limits)
+            commissioning_vehicle_limits=commissioning_vehicle_limits,planning_recorder=planning_recorder)
         if display is not None and not args.live:
             display.on_review_displayed=interactive.confirm_review_display
     commands = resources['commands'] = CommandInbox(output/'commands.sock',safety,session=interactive,agent_execution=args.agent_execution,
@@ -466,6 +479,12 @@ def _run(args, resources, handles):
                     return None
                 if support_enabled:
                     grid=navigation_support.apply(grid,asset,observation=environment.support_observation,metrics=metrics)
+                    if asset is not None:
+                        status = grid.metadata.get('navigation_support_status', 'active')
+                        if status == 'static_floor_future_only' and not support_counts[status]:
+                            hint = '离线功能回放如需使用这张固定地图，请添加 --replay-fixed-map。' if bag is not None else '请核对静态地图与传感器时钟。'
+                            print('[静态地图] 附近地面证据晚于当前扫描，本帧无法用静态图补充近车空闲格。' + hint, flush=True)
+                        support_counts[status] += 1
             metrics.trace('map_device_done',measurement_stamp_s=job['stamp'])
             with metrics.span('safety_capsule_materialize'):
                 fields=CAPSULE_FIELDS if support_enabled else ('occupancy','person_background_free','obstacle_expiry_unknown')
@@ -497,6 +516,7 @@ def _run(args, resources, handles):
                                         limit=result.max_voxels,input_points=result.input_points)
             metrics.trace('environment_fault',**last_environment_fault)
             safety.invalidate_scene(result.reason)
+            if interactive is not None:interactive.note_safety_scene(None)
             control_loop.invalidate_environment(result)
             if display is not None:display.clear_environment(result.frame,result.stamp_ns/1e9)
             return
@@ -504,6 +524,8 @@ def _run(args, resources, handles):
         current,grid=result
         metrics.trace('map_publish_start',measurement_stamp_s=current.record['as_of'],scene_binding=current.record['input_fingerprint'])
         safety.scene(current)
+        if interactive is not None and args.live and planning_recorder is not None:
+            interactive.note_safety_scene(current)
         metrics.trace('map_safety_sent',measurement_stamp_s=current.record['as_of'],scene_binding=current.record['input_fingerprint'])
         control_loop.offer(current,grid);counts['maps']+=1
         if display is not None:display.environment(grid,host=current.geometry)
@@ -562,7 +584,7 @@ def _run(args, resources, handles):
             run_start=time.monotonic();cpu_start=time.process_time()
             parent.settimeout(settings['sensor_input_timeout_s'])
             def record_localization(packet, row):
-                if commissioning is not None:
+                if commissioning is not None or (args.execute and args.record_planning and args.live):
                     row=dict(row,**{key:packet[key] for key in ('source_mono','source_clock_s','producer_complete_mono') if key in packet})
                 record('localization',row)
             if map_worker is not None:
@@ -713,6 +735,9 @@ def _run(args, resources, handles):
         report['shadow_navigation']=reports.get('bag_shadow')
         report['agent_observations']=reports.get('agent_observations')
         report['last_environment_fault']=last_environment_fault
+        if asset is not None:
+            report['static_map_time_policy'] = map_time_policy
+            report['static_support_counts'] = dict(support_counts)
         report['termination']='user_stop' if stop_requested else 'source_end'
         (output/'summary.json').write_text(json.dumps(report,allow_nan=False,indent=2)+'\n')
         manifest=dict(success=failure is None,source='live' if args.live else 'bag',clock_domain=clock_domain,backend='native_roll_fast_lio',mode=mode,bag=None if bag is None else str(bag),imu_time_calibration=timing,
@@ -734,7 +759,8 @@ def _run(args, resources, handles):
         manifest['association_coverage']=args.coverage
         if asset is not None:
             manifest['static_navigation']=dict(static_map=args.static_map,catalog=args.catalog,
-                snapshot_id=asset.manifest['snapshot_id'],navigation_window=asset.navigation_window)
+                snapshot_id=asset.manifest['snapshot_id'],navigation_window=asset.navigation_window,
+                time_policy=map_time_policy)
         manifest['interactive']=dict(enabled=args.interactive_session,execution_requested=args.execute,
             vehicle_source=motion.get('vehicle_source'),geometry_source=geometry.source,chassis_port=args.chassis_port,
             physical_acceptance=False,task_completed=False)

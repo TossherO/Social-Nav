@@ -147,6 +147,45 @@ class DeviceBoundaryTests(unittest.TestCase):
         self.assertEqual(a['status'],'candidate',a);self.assertEqual(b['status'],a['status'],b)
         np.testing.assert_allclose(a['velocity'],b['velocity'],atol=1e-10)
 
+    def test_fixed_replay_map_preserves_static_and_current_stamps_on_cuda(self):
+        import torch
+        if not torch.cuda.is_available():
+            self.skipTest('CUDA unavailable')
+        from perception.environment.device import DeviceGridSnapshot
+        from perception.environment.navigation import NAVIGATION_DTYPES
+        from perception.environment.support import NavigationSupport, finalize
+        from tests.test_environment_navigation import observation, prior_asset
+        from tests.test_environment_support import points
+
+        library = Path(__file__).resolve().parents[1]/'outputs/runtime/build/environment/libsocial_nav_occupancy_cuda.so'
+        config = load_config()
+        prior = prior_asset()
+        prior.snapshot.layers['last_observed'][20, 20:22] = 12.
+        prior.snapshot.layers['last_observed'][20, 22] = np.nan
+        cells = np.zeros((60, 60), np.int8)
+        cells[20, 20:23] = -1
+        cells[20, 23] = 100
+        raw = observation(cells)
+        endpoint = points(raw, [[2.05, 2.05, -.3]], [0])
+        device = DeviceGridSnapshot.seal(raw.metadata,
+            {name: torch.from_numpy(value).to('cuda') for name, value in raw.layers.items()})
+
+        for fixed_map in (False, True):
+            with self.subTest(fixed_map=fixed_map):
+                cpu = NavigationSupport(config, replay_fixed_map=fixed_map)
+                cuda = NavigationSupport(config, library=library, replay_fixed_map=fixed_map)
+                expected = cpu.apply(raw, prior, observation=endpoint)
+                fused = cuda.apply(device, prior, observation=endpoint)
+                result = finalize(fused.materialize(consumer='test_fixed_replay_map'))
+                for name in ('occupancy', 'last_observed', *NAVIGATION_DTYPES):
+                    np.testing.assert_array_equal(result.layers[name], expected.layers[name])
+                np.testing.assert_array_equal(result.layers['occupancy'], raw.layers['occupancy'])
+                np.testing.assert_array_equal(result.layers['last_observed'], raw.layers['last_observed'])
+                np.testing.assert_array_equal(result.layers['navigation_source'][20, 20:24],
+                    [10, 3, 0, 2] if fixed_map else [0, 0, 0, 2])
+                np.testing.assert_array_equal(result.layers['navigation_source_stamp'][20, 20:24],
+                    [10., 12., np.nan, 10.] if fixed_map else [np.nan, np.nan, np.nan, 10.])
+
     def test_dwa_device_batch_preserves_cpu_decisions_and_prediction_samples(self):
         import torch
         from perception.environment.device import DeviceGridSnapshot

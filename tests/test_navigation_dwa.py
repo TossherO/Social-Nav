@@ -102,6 +102,38 @@ class DwaTests(unittest.TestCase):
         self.reference = fixture.reference
         self.controller = fixture.controller
 
+    def test_replanning_prices_turn_continuity_against_current_nearby_path(self):
+        motion = dict(self.motion, minimum_command_speeds=dict(forward_mps=.1, reverse_mps=.1, angular_rps=.2))
+        controller = DwaController(self.cfg, motion, self.geometry)
+        controller.diagnostics = True
+        feedback = dict(self.feedback, velocity=[.18, .06], forward_motion_evidence=True)
+
+        def command(turn_sign, tail):
+            angles = np.linspace(0., 1.2, 12)
+            arc = np.c_[2.+np.sin(angles), 2.+turn_sign*(1.-np.cos(angles)), turn_sign*angles]
+            path = [*arc.tolist(), [3.5, 2.+tail, 0.], self.req['goal']]
+            result = dict(status='path_found', request=self.req, path=path, frame_id=self.req['frame_id'],
+                          input_binding=dict(as_of=10., clock_domain='synthetic'))
+            result['result_binding'] = fingerprint(result)
+            ref = reference_envelope(result, self.req, self.scene, None)
+            packet = controller.command(self.req, self.scene, feedback, ref, now=10., clock_domain='synthetic')
+            self.assertEqual(packet['status'], 'candidate', packet)
+            return packet
+
+        first = command(1., .20)
+        self.assertGreater(first['velocity'][1], 0.)
+        revised = command(1., .10)
+        choices = revised['sampling']['choices']
+        costs = {tuple(choices[row['index']]): row['steering_continuity_cost']
+                 for row in revised['sampling']['scores']}
+        self.assertEqual(costs[(0., 0.)], 0.)
+        self.assertTrue(any(cost > 0. for (v, w), cost in costs.items() if v > 0. and w == 0.))
+        self.assertGreater(revised['velocity'][1], 0.)
+        reversed_turn = command(-1., -.10)
+        self.assertTrue(all(row['steering_continuity_cost'] == 0.
+                            for row in reversed_turn['sampling']['scores']))
+        self.assertLessEqual(reversed_turn['velocity'][1], 0.)
+
     def test_small_reachable_start_and_bounded_candidate_count_without_optimizers(self):
         r=self.controller.command(self.req,self.scene,self.feedback,self.reference,now=10.,clock_domain='synthetic')
         self.assertEqual(r['status'],'candidate',r);self.assertGreater(r['velocity'][0],0.)
@@ -202,7 +234,8 @@ class DwaTests(unittest.TestCase):
 
     def test_overspeed_can_select_straight_deceleration(self):
         motion=dict(self.motion,minimum_command_speeds=dict(forward_mps=.1,reverse_mps=.1,angular_rps=.2))
-        req=dict(self.req,goal=[2.35,2.,0.])
+        tolerance = self.controller.goal_settings['goal_position_tolerance_m']
+        req=dict(self.req,goal=[2.29+tolerance/2,2.,0.])
         result=Planner(self.cfg,self.geometry).query(req,scene=self.scene,now=10.,clock_domain='synthetic')
         self.assertEqual(result['status'],'path_found',result)
         ref=reference_envelope(result,req,self.scene,None)
@@ -228,7 +261,8 @@ class DwaTests(unittest.TestCase):
         self.assertEqual(checked['reason'],'motion_sweep_occupied')
 
     def test_minimum_can_complete_linear_approach_from_rest(self):
-        req=dict(self.req,goal=[2.2,2.,0.])
+        tolerance = self.controller.goal_settings['goal_position_tolerance_m']
+        req=dict(self.req,goal=[2.+tolerance+.08,2.,0.])
         result=Planner(self.cfg,self.geometry).query(req,scene=self.scene,now=10.,clock_domain='synthetic')
         self.assertEqual(result['status'],'path_found',result)
         ref=reference_envelope(result,req,self.scene,None)
@@ -244,6 +278,66 @@ class DwaTests(unittest.TestCase):
         braking=controller.command(req,self.scene,dict(self.feedback,pose=[2.05,2.,0.],velocity=[.1,0.]),ref,now=10.,clock_domain='synthetic')
         self.assertTrue(braking['approach_brake'])
         self.assertEqual(braking['velocity'],[0.,0.])
+
+    def test_terminal_braking_holds_through_slowdown_and_resumes_outside_tolerance(self):
+        motion = dict(self.motion, allow_reverse=True,
+                      minimum_command_speeds=dict(forward_mps=.1, reverse_mps=.1, angular_rps=.2))
+        for gear in (1, -1):
+            with self.subTest(gear=gear):
+                controller = DwaController(self.cfg, motion, self.geometry)
+                goal_x = 2. + gear * .4
+                req = dict(self.req, goal=[goal_x, 2., 0.])
+
+                def reference(start_x, scene, request=req):
+                    result = dict(status='path_found', request=request, path=[[start_x, 2., 0.], request['goal']],
+                                  frame_id=request['frame_id'], input_binding=dict(as_of=scene.record['as_of'],
+                                                                                 clock_domain='synthetic'))
+                    result['result_binding'] = fingerprint(result)
+                    return reference_envelope(result, request, scene, None)
+
+                ref = reference(goal_x - gear * .2, self.scene)
+
+                def command(distance, speed, now, reference=ref, request=req, pending=None, **evidence):
+                    feedback = dict(self.feedback, pose=[goal_x - gear * distance, 2., 0.],
+                                    velocity=[gear * speed, 0.], stamp_s=now, **evidence)
+                    packet = controller.command(request, scene_at(now), feedback, reference,
+                                                now=now, clock_domain='synthetic', pending=pending)
+                    self.assertEqual(packet['status'], 'candidate', packet)
+                    self.assertFalse(controller.result['task_completed'])
+                    return packet
+
+                braking = command(.090, .1, 10.)
+                self.assertTrue(braking['approach_brake'])
+                self.assertEqual(braking['velocity'], [0., 0.])
+
+                # The measured speed falls below the stopped threshold, while
+                # the pose moves slightly farther outside the arrival circle.
+                slowing = command(.092, .025, 10.1)
+                self.assertTrue(slowing['approach_brake'])
+                self.assertEqual(slowing['velocity'], [0., 0.])
+
+                refreshed = reference(goal_x - gear * .092, scene_at(10.2))
+                still_braking = command(.092, .02, 10.2, reference=refreshed)
+                self.assertTrue(still_braking['approach_brake'])
+                self.assertEqual(still_braking['velocity'], [0., 0.])
+
+                stationary = dict(position_span_m=.001, yaw_span_rad=0., linear_bound_mps=.01,
+                                  angular_bound_rps=.01)
+                pending_brake = command(.092, 0., 10.3, reference=refreshed, pending=[gear * .1, 0.],
+                                        stationary_evidence=stationary)
+                self.assertTrue(pending_brake['approach_brake'])
+                self.assertEqual(pending_brake['velocity'], [0., 0.])
+                resumed = command(.084, 0., 10.4, reference=refreshed,
+                                  velocity_raw=[gear * .02, 0.], stationary_evidence=stationary)
+                self.assertFalse(resumed['approach_brake'])
+                self.assertEqual(resumed['velocity'], [gear * .1, 0.])
+
+                self.assertTrue(command(.090, .1, 10.5, reference=refreshed)['approach_brake'])
+                revised_req = dict(req, goal_revision=req['goal_revision'] + 1)
+                revised_ref = reference(goal_x - gear * .092, scene_at(10.6), revised_req)
+                revised = command(.092, .025, 10.6, reference=revised_ref, request=revised_req)
+                self.assertFalse(revised['approach_brake'])
+                self.assertEqual(revised['velocity'], [gear * .1, 0.])
 
     def test_gpu_startup_candidate_matches_cpu(self):
         import torch

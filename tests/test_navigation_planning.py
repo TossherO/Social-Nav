@@ -10,9 +10,13 @@ from unittest.mock import patch
 import numpy as np
 from perception.environment.layers import load_config as environment_config
 from perception.environment.scene import assemble_scene
+from navigation.kinematics import advance
+from navigation.planning.continuity import context_binding
 from navigation.planning.inputs import load_config
 from navigation.planning.footprint import VehicleGeometry, footprint_status, swept_check, path_poses, compact_poses
+from navigation.planning.motion import twists
 from navigation.planning.planner import Planner, PlanningSession
+from navigation.planning.rollout import reference_actions
 from tests.navigation_fixtures import grid, bundle, asset, request
 
 
@@ -55,6 +59,47 @@ class PlanningTests(unittest.TestCase):
         r=self.query(req,scene=bundle(cells),now=10.,clock_domain='synthetic')
         self.assertNotIn('reference_continuity',r)
         self.assertNotEqual(r['status'],'path_found');self.assertEqual(cells[20,30],-1)
+
+    def test_reference_revalidation_preserves_arc_curvature_and_pending_cusp(self):
+        scene=bundle()
+        measured=np.array([2.,2.,0.])
+        for gear in (1,-1):
+            for turn in (.45,-.45):
+                with self.subTest(gear=gear,turn=turn):
+                    travel=gear*.5
+                    origin=advance(measured,(-travel,-turn),.55)+[0.,.03,0.]
+                    cusp=advance(origin,(travel,turn),1.)
+                    goal=advance(cusp,(-gear,0.),1.)
+                    path=np.vstack([origin,cusp,goal])
+                    req=request('local',goal=goal.tolist(),algorithm='hybrid_astar')
+                    planner=Planner(self.config,self.geometry,require_actual_start=True,retain_reference_prefix=True)
+                    planner._previous_reference=dict(context=context_binding(req,scene,None),path=path,
+                        source_result='prior',origin_result='prior',origin_as_of=10.,verified_as_of=10.)
+                    updated=planner.query(req,scene=scene,now=10.,clock_domain='synthetic',
+                        verified_reference_cursor=dict(result_binding='prior',path_index=0))
+                    self.assertEqual(updated['search_backend'],'revalidated_curvature_reference',updated)
+                    clipped,directions,cuts=reference_actions(updated['path'])
+                    np.testing.assert_allclose(clipped[1:],path[1:])
+                    np.testing.assert_array_equal(directions,[gear,-gear])
+                    np.testing.assert_array_equal(cuts,[0,1,2])
+                    vx,vy,yaw=twists(clipped[:2],1.)[0]
+                    self.assertAlmostEqual(yaw/vx,turn/travel)
+                    self.assertAlmostEqual(vy,0.)
+                    self.assertFalse(updated['current_path_valid'])
+
+    def test_search_replacement_does_not_inherit_unusable_reference_lineage(self):
+        scene=bundle()
+        req=request('local',goal=[3.5,2.,0.],algorithm='hybrid_astar')
+        planner=Planner(self.config,self.geometry,require_actual_start=True,retain_reference_prefix=True)
+        planner._previous_reference=dict(context=context_binding(req,scene,None),
+            path=[[2.,2.,0.],[2.8,2.02,0.],req['goal']],source_result='prior',
+            origin_result='prior',origin_as_of=10.,verified_as_of=10.)
+        result=planner.query(req,scene=scene,now=10.,clock_domain='synthetic',
+            verified_reference_cursor=dict(result_binding='prior',path_index=0))
+        self.assertEqual(result['search_backend'],'bounded_curvature_hybrid_astar',result)
+        self.assertNotIn('reference_continuity',result)
+        self.assertTrue(result['current_path_valid'])
+        self.assertEqual(planner._previous_reference['origin_result'],result['result_binding'])
 
     def test_historical_lidar_is_not_the_base_origin(self):
         geometry = VehicleGeometry.historical(self.config['geometry_reference'])

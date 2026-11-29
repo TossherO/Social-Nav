@@ -6,15 +6,20 @@
 #include <QTimer>
 #include <QApplication>
 #include <QButtonGroup>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDateTime>
 #include <QGridLayout>
 #include <QLabel>
 #include <QLineEdit>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QShortcut>
+#include <QSignalBlocker>
 #include <QStringList>
 #include <QTextEdit>
 #include <QAbstractSpinBox>
@@ -258,6 +263,7 @@ class SessionPanel : public rviz::Panel {
     playback_=new QLabel();playback_->setWordWrap(true);status_layout->addWidget(playback_);
     shadow_=new QLabel();shadow_->setWordWrap(true);status_layout->addWidget(shadow_);
     chassis_=new QLabel();chassis_->setWordWrap(true);status_layout->addWidget(chassis_);
+    addGoalBagControls(status_layout);
     status_layout->addStretch(1);
     panel_subscriber_=node_.subscribe<std_msgs::String>("/social_nav_interactive/panel_state",1,
         [this](const std_msgs::String::ConstPtr& message) {
@@ -287,7 +293,8 @@ class SessionPanel : public rviz::Panel {
       connect(shortcut,&QShortcut::activated,this,[this,key]() {
         auto* focus=QApplication::focusWidget();
         if (qobject_cast<QLineEdit*>(focus) || qobject_cast<QTextEdit*>(focus) ||
-            qobject_cast<QPlainTextEdit*>(focus) || qobject_cast<QAbstractSpinBox*>(focus)) return;
+            qobject_cast<QPlainTextEdit*>(focus) || qobject_cast<QAbstractSpinBox*>(focus) ||
+            qobject_cast<QComboBox*>(focus)) return;
         if (controls_.value("adjust").toBool() && publisher_.getNumSubscribers()) send(key);
       });
     }
@@ -314,30 +321,44 @@ class SessionPanel : public rviz::Panel {
     connect(button,&QPushButton::clicked,this,[this,command](){send(command);});
     return button;
   }
-  void send(const char* command) {
-    if (!publisher_.getNumSubscribers()) { status_->setText(QString::fromUtf8("会话不可用，命令未发送。"));return; }
+  void send(const char* command, QJsonObject request={}, bool goal_bag=false) {
+    auto* feedback=goal_bag ? bag_reply_ : status_;
+    if (!publisher_.getNumSubscribers()) {
+      feedback->setText(QString::fromUtf8("会话不可用，命令未发送。"));
+      updateButtons();
+      return;
+    }
     const auto request_id=QUuid::createUuid().toString(QUuid::WithoutBraces);
-    pending_request_=request_id;
-    const QJsonObject request{{"command",QString::fromLatin1(command)},{"request_id",request_id}};
+    (goal_bag ? pending_bag_request_ : pending_request_)=request_id;
+    request.insert("command",QString::fromLatin1(command));
+    request.insert("request_id",request_id);
     std_msgs::String message;
     message.data=QJsonDocument(request).toJson(QJsonDocument::Compact).toStdString();
     publisher_.publish(message);
-    status_->setText(QString::fromUtf8("已发送 %1，等待会话确认。").arg(command));
-    QTimer::singleShot(8000,this,[this,request_id]() {
-      if (pending_request_!=request_id) return;
-      pending_request_.clear();
-      status_->setText(QString::fromUtf8("会话回执超时，操作结果未知。"));
+    feedback->setText(goal_bag ? QString::fromUtf8("等待会话确认录包操作。")
+                              : QString::fromUtf8("已发送 %1，等待会话确认。").arg(command));
+    if (goal_bag) updateGoalBagControls();
+    QTimer::singleShot(8000,this,[this,request_id,goal_bag,feedback]() {
+      auto& pending=goal_bag ? pending_bag_request_ : pending_request_;
+      if (pending!=request_id) return;
+      pending.clear();
+      feedback->setText(QString::fromUtf8("会话回执超时，操作结果未知。"));
+      if (goal_bag) updateGoalBagControls();
     });
   }
   void updateReply(const QJsonObject& object) {
-    if (pending_request_.isEmpty() || object.value("request_id").toString()!=pending_request_ ||
-        !object.value("accepted").isBool()) return;
-    pending_request_.clear();
+    const auto request_id=object.value("request_id").toString();
+    if (request_id.isEmpty() || !object.value("accepted").isBool()) return;
+    const bool goal_bag=request_id==pending_bag_request_;
+    if (!goal_bag && request_id!=pending_request_) return;
+    (goal_bag ? pending_bag_request_ : pending_request_).clear();
+    auto* feedback=goal_bag ? bag_reply_ : status_;
     const auto error=object.value("error").toString();
     const auto message=object.value("message").toString();
-    if (object.value("accepted").toBool()) status_->setText(message.isEmpty()?QString::fromUtf8("会话已接收操作"):message);
-    else if (error.isEmpty()) status_->setText(QString::fromUtf8("会话拒绝了操作"));
-    else status_->setText(QString::fromUtf8("操作未接收：")+error);
+    if (object.value("accepted").toBool()) feedback->setText(message.isEmpty()?QString::fromUtf8("会话已接收操作"):message);
+    else if (error.isEmpty()) feedback->setText(QString::fromUtf8("会话拒绝了操作"));
+    else feedback->setText(QString::fromUtf8("操作未接收：")+error);
+    if (goal_bag) updateGoalBagControls();
   }
   void updateButtons() {
     const bool connected=publisher_.getNumSubscribers()>0;
@@ -349,11 +370,15 @@ class SessionPanel : public rviz::Panel {
       shadow_->clear();
       shadow_->setToolTip(QString());
       chassis_->clear();
+      pending_bag_request_.clear();
+      bag_reply_->clear();
+      updateGoalBag({});
     }
     if (connected && !connected_) status_->setText(QString::fromUtf8("交互会话已连接"));
     connected_=connected;
     for (const auto& entry : buttons_) entry.first->setEnabled(connected && controls_.value(entry.second).toBool());
     for (auto* shortcut : adjustment_shortcuts_) shortcut->setEnabled(connected && controls_.value("adjust").toBool());
+    updateGoalBagControls();
   }
   void updateSession(const QJsonObject& object) {
     if (!object.value("controls").isObject()) return;
@@ -364,6 +389,7 @@ class SessionPanel : public rviz::Panel {
     else if (playback=="running") playback_->setText(QString::fromUtf8("正在回放"));
     else playback_->clear();
     updateShadow(object.value("shadow_navigation").toObject());
+    updateGoalBag(object.value("goal_bag").toObject());
     if (!object.value("hardware_enabled").toBool()) chassis_->clear();
     else {
       const auto chassis=object.value("chassis").toObject();
@@ -371,6 +397,143 @@ class SessionPanel : public rviz::Panel {
           (chassis.value("status_fresh").toBool() ? QString::fromUtf8("（状态有效）") : QString::fromUtf8("（不可用或过期）")));
     }
     updateButtons();
+  }
+  void addGoalBagControls(QVBoxLayout* layout) {
+    bag_enable_=new QCheckBox(QString::fromUtf8("按目标录包"));
+    layout->addWidget(bag_enable_);
+    bag_status_=new QLabel();
+    bag_status_->setTextFormat(Qt::PlainText);
+    bag_status_->setWordWrap(true);
+    layout->addWidget(bag_status_);
+
+    bag_segments_=new QComboBox();
+    bag_segments_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    bag_segments_->addItem(QString::fromUtf8("暂无已完成的录包"));
+    layout->addWidget(bag_segments_);
+
+    auto* actions=new QGridLayout();
+    bag_name_=new QLineEdit();
+    bag_name_->setPlaceholderText(QString::fromUtf8("新名称"));
+    bag_rename_=new QPushButton(QString::fromUtf8("改名"));
+    bag_delete_=new QPushButton(QString::fromUtf8("删除"));
+    actions->addWidget(bag_name_,0,0);
+    actions->addWidget(bag_rename_,0,1);
+    actions->addWidget(bag_delete_,0,2);
+    layout->addLayout(actions);
+
+    // Inline confirmation keeps the navigation and safety controls accessible.
+    bag_confirmation_=new QWidget();
+    auto* confirmation=new QGridLayout(bag_confirmation_);
+    confirmation->setContentsMargins(0,0,0,0);
+    bag_delete_label_=new QLabel();
+    bag_delete_label_->setTextFormat(Qt::PlainText);
+    bag_delete_label_->setWordWrap(true);
+    auto* confirm=new QPushButton(QString::fromUtf8("确认删除"));
+    auto* cancel=new QPushButton(QString::fromUtf8("取消删除"));
+    confirmation->addWidget(bag_delete_label_,0,0,1,2);
+    confirmation->addWidget(confirm,1,0);
+    confirmation->addWidget(cancel,1,1);
+    layout->addWidget(bag_confirmation_);
+
+    bag_reply_=new QLabel();
+    bag_reply_->setTextFormat(Qt::PlainText);
+    bag_reply_->setWordWrap(true);
+    layout->addWidget(bag_reply_);
+
+    connect(bag_enable_,&QCheckBox::clicked,this,[this](bool checked) {
+      send(checked ? "bag_enable" : "bag_disable",{},true);
+    });
+    connect(bag_segments_,qOverload<int>(&QComboBox::currentIndexChanged),this,[this]() {
+      bag_name_->clear();
+      bag_delete_id_.clear();
+      updateGoalBagControls();
+    });
+    connect(bag_name_,&QLineEdit::textChanged,this,[this]() {updateGoalBagControls();});
+    connect(bag_rename_,&QPushButton::clicked,this,[this]() {
+      send("bag_rename",{{"segment_id",bag_segments_->currentData().toString()},
+                         {"name",bag_name_->text().trimmed()}},true);
+    });
+    connect(bag_delete_,&QPushButton::clicked,this,[this]() {
+      bag_delete_id_=bag_segments_->currentData().toString();
+      bag_delete_label_->setText(QString::fromUtf8("删除录包“%1”？删除后无法恢复。")
+                                .arg(bag_segments_->currentText()));
+      updateGoalBagControls();
+    });
+    connect(confirm,&QPushButton::clicked,this,[this]() {
+      const auto segment_id=bag_delete_id_;
+      bag_delete_id_.clear();
+      send("bag_delete",{{"segment_id",segment_id}},true);
+    });
+    connect(cancel,&QPushButton::clicked,this,[this]() {
+      bag_delete_id_.clear();
+      updateGoalBagControls();
+    });
+    updateGoalBag({});
+    updateGoalBagControls();
+  }
+  static QString goalBagLabel(const QString& id, const QString& name) {
+    // Each stored segment ID starts with its UTC creation time, then a UUID.
+    if (id.size()==48 && id.at(8)=='_' && id.at(15)=='_') {
+      const auto date=QDate::fromString(id.left(8),QStringLiteral("yyyyMMdd"));
+      const auto time=QTime::fromString(id.mid(9,6),QStringLiteral("HHmmss"));
+      const QDateTime created(date,time,Qt::UTC);
+      if (created.isValid()) return QString::fromUtf8("%1 · %2 · %3")
+          .arg(created.toLocalTime().toString(QStringLiteral("MM-dd HH:mm:ss")),id.right(8),name);
+    }
+    return QString::fromUtf8("%1 · %2").arg(id.right(12),name);
+  }
+  void updateGoalBag(const QJsonObject& bag) {
+    const auto items=bag.value("items").toArray();
+    if (items!=goal_bag_.value("items").toArray()) {
+      const auto selected_id=bag_segments_->currentData().toString();
+      const auto selected_label=bag_segments_->currentText();
+      const QSignalBlocker block_selection(bag_segments_);
+      bag_segments_->clear();
+      for (int i=items.size()-1;i>=0;--i) {
+        const auto item=items.at(i).toObject();
+        const auto id=item.value("id").toString();
+        const auto name=item.value("name").toString();
+        if (item.value("manageable").toBool() && !id.isEmpty() && !name.isEmpty())
+          bag_segments_->addItem(goalBagLabel(id,name),id);
+      }
+      if (!bag_segments_->count()) bag_segments_->addItem(QString::fromUtf8("暂无已完成的录包"));
+      const auto index=bag_segments_->findData(selected_id);
+      bag_segments_->setCurrentIndex(index>=0 ? index : 0);
+      if (index<0 || selected_label!=bag_segments_->currentText()) {
+        bag_delete_id_.clear();
+        bag_name_->clear();
+      }
+    }
+    goal_bag_=bag;
+    const auto status=bag.value("status").toString();
+    QString label=QString::fromUtf8("按目标录包不可用");
+    if (status=="disabled") label=QString::fromUtf8("按目标录包已关闭");
+    else if (status=="idle") label=QString::fromUtf8("等待接受导航目标");
+    else if (status=="preparing") label=QString::fromUtf8("正在准备录包");
+    else if (status=="recording") label=QString::fromUtf8("正在录包");
+    else if (status=="stopping") label=QString::fromUtf8("等待轮椅停稳");
+    else if (status=="finalizing") label=QString::fromUtf8("正在收尾并保存录包");
+    else if (status=="saved") label=QString::fromUtf8("录包已保存");
+    else if (status=="needs_review") label=QString::fromUtf8("录包结果待检查");
+    else if (status=="failed") label=QString::fromUtf8("录包失败");
+    const auto message=bag.value("message").toString();
+    if (!message.isEmpty() && message!=label) label+='\n'+message;
+    bag_status_->setText(label);
+  }
+  void updateGoalBagControls() {
+    const bool enabled=connected_ && goal_bag_.value("available").toBool() && pending_bag_request_.isEmpty();
+    bag_enable_->setEnabled(enabled);
+    bag_enable_->setChecked(goal_bag_.value("enabled").toBool());
+    const bool has_segment=bag_segments_->currentData().isValid();
+    bag_segments_->setToolTip(has_segment ? bag_segments_->currentText() : QString());
+    bag_segments_->setEnabled(enabled && has_segment);
+    const bool selected=enabled && has_segment;
+    if (!selected) bag_delete_id_.clear();
+    const bool confirming=selected && !bag_delete_id_.isEmpty();
+    bag_confirmation_->setVisible(confirming);
+    bag_name_->setEnabled(selected && !confirming);
+    bag_rename_->setEnabled(selected && !confirming && !bag_name_->text().trimmed().isEmpty());
+    bag_delete_->setEnabled(selected && !confirming);
   }
   void updateShadow(const QJsonObject& shadow) {
     const auto shadow_state=shadow.value("state").toString();
@@ -504,13 +667,19 @@ class SessionPanel : public rviz::Panel {
   ros::NodeHandle node_;
   ros::Publisher publisher_;
   ros::Subscriber panel_subscriber_,reply_subscriber_,basemap_subscriber_;
-  QJsonObject controls_,basemap_source_;
+  QJsonObject controls_,basemap_source_,goal_bag_;
   QList<QPair<QPushButton*,QString>> buttons_;
   QList<QShortcut*> adjustment_shortcuts_;
   QButtonGroup* map_buttons_;
   QPushButton *static_button_,*local_button_,*navigation_button_;
   QLabel *status_,*playback_,*shadow_,*chassis_,*map_source_,*map_legend_;
-  QString pending_request_;
+  QCheckBox* bag_enable_;
+  QComboBox* bag_segments_;
+  QLineEdit* bag_name_;
+  QPushButton *bag_rename_,*bag_delete_;
+  QWidget* bag_confirmation_;
+  QLabel *bag_status_,*bag_reply_,*bag_delete_label_;
+  QString pending_request_,pending_bag_request_,bag_delete_id_;
   bool connected_=false;
   bool manager_ready_=false;
   bool initial_map_frame_seen_=false;
@@ -523,4 +692,4 @@ PLUGINLIB_EXPORT_CLASS(social_nav_rviz::ConfirmInitialPoseTool,rviz::Tool)
 PLUGINLIB_EXPORT_CLASS(social_nav_rviz::SessionPanel,rviz::Panel)
 
 // Startup checks use this symbol to detect stale RViz plugins.
-extern "C" int social_nav_rviz_session_panel_abi() { return 7; }
+extern "C" int social_nav_rviz_session_panel_abi() { return 8; }

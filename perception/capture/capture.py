@@ -15,6 +15,7 @@ import subprocess
 import sys
 import threading
 import time
+from uuid import uuid4
 
 TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parents[1]
@@ -27,7 +28,8 @@ TOPICS = {
     '/camera/color/camera_info': 'sensor_msgs/CameraInfo',
     '/tf_static': 'tf2_msgs/TFMessage',
 }
-STREAMS = tuple(TOPICS)[:-1]
+RVIZ_GOAL_TOPICS = {topic: kind for topic, kind in TOPICS.items()
+                    if kind not in ('sensor_msgs/Image', 'sensor_msgs/CompressedImage')}
 STOP = threading.Event()
 
 
@@ -36,9 +38,17 @@ def now():
 
 
 def save(path, value):
-    temporary = path.with_suffix(path.suffix+'.tmp')
-    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2)+'\n')
-    temporary.replace(path)
+    temporary = path.with_name('.'+path.name+'-'+uuid4().hex)
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            stream.write(json.dumps(value, ensure_ascii=False, indent=2)+'\n')
+        os.replace(temporary, path)
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
 
 
 def recording_status(args, status, **fields):
@@ -63,7 +73,7 @@ def exclusive(name):
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise RuntimeError('已有同类采集脚本运行，请复用原终端或先正常停止它。')
-        yield
+        yield lambda: fcntl.flock(stream, fcntl.LOCK_UN)
 
 
 def master():
@@ -151,7 +161,7 @@ def sensors(args):
             stop_process(owned_master, grace=10.)
 
 
-def topic_preflight(timeout):
+def topic_preflight(timeout, topics):
     import rospy
     rospy.init_node('social_nav_capture_check', anonymous=True, disable_signals=True)
     received = {}
@@ -162,13 +172,13 @@ def topic_preflight(timeout):
         with lock:
             received[topic] = time.monotonic()
     listeners = [rospy.Subscriber(topic, rospy.AnyMsg, callback, callback_args=topic,
-                                 queue_size=1) for topic in TOPICS]
+                                 queue_size=1) for topic in topics]
     deadline = time.monotonic()+timeout
     try:
         while not STOP.is_set():
             with lock:
-                missing = [topic for topic in TOPICS if topic not in received or
-                           topic in STREAMS and time.monotonic()-received[topic] > 2.]
+                missing = [topic for topic in topics if topic not in received or
+                           topic != '/tf_static' and time.monotonic()-received[topic] > 2.]
             if not missing:
                 return listeners
             if time.monotonic() >= deadline:
@@ -186,18 +196,20 @@ def available(path):
     return values.f_bavail*values.f_frsize
 
 
-def finish_bag(bag, output, report, clock_group):
+def finish_bag(bag, output, report, clock_group, *, managed=False):
     import rosbag
-    if not bag.is_file() or Path(str(bag)+'.active').exists():
+    active = Path(str(bag)+'.active')
+    if not bag.is_file() or bag.is_symlink() or active.exists() or active.is_symlink():
         raise RuntimeError('未得到正常关闭的 bag。保留现场文件，不自动 reindex 或截断。')
     with bag.open('rb') as stream:
         os.fsync(stream.fileno())
     with rosbag.Bag(str(bag), 'r') as data:
         types = data.get_type_and_topic_info().topics
         counts = {key: value.message_count for key, value in types.items()}
-        report['bag_info'] = dict(duration_s=data.get_end_time()-data.get_start_time(),
+        first, last = data.get_start_time(), data.get_end_time()
+        report['bag_info'] = dict(first_record_stamp_s=first, last_record_stamp_s=last, duration_s=last-first,
                                   messages=data.get_message_count(), topic_counts=counts)
-        missing = [key for key in TOPICS if counts.get(key, 0) == 0]
+        missing = [key for key in report['topics'] if counts.get(key, 0) == 0]
         if missing:
             raise RuntimeError('已保存 bag，但缺少必要话题：'+', '.join(missing))
     print('文件已关闭，正在计算完整 SHA256 并刷盘，请等待完成。', flush=True)
@@ -221,7 +233,8 @@ def finish_bag(bag, output, report, clock_group):
         record_bag_session(bag, clock_group)
     report['finished_at'] = now()
     save(output/'capture.json', report)
-    for path in output.iterdir():
+    files = (output/'capture.json', output/'record.log') if managed else output.iterdir()
+    for path in files:
         if path.is_file():
             with path.open('rb') as stream:
                 os.fsync(stream.fileno())
@@ -234,7 +247,16 @@ def finish_bag(bag, output, report, clock_group):
 
 def record(args):
     # Resolve and announce local output before any writes; never replace a bag.
-    if args.output_bag is None:
+    segment_directory = getattr(args, 'segment_directory', None)
+    if segment_directory is not None:
+        output = Path(segment_directory).absolute()
+        requested = output.parent
+        bag = output/'navigation.bag'
+        if args.kind != 'navigation' or output.resolve() != output or not output.is_dir():
+            raise ValueError('分段录制需要导航类型及已存在的专用目录')
+        if Path(args.status_file or '') != output/'capture_status.json' or args.clock_group is not None:
+            raise ValueError('分段录制需要在专用目录内保存状态')
+    elif args.output_bag is None:
         requested = Path(args.output_root).expanduser().absolute()
         output = requested/(args.kind+'_'+datetime.datetime.now().strftime('%Y%m%d_%H%M%S_%f'))
         bag = output/(args.kind+'.bag')
@@ -248,34 +270,47 @@ def record(args):
             raise FileExistsError('录包需要一个新的专用子目录，目录已存在：'+str(output))
     if requested.resolve() != requested:
         raise ValueError('输出根目录含软链接，请显式传入其真实路径：'+str(requested.resolve()))
+    topics = RVIZ_GOAL_TOPICS if segment_directory is not None else TOPICS
     command = [RECORDER, '--lz4', '--buffsize', '512', '--min-space', '1G', '-O', str(bag)]
     if args.duration is not None:
         command += ['--duration', str(args.duration)]
-    command += list(TOPICS)
+    command += list(topics)
     if args.dry_run:
-        print(json.dumps(dict(command=command, output=str(output), topics=TOPICS,
+        print(json.dumps(dict(command=command, output=str(output), topics=topics,
                               free_space_reserve_bytes=MIN_FREE, opens_chassis=False), ensure_ascii=False, indent=2))
         return 0
     if not Path(RECORDER).is_file():
         raise RuntimeError('找不到 ROS bag 录制程序：'+RECORDER)
     recording_status(args,'preparing')
-    with exclusive('recorder'):
+    with exclusive('recorder') as release_recorder:
         value = master()
         wall_clock(value)
         published = dict(value.getPublishedTopics('/'))
-        wrong = [topic for topic, kind in TOPICS.items() if topic in published and published[topic] != kind]
+        wrong = [topic for topic, kind in topics.items() if topic in published and published[topic] != kind]
         if wrong:
             raise RuntimeError('话题类型与采集要求不符：'+', '.join(wrong))
-        print('检查五个原始话题是否有数据……', flush=True)
-        listeners = topic_preflight(args.topic_timeout)
+        print('检查录制话题是否有数据：'+', '.join(topics), flush=True)
+        listeners = topic_preflight(args.topic_timeout, topics)
         try:
+            if STOP.is_set():
+                raise RuntimeError('已取消录制，尚未创建 bag。')
             requested.mkdir(parents=True, exist_ok=True)
             if available(requested) < MIN_FREE:
                 raise RuntimeError('可用空间不足 5 GiB，未开始录制。')
-            output.mkdir(exist_ok=False)
+            if segment_directory is None:
+                output.mkdir(exist_ok=False)
+            else:
+                for filename in ('navigation.bag', 'navigation.bag.active', 'capture.json',
+                                 'record.log', 'SHA256SUMS'):
+                    candidate = output/filename
+                    if candidate.exists() or candidate.is_symlink():
+                        raise FileExistsError('分段录制文件已存在：'+str(candidate))
             report = dict(kind=args.kind, bag=str(bag), started_at=now(), note=args.note,
-                          topics=TOPICS, clock_group=args.clock_group, command=command,
+                          topics=topics, clock_group=args.clock_group, command=command,
                           complete=False, status='recording', autonomous_navigation=False)
+            if segment_directory is not None:
+                del report['autonomous_navigation']
+                report['navigation_index'] = str(output/'index.json')
             save(output/'capture.json', report)
             recording_status(args,'starting',bag=str(bag),capture_report=str(output/'capture.json'))
             process = None
@@ -310,6 +345,10 @@ def record(args):
                             next_status = time.monotonic()+10.
                     recording_status(args,'finalizing',bag=str(bag),capture_report=str(output/'capture.json'))
                     stop_process(process)
+                if segment_directory is not None:
+                    # Hashing and validating the closed file no longer use the recorder.
+                    release_recorder()
+                    recording_status(args,'validating',bag=str(bag),capture_report=str(output/'capture.json'))
                 report.update(recorder_exit_code=process.returncode, stop_reason=reason)
                 warnings = []
                 tail = deque(maxlen=12)
@@ -323,7 +362,7 @@ def record(args):
                 report['recording_warnings'] = warnings
                 report['complete'] = process.returncode == 0 and reason != 'low_disk_space' and not warnings
                 report['status'] = 'saved' if report['complete'] else 'needs_review'
-                finish_bag(bag, output, report, args.clock_group)
+                finish_bag(bag, output, report, args.clock_group, managed=segment_directory is not None)
                 recording_status(args,report['status'],bag=str(bag),capture_report=str(output/'capture.json'))
                 if not report['complete']:
                     print('文件已保留，但录制存在异常或丢帧警告，请检查 record.log。\n'+ '\n'.join(tail), flush=True)
@@ -358,13 +397,14 @@ def main(argv=None):
     sensor.add_argument('--serial-front', default='112322077158')
     sensor.add_argument('--fps', type=int, choices=(15, 30), default=30)
     sensor.add_argument('--dry-run', action='store_true', help='只打印计划，不启动 master 或设备')
-    capture = commands.add_parser('record', help='录制五个原始话题，Ctrl+C 后自动检查和生成摘要')
+    capture = commands.add_parser('record', help='录制原始传感器话题，Ctrl+C 后自动检查和生成摘要')
     capture.add_argument('kind', choices=('mapping', 'navigation'))
     destination = capture.add_mutually_exclusive_group()
     destination.add_argument('--output-root', default='/home/tl/rosbag', help='新采集目录的父目录')
     destination.add_argument('--output-bag', help='指定 bag 文件路径，其直接父目录由录制程序新建')
+    destination.add_argument('--segment-directory', help=argparse.SUPPRESS)
     capture.add_argument('--duration', type=positive, help='可选自动停止秒数；默认由 Ctrl+C 停止')
-    capture.add_argument('--topic-timeout', type=positive, default=10., help='等待五个话题数据的秒数')
+    capture.add_argument('--topic-timeout', type=positive, default=10., help='等待录制话题数据的秒数')
     capture.add_argument('--clock-group', help='可选：由操作者明确声明的连续驱动会话标识')
     capture.add_argument('--note', default='', help='地点、雷达起点位置与朝向等人工记录')
     capture.add_argument('--dry-run', action='store_true', help='只打印计划，不连接 ROS 或创建 bag')

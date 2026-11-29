@@ -160,10 +160,12 @@ class ReverseTests(unittest.TestCase):
         stationary=dict(self.f.feedback,pose=[2.31,2.,0.],velocity=[0.,0.])
         approach=controller.command(request,self.f.scene,stationary,reference,now=10.,clock_domain='synthetic')
         self.assertEqual(approach['velocity'],[.1,0.])
-        moving=dict(stationary,pose=[2.37,2.,0.],velocity=[.1,0.])
+        cusp_x=result['path'][1][0]
+        tolerance=controller.goal_settings['goal_position_tolerance_m']
+        moving=dict(stationary,pose=[cusp_x-tolerance-.01,2.,0.],velocity=[.1,0.])
         braking=controller.command(request,self.f.scene,moving,reference,now=10.,clock_domain='synthetic')
         self.assertTrue(braking['approach_brake']);self.assertEqual(braking['velocity'],[0.,0.])
-        stopped=dict(stationary,pose=[2.40,2.,0.])
+        stopped=dict(stationary,pose=[cusp_x-tolerance+.02,2.,0.])
         reverse=controller.command(request,self.f.scene,stopped,reference,now=10.,clock_domain='synthetic')
         self.assertEqual(reverse['reference_motion']['direction'],-1)
         self.assertLessEqual(reverse['velocity'][0],-.1)

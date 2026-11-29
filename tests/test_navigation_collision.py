@@ -38,6 +38,18 @@ class CollisionTests(unittest.TestCase):
 
     def test_cpu_batch_matches_adaptive_reference(self):self.compare('cpu')
 
+    def test_exact_polygon_checks_only_overlapping_nonfree_cells(self):
+        cells = np.zeros((60, 60), np.int8)
+        snapshot = grid(cells)
+        polygon = np.array([[1., 2.], [2., 1.], [3., 2.], [2., 3.]])
+        cells[10, 10] = 100  # Inside the bounding box, outside the diamond.
+        self.assertEqual(polygon_status(snapshot, polygon, 0.), 'free')
+        cells[20, 22] = -1
+        self.assertEqual(polygon_status(snapshot, polygon, 0.), 'unknown')
+        cells[19, 21] = 100
+        self.assertEqual(polygon_status(snapshot, polygon, 0.), 'occupied')
+        self.assertEqual(polygon_status(snapshot, polygon - [1.01, 0.], 0.), 'outside')
+
     def test_rebound_same_grid_object_invalidates_cached_free_certificate(self):
         snapshot=grid();checker=SweepChecker();path=np.array([[2.,2.,0.],[3.,2.,0.]])
         self.assertEqual(checker.check(snapshot,self.geometry,path,.05,2000,binding=layer_binding(snapshot))['status'],'free')

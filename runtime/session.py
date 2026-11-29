@@ -72,7 +72,7 @@ class CommissioningStartCheck:
 
 class InteractiveSession:
     def __init__(self, *, live, safety, output, execute=False, bag_shadow=None, commissioning=None,
-                 commissioning_vehicle_limits=None):
+                 commissioning_vehicle_limits=None, planning_recorder=None):
         self.live, self.safety, self.output, self.execute = live, safety, output, execute
         self.bag_shadow = bag_shadow
         self.lock = threading.RLock()
@@ -86,6 +86,11 @@ class InteractiveSession:
         self.review_source = None
         self.review_displayed = None
         self.goal_intent = None
+        self.direct_goal_completion = None
+        self.planning_recorder = planning_recorder
+        self.record_goal_enabled = False
+        self.record_goal_control = None
+        self.last_safety_scene = None
         self.offset_s = self.stamp_s = None
         self.playback_epoch = None
         self.commissioning = commissioning
@@ -108,6 +113,17 @@ class InteractiveSession:
             self.preview = None
 
     def handle(self, kind, value):
+        if kind == 'record_goal_evidence':
+            if (not self.live or self.commissioning is not None or self.planning_recorder is None
+                    or not isinstance(value,dict) or set(value)!={'enabled'} or type(value['enabled']) is not bool):
+                raise ValueError('Goal recording requires a live navigation session and a Boolean enabled flag')
+            with self.lock:
+                if value['enabled'] != self.record_goal_enabled:
+                    self.record_goal_enabled = value['enabled']
+                    self.record_goal_control = None
+                    if value['enabled'] and self.last_safety_scene is not None:
+                        self.planning_recorder.submit_safety_scene(self.last_safety_scene)
+            return dict(accepted=True)
         if kind == 'save_anomaly_review':
             return self.save_anomaly_review(value)
         if kind == 'shadow_navigation':
@@ -175,6 +191,12 @@ class InteractiveSession:
             if self.commissioning is not None:
                 self.commissioning_observation = (None if commissioning_clock is None else
                     (scene, self.observation['localization'], *commissioning_clock))
+
+    def complete_direct_goal(self, completion):
+        with self.lock:
+            if self.goal_intent == completion['request']:
+                self.goal_intent = None
+            self.direct_goal_completion = copy.deepcopy(completion)
 
     def require_commissioning_start(self, request=None):
         with self.lock:
@@ -402,6 +424,28 @@ class InteractiveSession:
         return dict(token=self.commissioning.plan.token, previous_token=self.commissioning_previous_token,
                     state=state)
 
+    def note_safety_scene(self, scene):
+        with self.lock:
+            self.last_safety_scene = scene
+            if self.record_goal_enabled and scene is not None:
+                self.planning_recorder.submit_safety_scene(scene)
+
+    def publish_goal_recording(self, packet, cancelled_request, idle_feedback, reference, fault, localization,
+                               *, stamp_mono):
+        with self.lock:
+            if not self.record_goal_enabled:return
+            self.record_goal_control = dict(
+                sequence_id=packet['sequence_id'], received_mono=time.monotonic(), stamp_s=packet['stamp_s'],
+                stamp_mono=stamp_mono,
+                clock_domain=packet['clock_domain'], scene_binding=packet.get('scene_binding'),
+                request=copy.deepcopy(packet.get('request')), cancelled_request=copy.deepcopy(cancelled_request),
+                feedback=copy.deepcopy(packet.get('feedback')), idle_feedback=copy.deepcopy(idle_feedback),
+                reference_status=None if reference is None else {k:reference.get(k) for k in ('status','reason')},
+                environment_fault=fault, localization={k:localization.get(k) for k in
+                    ('stamp_s','frame_id','generation','session_id','health')},
+                safety_scenes_dropped=self.planning_recorder.safety_dropped,
+                archive_error=self.planning_recorder.error)
+
     def status(self):
         with self.lock:
             chassis = self._chassis_status()
@@ -415,9 +459,12 @@ class InteractiveSession:
                         stamp_s=self.stamp_s, offset_s=self.offset_s,
                         observation=copy.deepcopy(self.observation), preview=copy.deepcopy(self.preview),
                         goal_intent=copy.deepcopy(self.goal_intent),
+                        goal_recording=copy.deepcopy(self.record_goal_control),
                         shadow_navigation=(dict(available=False,enabled=False,state='unavailable')
                                            if self.bag_shadow is None else self.bag_shadow.status()),
                         executable=False, execution_feedback=False)
+            if self.live and self.commissioning is None:
+                result['direct_goal_completion'] = copy.deepcopy(self.direct_goal_completion)
             if self.commissioning is not None:
                 result['commissioning_segment'] = self._commissioning_segment_status(chassis)
                 reason = self._commissioning_start_gate(chassis, allow_armed=self.commissioning_arm_sent)

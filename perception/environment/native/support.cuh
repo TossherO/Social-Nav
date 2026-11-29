@@ -1,6 +1,7 @@
 // One cell per thread. All positive-area overlaps of the collision column's
-// XY zonotope must have measured static FREE, compatible ground and old time.
-struct SupportPolicy { double v[30]; int h,w,ph,pw,dx,dy; };
+// XY zonotope must have measured static FREE and compatible ground. Only the
+// offline fixed-map policy may use newer static measurements.
+struct SupportPolicy { double v[30]; int h,w,ph,pw,dx,dy; bool replay_fixed_map; };
 __global__ void support_cells(const int8_t* raw,const double* seen,const double* prior,
     const double* previous,double* hits,double* out,uint8_t* allowed,const uint8_t* conflicts,
     const uint8_t* cleared,SupportPolicy p) {
@@ -48,9 +49,11 @@ __global__ void support_cells(const int8_t* raw,const double* seen,const double*
         double localx=X+(by*(u-groundx)-ay*(w-groundy))/det;
         double localy=Y+(-bx*(u-groundx)+ax*(w-groundy))/det;
         double mapped=t[8]*localx+t[9]*localy+t[10]*Z+t[11];
+        double measured=prior[3*pn+j];
         if(prior[j]!=0 || !prior[2*pn+j] || !isfinite(prior[pn+j]) ||
-           fabs(prior[pn+j]-mapped)>v[12] || !isfinite(prior[3*pn+j]) || prior[3*pn+j]>v[9])return;
-        oldest=fmin(oldest,prior[3*pn+j]);
+           fabs(prior[pn+j]-mapped)>v[12] || !isfinite(measured) ||
+           (!p.replay_fixed_map && measured>v[9]))return;
+        oldest=fmin(oldest,measured);
     }
     if(!isfinite(oldest))return;
     allowed[i]=1;

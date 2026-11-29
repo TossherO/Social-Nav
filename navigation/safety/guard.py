@@ -132,7 +132,7 @@ class LocalSafety:
         if shadow:self.sweep.warmup()
 
     def _people(self,scene):
-        # Called only after scene.verify(), including on cache hits. An ID alone
+        # Called only after scene verification, including on cache hits. An ID alone
         # cannot certify unchanged source bytes or a changed prediction policy.
         binding=(scene.record['input_fingerprint'],fingerprint(self.people_settings))
         cached=self._people_cache
@@ -201,7 +201,12 @@ class LocalSafety:
             return dict(result,reason=reason,state='stop_request')
         try:
             from navigation.planning.inputs import validate_grid
-            scene.verify();validate_grid(scene.geometry)
+            check_map_first = self.commissioning is not None or 'follow_last_evidence_binding' in request
+            if check_map_first:
+                scene.verify()
+            else:
+                contact_grid=scene.verify_navigation(now=now,asset=self.asset,check_asset=True)
+            validate_grid(scene.geometry)
             if self.commissioning is not None:
                 from navigation.control.commissioning import map_status
                 reason=map_status(scene,self.asset,now)
@@ -217,7 +222,8 @@ class LocalSafety:
                         request['frame_id']!=self.asset.snapshot.metadata['frame_id']):
                     self.last_target=np.zeros(2)
                     return dict(result,reason='follow_last_position_map_invalid',state='stop_request')
-            contact_grid=navigation_geometry(scene,now=now,asset=self.asset,check_asset=True)
+            if check_map_first:
+                contact_grid=navigation_geometry(scene,now=now,asset=self.asset,check_asset=True)
         except (ValueError,KeyError,TypeError):
             self.last_target=np.zeros(2)
             return dict(result,reason='scene_binding_invalid',state='stop_request')

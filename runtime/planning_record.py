@@ -11,9 +11,16 @@ class PlanningRecorder:
     def __init__(self,directory,*,metrics=None):
         self.directory=Path(directory);self.directory.mkdir(parents=True,exist_ok=False)
         self.metrics=metrics;self.queue=queue.Queue(8);self.error=None
+        self.safety_dropped=0
         self.written=0;self.dropped=0;self.scenes=set();self.references=set();self.jobs=set();self.replies=set()
         self.next_capture=float('-inf');self.worker=threading.Thread(target=self._work,name='planning-record',daemon=True)
         self.worker.start()
+
+    def submit_safety_scene(self, scene):
+        """Keep the sealed CPU input, including maps published between DWA cycles."""
+        if self.error:return
+        try:self.queue.put_nowait(('safety_scene',scene))
+        except queue.Full:self.safety_dropped+=1
 
     def submit(self,packet,scene,device,reference,trajectory,job,reply,*,dt,timing,capture_required=False):
         if self.error:return False
@@ -38,10 +45,18 @@ class PlanningRecorder:
     def _work(self):
         stream=None
         try:
-            with (self.directory/'cycles.jsonl').open('x') as output:
+            with (self.directory/'cycles.jsonl').open('x') as output, (self.directory/'safety_grids.jsonl').open('x') as grids:
                 while True:
                     item=self.queue.get()
                     if item is None:return
+                    if len(item)==2 and item[0]=='safety_scene':
+                        scene=item[1]
+                        binding=self._save_scene(scene)
+                        geometry=scene.record['geometry']
+                        grids.write(json.dumps(dict(as_of=scene.record['as_of'],saved_scene=binding,
+                            grid_layer_binding=geometry['layer_binding'],grid_snapshot_id=geometry['snapshot_id']))+'\n')
+                        grids.flush()
+                        continue
                     packet,scene,device,reference,trajectory,job,reply,dt,timing,capture=item
                     row=dict(sequence_id=packet['sequence_id'],stamp_s=packet['stamp_s'],dt=dt,
                         packet_binding=packet['packet_binding'],scene_binding=packet.get('scene_binding'),
@@ -80,4 +95,5 @@ class PlanningRecorder:
     def close(self):
         drain_worker(self.worker, self.queue)
         return dict(written=self.written,dropped=self.dropped,scenes=len(self.scenes),queries=len(self.jobs),
-            replies=len(self.replies),error=self.error,complete=self.error is None and self.dropped==0)
+            replies=len(self.replies),safety_scenes_dropped=self.safety_dropped,error=self.error,
+            complete=self.error is None and self.dropped==0 and self.safety_dropped==0)

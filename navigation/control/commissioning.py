@@ -76,7 +76,7 @@ def grid_map_status(grid, asset, now):
     max_age_s = proof.get('max_association_age_s', 0.)
     if not association.get('valid'):
         return 'commissioning_map_association_unavailable'
-    if proof.get('method') != METHOD or not _finite(max_age_s) or not 0 < max_age_s <= 1.:
+    if 'replay_fixed_map' in proof or proof.get('method') != METHOD or not _finite(max_age_s) or not 0 < max_age_s <= 1.:
         return 'commissioning_fusion_unavailable'
     if association_reason(grid, asset, max_age_s, now=now):
         return 'commissioning_map_association_unavailable'

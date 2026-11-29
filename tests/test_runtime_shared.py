@@ -7,6 +7,41 @@ from perception.environment.shared_scene import ScenePool,read_scene
 from tests.navigation_fixtures import bundle
 
 class BufferTests(unittest.TestCase):
+    def test_goal_bag_can_recover_the_exact_grid_used_by_safety(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from navigation.planning.online import planning_scene
+        from perception.environment.layers import load_config
+        from perception.environment.scene import SceneInputs
+        from runtime.planning_record import PlanningRecorder
+        from runtime.session import InteractiveSession
+
+        scene=bundle()
+        selected=planning_scene(scene.geometry,clock_domain='runtime_live',settings=load_config()['scene'])
+        with tempfile.TemporaryDirectory() as directory:
+            run=Path(directory)
+            archive=PlanningRecorder(run/'planning')
+            session=InteractiveSession(live=True,safety=None,output=run,planning_recorder=archive)
+            try:
+                session.note_safety_scene(scene)
+                self.assertIsNone(session.status()['goal_recording'])
+                session.handle('record_goal_evidence',{'enabled':True})
+                packet=dict(sequence_id=2,clock_domain='runtime_live',stamp_s=10.,request=None)
+                session.publish_goal_recording(packet,None,None,None,None,{'health':0},stamp_mono=1.)
+                self.assertEqual(session.status()['goal_recording']['sequence_id'],2)
+                session.handle('record_goal_evidence',{'enabled':False})
+                self.assertIsNone(session.status()['goal_recording'])
+            finally:
+                session.close()
+                stats=archive.close()
+            self.assertTrue(stats['complete'],stats)
+            index=json.loads((run/'planning/safety_grids.jsonl').read_text())
+            self.assertNotEqual(selected.record['input_fingerprint'],index['saved_scene'])
+            self.assertEqual(selected.record['geometry']['layer_binding'],index['grid_layer_binding'])
+            restored=SceneInputs.load(run/'planning/scenes'/index['saved_scene'])
+            self.assertEqual(restored.record['geometry'],scene.record['geometry'])
+
     def test_interrupted_pool_handoff_releases_the_received_descriptor(self):
         import os
         import socket

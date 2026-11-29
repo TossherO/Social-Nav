@@ -40,7 +40,7 @@ navigation_motion:
   allow_in_place_rotation: true
   max_forward_acceleration_mps2: 0.30
   max_forward_deceleration_mps2: 1.00
-  max_reverse_acceleration_mps2: 0.10
+  max_reverse_acceleration_mps2: 0.15
   max_reverse_deceleration_mps2: 0.50
   max_angular_acceleration_rps2: 0.40
   max_angular_deceleration_rps2: 1.00

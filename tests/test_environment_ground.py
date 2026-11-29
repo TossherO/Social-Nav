@@ -184,6 +184,101 @@ class FloorTests(unittest.TestCase):
         self.assertTrue(view.metadata['ground_tracking']['reference_pending'])
         self.assertFalse(view.metadata['ground_tracking']['history_suspended'])
 
+    def test_far_ground_projects_without_seeding_conflict_or_overwriting_trusted_history(self):
+        config = load_config()
+        config['compute']['backend'] = 'cpu'
+        model = LocalEnvironmentMap(config)
+        self.addCleanup(model.close)
+        x, y = np.meshgrid(np.linspace(-2, 2, 30), np.linspace(-2, 2, 30))
+        floor = np.c_[x.ravel(), y.ravel(), np.full(x.size, -.85)]
+        radius = config['ground_fit_radius_m']
+        x, y = np.meshgrid(radius + np.linspace(.24, .64, 7), np.linspace(-.43, .37, 9))
+        far_returns = np.c_[x.ravel(), y.ravel(), np.full(x.size, -.85)]
+        initial_cloud = np.r_[floor, far_returns]
+        identity = ('test', 0)
+
+        def far_cells(snapshot):
+            columns, rows = np.floor(
+                (far_returns[:, :2] - snapshot.metadata['origin_xy']) / config['resolution']
+            ).astype(int).T
+            return rows, columns
+
+        for i in range(config['ground_tracking']['min_observations']):
+            initial = model.update(initial_cloud, np.eye(4), 1 + i * .1, identity)
+        self.assertEqual(initial.metadata['ground_tracking']['status'], 'tracked')
+        initial_cells = far_cells(initial)
+        self.assertTrue(initial.layers['ground_support'][initial_cells].all())
+        np.testing.assert_allclose(initial.layers['ground_z'][initial_cells], -.85, atol=1e-6)
+
+        moved_pose = np.eye(4)
+        moved_pose[0, 3] = 1.
+        lower_returns = far_returns - np.array([0., 0., .25])
+        moved_cloud = np.r_[floor, lower_returns] - moved_pose[:3, 3]
+        initially_trusted = model.ground_trusted[initial_cells].copy()
+        moved = model.update(moved_cloud, moved_pose, 1.6, identity)
+        self.assertFalse(moved.layers['ground_conflict'].any())
+        self.assertFalse(initially_trusted.any())
+
+        # The move brings the original elevations into the fitting radius.
+        near_cloud = initial_cloud - moved_pose[:3, 3]
+        near = model.update(near_cloud, moved_pose, 1.8, identity)
+        near_cells = far_cells(near)
+        self.assertTrue(model.ground_trusted[near_cells].all())
+        trusted_height = model.ground_z[near_cells].copy()
+        trusted_stamp = model.ground_seen[near_cells].copy()
+        np.testing.assert_array_equal(trusted_stamp, 1.8)
+
+        # A contemporary far return matches the new gentle slope. Its height
+        # differs from the old observation where that slope is extrapolated.
+        sloped_cloud = initial_cloud.copy()
+        sloped_cloud[:, 2] += .02 * sloped_cloud[:, 0]
+        distant = model.update(sloped_cloud, np.eye(4), 2., identity)
+        self.assertEqual(distant.metadata['ground_tracking']['status'], 'tracked')
+        self.assertAlmostEqual(distant.metadata['ground_tracking']['plane_world'][0], .02, places=5)
+        self.assertFalse(distant.layers['ground_conflict'].any())
+        distant_cells = far_cells(distant)
+        self.assertTrue(model.ground_trusted[distant_cells].all())
+        np.testing.assert_array_equal(distant.layers['ground_z'][distant_cells], trusted_height)
+        np.testing.assert_array_equal(model.ground_seen[distant_cells], trusted_stamp)
+
+        # A lower return outside the fit can veto this scan without latching a drop.
+        sloped_cloud[:, 2] = initial_cloud[:, 2] - .04 * initial_cloud[:, 0]
+        weak_low = model.update(sloped_cloud, np.eye(4), 2.2, identity)
+        self.assertTrue(weak_low.layers['ground_conflict'][distant_cells].all())
+        self.assertFalse(weak_low.layers['ground_support'][distant_cells].any())
+        self.assertFalse((weak_low.layers['occupancy'][distant_cells] == 0).any())
+        self.assertFalse(model.ground_conflicts[distant_cells].any())
+        np.testing.assert_array_equal(model.ground_seen[distant_cells], trusted_stamp)
+        recovered = model.update(initial_cloud, np.eye(4), 2.4, identity)
+        self.assertFalse(recovered.layers['ground_conflict'][distant_cells].any())
+        np.testing.assert_array_equal(model.ground_seen[distant_cells], trusted_stamp)
+
+    def test_same_cell_height_noise_and_point_order_keep_gentle_slope(self):
+        config = load_config()
+        config['compute']['backend'] = 'cpu'
+        x, y = np.meshgrid(np.linspace(-2, 2, 37), np.linspace(-2, 2, 37))
+        slope = .08
+        floor = np.c_[x.ravel(), y.ravel(), -.85 + slope * x.ravel()]
+        patch = floor[(floor[:, 0] > .4) & (floor[:, 0] < 1.5) & (np.abs(floor[:, 1]) < .7)]
+        low_returns = patch - np.array([0., 0., .035])
+        high_returns = patch + np.array([0., 0., .035])
+        histories = []
+        for cloud in (np.r_[floor, low_returns, high_returns], np.r_[floor, high_returns, low_returns]):
+            model = LocalEnvironmentMap(config)
+            self.addCleanup(model.close)
+            for i in range(config['ground_tracking']['min_observations']):
+                view = model.update(cloud, np.eye(4), 1 + i * .1, ('test', 0))
+            self.assertEqual(view.metadata['ground_tracking']['status'], 'tracked')
+            self.assertAlmostEqual(view.metadata['ground_tracking']['plane_world'][0], slope, delta=.02)
+            self.assertFalse(view.layers['ground_conflict'].any())
+            columns, rows = np.floor(
+                (patch[:, :2] - view.metadata['origin_xy']) / config['resolution']
+            ).astype(int).T
+            self.assertTrue(view.layers['ground_support'][rows, columns].all())
+            histories.append(model.ground_z.copy())
+        np.testing.assert_allclose(histories[0], histories[1], atol=1e-6)
+        np.testing.assert_allclose(histories[0][rows, columns], patch[:, 2], atol=.01)
+
     def test_local_drop_withdraws_only_affected_support_and_needs_observed_recovery(self):
         from unittest.mock import patch
         config=load_config();config['compute']['backend']='cpu'
@@ -245,11 +340,32 @@ class FloorTests(unittest.TestCase):
         view=model.update(changed,np.eye(4),1.6,('test',0),scan_duration=.1)
         self.assertTrue(view.layers['ground_conflict'].any())
         self.assertTrue(view.layers['ground_support'].any())
+        column, row = np.floor(
+            (np.array([2.35, .05]) - view.metadata['origin_xy']) / config['resolution']
+        ).astype(int)
+        cell = row, column
+        self.assertTrue(view.layers['ground_conflict'][cell])
+        self.assertFalse(view.layers['ground_support'][cell])
+        self.assertEqual(view.layers['occupancy'][cell], -1)
+        missing = model.update(np.empty((0, 3)), np.eye(4), 1.7, ('test', 0))
+        self.assertTrue(missing.layers['ground_conflict'][cell])
+        self.assertEqual(missing.layers['occupancy'][cell], -1)
         for i in range(6):
             view=model.update(floor-np.array([0,0,.25]),np.eye(4),1.8+i*.2,('test',0),scan_duration=.1)
+            self.assertTrue(view.layers['ground_conflict'][cell])
+            self.assertFalse(view.layers['ground_support'][cell])
+            self.assertNotEqual(view.layers['occupancy'][cell], 0)
         self.assertAlmostEqual(model.ground_tracker.reference,1.10,places=2)
         self.assertTrue(view.layers['ground_conflict'].any())
         self.assertFalse((view.layers['ground_conflict']&(view.layers['occupancy']==0)).any())
+        # The sensor is .25 m higher, allowing the previous world height to
+        # be observed again at the currently tracked sensor-relative height.
+        raised_pose = np.eye(4)
+        raised_pose[2, 3] = .25
+        recovery = model.update(floor - raised_pose[:3, 3], raised_pose, 3., ('test', 0))
+        self.assertFalse(recovery.layers['ground_conflict'][cell])
+        self.assertTrue(recovery.layers['ground_support'][cell])
+        self.assertAlmostEqual(recovery.layers['ground_z'][cell], -.85, places=5)
 
     def test_interrupted_lower_ground_confirmation_needs_observed_recovery(self):
         config=load_config();tracker=GroundTracker(config['ground_tracking'])

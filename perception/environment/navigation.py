@@ -21,8 +21,9 @@ def transform_plane(plane, transform):
     return -normal[[0, 1, 3]]/normal[2]
 
 
-def static_floor_reference(snapshot, prior, transform, radius, sensor_height_band):
-    """Seed height lookup from the selected static map, without observing it again.
+def static_floor_reference(snapshot, prior, transform, radius, sensor_height_band, *, replay_fixed_map=False,
+                           diagnostics=None):
+    """Return the selected static floor reference, or None when no floor is eligible.
 
     The seed only locates static cells. Their individual elevations and complete
     collision-column overlaps are still checked by prior_floor/static_support.
@@ -36,10 +37,15 @@ def static_floor_reference(snapshot, prior, transform, radius, sensor_height_ban
     region=np.s_[lo[1]:hi[1],lo[0]:hi[0]];layers=prior.layers
     if any(k not in layers for k in ('ground_z','ground_support','last_observed')):return None
     height=layers['ground_z'][region];times=layers['last_observed'][region]
-    valid=(layers['occupancy'][region]==0)&layers['ground_support'][region]&np.isfinite(height)&np.isfinite(times)&(times<=m['stamp_s'])
+    valid=(layers['occupancy'][region]==0)&layers['ground_support'][region]&np.isfinite(height)&np.isfinite(times)
     clearance=sensor[2]-height
     valid&=(clearance>=sensor_height_band[0])&(clearance<=sensor_height_band[1])
     if not valid.any():return None
+    if not replay_fixed_map:
+        valid&=times<=m['stamp_s']
+        if not valid.any():
+            if diagnostics is not None:diagnostics['floor_reason']='static_floor_future_only'
+            return None
     a=m['association']
     return dict(source='selected_static_map',map_plane=[0.,0.,float(np.median(height[valid]))],
         stamp_s=m['stamp_s'],source_stamp_s=float(times[valid].min()),
@@ -57,7 +63,7 @@ def association_reason(snapshot, asset, max_age, *, now=None):
             m['session_id'], m['generation'], m['frame_id']):
         return 'association_lifecycle_mismatch'
     measured = a.get('measurement_stamp_s')
-    if (measured is None or not np.isfinite(measured) or a.get('stamp_s') != stamp or
+    if (measured is None or not np.isfinite(measured) or measured > stamp or a.get('stamp_s') != stamp or
             not 0 <= (stamp if now is None else now)-measured <= max_age):
         return 'association_future_or_stale'
     pm = asset.snapshot.metadata
@@ -71,12 +77,14 @@ def association_reason(snapshot, asset, max_age, *, now=None):
     return None
 
 
-def static_support(snapshot, prior, transform, plane, height_band, selected, ground_tolerance, *, floor=None):
+def static_support(snapshot, prior, transform, plane, height_band, selected, ground_tolerance, *,
+                   floor=None, replay_fixed_map=False):
     """Require observed static FREE for every positive-area cell overlap.
 
     Ground is used only for coordinate projection. The XY projection of an
     inclined collision column is a zonotope; SAT includes all three generators,
     rather than sampling cell centres or silently discarding roll and pitch.
+    Fixed map replay still requires finite original observation times.
     """
     m, pm = snapshot.metadata, prior.metadata
     y, x = np.nonzero(selected); n = len(x)
@@ -130,7 +138,9 @@ def static_support(snapshot, prior, transform, plane, height_band, selected, gro
                 free[rows] = False
             else:
                 observed = times[yy, xx]
-                free[rows] &= np.isfinite(observed)&(observed <= m['stamp_s'])
+                free[rows] &= np.isfinite(observed)
+                if not replay_fixed_map:
+                    free[rows] &= observed <= m['stamp_s']
                 seen[rows] = np.minimum(seen[rows], observed)
     free &= np.isfinite(seen)
     return free,seen
@@ -192,8 +202,9 @@ def _background_geometry(scene, *, now=None, asset=None, check_asset=False, _lay
     asset_binding = None
     if check_asset and asset is not None:
         asset_binding = (fingerprint(asset.manifest), layer_binding(asset.snapshot))
-    key = (binding, scene.record['as_of'], fingerprint(scene.record.get('prior')),
-           check_asset, asset_binding)
+    as_of = scene.record['as_of']
+    source_key = (binding, as_of, scene.record.get('clock_domain'), fingerprint(scene.record.get('prior')))
+    key = (*source_key, check_asset, asset_binding)
     cache = getattr(scene, '_navigation_checks', None)
     if cache is None or key not in cache:
         grid = _navigation_geometry(scene, now=now, asset=asset, check_asset=check_asset)
@@ -201,7 +212,13 @@ def _background_geometry(scene, *, now=None, asset=None, check_asset=False, _lay
             if len(cache) >= 2:
                 cache.clear()
             source = raw.layers['navigation_source']
-            cache[key] = bool(((source == 3) | (source == 10)).any())
+            has_static_support = bool(((source == 3) | (source == 10)).any())
+            cache[key] = has_static_support
+            # Asset verification includes the source-only policy. A check at
+            # or after the source time also proves the age limit at source.
+            # Every cache reader still checks age at its own requested time.
+            if check_asset and (now is None or now >= as_of):
+                cache[(*source_key, False, None)] = has_static_support
         return grid
     if cache[key]:
         stamp = scene.record['as_of']

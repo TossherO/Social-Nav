@@ -67,6 +67,11 @@ class ControlLoop:
         self.route_replay=route_replay
         self.planning_recorder=planning_recorder;self.offered_mono=None
         self.session=session;self.session_epoch=0;self.preview_token=None
+        self.direct_goal_evidence=None
+        if session is not None and session.live and session.commissioning is None:
+            from .command import GoalObservationEvidence
+
+            self.direct_goal_evidence=GoalObservationEvidence(max_gap_s=controller.settings['packet_timeout_s'])
         self.manual_preview_key=None
         self.lock=threading.Lock();self.pending=(None,None);self.rows=deque(maxlen=256)
         self.environment_epoch=0;self.environment_fault=None
@@ -110,8 +115,9 @@ class ControlLoop:
             epoch,fault,offered=self.environment_epoch,self.environment_fault,self.offered_mono
         if epoch!=previous_epoch:
             self.reference.invalidate('environment_voxel_budget_exceeded')
-            self.controller.controller.clear()
+            self.controller.clear()
             self.preview_token=None
+            if self.direct_goal_evidence is not None:self.direct_goal_evidence.reset()
         return epoch,fault,offered
 
     def _search_scene(self,scene):
@@ -211,11 +217,33 @@ class ControlLoop:
         if self.request is not None:
             self.reference.cancel(self.request)
         self.request = None
-        self.controller.controller.clear()
+        self.controller.clear()
         self.cancelled_request = cancel
         if window is not None:
             window.stop()
             self.session.commissioning_command_applied('cancel', cancel)
+
+    def _retire_direct_goal(self, packet, evidence, *, stamp_mono, environment_epoch=None):
+        from perception.environment.context import fingerprint
+
+        request=packet['request']
+        if (request is None or request!=self.request or evidence.get('status')!='criteria_held' or
+                evidence.get('request_binding')!=fingerprint(request) or packet['reason']!='direct_goal_holding'):
+            return False
+        with self.lock:
+            if environment_epoch is not None and environment_epoch!=self.environment_epoch:
+                return False
+            if not self.commands.retire_direct_goal(request):
+                return False
+        self.request=None
+        self.reference.cancel(request)
+        self.controller.clear()
+        self.direct_goal_evidence.reset()
+        completion={k:packet[k] for k in ('request','feedback','stamp_s','clock_domain','scene_binding')}
+        completion.update(goal_observation=evidence,stamp_mono=stamp_mono)
+        self.session.complete_direct_goal(completion)
+        self.record('reference',dict(event='direct_goal_completed',**completion))
+        return True
 
     def _work(self):
         try:
@@ -235,6 +263,7 @@ class ControlLoop:
                         if self.rows and (row['stamp_s']<=self.rows[-1]['stamp_s'] or
                             (row['session_id'],row['generation'])!=(self.rows[-1]['session_id'],self.rows[-1]['generation'])):
                             self.rows.clear();self.reference.invalidate('localization_reset')
+                            if self.direct_goal_evidence is not None:self.direct_goal_evidence.reset()
                         self.rows.append(row)
                     epoch=self.session_epoch
                     pause_requested=paused=False
@@ -321,7 +350,7 @@ class ControlLoop:
                                 self.follow_search_anchor=self.follow_search_choice=None
                                 self.follow_search_intent=None
                                 self.commands.agent_state.publish_follow(dict(status='preempted',handle=old.get('handle'),reason='operator_goal'))
-                            self.request=value;self.reference.invalidate('goal_changed');self.controller.controller.clear()
+                            self.request=value;self.reference.invalidate('goal_changed');self.controller.clear()
                         elif kind=='cancel':
                             self._cancel_request(value)
                     freezing=pause_requested or paused
@@ -470,10 +499,11 @@ class ControlLoop:
                     if tracing:
                         ready_mono=time.monotonic()
                         reference_request=None if available_reference is None else available_reference['result']['request']
+                    direct_goal=self.direct_goal_evidence is not None and self.commands.owns_direct_goal(control_request)
                     with self.metrics.span('dwa_control'):
                         packet=self.controller.step(control_request,self.scene,list(self.rows),control_reference,
                             now=now,clock_domain=self.clock_domain,dt=dt,reason=environment_fault,
-                            goal_diagnostic=shadow_request is None)
+                            goal_diagnostic=shadow_request is None,hold_goal=direct_goal)
                     if shadow_request is not None:
                         bag_shadow.note_result(shadow_request,status['status'],status['reason'],
                             proposal=packet.get('proposal'),control_reason=packet.get('reason'))
@@ -512,10 +542,20 @@ class ControlLoop:
                     prior=None if self.scene is None else self.scene.record['prior']
                     binding=None if prior is None else {k:prior.get(k) for k in
                         ('valid','map_id','map_frame','map_revision','association_session','association_generation')}
+                    if direct_goal:
+                        evidence=self.direct_goal_evidence.update(packet,binding)
+                        if self._retire_direct_goal(packet,evidence,stamp_mono=mono,environment_epoch=environment_epoch):
+                            status=available_reference=display_request=control_observation=None
+                    elif self.direct_goal_evidence is not None:
+                        self.direct_goal_evidence.reset()
                     idle_feedback=None
-                    if self.request is None and self.scene is not None and self.commands.agent_state.goal_evidence is not None:
+                    recording_goal=self.session is not None and self.session.record_goal_enabled
+                    if self.request is None and self.scene is not None and (self.commands.agent_state.goal_evidence is not None or recording_goal):
                         from navigation.control.shadow import observed_feedback
                         idle_feedback=observed_feedback(list(self.rows),self.scene,self.controller.geometry,self.controller.motion,now=now)
+                    if recording_goal:
+                        self.session.publish_goal_recording(packet,self.cancelled_request,idle_feedback,
+                            status,environment_fault,self.rows[-1],stamp_mono=mono)
                     preview_status=None
                     reference_observation=None if status is None else status.get('planning_observation')
                     if preview is not None:

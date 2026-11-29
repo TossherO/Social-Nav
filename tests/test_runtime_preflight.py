@@ -39,10 +39,10 @@ class RvizPluginTests(unittest.TestCase):
                 build('int old_plugin(void) { return 1; }')
                 with self.assertRaisesRegex(RuntimeError,'outdated or unloadable'):
                     verify_rviz_tools(sys.executable)
-                build('int social_nav_rviz_session_panel_abi(void) { return 6; }')
+                build('int social_nav_rviz_session_panel_abi(void) { return 7; }')
                 with self.assertRaisesRegex(RuntimeError,'outdated or unloadable'):
                     verify_rviz_tools(sys.executable)
-                build('int social_nav_rviz_session_panel_abi(void) { return 7; }')
+                build('int social_nav_rviz_session_panel_abi(void) { return 8; }')
                 self.assertEqual(verify_rviz_tools(sys.executable),library)
                 manifest.write_text('<library/>')
                 with self.assertRaisesRegex(RuntimeError,'missing from the plugin manifest'):
@@ -54,7 +54,7 @@ class TrialConfigTests(unittest.TestCase):
         daily = load_motion_config()
         self.assertEqual(tuple(daily[k] for k in MOTION_LIMIT_FIELDS), (1., .3, .8, .30, .40))
         self.assertEqual({k: daily[k] for k in DIRECTIONAL_RATE_AXES}, {
-            'max_forward_deceleration_mps2': 1., 'max_reverse_acceleration_mps2': .10,
+            'max_forward_deceleration_mps2': 1., 'max_reverse_acceleration_mps2': .15,
             'max_reverse_deceleration_mps2': .50, 'max_angular_deceleration_rps2': 1.,
         })
         for name in ('navigation_motion', 'normal', 'trial'):

@@ -158,7 +158,7 @@ def check_ros_master(rosgraph, *, commissioning):
     raise RuntimeError('ROS 已注册交互节点 '+name+'，请先结束已有的导航或观察会话。')
 
 
-def session_notice(status, *, selected=False, candidate=False, commissioning=False):
+def session_notice(status, *, selected=False, candidate=False, commissioning=False, latest_selection=None):
     """Operator-visible state independent of the missing map-to-local transform."""
     if not selected:
         if candidate:
@@ -186,6 +186,10 @@ def session_notice(status, *, selected=False, candidate=False, commissioning=Fal
     if status.get('live'):
         if commissioning:
             return ('ready', 'VELOCITY TEST | Map localization ready.\nStart the segment in the velocity test panel.\nCancel or Exit stops this session.', False)
+        completed = (status.get('direct_goal_completion') or {}).get('request') or {}
+        if (completed and status.get('goal_intent') is None and
+                (completed.get('task_id'), completed.get('goal_revision')) == latest_selection):
+            return ('goal_reached', 'Goal reached. Select the next goal when ready.', False)
         return ('ready', 'Map localization ready. Select a goal.\ns cancels; q exits.', False)
     return ('ready', 'Map localization ready. Select a goal.\np + Enter pauses; s cancels; q exits.', False)
 
@@ -205,10 +209,10 @@ def panel_controls(status, *, live, execute, preview_selected, preview_ready, ru
                 cancel=runtime_ready or commissioning, exit=True)
 
 
-def cancel_operator_goal(bridge, send, *, bag_ready, execute):
+def cancel_operator_goal(bridge, send, *, bag_ready, execute, cancel_goal=None):
     try:
         if bridge.last_submitted is not None:
-            return bridge.cancel()
+            return (cancel_goal or bridge.cancel)()
         if bag_ready:
             return send('shadow_navigation', dict(enabled=False))
         return dict(accepted=True)
@@ -270,6 +274,8 @@ def runtime_command(args, config, pose):
         command += ['--live']
     else:
         command += ['--bag', str(resolve(args.bag)), '--start', str(args.start), '--rate', str(args.rate), '--bag-shadow']
+        if args.replay_fixed_map:
+            command.append('--replay-fixed-map')
         if getattr(args,'shadow_route_run',None):
             command += ['--shadow-route-run', str(resolve(args.shadow_route_run))]
         if args.pause_at is not None:
@@ -327,6 +333,8 @@ def parser():
     p.add_argument('--rate', type=float, default=1.)
     p.add_argument('--pause-at', type=float)
     p.add_argument('--shadow-route-run', help='Reuse fixed-map localization recorded for this bag and map')
+    p.add_argument('--replay-fixed-map', action='store_true',
+                   help='Bag only: use the selected static map as a retrospective test fixture')
     p.add_argument('--initial-z', type=float, help='LiDAR map Z initial guess, overriding the selected map hint')
     p.add_argument('--pose-file', help='Explicit saved LiDAR start, validated against this bag, map and --start; skips mouse initialization')
     p.add_argument('--handoff-seed', help='Provisional cross-floor LiDAR seed for a nonexecuting live Agent observation')
@@ -358,6 +366,8 @@ def parser():
 
 def main(argv=None):
     p = parser(); args = p.parse_args(argv)
+    if args.replay_fixed_map and (not args.bag or args.execute):
+        p.error('--replay-fixed-map requires a nonexecuting bag session')
     if not math.isfinite(args.start) or args.start < 0 or not math.isfinite(args.rate) or args.rate <= 0:
         p.error('Bag start/rate must be finite and nonnegative/positive')
     if args.test_person_extraction and not args.bag:
@@ -435,6 +445,7 @@ def main(argv=None):
     output = resolve(args.output); output.mkdir(parents=True, exist_ok=False); args.output = str(output)
     (output/'session.json').write_text(json.dumps(dict(source='live' if args.live else 'bag', config=config,
         start=args.start, rate=args.rate, pause_at=args.pause_at, execute_requested=args.execute,
+        replay_fixed_map=args.replay_fixed_map,
         owner_pid=os.getpid(),agent_observations=args.agent_observations,
         commissioning_request=str(resolve(args.commissioning_request)) if commissioning else None,
         initial_pose_reference='rslidar', map_frame=asset.manifest['frame_id'],
@@ -502,7 +513,7 @@ def main(argv=None):
     def show_notice(status=None):
         nonlocal last_notice
         state,text,error = session_notice(status,selected=bool(selection),candidate=args.live and initial_preview.pose is not None,
-                                         commissioning=commissioning)
+                                         commissioning=commissioning,latest_selection=(bridge.task_id,bridge.revision))
         key=(state,text)
         if key==last_notice:return
         last_notice=key
@@ -542,8 +553,49 @@ def main(argv=None):
         return send_request(socket_path, kind, value, timeout=timeout)
 
     from navigation.planning.manual_goal import ManualGoals
+
+    def send_goal_command(kind, value):
+        return send(kind, value, timeout=.25 if args.live and not commissioning else 2.)
+
     bridge = ManualGoals(send, task_id='interactive-'+uuid.uuid4().hex,
                          frame=asset.manifest['frame_id'], map_snapshot_id=asset.manifest['snapshot_id'])
+    goal_recording = None
+    if args.live and not commissioning:
+        from .agent_bag_link import current_task_bag
+        from .goal_bag import GoalBagStore
+        from .goal_recording import GoalRecording
+
+        master_uri = os.environ.get('ROS_MASTER_URI', 'http://localhost:11311')
+
+        def recording_metadata(status):
+            initial = json.loads((output/'initial_pose.json').read_text())
+            runtime_output = output/'run'
+            localized = (status.get('observation') or {}).get('localization') or {}
+            mapped_lidar = ({k: localized.get(k) for k in ('stamp_s', 'map_frame', 'map_revision', 'map_position',
+                                                          'map_quaternion_xyzw', 'child_frame_id')}
+                            if localized.get('has_map_pose') and localized.get('health') == 0 else None)
+            return dict(session=str(output), runtime=str(output/'run'), source='rviz',
+                        scope='live_execution_enabled' if args.execute else 'live_observation',
+                        initial_pose=initial, initial_mapped_lidar_pose=mapped_lidar,
+                        pose_reference='base_link', map=config['map'],
+                        map_fingerprint=asset.manifest['source']['map_fingerprint'],
+                        map_frame=asset.manifest['frame_id'], map_snapshot_id=asset.manifest['snapshot_id'],
+                        static_map=config['static_map'], runtime_command=str(output/'command.json'),
+                        ros_master_uri=master_uri,
+                        logs={**{name: str(runtime_output/(name+'.jsonl')) for name in
+                                 ('localization', 'reference', 'control', 'safety')},
+                              'safety_grids': str(runtime_output/'planning/safety_grids.jsonl'),
+                              'planning_cycles': str(runtime_output/'planning/cycles.jsonl'),
+                              'planning_scenes': str(runtime_output/'planning/scenes'),
+                              **({'chassis_events': str(runtime_output/'chassis/events.jsonl')} if args.execute else {}),
+                              'runtime': str(output/'runtime.log')},
+                        chassis_at_selection={k: (status.get('chassis') or {}).get(k) for k in
+                                              ('state', 'status_fresh', 'status_mono', 'arm_revision')})
+
+        goal_recording = GoalRecording(bridge, GoalBagStore(output, master_uri), send_goal_command,
+                                       metadata=recording_metadata, execute=args.execute,
+                                       shutdown_requested=stopped.is_set,
+                                       external_capture=lambda: current_task_bag(output, master_uri))
 
     def report(action):
         try:
@@ -583,6 +635,8 @@ def main(argv=None):
         message = dict(controls=controls, playback_state=playback_state, hardware_enabled=args.execute,
                        chassis={key:chassis.get(key) for key in ('state','status_fresh') if key in chassis},
                        shadow_navigation={key:shadow[key] for key in shadow_fields if key in shadow})
+        message['goal_bag'] = (goal_recording.panel() if goal_recording is not None else
+                               dict(available=False, enabled=False, status='unavailable', message='', items=[]))
         if message != last_panel_state:
             last_panel_state = message
             panel_state_pub.publish(String(data=json.dumps(message, ensure_ascii=False, allow_nan=False)))
@@ -694,10 +748,12 @@ def main(argv=None):
 
     def goal(message):
         pose = message.pose
-        report(lambda: bridge.goal(frame=message.header.frame_id,
+        values = dict(frame=message.header.frame_id,
             position=[pose.position.x, pose.position.y, pose.position.z],
             quaternion=[pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w],
-            stamp_s=message.header.stamp.to_sec()))
+            stamp_s=message.header.stamp.to_sec())
+        report(lambda: bridge.goal(**values) if goal_recording is None else
+               goal_recording.select(lambda: bridge.prepare_goal(**values), stamp_s=values['stamp_s']))
 
     def point(message):
         position = [message.point.x,message.point.y,message.point.z]
@@ -721,7 +777,10 @@ def main(argv=None):
                         mark_review(result)
                         rospy.loginfo('异常审核证据已保存到 %s',result['path'])
                     return result
-            return bridge.point(frame=message.header.frame_id,position=position,stamp_s=message.header.stamp.to_sec())
+            values = dict(frame=message.header.frame_id, position=position, stamp_s=message.header.stamp.to_sec())
+            if goal_recording is None:
+                return bridge.point(**values)
+            return goal_recording.select(lambda: bridge.prepare_point(**values), stamp_s=values['stamp_s'])
         report(accept_point)
 
     def mark_review(result=None):
@@ -760,7 +819,12 @@ def main(argv=None):
             stopped.set()
             return dict(accepted=True, state='stopping', message='正在停止速度测试会话。')
         bag_ready=not args.live and runtime is not None and runtime.poll() is None and socket_path.exists()
-        return cancel_operator_goal(bridge,send,bag_ready=bag_ready,execute=args.execute)
+        def stop():
+            if goal_recording is None or (goal_recording.active is None and goal_recording.pending is None):
+                return cancel_operator_goal(bridge,send,bag_ready=bag_ready,execute=args.execute)
+            return cancel_operator_goal(bridge, send_goal_command, bag_ready=bag_ready, execute=args.execute,
+                                        cancel_goal=lambda: bridge.cancel(send=send_goal_command))
+        return stop() if goal_recording is None else goal_recording.cancel(stop)
 
     def set_playback_paused(paused):
         nonlocal review_frame
@@ -803,6 +867,10 @@ def main(argv=None):
             if command in ('shadow_start', 'shadow_stop'):
                 return send('shadow_navigation', dict(enabled=command=='shadow_start'))
             if command=='arm':return set_armed(True)
+            if command in ('bag_enable', 'bag_disable'):
+                if goal_recording is None:
+                    raise ValueError('本会话不支持按目标录包。')
+                return dict(accepted=True, message=goal_recording.set_enabled(command == 'bag_enable'))
             if command=='cancel':return cancel()
             if command=='exit':
                 stopped.set()
@@ -822,13 +890,32 @@ def main(argv=None):
         except (KeyError, TypeError, ValueError) as error:
             rospy.logwarn('Invalid RViz panel command: %s', error)
             return
-        result = run_operator_command(command)
-        response = dict(request_id=request_id, accepted=result.get('accepted') is True)
-        if not response['accepted'] and result.get('error'):
-            response['error'] = result['error']
-        if response['accepted'] and result.get('message'):
-            response['message'] = result['message']
-        panel_reply_pub.publish(String(data=json.dumps(response, ensure_ascii=False)))
+        def reply(result):
+            response = dict(request_id=request_id, accepted=result.get('accepted') is True)
+            if not response['accepted'] and result.get('error'):
+                response['error'] = result['error']
+            if response['accepted'] and result.get('message'):
+                response['message'] = result['message']
+            panel_reply_pub.publish(String(data=json.dumps(response, ensure_ascii=False)))
+
+        if command in ('bag_rename', 'bag_delete'):
+            def managed(future):
+                try:
+                    future.result()
+                    result = dict(accepted=True, message='片段已改名。' if command=='bag_rename' else '片段已删除。')
+                except (OSError, RuntimeError, ValueError, KeyError) as error:
+                    result = dict(accepted=False, error=str(error))
+                reply(result)
+
+            try:
+                if goal_recording is None or stopped.is_set():
+                    raise ValueError('本会话无法管理录包片段。')
+                operation = goal_recording.manage(command, request.get('segment_id'), request.get('name'))
+                operation.add_done_callback(managed)
+            except (OSError, RuntimeError, ValueError, KeyError) as error:
+                reply(dict(accepted=False, error=str(error)))
+            return
+        reply(run_operator_command(command))
 
     last_goal = object()
     def show_goal(request):
@@ -970,7 +1057,7 @@ def main(argv=None):
                     break
                 if socket_path.exists():
                     try:
-                        status = send('session_status', {}, timeout=.15 if commissioning else 2.)
+                        status = send('session_status', {}, timeout=.15 if commissioning else .35 if args.live else 2.)
                         if status.get('accepted') is False:
                             raise OSError(status.get('error', 'Cannot read interactive session status'))
                         show_notice(status)
@@ -1015,20 +1102,43 @@ def main(argv=None):
                         status = None
                         rospy.logwarn_throttle(2., 'Waiting for runtime: %s', error)
                 else:show_notice()
+            if goal_recording is not None:
+                result = goal_recording.tick(status)
+                if result is not None:
+                    report(lambda: result)
             publish_panel_state(status)
             stopped.wait(.2)
     finally:
+        record_shutdown = goal_recording is not None and (goal_recording.active is not None or goal_recording.pending is not None)
+        if goal_recording is not None:
+            goal_recording.begin_shutdown()
         if runtime is not None and runtime.poll() is None:
             try:
-                send('override', dict(manual_override=False, emergency_stop=True), timeout=.15 if commissioning else 2.)
+                send('override', dict(manual_override=False, emergency_stop=True),
+                     timeout=.15 if commissioning else .3 if record_shutdown else 2.)
             except Exception:
                 pass
+            if record_shutdown:
+                try:
+                    if bridge.last_submitted is not None:
+                        bridge.cancel(send=send_goal_command)
+                except Exception:
+                    pass
+                while goal_recording.active is not None and runtime.poll() is None:
+                    try:
+                        status = send('session_status', {}, timeout=.3)
+                    except (OSError, EOFError, ValueError):
+                        status = None
+                    goal_recording.tick(status)
+                    time.sleep(.1)
             runtime.send_signal(signal.SIGINT)
             try: runtime.wait(timeout=15)
             except subprocess.TimeoutExpired:
                 runtime.terminate()
                 try: runtime.wait(timeout=3)
                 except subprocess.TimeoutExpired: runtime.kill(); runtime.wait(timeout=3)
+        if goal_recording is not None:
+            goal_recording.close()
         if rviz is not None and rviz.poll() is None:
             rviz.terminate()
             try: rviz.wait(timeout=3)

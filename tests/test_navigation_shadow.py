@@ -14,7 +14,7 @@ from navigation.control.tracking import load_config as tracking_config
 from navigation.safety.shadow import ShadowSafety
 from navigation.planning.planner import Planner
 from navigation.planning.continuity import reference_envelope
-from tests.navigation_fixtures import grid, request, shadow_packet_fixture
+from tests.navigation_fixtures import grid, request, shadow_inputs, shadow_packet_fixture
 
 
 class ControlConfigTests(unittest.TestCase):
@@ -58,6 +58,149 @@ class ChassisAuthorizationTests(unittest.TestCase):
                 self.assertFalse(chassis_authorization(dict(result,**change),**args)['allowed'])
             missing=chassis_authorization(None,**args)
             self.assertFalse(missing['allowed']);self.assertEqual(missing['expires_mono'],missing['mono'])
+        with patch('navigation.safety.shadow.time.monotonic',return_value=10.14):
+            delayed=dict(result,freshness_checked_mono=10.,decision_complete_mono=10.1)
+            expired=chassis_authorization(delayed,**args)
+            self.assertFalse(expired['allowed']);self.assertAlmostEqual(expired['expires_mono'],10.12)
+            self.assertEqual(expired['diagnostics']['reason'],'authorization_expired_before_send')
+            for change in (dict(emergency=True),dict(manual=True),dict(active_goal=None)):
+                blocked=chassis_authorization(delayed,**dict(args,**change))
+                self.assertFalse(blocked['allowed']);self.assertIsNone(blocked['diagnostics']['reason'])
+            stopped=chassis_authorization(dict(delayed,state='stop_request',reason='controller_direct_goal_holding'),**args)
+            self.assertEqual(stopped['diagnostics']['reason'],'controller_direct_goal_holding')
+
+
+class ObservedDirectionTests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = shadow_inputs()
+
+    def rows(self, offsets):
+        return [dict(row, position=[2. + offset, 2., 0.])
+                for row, offset in zip(self.fixture.rows, offsets)]
+
+    def observe(self, rows, now=10.):
+        return observed_feedback(rows, self.fixture.scene, self.fixture.geometry, self.fixture.motion, now=now)
+
+    def extended_rows(self, position):
+        return [dict(self.fixture.rows[-1], stamp_s=10. - index / 10.,
+                     position=[2. + position(index / 10.), 2., 0.])
+                for index in range(21, -1, -1)]
+
+    def test_mixed_history_keeps_negative_measurement_and_supports_forward_start(self):
+        feedback = self.observe(self.rows([0., .004, .003, .002]))
+        self.assertAlmostEqual(feedback['velocity'][0], -.01)
+        self.assertIs(feedback['forward_start_evidence'], True)
+        self.assertNotIn('forward_motion_evidence', feedback)
+        self.assertNotIn('stationary_evidence', feedback)
+
+    def test_continuous_slow_reverse_stays_distinct_from_stationary_estimate(self):
+        rows = self.extended_rows(lambda age: .01 * age)
+        feedback = self.observe(rows)
+        self.assertEqual(feedback['velocity'], [0., 0.])
+        self.assertAlmostEqual(feedback['velocity_raw'][0], -.01)
+        self.assertIn('stationary_evidence', feedback)
+        self.assertIs(feedback['reverse_motion_evidence'], True)
+        self.assertLessEqual(feedback['direction_window_s'][0], 8.)
+        self.assertNotEqual(feedback['direction_source_binding'], feedback['source_binding'])
+        short = self.observe(rows[-4:])
+        self.assertEqual(feedback['source_binding'], short['source_binding'])
+        self.assertNotIn('forward_start_evidence', short)
+        self.assertNotIn('forward_start_evidence', feedback)
+
+    def test_submillimetre_same_sign_noise_within_stationary_envelope(self):
+        feedback = self.observe(self.rows([0., -.0001, -.0002, -.0003]))
+        self.assertEqual(feedback['velocity'], [0., 0.])
+        self.assertLess(feedback['velocity_raw'][0], 0.)
+        self.assertIs(feedback['forward_start_evidence'], True)
+        self.assertNotIn('reverse_motion_evidence', feedback)
+
+    def test_longer_history_can_resolve_stationary_noise_and_exclude_finished_reverse(self):
+        for earlier in [0., .08]:
+            with self.subTest(earlier=earlier):
+                rows = self.extended_rows(lambda age: .01 * min(age, .3) + earlier * max(age - 1., 0.))
+                feedback = self.observe(rows)
+                self.assertEqual(feedback['velocity'], [0., 0.])
+                self.assertIs(feedback['forward_start_evidence'], True)
+                self.assertNotIn('reverse_motion_evidence', feedback)
+                self.assertNotEqual(feedback['direction_source_binding'], feedback['source_binding'])
+
+    def test_mixed_window_keeps_provenance_when_older_drift_was_checked(self):
+        rows = self.extended_rows(lambda age: 0.)
+        for row, offset in zip(rows[-4:], [0., -.002, .001, -.0015]):
+            row['position'][0] += offset
+        feedback = self.observe(rows)
+        self.assertIs(feedback['forward_start_evidence'], True)
+        self.assertLess(feedback['direction_window_s'][0], rows[-4]['stamp_s'])
+        self.assertNotEqual(feedback['source_binding'], feedback['direction_source_binding'])
+
+    def test_extended_evidence_cannot_cross_a_pose_gap_or_identity_change(self):
+        rows = self.extended_rows(lambda age: .01 * min(age, .3))
+        reset = [dict(row, generation=1) for row in rows[:-5]] + rows[-5:]
+        gap = rows[:-6] + rows[-5:]
+        for history in [reset, gap]:
+            with self.subTest(history=history):
+                feedback = self.observe(history)
+                self.assertIn('stationary_evidence', feedback)
+                self.assertNotIn('forward_start_evidence', feedback)
+                self.assertNotIn('reverse_motion_evidence', feedback)
+
+    def test_small_forward_blip_does_not_hide_reverse_displacement(self):
+        feedback = self.observe(self.rows([0., -.002, -.0019, -.004]))
+        self.assertNotIn('forward_start_evidence', feedback)
+        self.assertNotIn('forward_motion_evidence', feedback)
+
+    def test_reverse_drawdown_over_position_noise_rules_out_forward_start(self):
+        feedback = self.observe(self.rows([0., .012, .006, .001]))
+        self.assertIs(feedback['reverse_motion_evidence'], True)
+        self.assertNotIn('forward_start_evidence', feedback)
+
+    def test_forward_motion_requires_continuous_progress_beyond_position_noise(self):
+        for offsets, sustained in [([0., 0., 0., 0.], False),
+                                   ([0., .001, .002, .003], False),
+                                   ([0., .006, .012, .018], True)]:
+            with self.subTest(offsets=offsets):
+                feedback = self.observe(self.rows(offsets))
+                self.assertIs(feedback['forward_start_evidence'], True)
+                self.assertEqual(feedback.get('forward_motion_evidence', False), sustained)
+
+    def test_recent_longitudinal_direction_uses_net_travel_in_both_directions(self):
+        for direction in (1, -1):
+            with self.subTest(direction=direction):
+                offsets = [direction * offset for offset in (0., .00685, .00660, .00570)]
+                feedback = self.observe(self.rows(offsets))
+                self.assertEqual(feedback['recent_longitudinal_direction'], direction)
+                self.assertLess(direction * feedback['velocity'][0], 0.)
+                self.assertNotIn('stationary_evidence', feedback)
+                self.assertNotIn('forward_motion_evidence', feedback)
+                self.assertNotIn('reverse_motion_evidence', feedback)
+
+    def test_recent_longitudinal_direction_requires_coherence_through_latest_pose(self):
+        for offsets in [(0., .004, .002, 0.), (0., .005, .010, .007), (0., .0001, .0002, .0003)]:
+            with self.subTest(offsets=offsets):
+                self.assertNotIn('recent_longitudinal_direction', self.observe(self.rows(offsets)))
+
+    def test_weak_forward_travel_remains_distinct_from_confirmed_motion(self):
+        mixed = self.observe(self.rows([0., -.00071, .00413, .00350]))
+        self.assertEqual(mixed['recent_longitudinal_direction'], 1)
+        self.assertLess(mixed['velocity'][0], 0.)
+        self.assertNotIn('forward_motion_evidence', mixed)
+
+        stationary = self.observe(self.rows([0., .00210, .00279, .00393]))
+        self.assertEqual(stationary['recent_longitudinal_direction'], 1)
+        self.assertIn('stationary_evidence', stationary)
+        self.assertNotIn('forward_motion_evidence', stationary)
+
+    def test_future_stale_and_discontinuous_history_cannot_supply_direction(self):
+        rows = self.rows([0., .006, .012, .018])
+        reset = [dict(row, generation=1) if index < 2 else row for index, row in enumerate(rows)]
+        fault = [dict(row, health=1) if index == 1 else row for index, row in enumerate(rows)]
+        for history, now in [(rows[2:] + [dict(rows[-1], stamp_s=10.1)], 10.),
+                             (rows, 10.2), (reset, 10.), (fault, 10.), (rows[:1] + rows[2:], 10.)]:
+            with self.subTest(history=history, now=now):
+                feedback = self.observe(history, now)
+                self.assertFalse(any(field in feedback for field in
+                                     ('forward_start_evidence', 'forward_motion_evidence', 'reverse_motion_evidence',
+                                      'recent_longitudinal_direction')))
 
 
 class ShadowTests(unittest.TestCase):

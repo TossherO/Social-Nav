@@ -42,6 +42,14 @@ def _apply_command(engine, arm, chassis, kind, value, *, vehicle_limits=None):
         if chassis is None:
             raise ValueError('Goal hold requires live chassis')
         engine.command('cancel',value)
+    elif kind == 'direct_goal_retire':
+        from .command import direct_rviz_goal, validate
+
+        request=validate('goal',value)
+        if window is not None or not direct_rviz_goal(request):
+            raise ValueError('invalid_direct_goal_retirement')
+        if engine.active_goal is None or engine.active_goal==request:
+            engine.command('cancel',{k:request[k] for k in ('task_id','goal_revision')})
     else:
         engine.command(kind,value)
         if kind in ('cancel','override'):
@@ -54,6 +62,7 @@ def _run(control,pose_fd,output_fd,buffer_fd,owner,slots,slot_bytes,planning,mot
     os.environ['CUDA_VISIBLE_DEVICES']=''
     from navigation.safety.shadow import ShadowSafety,chassis_authorization
     from navigation.control.commissioning import state_matches_scene
+    from perception.environment.scene import people_observation
     from perception.environment.storage import StaticEnvironmentMap
     reader=SharedArrayReader(buffer_fd.detach(),owner,slots,slot_bytes)
     pose=Connection(socket.socket(fileno=pose_fd.detach()));output=socket.socket(fileno=output_fd.detach());output.setblocking(False)
@@ -73,9 +82,10 @@ def _run(control,pose_fd,output_fd,buffer_fd,owner,slots,slot_bytes,planning,mot
                 if pose_alive and pose.socket in available:
                     try:message=pose.recv()
                     except EOFError:message=dict(kind='end')
+                    received=time.monotonic()
                     with engine.lock:
                         if message.get('kind')=='state':
-                            engine.push_state(message['state'])
+                            engine.push_state(message['state'],mono=received)
                             clock.update(stamp=message['clock_s'],mono=message['clock_mono'],rate=message['clock_rate'])
                         else:
                             pose_alive=False;engine.rows.clear();engine.barrier='input_disconnected';engine.wake.set()
@@ -88,17 +98,26 @@ def _run(control,pose_fd,output_fd,buffer_fd,owner,slots,slot_bytes,planning,mot
                         continue
                     if message is None:stopping.set();engine.wake.set();return
                     try:
+                        kind=message['kind']
+                        if kind=='scene':
+                            received=time.monotonic()
+                            description=message['shared_scene'];scene=read_scene(reader,description)
+                            people=people_observation(scene)
                         with engine.lock:
-                            if message['kind']=='scene':
-                                description=message['shared_scene'];scene=read_scene(reader,description)
+                            if kind=='scene':
                                 leases[description['frame']]=scene.geometry
-                                engine.push_grid(scene.geometry);engine.push_record(scene.record)
-                                from perception.environment.scene import people_observation
-                                people=people_observation(scene)
+                                engine.push_grid(scene.geometry,mono=received);engine.push_record(scene.record)
                                 if people is not None:engine.push_people(people)
-                            elif message['kind']=='invalidate_scene':engine.invalidate_scene(message['reason'])
-                            elif message['kind']=='packet':engine.push_packet(message['packet'])
-                            elif message['kind']=='command':
+                                if engine.active_goal is not None:engine.wake.set()
+                            elif kind=='invalidate_scene':engine.invalidate_scene(message['reason'])
+                            elif kind=='packet':
+                                previous=engine.packet
+                                engine.push_packet(message['packet'])
+                                if (engine.packet is not previous and engine.packet['reason']=='direct_goal_holding' and
+                                        (previous is None or previous['reason']!='direct_goal_holding')):
+                                    # Retire any CPU check that began before the zero request arrived.
+                                    engine.scene_epoch+=1
+                            elif kind=='command':
                                 _apply_command(engine,arm,chassis,message['command'],message['value'],vehicle_limits=vehicle_limits)
                     except (ValueError,KeyError,TypeError) as error:
                         with engine.lock:engine.barrier='input_rejected:'+str(error);engine.wake.set()
@@ -111,10 +130,14 @@ def _run(control,pose_fd,output_fd,buffer_fd,owner,slots,slot_bytes,planning,mot
     dropped=0;next_tick=time.monotonic();control.send(dict(ready=True))
     try:
         while not stopping.is_set():
-            engine.wake.wait(max(0.,next_tick-time.monotonic()));engine.wake.clear()
-            if stopping.is_set():break
-            mono=time.monotonic()
-            with engine.lock:source=dict(clock)
+            engine.wake.wait(max(0.,next_tick-time.monotonic()))
+            with engine.lock:
+                if stopping.is_set():break
+                # Consume notifications for the input already visible to this check.
+                # Messages arriving during the check remain pending for the next one.
+                engine.wake.clear()
+                mono=time.monotonic();source=dict(clock)
+                previous_guard=engine.guard;previous_target=previous_guard.last_target
             result=None
             if source:
                 # Freeze this conversion for one check; source measurements may
@@ -124,11 +147,22 @@ def _run(control,pose_fd,output_fd,buffer_fd,owner,slots,slot_bytes,planning,mot
                 result.update(scope='runtime_CPU_shadow',telemetry_dropped=dropped,process_cpu_s=time.process_time()-cpu_start,
                     decision_complete_mono=time.monotonic())
                 if chassis is not None:result['scope']='runtime_CPU_execution_check'
-                try:output.send(json.dumps(result,allow_nan=False,separators=(',',':')).encode())
-                except (BlockingIOError,BrokenPipeError,ConnectionResetError):dropped+=1
             if chassis is not None:
                 with engine.lock:
                     current=result if result is not None and result.get('scene_epoch')==engine.scene_epoch else None
+                    if current is not None and current['state']=='allowed':
+                        latest=engine.rows[-1] if engine.rows else None
+                        reason=engine.barrier
+                        if (latest is None or latest['health']!=0 or
+                                [latest[k] for k in ('session_id','generation','frame_id')]!=current['feedback']['local_identity']):
+                            reason='localization_changed_before_authorization'
+                        if engine.checked_scene_selection!=engine.inbox.selection()[0]:
+                            reason='observation_changed_before_authorization'
+                        if reason is not None:
+                            # The candidate never reached the chassis; the next sweep
+                            # still needs to account for the previous pending motion.
+                            if engine.guard is previous_guard:previous_guard.last_target=previous_target
+                            current.update(state='stop_request',velocity=[0.,0.],reason=reason)
                     packet=chassis_authorization(current,arm=arm,emergency=engine.emergency,
                         manual=engine.manual,active_goal=engine.active_goal,clock_domain=clock_domain)
                     window=engine.commissioning_window
@@ -162,6 +196,9 @@ def _run(control,pose_fd,output_fd,buffer_fd,owner,slots,slot_bytes,planning,mot
                     else:
                         if window is not None and packet['allowed']:
                             engine.commissioning_last_wire=packet
+            if result is not None:
+                try:output.send(json.dumps(result,allow_nan=False,separators=(',',':')).encode())
+                except (BlockingIOError,BrokenPipeError,ConnectionResetError):dropped+=1
             next_tick=mono+engine.settings['period_s']
             # Only release after a full check, never while its local variables
             # still reference a snapshot removed by the receiver on a reset.

@@ -16,6 +16,25 @@ class TaskBagRecorder:
         self.popen=popen;self.process=None;self.revision=None;self.status_file=None
         self.log_file=None;self.started_at=None;self.ready=False;self.stopping=False
         self.failed=False;self.last_event=None;self.error=None
+        self.link=None;self.link_socket=None
+
+    def _unlink_session(self):
+        if self.link is not None:self.link.close()
+        self.link=self.link_socket=None
+
+    def _share_with_session(self):
+        from runtime.agent_bag_link import publish_task_bag
+        navigation=self.session.navigation
+        socket=getattr(getattr(navigation,'client',None),'path',None)
+        if socket==self.link_socket:return
+        self._unlink_session()
+        if socket is None:return
+        try:
+            self.link=publish_task_bag(socket,navigation.ros_master_uri,self.status_file,self.revision)
+            self.link_socket=socket
+        except (OSError,ValueError) as error:
+            self.link_socket=socket
+            self.emit(dict(event='agent_bag_link_unavailable',error=str(error)))
 
     def _event(self,status,**extra):
         value=dict(event='agent_bag_recording',status=status,revision=self.revision,**extra)
@@ -58,6 +77,7 @@ class TaskBagRecorder:
         self._event('preparing',log=str(self.log_file))
 
     def stop(self):
+        self._unlink_session()
         if self.process is not None and not self.stopping:
             self.stopping=True
             if self.process.poll() is None:
@@ -73,6 +93,7 @@ class TaskBagRecorder:
         code=self.process.poll()
         if status=='recording' and code is None and not self.stopping:
             self.ready=True
+            self._share_with_session()
             self._event('recording',bag=state.get('bag'),capture_report=state.get('capture_report'))
         elif status in ('failed','needs_review') and not self.stopping:
             self.failed=True;self.error=state.get('error') or 'recording_needs_review'
@@ -81,6 +102,7 @@ class TaskBagRecorder:
             self.failed=True;self.error='recording_preparation_timeout'
             self._event('failed',error=self.error,log=str(self.log_file));self.stop()
         if code is not None:
+            self._unlink_session()
             if not self.stopping:
                 self.failed=True;self.error=state.get('error') or 'recorder_exited_unexpectedly'
                 if status!='failed':self._write_failure(self.error)

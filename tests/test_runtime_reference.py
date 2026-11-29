@@ -269,10 +269,131 @@ class SharedReferenceTests(unittest.TestCase):
                             self.assertEqual(job['reference_obstacle_version'], runtime.obstacles.version)
                         elif mode == 'retained':
                             self.assertGreater(runtime.obstacles.version, job['reference_obstacle_version'])
-                        if mode in ('retained', 'local_only'):
+                        if mode in ('retained', 'local_only', 'mapped'):
                             self.assertIsNone(status['result'])
                             self.assertIsNone(status['planning_observation'])
                             self.assertEqual('reference_obstructed_by_new_observation', status['reason'])
                         else:
                             self.assertEqual(envelope, status['result'])
+
+    def test_mapped_reference_uses_latest_fused_path_evidence(self):
+        from perception.environment.free_memory import ConfirmedFreeMemory
+        from perception.environment.obstacle_memory import EXPIRY_LAYER
+        from perception.environment.support import NavigationSupport
+        from tests.test_environment_navigation import observation, prior_asset
+        from tests.test_environment_support import points
+
+        fixture = reference_fixture()
+        config = environment_config()
+        self.assertTrue(config['navigation_support']['enabled'])
+        req = request('mapped', goal=[4.2, 2., 0.], goal_behavior='stop')
+        for case in ('occupied', 'unknown', 'remembered', 'static_free', 'beside', 'outside'):
+            for inflight in (False, True):
+                with self.subTest(case=case, inflight=inflight):
+                    static = np.zeros((60, 60), np.int8)
+                    if case != 'static_free':
+                        static[15:28, 29:36] = -1
+                    source = prior_asset(static)
+                    support = NavigationSupport(config)
+                    memory = ConfirmedFreeMemory()
+
+                    def scene_at(stamp, cells, *, expires=False, origin=(0., 0.), position=2.):
+                        raw = observation(cells, stamp=stamp, origin=origin)
+                        raw.metadata['world_from_lidar'][0][3] = position
+                        if expires:
+                            raw.layers[EXPIRY_LAYER] = cells == -1
+                        fused = support.apply(raw, source, observation=points(raw))
+                        self.assertIn('navigation_fusion', fused.metadata)
+                        return assemble_scene(memory.update(fused, source), clock_domain='synthetic',
+                                              settings=config['scene'])
+
+                    first = scene_at(10., np.zeros_like(static))
+                    latest_cells = np.zeros_like(static)
+                    if case == 'occupied':
+                        latest_cells[19:22, 31:33] = 100
+                    elif case in ('unknown', 'remembered', 'static_free'):
+                        latest_cells[19:22, 31:33] = -1
+                    elif case == 'beside':
+                        latest_cells[26:28, 31:33] = 100
+                    second = scene_at(10.2, latest_cells, expires=case in ('unknown', 'static_free'),
+                                      origin=(3.7, 0.) if case == 'outside' else (0., 0.),
+                                      position=4. if case == 'outside' else 2.)
+                    with ReferenceRuntime(fixture.cfg, fixture.motion, fixture.geometry,
+                                          worker_factory=FakeWorker) as runtime:
+                        query = ReferenceQuery(runtime.planning, fixture.geometry)
+
+                        def observe(scene):
+                            stamp = scene.record['as_of']
+                            runtime.observe(scene, source, now=stamp)
+                            self.assertTrue(runtime.update(req, scene, None, source, now=stamp, clock_rate=.001))
+                            return runtime.tick(now=stamp, clock_domain='synthetic')
+
+                        observe(first)
+                        job = runtime.worker.job
+                        envelope = query.query(job, first, source)
+                        self.assertEqual('path_found', envelope['result']['status'], envelope['result']['reason'])
+                        if not inflight:
+                            runtime.worker.reply(envelope)
+                            self.assertEqual(envelope, runtime.tick(now=10., clock_domain='synthetic')['result'])
+                        else:
+                            runtime.worker.reply(envelope)
+                        status = observe(second)
+                        if case in ('occupied', 'unknown'):
+                            self.assertEqual(job['reference_obstacle_version'], runtime.obstacles.version)
+                            self.assertIsNone(status['result'])
+                            self.assertIsNone(status['planning_observation'])
+                            reason = ('reference_obstructed_by_new_observation' if case == 'occupied'
+                                      else 'reference_unconfirmed_by_new_observation')
+                            self.assertEqual(reason, status['reason'])
+                        else:
+                            self.assertEqual(envelope, status['result'])
+
+    def test_new_obstacle_only_rechecks_the_verified_translation_tail(self):
+        from navigation.planning.continuity import reference_envelope
+        from perception.environment.context import fingerprint
+        from tests.test_environment_navigation import observation
+
+        fixture = reference_fixture()
+        static = np.zeros((60, 60), np.int8)
+        static[15:26, 23:42] = -1
+        source = asset(static)
+        req = request('mapped', goal=[4.8, 2., 0.], goal_behavior='stop')
+        for col, matched, returns, keeps_path in ((25, True, False, True), (39, True, False, False),
+                                                 (25, False, False, False), (25, True, True, False)):
+            with self.subTest(col=col, matched=matched, returns=returns):
+                cells = np.zeros_like(static)
+                cells[20, col] = 100
+                raw = observation(cells, stamp=10.2)
+                raw.metadata['world_from_lidar'][0][3] = 3.3
+                second = assemble_scene(raw, clock_domain='synthetic', settings=environment_config()['scene'])
+                with ReferenceRuntime(fixture.cfg, fixture.motion, fixture.geometry,
+                                      worker_factory=FakeWorker) as runtime:
+                    runtime.update(req, fixture.scene, None, source, now=10., clock_rate=.001)
+                    runtime.tick(now=10., clock_domain='synthetic')
+                    query = ReferenceQuery(runtime.planning, fixture.geometry)
+                    job = runtime.worker.job
+                    result = query.query(job, fixture.scene, source)['result']
+                    self.assertEqual('path_found', result['status'], result['reason'])
+                    # Exercise a straight primitive represented only by its endpoints.
+                    result['path'] = [result['path'][0], result['path'][-1]]
+                    if returns:
+                        # Same final goal, with a future reversal through the door behind the chair.
+                        result['path'].extend(result['path'][:])
+                    result.pop('result_binding')
+                    result['result_binding'] = fingerprint(result)
+                    envelope = reference_envelope(result, req, fixture.scene, source)
+                    runtime.worker.reply(envelope)
+                    self.assertEqual(envelope, runtime.tick(now=10., clock_domain='synthetic')['result'])
+                    proposal = dict(reference_binding=envelope['binding'] if matched else 'obsolete',
+                                    verified_path_index=0, status='candidate', velocity=[.3, 0.])
+                    runtime.note_control(dict(request=req, scene_binding=fixture.scene.record['input_fingerprint'],
+                        clock_domain='synthetic', stamp_s=10., feedback=dict(status='valid'), proposal=proposal))
+                    runtime.observe(second, source, now=10.2)
+                    runtime.update(req, second, None, source, now=10.2)
+                    status = runtime.tick(now=10.2, clock_domain='synthetic')
+                    if keeps_path:
+                        self.assertEqual(envelope, status['result'])
+                    else:
+                        self.assertIsNone(status['result'])
+                        self.assertEqual('reference_obstructed_by_new_observation', status['reason'])
 

@@ -87,12 +87,14 @@ def polygon_status(snapshot, polygon, margin):
     upper = np.floor((polygon.max(axis=0)+margin-origin)/res).astype(int)
     if np.any(lower < 0) or upper[0] >= width or upper[1] >= height:
         return 'outside'
-    if np.all(occupancy[lower[1]:upper[1]+1, lower[0]:upper[0]+1] == 0):
+    region = occupancy[lower[1]:upper[1]+1, lower[0]:upper[0]+1]
+    # Free cells cannot contribute to either collision result.
+    yy, xx = np.nonzero(region)
+    if not len(xx):
         return 'free'
-    yy, xx = np.mgrid[lower[1]:upper[1]+1, lower[0]:upper[0]+1]
-    centres = np.column_stack((xx.ravel(), yy.ravel()))*res+origin+res/2
+    centres = (np.column_stack((xx, yy))+lower)*res+origin+res/2
     overlap = polygon_cells(polygon,centres,res/2+margin)
-    values = occupancy[yy.ravel()[overlap], xx.ravel()[overlap]]
+    values = region[yy[overlap], xx[overlap]]
     if np.any(values == 100): return 'occupied'
     if np.any(values == -1): return 'unknown'
     return 'free'
@@ -212,31 +214,36 @@ def swept_check(snapshot, geometry, poses, margin, max_samples, *, prefix=True, 
                                   failed_pose=poses[0].tolist(),last_valid_pose=None)
     last=poses[0].tolist()
     for index, (a, b) in enumerate(zip(poses[:-1], poses[1:])):
-        delta = b[:2]-a[:2]; turn = wrap(b[2]-a[2])
-        motion=float(np.linalg.norm(delta))+geometry.radius*abs(turn)
+        delta = b-a
+        delta[2] = wrap(delta[2])
+        turn = delta[2]
+        length = float(np.linalg.norm(delta[:2]))
+        motion = length+geometry.radius*abs(turn)
+        translation = abs(turn)<1e-12 and length>1e-12
         if budget is not None and not budget.check():
             return dict(status='budget_exceeded',checked_samples=checked,valid_distance_m=distance,last_valid_pose=last)
         if certified is not None and certified[index+1]:
-            distance+=float(np.linalg.norm(delta));last=b.tolist();continue
+            distance+=length;last=b.tolist();continue
         pending=[(0.,1.)]
         verified_t=0.;known_failure=None
         while pending:
             low,high=pending.pop();t=(low+high)/2
-            pose=np.r_[a[:2]+delta*t,a[2]+turn*t]
+            pose=a+delta*t
             if checked>=max_samples or budget is not None and not budget.check(1):
                 status='budget_exceeded'
             else:
                 enclosure=motion*(high-low)/2
-                translation=abs(turn)<1e-12 and np.linalg.norm(delta)>1e-12
                 if translation:
-                    endpoints=np.vstack([geometry.polygon(np.r_[a[:2]+delta*u,a[2]]) for u in (low,high)])
-                    polygon=endpoints[ConvexHull(endpoints).vertices]
+                    endpoints=np.array([a+delta*low,a+delta*high])
+                    endpoints[:,2]=a[2]
+                    polygon_endpoints=np.vstack([geometry.polygon(endpoint) for endpoint in endpoints])
+                    polygon=polygon_endpoints[ConvexHull(polygon_endpoints).vertices]
                     status=polygon_status(snapshot,polygon,margin)
                 else:
                     status=footprint_status(snapshot,geometry,pose,margin+enclosure)
                 checked+=1
                 if status=='free':
-                    verified_t=high;last=np.r_[a[:2]+delta*high,a[2]+turn*high].tolist();continue
+                    verified_t=high;last=(a+delta*high).tolist();continue
                 if translation and not prefix:
                     return dict(status=status,checked_samples=checked,valid_distance_m=distance,
                         failed_segment=index,failed_pose=None,last_valid_pose=last,failure_location='convex_translation_sweep')
@@ -255,9 +262,9 @@ def swept_check(snapshot, geometry, poses, margin, max_samples, *, prefix=True, 
                     if status=='uncertified_clearance' and known_failure is not None:
                         status,pose=known_failure
             return dict(status=status,checked_samples=checked,
-                valid_distance_m=distance+float(np.linalg.norm(delta))*verified_t,
+                valid_distance_m=distance+length*verified_t,
                 failed_segment=index,failed_pose=pose.tolist(),last_valid_pose=last)
-        distance += float(np.linalg.norm(delta))
+        distance += length
     if budget is not None and not budget.check():
         return dict(status='budget_exceeded',checked_samples=checked,valid_distance_m=distance,last_valid_pose=last)
     return dict(status='free', checked_samples=checked, valid_distance_m=distance, last_valid_pose=last)

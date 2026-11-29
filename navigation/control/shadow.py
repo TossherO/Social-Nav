@@ -8,9 +8,10 @@ import numpy as np
 import yaml
 from perception.environment.context import fingerprint
 from perception.mapping_localization.context import pose_matrix
+from navigation.planning.manual_goal import direct_rviz_goal
 from navigation.planning.motion import estimate_motion,identity
 from .config import load_control_section
-from .tracking import goal_feedback
+from .tracking import GoalStopHold, goal_feedback
 
 TOPICS=dict(observation='/navigation/shadow/observation',proposal='/navigation/shadow/proposal',
     state='/navigation/shadow/state',velocity='/navigation/shadow/velocity',override='/navigation/shadow/override')
@@ -63,6 +64,14 @@ def observed_feedback(rows,scene,geometry,motion,*,now):
         velocity=[estimate['velocity'][0],estimate['velocity'][2]],source_binding=estimate['input_fingerprint'])
     if 'stationary_evidence' in estimate:
         result.update(stationary_evidence=estimate['stationary_evidence'],velocity_raw=np.asarray(estimate['velocity_raw'])[[0,2]].tolist())
+    for evidence in ('forward_start_evidence', 'reverse_motion_evidence', 'forward_motion_evidence'):
+        if estimate.get(evidence) is True:
+            result[evidence] = True
+    if 'recent_longitudinal_direction' in estimate:
+        result['recent_longitudinal_direction'] = estimate['recent_longitudinal_direction']
+    if 'direction_source_binding' in estimate:
+        result.update(direction_source_binding=estimate['direction_source_binding'],
+                      direction_window_s=estimate['direction_window_s'])
     return result
 
 
@@ -88,6 +97,7 @@ class DwaShadowController(_ShadowOutput):
         from .dwa import DwaController
         super().__init__(motion,geometry,asset,settings)
         self.controller=DwaController(planning,motion,geometry,asset=asset,settings=dwa_settings,device_batch=device_batch,execution=execution)
+        self.goal_stop_hold = GoalStopHold(self.controller.goal_settings, motion, max_gap_s=self.settings['packet_timeout_s'])
         self.last_offered=None
         self.commissioning=None
         if commissioning is not None:
@@ -100,6 +110,10 @@ class DwaShadowController(_ShadowOutput):
         binding=result['binding'];changed=binding!=self.last_offered;self.last_offered=binding
         return changed
 
+    def clear(self):
+        self.controller.clear()
+        self.goal_stop_hold.clear()
+
     def prepare_commissioning(self, plan):
         from .commissioning import CommissioningWindow
 
@@ -108,17 +122,18 @@ class DwaShadowController(_ShadowOutput):
         if self.commissioning.plan == plan:
             return
         self.commissioning.stop()
-        self.controller.clear()
+        self.clear()
         self.commissioning = CommissioningWindow(plan)
 
-    def step(self,request,scene,rows,result,*,now,clock_domain,mono=None,reason=None,dt=None,goal_diagnostic=True):
+    def step(self,request,scene,rows,result,*,now,clock_domain,mono=None,reason=None,dt=None,goal_diagnostic=True,
+             hold_goal=False):
         mono=time.monotonic() if mono is None else mono;began=time.perf_counter()
         reason=reason or self.clock.update(now,mono)
         if request is None:reason=reason or 'no_active_goal'
         if scene is None:reason=reason or 'observation_unavailable'
         proposal=feedback=diagnostic=None
         commissioning_fields = {} if self.commissioning is None else {'commissioning_token': self.commissioning.plan.token}
-        if reason:self.controller.clear()
+        if reason:self.clear()
         else:
             feedback=observed_feedback(rows,scene,self.geometry,self.motion,now=now)
             if self.commissioning is not None:
@@ -127,10 +142,16 @@ class DwaShadowController(_ShadowOutput):
                 except ValueError as error:
                     reason=str(error)
             else:
-                proposal=self.controller.command(request,scene,feedback,result,now=now,clock_domain=clock_domain,dt=self.settings['period_s'] if dt is None else dt)
-            if goal_diagnostic and self.commissioning is None:
-                diagnostic=goal_feedback(request,scene,feedback,self.controller.goal_settings,now=now,clock_domain=clock_domain,
-                    active=True,geometry=self.geometry,asset=self.asset,planning=self.controller.planning)
+                hold_goal = hold_goal and direct_rviz_goal(request)
+                if goal_diagnostic or hold_goal:
+                    diagnostic=goal_feedback(request,scene,feedback,self.controller.goal_settings,now=now,clock_domain=clock_domain,
+                        active=True,geometry=self.geometry,asset=self.asset,planning=self.controller.planning)
+                if self.goal_stop_hold.update(request, scene, diagnostic if hold_goal else None, self.asset):
+                    reason='direct_goal_holding'
+                    self.controller.clear()
+                else:
+                    proposal=self.controller.command(request,scene,feedback,result,now=now,clock_domain=clock_domain,
+                        dt=self.settings['period_s'] if dt is None else dt)
         return self._output(request,scene,began,now=now,clock_domain=clock_domain,
             proposal=proposal,feedback=feedback,reason=reason,result_accepted=self.controller.result is not None,
             recorded_goal_diagnostic=diagnostic,execution_feedback=False,**commissioning_fields)

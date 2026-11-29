@@ -103,10 +103,15 @@ class SceneInputs:
         return SceneInputs(record, self.geometry, pixels, self.prior_geometry)
 
     def verify(self):
+        self.verify_navigation()
+        return self
+
+    def verify_navigation(self, *, now=None, asset=None, check_asset=False):
+        """Verify bound scene inputs and return the checked contact grid."""
         record = self.record
         binding = self._verify_geometry_binding()
         from .navigation import navigation_geometry
-        navigation_geometry(self, _layer_binding=binding)
+        grid = navigation_geometry(self, now=now, asset=asset, check_asset=check_asset, _layer_binding=binding)
         prior = record.get('prior_geometry',{})
         if prior.get('status') == 'valid':
             if self.prior_geometry is None or layer_binding(self.prior_geometry) != prior['layer_binding']:
@@ -117,7 +122,7 @@ class SceneInputs:
                 list(self.rgb.shape) != record['rgb']['shape'] or
                 hashlib.sha256(self.rgb.tobytes()).hexdigest() != record['rgb']['sha256']):
             raise ValueError('Scene RGB no longer matches the bound observation')
-        return self
+        return grid
 
     @classmethod
     def load(cls, directory):

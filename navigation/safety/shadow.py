@@ -24,14 +24,21 @@ def chassis_authorization(result, *, arm, emergency, manual, active_goal, clock_
     if result is not None and result.get('request')!=active_goal:allowed=False
     completed=time.monotonic() if result is None else result['decision_complete_mono']
     mono=time.monotonic()
-    expiry=completed+min(.15,(result or {}).get('remaining_validity_s',0.))
+    freshness_mono=(result or {}).get('freshness_checked_mono',completed)
+    expiry=freshness_mono+min(.15,(result or {}).get('remaining_validity_s',0.))
     if result is not None and 'commissioning_expiry_mono' in result:
         expiry=min(expiry,result['commissioning_expiry_mono'])
-        allowed=allowed and mono<expiry
+    reason=(result or {}).get('reason')
+    if allowed and mono>=expiry:reason='authorization_expired_before_send'
+    allowed=allowed and mono<expiry
     packet=dict(mono=mono,arm=arm['enabled'],arm_revision=arm['revision'],allowed=allowed,units=units,expires_mono=expiry)
     feedback=(result or {}).get('feedback') or {}
-    packet['diagnostics']=dict(reason=(result or {}).get('reason'),
+    packet['diagnostics']=dict(reason=reason,
         safety_sequence=(result or {}).get('sequence_id'),decision_complete_mono=completed,
+        decision_started_mono=(result or {}).get('decision_started_mono'),
+        localization_received_mono=(result or {}).get('localization_received_mono'),
+        scene_received_mono=(result or {}).get('scene_received_mono'),
+        scene_stamp_s=(result or {}).get('as_of'),
         decision_stamp_s=(result or {}).get('stamp_s'),
         trajectory_binding=(result or {}).get('trajectory_binding'),
         trajectory_as_of=(result or {}).get('trajectory_as_of'),clock_domain=clock_domain,
@@ -129,6 +136,7 @@ class ShadowSafety:
         self.packet=None;self.packet_received=self.grid_received=None;self.active_goal=None;self.cancelled={}
         self.manual=False;self.emergency=False;self.sequence=0;self.last_packet=None;self.barrier=None
         self.scene_epoch=0;self.scene_fault=None
+        self.state_received=None;self.checked_scene_selection=None
         self.wake=threading.Event()
         self.clock=ClockWatch(self.settings['clock_stall_s'])
         self.asset=asset
@@ -162,7 +170,7 @@ class ShadowSafety:
     def push_people(self,people):
         with self.lock:self.inbox.push_people(people,self.clock_domain)
 
-    def push_state(self,row):
+    def push_state(self,row,*,mono=None):
         with self.lock:
             previous=self.rows[-1] if self.rows else None
             if self.commissioning_window is not None and self.commissioning_goal is not None:
@@ -179,6 +187,7 @@ class ShadowSafety:
                 if self.commissioning_window is not None and self.commissioning_goal is not None:
                     self.commissioning_window.stop()
             self.rows.append(copy.deepcopy(row))
+            self.state_received=time.monotonic() if mono is None else mono
             # Live execution must recertify promptly when a new pose arrives,
             # without changing the age limit or refreshing its source timestamp.
             if self.execution and changed and (self.active_goal is not None or self.barrier):
@@ -198,16 +207,26 @@ class ShadowSafety:
 
     def _current_scene(self):
         with self.lock:
-            key,people=self.inbox.selection();snapshot=self.inbox.latest
+            key,people=self.inbox.selection();snapshot=self.inbox.latest;grid_received=self.grid_received
             scene=self.inbox.current_scene if key==self.inbox.current_key else None
         if scene is None:
             scene=planning_scene(snapshot,clock_domain=self.clock_domain,settings=self.scene_settings,people=people)
+            if self.execution and self.asset is not None and snapshot.metadata.get('navigation_fusion'):
+                # The static support proof depends on the grid, not on vehicle
+                # velocity. Do the cold projection before taking the pose
+                # snapshot: localization may advance while it runs. The gate
+                # still checks the actual bindings and ages at decision time.
+                from perception.environment.navigation import navigation_geometry
+                try:
+                    navigation_geometry(scene,asset=self.asset,check_asset=True,include_people=False)
+                except (ValueError,KeyError,TypeError) as error:
+                    raise ValueError('scene_binding_invalid') from error
         with self.lock:
             if self.inbox.selection()[0]==key:
                 self.inbox.current_key,self.inbox.current_scene=key,scene
             # A newer selection is handled by the gate's bounded recheck below.
-            rows=list(self.rows)
-        return scene,key,rows
+            rows=list(self.rows);state_received=self.state_received
+        return scene,key,rows,grid_received,state_received
 
     def prepare_commissioning(self,value,*,vehicle_limits=None):
         from navigation.control.commissioning import CommissioningWindow
@@ -330,7 +349,7 @@ class ShadowSafety:
         mono=time.monotonic() if mono is None else mono;began=time.perf_counter();self.sequence+=1
         out=dict(sequence_id=self.sequence,stamp_s=now,clock_domain=self.clock_domain,velocity=[0.,0.],
             state='stop_request',reason=None,scope='shadow_hypothetical_actuator_response',
-            executable=False,task_completed=False,execution_feedback=False,timing_ms={})
+            executable=False,task_completed=False,execution_feedback=False,timing_ms={},decision_started_mono=mono)
         try:
             with self.lock:
                 out['scene_epoch']=self.scene_epoch
@@ -370,9 +389,9 @@ class ShadowSafety:
             out['timing_ms']['source_join']=(time.perf_counter()-t)*1000
             pending=guard.last_target if self.execution else None
             for attempt in range(2):
+                t=time.perf_counter();scene,selection,rows,grid_received,state_received=self._current_scene()
                 check_now=now if clock_now is None else clock_now()
                 if check_now<now:raise ValueError('clock_reversed')
-                t=time.perf_counter();scene,selection,rows=self._current_scene()
                 if trace_scenes:
                     # A retry can select a newer grid within the same gate cycle.
                     out.setdefault('grid_uses',[]).append(dict(
@@ -404,7 +423,15 @@ class ShadowSafety:
                 proposal['gate_input_scene_binding']=proposal['scene_binding'];proposal['scene_binding']=scene.record['input_fingerprint']
                 t=time.perf_counter();feedback=observed_feedback(rows,scene,self.geometry,self.motion,now=check_now)
                 out['timing_ms']['feedback']=out['timing_ms'].get('feedback',0.)+(time.perf_counter()-t)*1000
+                out['scene_received_mono']=grid_received
+                if rows and feedback['stamp_s']==rows[-1]['stamp_s']:
+                    out['localization_received_mono']=state_received
+                else:
+                    out.pop('localization_received_mono',None)
                 out.update(scene_binding=scene.record['input_fingerprint'],as_of=scene.record['as_of'],request_binding=fingerprint(request),
+                    grid_layer_binding=scene.record['geometry']['layer_binding'],
+                    grid_snapshot_id=scene.record['geometry']['snapshot_id'],
+                    people_observation_id=(scene.record['people'].get('data') or {}).get('observation_id'),
                     proposal_scene_binding=packet['scene_binding'],current_observation_revalidated=True,revalidation_attempts=attempt+1,
                     trajectory_source_scene_binding=proposal.get('source_scene_binding'),
                     request=request,proposal_binding=packet['packet_binding'],trajectory_binding=proposal.get('trajectory_binding'),
@@ -431,6 +458,7 @@ class ShadowSafety:
                 if attempt or time.perf_counter()-began>=self.settings['period_s']:
                     raise ValueError('observation_changed_during_gate')
             if out['state']=='allowed' and clock_now is not None:
+                freshness_mono=time.monotonic()
                 final_now=clock_now()
                 if not now<=final_now or not 0<=final_now-proposal['trajectory_as_of']<=guard.settings['max_input_age_s']:
                     raise ValueError('proposal_expired_during_gate')
@@ -462,8 +490,9 @@ class ShadowSafety:
                             raise ValueError('commissioning_localization_unavailable')
                         _,expiry=window.active()
                     out['commissioning_expiry_mono']=min(out['commissioning_expiry_mono'],expiry)
-                out['completion_freshness_checked']=True
+                out.update(completion_freshness_checked=True,freshness_checked_mono=freshness_mono)
             if time.perf_counter()-began>self.settings['period_s']:raise ValueError('gate_deadline_exceeded')
+            if out['state']=='allowed':self.checked_scene_selection=selection
         except (ValueError,KeyError,TypeError,RuntimeError) as error:
             guard.last_target=np.zeros(2);out.update(velocity=[0.,0.],state='stop_request',reason=str(error))
         out['timing_ms']['total']=(time.perf_counter()-began)*1000

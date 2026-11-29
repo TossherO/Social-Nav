@@ -5,15 +5,18 @@ set -eo pipefail
 cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
 usage() {
   printf '%s\n' '用法: bash scripts/t2_bag_replay.sh --bag 文件 [--floor floor1|floor2] [--start 秒] [--rate 倍率] [--initial-z 米] [--pose-file 文件] [--reuse-session 文件 --auto-follow [--auto-follow-single-person]] [--ros-port 端口] [--t2-backend hosted|dspark|reid] [--t2-reid-weights 路径] [--t2-image-format jpeg|png] [--t2-jpeg-quality 1..95]' \
+    '旧 bag 与后采静态地图做功能回放时，可加 --replay-fixed-map。' \
     '长程 Agent 选项: [--model 模型] [--planning-thinking-mode 强度] [--execution-thinking-mode 强度] [--monitor-thinking-mode 强度]' \
     '仅回放 bag，不连接底盘。默认二楼、1 倍速，跟随后端读取本机配置，未配置时使用 hosted。' \
     'reid 权重使用 .onnx 选择 OpenCV CPU，使用 .engine 选择 TensorRT CUDA。'
 }
 bag='' floor=floor2 start=0 rate=1 pose_file='' initial_z='' reuse_session='' auto_follow=0 auto_follow_single_person=0 port=11329 backend='' reid_weights='' image_format=auto jpeg_quality=70
 agent_ui_args=()
+map_args=()
 while (($#)); do
   case "$1" in
     --help|-h) usage; exit 0;;
+    --replay-fixed-map) map_args=(--replay-fixed-map); shift;;
     --auto-follow) auto_follow=1; shift;;
     --auto-follow-single-person) auto_follow_single_person=1; shift;;
     --model|--planning-thinking-mode|--execution-thinking-mode|--monitor-thinking-mode)
@@ -126,7 +129,7 @@ if [[ "$auto_follow" == 1 ]]; then ui_args+=(--reuse-session "$reuse_session" --
 if [[ "$auto_follow_single_person" == 1 ]]; then ui_args+=(--auto-follow-single-person); fi
 "$replay_python" -B -m decision.agent.manual_ui "${ui_args[@]}" & ui_pid=$!
 args=(--bag "$bag" --config "$config" --output "$session/interactive" --start "$start" --rate "$rate"
-      --agent-observations --agent-follow-candidates --t2-backend "$backend" --record-t2-requests)
+      --agent-observations --agent-follow-candidates --t2-backend "$backend" --record-t2-requests "${map_args[@]}")
 pose_note='在 RViz 选择 bag 起始位置与方向；定位就绪后可开始任务。'
 if [[ -n "$pose_file" ]]; then
   args+=(--pose-file "$pose_file")

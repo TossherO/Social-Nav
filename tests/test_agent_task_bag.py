@@ -36,6 +36,30 @@ class TaskBagTests(unittest.TestCase):
     def status(self,status,**fields):
         self.recorder.status_file.write_text(json.dumps(dict(status=status,**fields)))
 
+    def test_live_recording_is_shared_only_with_its_session_while_held(self):
+        from unittest.mock import patch
+        from runtime.agent_bag_link import current_task_bag
+
+        run=self.output/'run';run.mkdir()
+        endpoint=self.output/'private'/'command.sock'
+        endpoint.parent.mkdir();endpoint.touch()
+        visible=run/'commands.sock'
+        visible.symlink_to(endpoint)
+        self.session.navigation.client=SimpleNamespace(path=visible)
+        self.session.task_goals.goals=[{'goal':'first'}]
+        self.assertFalse(self.recorder.before_request(None))
+        bag=self.output/'synthetic.bag'
+        Path(str(bag)+'.active').touch()
+        report=self.output/'capture.json';report.write_text('{}')
+        self.status('recording',bag=str(bag),capture_report=str(report))
+        with patch.object(Path,'is_socket',return_value=True):
+            self.assertTrue(self.recorder.before_request(None))
+            self.assertIsNone(current_task_bag(self.output,'http://different:11311'))
+            info=current_task_bag(self.output,self.session.navigation.ros_master_uri)
+            self.assertEqual((info['bag'],info['revision']),(str(bag),1))
+            self.recorder.stop()
+            self.assertIsNone(current_task_bag(self.output,self.session.navigation.ros_master_uri))
+
     def test_waits_for_registered_plan_and_recorded_data_before_first_execution(self):
         self.assertTrue(self.recorder.before_request(None));self.popen.assert_not_called()
         self.session.task_goals.goals=[{'goal':'first'}]

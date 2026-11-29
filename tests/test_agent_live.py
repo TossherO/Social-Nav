@@ -18,6 +18,8 @@ class LiveIntentTests(unittest.TestCase):
         self.inbox=object.__new__(CommandInbox)
         self.inbox.agent_execution=True
         self.inbox.agent_owner=None
+        self.inbox.direct_goal_owner=None
+        self.inbox.direct_goal_revisions={}
         self.inbox.lock=threading.Lock()
         self.inbox.pending=deque()
         self.inbox.route_preempted=False

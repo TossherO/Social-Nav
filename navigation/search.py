@@ -154,9 +154,12 @@ def check_last_position(scene, asset, geometry, target, planning, *, now, clock_
             raise ValueError('follow_last_position_currently_occupied')
     if reason in ('goal_occupied', 'goal_footprint_occupied'):
         raise ValueError('follow_last_position_currently_occupied')
-    return dict(valid=True, source_stamp_s=record['as_of'], clock_domain=clock_domain,
+    check = dict(valid=True, source_stamp_s=record['as_of'], clock_domain=clock_domain,
                 map_context=context_binding(dict(mode='mapped'), scene, asset),
                 scope='mapped_goal_and_current_footprint')
+    if (scene.geometry.metadata.get('navigation_fusion') or {}).get('replay_fixed_map'):
+        check['replay_fixed_map'] = True
+    return check
 
 
 def last_position_candidate(scene, asset, geometry, last, planning, continuation=None, loss=None):

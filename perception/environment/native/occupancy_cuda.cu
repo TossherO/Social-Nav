@@ -284,6 +284,21 @@ __global__ void person_endpoints(const double* xyz,int n,const uint8_t* moving,c
 }
 #include "local_view.cuh"
 #include "support.cuh"
+int navigation_support(const int8_t* raw,const double* seen,const double* prior,
+    const double* previous,double* hits,double* out,uint8_t* allowed,const double* points,
+    const uint8_t* moving,const uint8_t* conflicts,const uint8_t* cleared,
+    int count,const double* params,int h,int w,int ph,int pw,int dx,int dy,
+    void* stream,int device,bool replay_fixed_map) {
+    try {
+        Guard guard(device);SupportPolicy p{};std::copy(params,params+30,p.v);
+        p.h=h;p.w=w;p.ph=ph;p.pw=pw;p.dx=dx;p.dy=dy;p.replay_fixed_map=replay_fixed_map;
+        auto s=static_cast<cudaStream_t>(stream);
+        support_cells<<<blocks(h*w),256,0,s>>>(raw,seen,prior,previous,hits,out,allowed,conflicts,cleared,p);
+        if(count)support_hits<<<blocks(count),256,0,s>>>(points,moving,count,hits,p);
+        support_overlay<<<blocks(h*w),256,0,s>>>(raw,allowed,hits,out,p);
+        check(cudaGetLastError());return 0;
+    } catch(const std::exception& e) { error=e.what();return -1; }
+}
 }
 extern "C" {
 int sn_occupancy_uncertain_person_hits() { return 1; }
@@ -293,15 +308,16 @@ int sn_navigation_support_with_measured_clear(const int8_t* raw,const double* se
     const uint8_t* moving,const uint8_t* conflicts,const uint8_t* cleared,
     int count,const double* params,int h,int w,int ph,int pw,int dx,int dy,
     void* stream,int device) {
-    try {
-        Guard guard(device);SupportPolicy p{};std::copy(params,params+30,p.v);
-        p.h=h;p.w=w;p.ph=ph;p.pw=pw;p.dx=dx;p.dy=dy;
-        auto s=static_cast<cudaStream_t>(stream);
-        support_cells<<<blocks(h*w),256,0,s>>>(raw,seen,prior,previous,hits,out,allowed,conflicts,cleared,p);
-        if(count)support_hits<<<blocks(count),256,0,s>>>(points,moving,count,hits,p);
-        support_overlay<<<blocks(h*w),256,0,s>>>(raw,allowed,hits,out,p);
-        check(cudaGetLastError());return 0;
-    } catch(const std::exception& e) { error=e.what();return -1; }
+    return navigation_support(raw,seen,prior,previous,hits,out,allowed,points,moving,conflicts,cleared,
+        count,params,h,w,ph,pw,dx,dy,stream,device,false);
+}
+int sn_navigation_support_with_fixed_replay_map(const int8_t* raw,const double* seen,const double* prior,
+    const double* previous,double* hits,double* out,uint8_t* allowed,const double* points,
+    const uint8_t* moving,const uint8_t* conflicts,const uint8_t* cleared,
+    int count,const double* params,int h,int w,int ph,int pw,int dx,int dy,
+    void* stream,int device) {
+    return navigation_support(raw,seen,prior,previous,hits,out,allowed,points,moving,conflicts,cleared,
+        count,params,h,w,ph,pw,dx,dy,stream,device,true);
 }
 const char* sn_occupancy_error() { return error.c_str(); }
 int sn_occupancy_obstacle_lifetime(void* ptr,double ttl) {

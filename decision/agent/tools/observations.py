@@ -182,6 +182,9 @@ def local_grid_record(scene):
     if cells.dtype != np.int8 or cells.ndim != 2 or max(cells.shape) > 600:
         raise ValueError('Invalid Agent local occupancy source')
     metadata = {k:copy.deepcopy(grid.metadata[k]) for k in ('frame_id','shape','resolution','origin_xy','snapshot_id')}
+    proof = grid.metadata.get('navigation_fusion') or {}
+    if proof.get('replay_fixed_map') and 'confirmed_free_memory' in scene.geometry.metadata:
+        metadata.update(replay_fixed_map=True, static_map=copy.deepcopy(proof['static_map']))
     if list(cells.shape) != metadata['shape']:
         raise ValueError('Agent local occupancy shape mismatch')
     encoded=base64.b64encode(zlib.compress(cells.tobytes(),1)).decode('ascii')

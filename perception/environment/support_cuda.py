@@ -14,12 +14,21 @@ def library(path):
     if capability is None or capability()!=1 or project is None:
         raise RuntimeError('Rebuild environment CUDA library: measured obstacle clearing and local ground conflicts are required')
     project.argtypes=[C.c_void_p]*11+[C.c_int,C.c_void_p]+[C.c_int]*6+[C.c_void_p,C.c_int]
+    fixed_map_project=getattr(lib,'sn_navigation_support_with_fixed_replay_map',None)
+    if fixed_map_project is not None:
+        fixed_map_project.argtypes=project.argtypes
     lib.sn_occupancy_error.restype=C.c_char_p
     return lib
 
 
 def project(snapshot,layers,asset,prior,plane,proof,observation,previous,origin,metrics,*,library_path=None):
     import torch
+    native=library(library_path or Path(__file__).resolve().parents[2]/'outputs/perception/ros1_ws/devel/lib/libsocial_nav_occupancy_cuda.so')
+    project_native=native.sn_navigation_support_with_measured_clear
+    if proof.get('replay_fixed_map',False):
+        project_native=getattr(native,'sn_navigation_support_with_fixed_replay_map',None)
+        if project_native is None:
+            raise RuntimeError('Rebuild environment CUDA library for fixed static map replay')
     m=snapshot.metadata;pm=asset.snapshot.metadata;device=prior.device;shape=tuple(m['shape'])
     transform=np.asarray(m['association']['map_from_local'])
     affine=transform[:2,:2]
@@ -44,8 +53,7 @@ def project(snapshot,layers,asset,prior,plane,proof,observation,previous,origin,
     cleared=None if recent_clear is None else torch.from_numpy(np.array(recent_clear,order='C',copy=True)).to(device)
     buffers=[layers['occupancy'],layers['last_observed'],prior,previous,hits,output,allowed,points,moving,excluded,cleared]
     stream=torch.cuda.current_stream(device)
-    native=library(library_path or Path(__file__).resolve().parents[2]/'outputs/perception/ros1_ws/devel/lib/libsocial_nav_occupancy_cuda.so')
-    result=native.sn_navigation_support_with_measured_clear(*[None if t is None else t.data_ptr() for t in buffers],len(points),params.ctypes.data,
+    result=project_native(*[None if t is None else t.data_ptr() for t in buffers],len(points),params.ctypes.data,
         *shape,*pm['shape'],*np.rint(delta).astype(int),stream.cuda_stream,device.index)
     if result<0:raise RuntimeError(native.sn_occupancy_error().decode())
     for tensor in buffers:

@@ -83,6 +83,11 @@ class MappedCommissioningTests(unittest.TestCase):
         observed = self.scene(contribution=False)
         session.publish_observation(observed, row, commissioning_clock=(10., time.monotonic()))
         self.assertTrue(session.handle('session_status', {})['commissioning_start']['ready'])
+        # Even a retrospective grid whose survey predates this scan is replay-only.
+        from navigation.control.commissioning import grid_map_status
+        replay_grid = self.scene(contribution=False).geometry
+        replay_grid.metadata['navigation_fusion']['replay_fixed_map'] = True
+        self.assertEqual(grid_map_status(replay_grid, self.asset, 10.), 'commissioning_fusion_unavailable')
         bad_floor = self.scene(contribution=False)
         bad_floor.geometry.metadata['navigation_fusion']['floor_reference']['source'] = 'unknown'
         for grid, state, source, reason in (

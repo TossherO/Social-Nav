@@ -25,6 +25,23 @@ def delayed_gate_run(*arguments):
     module._run(*arguments)
 
 
+def delayed_telemetry_run(*arguments):
+    import os
+    from pathlib import Path
+    import runtime.safety as module
+
+    release=Path(os.environ['SOCIAL_NAV_TEST_TELEMETRY_RELEASE'])
+    dumps=module.json.dumps
+    def delayed(value,*args,**kwargs):
+        if isinstance(value,dict) and value.get('scope')=='runtime_CPU_execution_check' and value.get('state')=='allowed':
+            deadline=time.monotonic()+.3
+            while not release.exists() and time.monotonic()<deadline:
+                time.sleep(.001)
+        return dumps(value,*args,**kwargs)
+    module.json.dumps=delayed
+    module._run(*arguments)
+
+
 class SafetyIsolationTests(unittest.TestCase):
     def test_pool_startup_failure_closes_the_acquired_chassis(self):
         from types import SimpleNamespace
@@ -39,8 +56,11 @@ class SafetyIsolationTests(unittest.TestCase):
     def test_fresh_live_pose_promptly_rechecks_without_extending_its_lifetime(self):
         import copy
         import json
+        import os
+        import tempfile
+        from pathlib import Path
         from unittest.mock import patch
-        from perception.environment.layers import load_config as environment_config
+        from perception.environment.layers import GridSnapshot, load_config as environment_config
         from perception.environment.scene import assemble_scene
         from navigation.control.shadow import DwaShadowController, load_config as shadow_config
         from navigation.planning.planner import Planner
@@ -66,7 +86,11 @@ class SafetyIsolationTests(unittest.TestCase):
             fixture.req,scene,fixture.rows,reference,now=10.,clock_domain='runtime_live',mono=0.)
         settings=dict(shadow_config(),period_s=.2)
         incoming,producer=socket.socketpair();sender=Connection(producer)
-        with patch('navigation.control.chassis.ChassisProcess',FakeChassis):
+        temporary=tempfile.TemporaryDirectory();self.addCleanup(temporary.cleanup)
+        release=Path(temporary.name)/'release_telemetry'
+        with patch('navigation.control.chassis.ChassisProcess',FakeChassis), \
+                patch('runtime.safety._run',delayed_telemetry_run), \
+                patch.dict(os.environ,SOCIAL_NAV_TEST_TELEMETRY_RELEASE=str(release)):
             safety=SafetyProcess(incoming,fixture.config,motion,fixture.geometry,
                 clock_domain='runtime_live',settings=settings,chassis_port='synthetic-only',chassis_output='unused')
         incoming.close()
@@ -90,6 +114,8 @@ class SafetyIsolationTests(unittest.TestCase):
                     except BlockingIOError:time.sleep(.001)
                 self.fail('Expected authorization was not observed')
             first=next_authorization(lambda x:x.get('allowed'),1.)
+            self.assertFalse(any(row['state']=='allowed' for row in safety.poll()))
+            release.touch()
             time.sleep(.02)
             # Empty any earlier datagrams before sending a genuinely new pose.
             try:
@@ -102,9 +128,27 @@ class SafetyIsolationTests(unittest.TestCase):
                 (x.get('diagnostics') or {}).get('pose_velocity_estimate',{}).get('stamp_s')==stamp,.14)
             self.assertLess(fresh['mono']-receipt,.14)
             self.assertLessEqual(fresh['expires_mono'],receipt+.15+.005)
+            timing=fresh['diagnostics']
+            self.assertLessEqual(receipt,timing['localization_received_mono'])
+            self.assertLessEqual(timing['localization_received_mono'],timing['decision_complete_mono'])
+            self.assertLessEqual(timing['decision_started_mono'],timing['decision_complete_mono'])
+            self.assertLessEqual(timing['decision_complete_mono'],fresh['mono'])
+            self.assertLessEqual(first['diagnostics']['scene_received_mono'],timing['decision_started_mono'])
+
+            # A complete new scene independently wakes the safety process, even
+            # when localization and planner packets stay unchanged.
+            metadata=copy.deepcopy(scene.geometry.metadata)
+            metadata.update(snapshot_id='next-complete-scene',stamp_s=stamp)
+            newer=assemble_scene(GridSnapshot(metadata,scene.geometry.layers),
+                clock_domain='runtime_live',settings=environment_config()['scene'])
+            published=time.monotonic();safety.scene(newer)
+            checked=next_authorization(lambda x:x.get('allowed') and x['diagnostics'].get('scene_stamp_s')==stamp,.12)
+            self.assertLess(checked['mono']-published,.12)
+            self.assertLessEqual(published,checked['diagnostics']['scene_received_mono'])
+            self.assertLessEqual(checked['expires_mono'],receipt+.15+.005)
             # The source pose then stops: the previous authorization cannot be
             # kept alive by heartbeats or by the scheduler wake.
-            stale=next_authorization(lambda x:not x.get('allowed') and x['mono']>fresh['expires_mono'],.5)
+            stale=next_authorization(lambda x:not x.get('allowed') and x['mono']>checked['expires_mono'],.5)
             self.assertFalse(stale['allowed'])
         finally:sender.close();safety.close()
 

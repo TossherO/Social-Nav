@@ -75,7 +75,7 @@ class CaptureShortcutsTests(unittest.TestCase):
                 patch.dict(sys.modules, {'rosbag': SimpleNamespace(Bag=FakeBag)}), \
                 contextlib.redirect_stdout(io.StringIO()):
             output = Path(directory); bag = output/'spin_left_w+0.4radps.bag'; bag.write_bytes(b'synthetic bag')
-            report = {'complete': True}
+            report = {'complete': True, 'topics': capture.TOPICS}
             capture.finish_bag(bag, output, report, None)
             self.assertEqual(report['sha256'], hashlib.sha256(b'synthetic bag').hexdigest())
             self.assertEqual(set(report['bag_info']['topic_counts']), set(capture.TOPICS))
@@ -97,10 +97,10 @@ class CaptureShortcutsTests(unittest.TestCase):
             output = Path(directory); bag = output/'mapping.bag'; bag.write_bytes(b'synthetic bag')
             Path(str(bag)+'.active').touch()
             with self.assertRaisesRegex(RuntimeError, '正常关闭'):
-                capture.finish_bag(bag, output, {}, None)
+                capture.finish_bag(bag, output, {'topics': capture.TOPICS}, None)
             Path(str(bag)+'.active').unlink()
             with self.assertRaisesRegex(RuntimeError, '缺少必要话题'):
-                capture.finish_bag(bag, output, {}, None)
+                capture.finish_bag(bag, output, {'topics': capture.TOPICS}, None)
             self.assertFalse((output/'capture.json').exists())
 
     def test_sensor_launch_selects_project_file_and_requested_fps(self):

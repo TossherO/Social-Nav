@@ -12,12 +12,13 @@ import socket
 import threading
 import tempfile
 import time
+from navigation.planning.manual_goal import direct_rviz_goal
 from .transport import Connection, exchange_request
 
 
 ACTIVE_FOLLOW_STATES = ('starting', 'running', 'searching')
 SESSION_COMMANDS = ('session_status', 'playback', 'arm', 'shadow_navigation', 'save_anomaly_review',
-                    'commissioning_prepare')
+                    'commissioning_prepare', 'record_goal_evidence')
 
 
 class AgentState:
@@ -231,9 +232,15 @@ class AgentState:
 
 class GoalObservationEvidence:
     """Track fresh localization-based goal criteria, never hardware acceptance."""
-    def __init__(self):
+    def __init__(self, *, max_gap_s=None):
         from navigation.control.tracking import load_config
         self.settings = load_config()
+        self.max_gap_s = self.settings['observation_max_age_s']
+        if max_gap_s is not None:
+            self.max_gap_s = min(self.max_gap_s, max_gap_s)
+        self.reset()
+
+    def reset(self):
         self.key = self.since = self.last = None
 
     def update(self, packet, map_binding):
@@ -252,10 +259,10 @@ class GoalObservationEvidence:
               isinstance(identity,list) and len(identity) == 3 and
               (request.get('mode') != 'mapped' or bool((map_binding or {}).get('valid'))))
         if not ok:
-            self.key = self.since = self.last = None
+            self.reset()
             return dict(status='unavailable_or_not_met',execution_feedback=False,physical_acceptance=False)
         key = fingerprint(dict(request=request,identity=identity,clock_domain=packet['clock_domain'],map_binding=map_binding))
-        if key != self.key or self.last is not None and (stamp < self.last or stamp-self.last > self.settings['observation_max_age_s']):
+        if key != self.key or self.last is not None and (stamp < self.last or stamp-self.last > self.max_gap_s):
             self.key,self.since = key,stamp
         self.last = stamp
         held = stamp-self.since
@@ -290,6 +297,8 @@ class CommandInbox:
         self.agent_state.follow_enabled=follow_enabled
         self.agent_owner=None
         self.manual_preview_owner=None
+        self.direct_goal_owner=None
+        self.direct_goal_revisions={}
         self.route_preempted=False
         if self.path.exists():raise FileExistsError(self.path)
         # Linux sockaddr_un limits the address length even before symlink
@@ -309,7 +318,7 @@ class CommandInbox:
         self.image_worker.start()
         self.worker=threading.Thread(target=self._work,name='runtime-commands',daemon=True);self.worker.start()
 
-    def offer(self,kind,value):
+    def offer(self,kind,value,*,direct_rviz=True):
         value=validate(kind,value)
         with self.lock:
             if len(self.pending)>=64:raise RuntimeError('Command inbox is full')
@@ -318,12 +327,47 @@ class CommandInbox:
                     self.session.note_command(kind,value)
                     self.pending.append((kind,value))
                 return
+            direct=(direct_rviz and kind=='goal' and direct_rviz_goal(value) and
+                    self.session is not None and self.session.live)
+            if direct:
+                if self.direct_goal_owner == value:return
+                if value['goal_revision']<=self.direct_goal_revisions.get(value['task_id'],-1):
+                    raise ValueError('retired_or_superseded_rviz_goal_revision')
+            owner=self.direct_goal_owner
+            if (direct_rviz and kind=='cancel' and value['task_id'] in self.direct_goal_revisions and
+                    (owner is None or owner['task_id']!=value['task_id'] or
+                     value['goal_revision']<owner['goal_revision']) and
+                    value['goal_revision']<=self.direct_goal_revisions[value['task_id']]):
+                return
             if self.agent_owner and self.agent_owner.get('kind')=='follow':
                 self.agent_state.clear_follow_observations(stopped_call_id=self.agent_owner['request_id'])
             self.agent_owner=None
             self.route_preempted=True
             if self.session is not None:self.session.note_command(kind,value)
-            self.safety.command(kind,value);self.pending.append((kind,value))
+            self.safety.command(kind,value)
+            if kind=='goal':
+                self.direct_goal_owner=value if direct else None
+                if direct:self.direct_goal_revisions[value['task_id']]=value['goal_revision']
+            elif kind=='cancel' and value['task_id'] in self.direct_goal_revisions:
+                task=value['task_id']
+                self.direct_goal_revisions[task]=max(self.direct_goal_revisions[task],value['goal_revision'])
+                if owner is not None and owner['task_id']==task and value['goal_revision']>=owner['goal_revision']:
+                    self.direct_goal_owner=None
+            self.pending.append((kind,value))
+
+    def owns_direct_goal(self, request):
+        if not direct_rviz_goal(request):return False
+        with self.lock:
+            return self.direct_goal_owner == request and self.agent_owner is None
+
+    def retire_direct_goal(self, request):
+        """Order retirement before any replacement admitted by the inbox."""
+        with self.lock:
+            if request is None or self.direct_goal_owner != request or self.agent_owner is not None:
+                return False
+            self.safety.command('direct_goal_retire',request)
+            self.direct_goal_owner=None
+            return True
 
     def manual_preview(self, value):
         """Lease a display-only reference goal, never submit a safety or chassis command."""
@@ -775,7 +819,7 @@ class CommandInbox:
                     if self.session is not None and self.session.execute:
                         raise ValueError('Agent shadow commands are disabled when hardware execution is enabled')
                     kind = 'goal' if request['kind']=='agent_shadow_goal' else 'cancel'
-                    self.offer(kind,request['value'])
+                    self.offer(kind,request['value'],direct_rviz=False)
                     connection.send(dict(accepted=True,executable=False,execution_feedback=False));continue
                 self.offer(request['kind'],request['value'])
                 connection.send(dict(accepted=True,executable=False,execution_feedback=False))

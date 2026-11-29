@@ -11,9 +11,12 @@ from .continuity import context_binding,check_reference,goal_binding,local_goal
 from .inputs import (
     PLANNING_CONFIG_PATH, association_status, navigation_binding, navigation_grid, request_status, scene_status,
 )
-from .footprint import footprint_status,swept_check
+from .footprint import compact_poses,footprint_status,swept_check
 from perception.environment.navigation import navigation_geometry
-from .overlay import ReferenceObstacles,retain_obstacles
+from .overlay import (
+    ReferenceObstacles, add_unsupported_people_contact, mapped_people_background,
+    reference_overlay_cells, retain_obstacles,
+)
 from .runtime import Worker
 
 
@@ -230,6 +233,8 @@ class ReferenceRuntime:
             self._display_failure_map=None
             self.planning_observation=None
             if self.reference is not None:
+                self._event('reference_withdrawn',reason='reference_obstructed_by_new_observation',
+                            as_of=r['as_of'],reference_binding=self.reference['binding'])
                 self.reference=self.current=None
                 self._display_reference_map=None
                 self.reason='reference_obstructed_by_new_observation'
@@ -245,36 +250,112 @@ class ReferenceRuntime:
             return True
         # Recheck just the new reference exclusions. The original result and the
         # controller still perform their own complete geometry checks.
-        poses=self._path_in_frame(result,scene,frame)
-        if self.path_cursor and self.path_cursor[0]==envelope['binding']:
-            poses=poses[self.path_cursor[1]:]
+        poses=self._remaining_path(envelope,scene,frame)
         empty=GridSnapshot(work_grid.metadata,dict(occupancy=np.zeros(work_grid.metadata['shape'],np.int8)))
         excluded=retain_obstacles(empty,blocked)
         if local_approach:
-            return self._avoids_grid_occupancy(poses,excluded)
+            return self._check_grid_evidence(poses,excluded)=='free'
         check=swept_check(excluded,self.geometry,poses,self.planning['safety_margin_m'],
                           self.planning['max_path_samples'],prefix=False)
         return check['status']=='free'
 
-    def _path_in_frame(self,result,scene,frame):
-        poses=np.asarray(result['path'])
-        if result['frame_id']==frame:return poses
-        from .planner import se2,transform_poses
+    def _map_from_local(self,scene):
+        from .planner import se2
         record=scene.record
         world=np.asarray(record['localization']['world_from_lidar'])
         matrix=np.asarray(record['prior']['map_from_local'])
-        map_from_local=se2(self.geometry.pose(matrix@world))@np.linalg.inv(se2(self.geometry.pose(world)))
-        transform=np.linalg.inv(map_from_local) if frame==record['frame_id'] else map_from_local
+        return se2(self.geometry.pose(matrix@world))@np.linalg.inv(se2(self.geometry.pose(world)))
+
+    def _path_in_frame(self,result,scene,frame):
+        poses=np.asarray(result['path'])
+        if result['frame_id']==frame:return poses
+        from .planner import transform_poses
+        map_from_local=self._map_from_local(scene)
+        transform=np.linalg.inv(map_from_local) if frame==scene.record['frame_id'] else map_from_local
         return transform_poses(poses,transform)
 
-    def _avoids_local_occupancy(self,envelope,scene,asset,now,*,grid=None):
+    def _remaining_path(self,envelope,scene,frame):
+        poses=self._path_in_frame(envelope['result'],scene,frame)
+        if self.path_cursor and self.path_cursor[0]==envelope['binding']:
+            from .planner import transform_poses
+            from .rollout import verified_translation_tail
+            pose=self.geometry.pose(scene.record['localization']['world_from_lidar'])
+            if frame!=scene.record['frame_id']:
+                pose=transform_poses([pose],self._map_from_local(scene))[0]
+            index=self.path_cursor[1]
+            tail=verified_translation_tail(poses,index,pose)
+            return poses[index:] if tail is None else tail
+        return poses
+
+    def _new_geometry_issue(self,envelope,scene,asset,now,*,grid=None):
         result=envelope['result']
-        if (result['request'].get('use_local_approach') is not True or
-                scene.record['as_of']<=envelope['as_of']):
-            return True
+        if scene.record['as_of']<=envelope['as_of']:
+            return None
+        local_approach=result['request'].get('use_local_approach') is True
+        if asset is None or association_status(scene,asset,self.planning):
+            return None
+        prior=navigation_grid(asset)
+        frame=prior.metadata['frame_id']
+        if result.get('reference_search_frame',result['frame_id'])!=frame and not local_approach:
+            return None
         if grid is None:
-            grid=navigation_geometry(scene,now=now,asset=asset,check_asset=True)
-        return self._avoids_grid_occupancy(self._path_in_frame(result,scene,grid.metadata['frame_id']),grid)
+            grid=navigation_geometry(scene,now=now,asset=asset,check_asset=True,include_confirmed_free=True)
+        if local_approach:
+            poses=self._remaining_path(envelope,scene,grid.metadata['frame_id'])
+            status=self._check_grid_evidence(poses,grid,include_unknown=True)
+        elif scene.record['prior']['map_from_local'][2][2]>=np.cos(.15):
+            poses=self._remaining_path(envelope,scene,frame)
+            status=self._mapped_evidence_status(result,scene,asset,prior,poses,grid)
+        else:
+            return None
+        if status=='occupied':
+            return 'reference_obstructed_by_new_observation'
+        if status!='free':
+            return 'reference_unconfirmed_by_new_observation'
+        return None
+
+    def _mapped_evidence_status(self,result,scene,asset,prior,poses,contact):
+        from perception.environment.free_memory import remembered_free
+        from .people import PeopleModel
+
+        transform=np.linalg.inv(self._map_from_local(scene))
+        extent=self.geometry.radius+self.planning['safety_margin_m']+prior.metadata['resolution']
+        bounds=(poses[:,:2].min(axis=0)-extent,poses[:,:2].max(axis=0)+extent)
+        raw=scene.geometry.layers['occupancy']
+        dates=remembered_free(scene,asset=asset)
+        if dates is not None:
+            raw=np.where((raw==-1)&np.isfinite(dates),0,raw)
+        background=None
+        if ('follow_last_evidence_binding' not in result['request'] and 'people_detour' not in result and
+                scene.geometry.metadata.get('person_objects')):
+            people=PeopleModel(scene,self.planning['people'])
+            if people.delegated:
+                local,_,_=people.navigation_grid(scene,include_confirmed_free=True)
+                background=mapped_people_background(people,contact,local)
+        local=contact if background is None else background
+        y,x,points,hit,free,_=reference_overlay_cells(prior,local,raw,transform,bounds=bounds)
+        if background is not None and len(x):
+            add_unsupported_people_contact(prior,local,contact,raw,transform,y,x,points,hit,free)
+        metadata=local.metadata
+        origin=np.asarray(metadata['origin_xy'])
+        end=origin+np.asarray(metadata['shape'][::-1])*metadata['resolution']
+        half=prior.metadata['resolution']/2*np.abs(transform[:2,:2]).sum(axis=1)
+        covered=((points-half>=origin-1e-9)&(points+half<=end+1e-9)).all(axis=1)
+        # The unchanged static prior supports areas outside the observed
+        # window and static free cells obscured in the current scan.
+        unknown=(prior.layers['occupancy'][y,x]==-1)&covered&~free
+        affected=hit|unknown
+        if not affected.any():
+            return 'free'
+        x,y=x[affected],y[affected]
+        lower=np.array([x.min(),y.min()])
+        upper=np.array([x.max(),y.max()])
+        cells=np.zeros((upper-lower+1)[::-1],np.int8)
+        cells[y-lower[1],x-lower[0]]=np.where(hit[affected],100,-1)
+        m=prior.metadata
+        evidence=GridSnapshot(dict(m,shape=list(cells.shape),
+            origin_xy=(np.asarray(m['origin_xy'])+lower*m['resolution']).tolist()),dict(occupancy=cells))
+        return self._check_grid_evidence(poses,evidence,include_unknown=True)
 
     def _reference_inside_work_extent(self,envelope,scene,asset):
         result=envelope['result']
@@ -284,11 +365,11 @@ class ReferenceRuntime:
             return True
         from .planner import path_within_work_extent
         grid=navigation_grid(asset)
-        poses=self._path_in_frame(result,scene,grid.metadata['frame_id'])
+        poses=self._remaining_path(envelope,scene,grid.metadata['frame_id'])
         return path_within_work_extent(grid,self.geometry,poses,self.planning['safety_margin_m'],
                                        self.planning['max_path_samples'])
 
-    def _avoids_grid_occupancy(self,poses,grid):
+    def _check_grid_evidence(self,poses,grid,*,include_unknown=False):
         cells=grid.layers['occupancy']
         margin=self.planning['safety_margin_m']
         bounds=self.geometry.radius+margin
@@ -298,19 +379,22 @@ class ReferenceRuntime:
         upper=np.floor((poses[:,:2].max(axis=0)+bounds-origin)/resolution).astype(int)+2
         lo=np.maximum(lower,0)
         hi=np.minimum(upper,cells.shape[::-1])
-        if (lo>=hi).any():return True
-        occupied=cells[lo[1]:hi[1],lo[0]:hi[0]]==100
-        if not occupied.any():return True
+        if (lo>=hi).any():return 'free'
+        selected=cells[lo[1]:hi[1],lo[0]:hi[0]]
+        if not include_unknown:
+            selected=np.maximum(selected,0)
+        if not selected.any():return 'free'
         # An exclusion-only recheck can ignore areas outside this evidence raster.
         shape=upper-lower
-        if np.prod(shape,dtype=np.float64)>self.planning['max_cells']:return False
+        if np.prod(shape,dtype=np.float64)>self.planning['max_cells']:return 'budget_exceeded'
         exclusions=np.zeros(shape[::-1],np.int8)
         x,y=lo-lower
-        exclusions[y:y+occupied.shape[0],x:x+occupied.shape[1]]=100*occupied
+        exclusions[y:y+selected.shape[0],x:x+selected.shape[1]]=selected
         snapshot=GridSnapshot(dict(grid.metadata,shape=list(exclusions.shape),
             origin_xy=(origin+lower*resolution).tolist()),dict(occupancy=exclusions))
-        check=swept_check(snapshot,self.geometry,poses,margin,self.planning['max_path_samples'],prefix=False)
-        return check['status']=='free'
+        check=swept_check(snapshot,self.geometry,compact_poses(poses),margin,
+                          self.planning['max_path_samples'],prefix=False)
+        return check['status']
 
     def cancel(self,request=None):
         req=request or (None if self.latest is None else self.latest['request'])
@@ -382,21 +466,21 @@ class ReferenceRuntime:
                     frame_id=grid.metadata['frame_id'],source_stamp_s=scene.record['as_of'])
             if self.blocked:
                 self.reason='start_footprint_not_free'
-            elif self.reason!='reference_obstructed_by_new_observation':
+            elif self.reason not in ('reference_obstructed_by_new_observation',
+                                     'reference_unconfirmed_by_new_observation'):
                 self.reason=None
-            if (new_scene and self.reference is not None and
-                    not self._avoids_local_occupancy(self.reference,scene,asset,now,grid=grid)):
-                self.reference=self.current=self.planning_observation=None
-                self._display_reference_map=None
-                self.reason='reference_obstructed_by_new_observation'
-                self.need_replan=True
-                self.next_retry=-np.inf
-            if new_scene and self.reference is not None and not self._reference_inside_work_extent(self.reference,scene,asset):
-                self.reference=self.current=self.planning_observation=None
-                self._display_reference_map=None
-                self.reason='reference_outside_work_extent'
-                self.need_replan=True
-                self.next_retry=-np.inf
+            if new_scene and self.reference is not None:
+                issue=self._new_geometry_issue(self.reference,scene,asset,now,grid=grid)
+                if issue is None and not self._reference_inside_work_extent(self.reference,scene,asset):
+                    issue='reference_outside_work_extent'
+                if issue is not None:
+                    self._event('reference_withdrawn',reason=issue,as_of=scene.record['as_of'],
+                                reference_binding=self.reference['binding'])
+                    self.reference=self.current=self.planning_observation=None
+                    self._display_reference_map=None
+                    self.reason=issue
+                    self.need_replan=True
+                    self.next_retry=-np.inf
             self._event('observation',as_of=scene.record['as_of'],scene=scene.record['input_fingerprint'])
             return True
         except (ValueError,KeyError,TypeError) as error:
@@ -552,9 +636,10 @@ class ReferenceRuntime:
                         not self._avoids_obstacles(envelope,self.latest['scene'],self.latest['asset'])):
                     transient_input=True
                     raise ValueError('reference_obstructed_by_new_observation')
-                if not self._avoids_local_occupancy(envelope,self.latest['scene'],self.latest['asset'],now):
+                issue=self._new_geometry_issue(envelope,self.latest['scene'],self.latest['asset'],now)
+                if issue is not None:
                     transient_input=True
-                    raise ValueError('reference_obstructed_by_new_observation')
+                    raise ValueError(issue)
                 if not self._reference_inside_work_extent(envelope,self.latest['scene'],self.latest['asset']):
                     transient_input=True
                     raise ValueError('reference_outside_work_extent')
@@ -649,7 +734,8 @@ class ReferenceRuntime:
         return self.status(now=now,clock_domain=clock_domain)
 
     def _retry_period(self):
-        if self.follow_key is not None or self.force_new_route_after is not None or self.reason=='reference_obstructed_by_new_observation':
+        if (self.follow_key is not None or self.force_new_route_after is not None or
+                self.reason in ('reference_obstructed_by_new_observation','reference_unconfirmed_by_new_observation')):
             return min(self.settings['retry_s'],self.settings['follow_retry_s'])
         return self.settings['retry_s']
 

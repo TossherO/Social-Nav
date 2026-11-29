@@ -36,8 +36,10 @@ def goal_feedback(request,scene,feedback,settings,*,now,clock_domain,active,geom
     try:goal=local_goal(request,scene,geometry,asset,planning)
     except (ValueError,KeyError,TypeError,AttributeError):return result
     pose=np.asarray(feedback['pose']);velocity=feedback['velocity']
-    reached=np.linalg.norm(goal[:2]-pose[:2])<=settings['goal_position_tolerance_m']
-    aligned=len(goal)==2 or abs(wrap(goal[2]-pose[2]))<=settings['goal_yaw_tolerance_rad']
+    position_error=float(np.linalg.norm(goal[:2]-pose[:2]))
+    yaw_error=None if len(goal)==2 else float(abs(wrap(goal[2]-pose[2])))
+    reached=position_error<=settings['goal_position_tolerance_m']
+    aligned=yaw_error is None or yaw_error<=settings['goal_yaw_tolerance_rad']
     stopped=abs(velocity[0])<=settings['stopped_linear_mps'] and abs(velocity[1])<=settings['stopped_angular_rps']
     complete=bool(reached and aligned and (stopped or request.get('goal_behavior','pass_through')!='stop'))
     if complete:
@@ -53,7 +55,56 @@ def goal_feedback(request,scene,feedback,settings,*,now,clock_domain,active,geom
                                     geometry,pose,planning['safety_margin_m'])!='free':return result
         except (ValueError,KeyError,TypeError):return result
     return dict(result,status='criteria_met' if complete else 'running',criteria_met=complete,
-        reached_xy=bool(reached),yaw_aligned=bool(aligned),stopped=bool(stopped),feedback_stamp_s=feedback['stamp_s'])
+        reached_xy=bool(reached),yaw_aligned=bool(aligned),stopped=bool(stopped),feedback_stamp_s=feedback['stamp_s'],
+        position_error_m=position_error,yaw_error_rad=yaw_error)
+
+
+class GoalStopHold:
+    """Keep sending a stop across brief pose fluctuations at a direct goal."""
+
+    def __init__(self, settings, motion, *, max_gap_s):
+        self.dwell_s = settings['goal_dwell_s']
+        self.max_gap_s = min(max_gap_s, settings['observation_max_age_s'])
+        self.position_limit = settings['goal_position_tolerance_m'] + motion['stationary_position_span_m']
+        self.yaw_limit = settings['goal_yaw_tolerance_rad'] + motion['stationary_yaw_span_rad']
+        self.clear()
+
+    def clear(self):
+        self.key = self.last = self.first_outside = self.outside_since = None
+
+    def update(self, request, scene, diagnostic, asset):
+        if diagnostic is None or diagnostic['status'] not in ('running', 'criteria_met'):
+            self.clear()
+            return False
+        inside = diagnostic['reached_xy'] and diagnostic['yaw_aligned']
+        if not inside and self.key is None:
+            return False
+        stamp = diagnostic['feedback_stamp_s']
+        key = diagnostic['request_binding'], context_binding(request, scene, asset)
+        if key != self.key or not 0 <= stamp - self.last <= self.max_gap_s:
+            self.clear()
+        if inside:
+            self.key, self.last = key, stamp
+            self.outside_since = None
+            return True
+        if self.key is None:
+            return False
+        yaw_error = diagnostic['yaw_error_rad']
+        if (diagnostic['position_error_m'] > self.position_limit or
+                (yaw_error is not None and yaw_error > self.yaw_limit)):
+            self.clear()
+            return False
+        self.last = stamp
+        if self.first_outside is None:
+            self.first_outside = stamp
+        if self.outside_since is None:
+            self.outside_since = stamp
+        # Re-entry resets only the continuous outside interval. Limit the
+        # wait for an alternating boundary reading to two dwell intervals.
+        if stamp - self.outside_since >= self.dwell_s or stamp - self.first_outside >= 2 * self.dwell_s:
+            self.clear()
+            return False
+        return True
 
 
 class GoalMonitor:
