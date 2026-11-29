@@ -10,9 +10,12 @@ import threading
 import time
 import tty
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from navigation.control.chassis import ChassisProcess, DriveState, COMMAND_PERIOD_S, _command_due, _read_available
+from navigation.control.chassis_protocol import decode_feedback
+from navigation.control.commissioning import CommissioningPlan, ramp_duration
 from navigation.control.telemetry import ChassisTelemetry
 from navigation.planning.motion import load_motion_config
 from tests.chassis_fixtures import frame
@@ -165,6 +168,142 @@ class SerialPacingTests(unittest.TestCase):
             stop.set()
             worker.join(timeout=1.)
             os.close(master)
+
+
+class CommissioningHoldTests(unittest.TestCase):
+    def authorize(self, state, now, *, units=(0, -20), allowed=True, arm=True, revision=1, reason=None):
+        mode = 3 if state.state == 'checking_stationary' else 1
+        state.observe(decode_feedback(frame(mode=mode)), now)
+        packet = dict(mono=now, arm=arm, arm_revision=revision, allowed=allowed,
+                      units=list(units), expires_mono=now + .1, diagnostics=dict(reason=reason))
+        state.receive(packet, now)
+        return state.command(now)
+
+    def test_switch_requires_retirement_zero_write_and_matching_plan_then_rearms(self):
+        motion = load_motion_config()
+        with tempfile.TemporaryDirectory() as folder:
+            def frozen(token, angular, hold):
+                path = Path(folder) / 'plans' / token / 'request.json'
+                path.parent.mkdir(parents=True)
+                rate = motion['max_angular_acceleration_rps2']
+                linear_rate = motion['max_acceleration_mps2']
+                path.write_text(json.dumps(dict(token=token, linear_mps=0., angular_rps=angular,
+                    hold_s=ramp_duration(0., angular, linear_rate, rate)+hold, target_hold_s=hold,
+                    linear_accel_mps2=linear_rate, angular_accel_rps2=rate)))
+                return CommissioningPlan.load(path, motion)
+
+            first = frozen('a'*32, -.0209, .125)
+            second = frozen('b'*32, .031, .25)
+            state = DriveState(motion, commissioning=first, vehicle_limits=motion)
+
+            def send(plan, revision, now, *, arm=False, units=(0, 0), previous=None, retired=False, binding=None, sent=None):
+                packet = dict(mono=now if sent is None else sent, arm=arm, arm_revision=revision, allowed=arm, units=list(units),
+                    expires_mono=now+.1, commissioning_binding=plan.binding if binding is None else binding,
+                    commissioning_token=plan.token, commissioning_retired=retired)
+                if previous is not None:
+                    packet['commissioning_previous_token'] = previous.token
+                state.receive(packet, now)
+                return state.command(now)
+
+            def run_handshake(plan, revision, start, units):
+                for step in range(50):
+                    now = start + step*.025
+                    mode = 3 if state.state == 'checking_stationary' else 1
+                    state.observe(decode_feedback(frame(mode=mode)), now)
+                    command = send(plan, revision, now, arm=True, units=units)
+                self.assertEqual(state.state, 'armed')
+                self.assertEqual(command, (*units, 1))
+                state.written(command, now)
+                return now
+
+            first_stop = run_handshake(first, 1, 10., (0, -20)) + .01
+            self.assertEqual(send(second, 3, first_stop, previous=first), (0, -20, 1))
+            self.assertEqual(state.commissioning_token, first.token)
+            self.assertEqual(send(first, 2, first_stop+.01, retired=True), (0, 0, 3))
+            send(second, 3, first_stop+.02, previous=first)
+            self.assertEqual(state.commissioning_token, first.token)
+            state.written((0, 0, 3), first_stop+.02)
+            send(second, 3, first_stop+.03, previous=first, binding='wrong')
+            self.assertEqual(state.commissioning_token, first.token)
+            self.assertEqual(state.reason, 'commissioning_segment_invalid')
+            send(second, 3, first_stop+.04, previous=first)
+            send(second, 3, first_stop+.05, previous=first)
+            self.assertEqual((state.commissioning_token, state.revision), (second.token, 3))
+            self.assertFalse(state.feedback)
+            self.assertEqual(state.command(first_stop+.05), (0, 0, 3))
+            self.assertEqual(send(first, 99, first_stop+.06, arm=True, units=(0, -20)), (0, 0, 3))
+            self.assertEqual(send(first, 100, first_stop+.07, previous=second), (0, 0, 3))
+            self.assertEqual((state.commissioning_token, state.revision), (second.token, 3))
+            second_start = run_handshake(second, 4, first_stop+.08, (0, 31))
+            self.assertEqual(state.hold_deadline, second_start+.25)
+            self.assertEqual(send(first, 101, second_start+.01, arm=True, units=(0, -20)), (0, 31, 1))
+            self.assertEqual(send(second, 3, second_start+.02, previous=first, sent=first_stop+.05), (0, 31, 1))
+            self.assertEqual((state.commissioning_token, state.revision), (second.token, 4))
+            for delay in (.05, .10, .15, .20):
+                send(second, 4, second_start+delay, arm=True, units=(0, 31))
+            self.assertEqual(state.command(second_start+.25), (0, 0, 3))
+            self.assertEqual(state.reason, 'commissioning_hold_complete')
+
+    def arm(self):
+        plan = SimpleNamespace(target=(0., -.0209), target_hold_s=.125)
+        state = DriveState(load_motion_config(), commissioning=plan)
+        for step in range(49):
+            now = 10. + step * .025
+            self.authorize(state, now, units=(0, -10))
+        self.assertEqual(state.state, 'armed')
+        return state, now
+
+    def test_timer_begins_at_successful_quantized_target_write_and_disarms_on_deadline(self):
+        state, now = self.arm()
+        self.assertEqual(self.authorize(state, now + .025), (0, -20, 1))
+        state.written((0, -19, 1), now + .05)
+        self.assertIsNone(state.hold_deadline)
+        first_write = now + .075
+        state.written((0, -20, 1), first_write)
+        self.assertEqual(self.authorize(state, first_write + .025), (0, -20, 1))
+        state.written((0, -20, 1), first_write + .05)
+        self.assertEqual(self.authorize(state, first_write + .075), (0, -20, 1))
+        deadline = first_write + .125
+        self.assertEqual(state.hold_deadline, deadline)
+        self.assertEqual(self.authorize(state, deadline - .001), (0, -20, 1))
+        self.assertEqual(state.command(deadline), (0, 0, 3))
+        self.assertTrue(_command_due(deadline, deadline + .02, (0, -20, 1), (0, 0, 3)))
+        self.assertEqual(state.reason, 'commissioning_hold_complete')
+        self.assertEqual(self.authorize(state, deadline + .01, arm=False, revision=2), (0, 0, 3))
+        self.assertEqual(self.authorize(state, deadline + .02, revision=3), (0, 0, 3))
+        state.stop('shutdown')
+        self.assertEqual(state.reason, 'commissioning_hold_complete')
+
+    def test_interrupted_target_or_authorization_cannot_restart(self):
+        for override, delay, reason in (
+            (dict(units=(0, -19)), .05, 'commissioning_hold_interrupted'),
+            (dict(allowed=False), .05, 'commissioning_hold_interrupted'),
+            (dict(arm=False, revision=2), .05, 'commissioning_hold_interrupted'),
+            ({}, .11, 'commissioning_hold_interrupted'),
+            (dict(arm=False, revision=2, reason='emergency_stop'), .05, 'emergency_stop'),
+            (dict(units=(0, -2000)), .05, 'wire_target_over_limit'),
+        ):
+            with self.subTest(override=override, delay=delay):
+                state, now = self.arm()
+                start = now + .025
+                self.assertEqual(self.authorize(state, start), (0, -20, 1))
+                state.written((0, -20, 1), start)
+                self.assertEqual(self.authorize(state, start + delay, **override), (0, 0, 3))
+                self.assertEqual(self.authorize(state, start + delay + .01, revision=3), (0, 0, 3))
+                self.assertEqual(state.reason, reason)
+
+    def test_joystick_takeover_precedes_hold_completion(self):
+        state, now = self.arm()
+        start = now + .025
+        self.authorize(state, start)
+        state.written((0, -20, 1), start)
+        deadline = start + .125
+        self.authorize(state, deadline - .05)
+        row = decode_feedback(frame(mode=1))
+        row['joystick_axes_raw'] = [1, 0]
+        state.observe(row, deadline)
+        self.assertEqual(state.command(deadline), (0, 0, 3))
+        self.assertEqual(state.reason, 'joystick_takeover')
 
 
 class ChassisTelemetryTests(unittest.TestCase):

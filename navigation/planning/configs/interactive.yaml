@@ -1,9 +1,0 @@
-# 直接启动交互运行时默认使用二楼地图，关联范围由当前定位图生成。
-map: outputs/perception/floor2_current/levelled_ground_refined/map
-static_map: outputs/perception/floor2_current/levelled_ground_refined_static_manual
-catalog: outputs/decision/agent/floor2_current/floor2_catalog.json
-initial_pose_hint: outputs/perception/floor2_current/levelled_ground_refined_height_hint.json
-# 运动配置文件路径。
-motion_config: navigation/planning/configs/motion.yaml
-# 交互会话选择的运动档位。
-motion_profile: normal

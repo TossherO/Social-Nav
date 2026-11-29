@@ -253,7 +253,7 @@ def reference_overlay_cells(prior, local, raw, local_from_map):
     return y,x,points,hit,free,int(np.sum(rejected))
 
 
-def reference_overlay(prior, local, raw, local_from_map, scene):
+def reference_overlay(prior, local, raw, local_from_map, scene, *, people_contact=None):
     """Caller checks scene/association/asset first; reuse the planner's base SE2."""
     transform=np.asarray(local_from_map)
     report=dict(source_scene=scene.record['input_fingerprint'],source_as_of=scene.record['as_of'],
@@ -265,7 +265,22 @@ def reference_overlay(prior, local, raw, local_from_map, scene):
     association=np.asarray(scene.record['prior']['map_from_local'])
     if np.arccos(np.clip(association[2,2],-1.,1.))>.15:
         return prior,dict(report,status='unavailable',reason='map_local_tilt_exceeds_planar_limit')
-    y,x,_,hit,free,rejected=reference_overlay_cells(prior,local,raw,transform)
+    y,x,points,hit,free,rejected=reference_overlay_cells(prior,local,raw,transform)
+    if people_contact is not None:
+        # Only verified free background can support a route behind a tracked person.
+        # Keep contact evidence over every unknown, conditional wall and retained hit.
+        rotation=transform[:2,:2]
+        resolution=prior.metadata['resolution']
+        foreground=(people_contact.layers['occupancy']==100)&(local.layers['occupancy']!=100)
+        rows=near_hits(points,rotation,resolution,local.metadata,foreground)
+        rows=rows[~hit[rows]]
+        if len(rows):
+            _,contact_hit=overlap_states(points[rows],rotation.T,resolution,people_contact,raw)
+            rows=rows[contact_hit]
+        supported=prior.layers['occupancy'][y[rows],x[rows]]==0
+        report['timed_people_cells']=int(supported.sum())
+        hit[rows[~supported]]=True
+        free[rows]=False
     if not len(x):return prior,dict(report,status='outside_prior')
     changed_hit=hit&(prior.layers['occupancy'][y,x]!=100)
     conditional=prior.layers.get('conditional_obstacle')

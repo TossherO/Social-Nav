@@ -36,6 +36,7 @@ class ReverseTests(unittest.TestCase):
             self.assertEqual(result['status'],'candidate',result)
             self.assertLess(result['velocity'][0],0.)
             self.assertGreaterEqual(result['velocity'][0],-self.motion['max_reverse_mps'])
+            self.assertGreaterEqual(result['velocity'][0],v-.1*self.motion['max_reverse_acceleration_mps2']-1e-12)
             self.assertEqual(result['reference_motion']['direction'],-1)
             self.assertEqual(feedback['velocity'],[v,0.])
 
@@ -55,11 +56,11 @@ class ReverseTests(unittest.TestCase):
         request=dict(self.f.req,goal=[1.65,2.,0.]);reference=self.reference_for(request)
         motion=dict(self.motion,minimum_command_speeds=dict(forward_mps=.1,reverse_mps=.1,angular_rps=.2))
         controller=DwaController(self.cfg,motion,self.f.geometry);controller.diagnostics=True
-        feedback=dict(self.f.feedback,velocity=[-.24,.06])
+        feedback=dict(self.f.feedback,velocity=[-.30,.06])
         output=controller.command(request,self.f.scene,feedback,reference,now=10.,clock_domain='synthetic')
         self.assertEqual(output['status'],'candidate',output)
         self.assertTrue(output['sampling']['empty_window'])
-        self.assertGreater(output['velocity'][0],-.24);self.assertLessEqual(output['velocity'][0],-.1)
+        self.assertGreater(output['velocity'][0],-.30);self.assertLessEqual(output['velocity'][0],-.1)
         self.assertEqual(output['velocity'][1],0.);self.assertFalse(output['minimum_command_blocked'])
 
     def test_reconnection_preserves_reverse_section_and_later_turn(self):
@@ -124,8 +125,11 @@ class ReverseTests(unittest.TestCase):
             scalar=np.stack([velocity_step(v,t,self.motion,.1) for v,t in zip(velocity,targets)])
             np.testing.assert_allclose(after,scalar,atol=1e-14)
             self.assertTrue(np.all(turning_residual(after,self.motion)>=-1e-10))
-            self.assertTrue(np.all(abs(after-velocity)<=.1*np.array([
-                self.motion['max_acceleration_mps2'],self.motion['max_angular_acceleration_rps2']])+1e-12))
+            linear_rate=np.where(stopped,
+                np.where(targets[:,0]<0.,self.motion['max_reverse_acceleration_mps2'],self.motion['max_acceleration_mps2']),
+                np.where(initial[:,0]<0.,self.motion['max_reverse_deceleration_mps2'],self.motion['max_forward_deceleration_mps2']))
+            angular_rate=np.where(stopped,self.motion['max_angular_acceleration_rps2'],self.motion['max_angular_deceleration_rps2'])
+            self.assertTrue(np.all(abs(after-velocity)<=.1*np.c_[linear_rate,angular_rate]+1e-12))
             self.assertTrue(np.all((after[:,0]*initial[:,0]>=0)|stopped))
             stopped|=(abs(after)<1e-12).all(1);velocity=after
         self.assertTrue(stopped.all());np.testing.assert_allclose(velocity,targets,atol=1e-12)
@@ -164,10 +168,10 @@ class ReverseTests(unittest.TestCase):
         self.assertEqual(reverse['reference_motion']['direction'],-1)
         self.assertLessEqual(reverse['velocity'][0],-.1)
 
-    def test_independent_safety_requires_rear_free_stopping_space(self):
+    def test_independent_safety_requires_rear_sweep_to_be_free(self):
         feedback=dict(self.f.feedback,velocity=[-.2,0.])
         for value in (0,-1,100):
-            cells=np.zeros((60,60),np.int8);cells[18:23,16]=value;scene=bundle(cells)
+            cells=np.zeros((60,60),np.int8);cells[18:23,17]=value;scene=bundle(cells)
             guard=LocalSafety(self.f.geometry,self.motion,self.cfg['safety_margin_m'],shadow=True)
             proposal=dict(status='candidate',control_mode='dwa',velocity=[-.2,0.],trajectory_as_of=10.,
                 request_binding=fingerprint(self.request),scene_binding=scene.record['input_fingerprint'],trajectory_binding='synthetic')

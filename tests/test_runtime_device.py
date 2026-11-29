@@ -5,10 +5,67 @@ import numpy as np
 from perception.environment.layers import LocalEnvironmentMap,load_config
 from perception.environment.occupancy import OccupancyTree
 from runtime.metrics import Metrics
-from tests.navigation_fixtures import dwa_fixture
+from tests.navigation_fixtures import bundle, dwa_fixture, dwa_inputs
 
 
 class DeviceBoundaryTests(unittest.TestCase):
+
+    def test_directional_dwa_device_integrates_both_speed_signs_and_reversals(self):
+        import torch
+        if not torch.cuda.is_available():
+            self.skipTest('CUDA unavailable')
+        from navigation.control.device import DeviceDwaBatch
+        from navigation.control.dwa import DwaController
+        from navigation.kinematics import DIRECTIONAL_RATE_AXES, ramp_path
+        from navigation.planning.rollout import segments
+        from perception.environment.device import DeviceGridSnapshot
+
+        fixture = dwa_inputs()
+        scene = bundle()
+        snapshot = DeviceGridSnapshot.seal(scene.geometry.metadata, {
+            key: torch.tensor(value, device='cuda') for key, value in scene.geometry.layers.items()
+        })
+        batch = DeviceDwaBatch()
+        batch.bind(snapshot)
+        motion = dict(
+            fixture.motion, allow_in_place_rotation=True, max_acceleration_mps2=.3,
+            max_forward_deceleration_mps2=1., max_reverse_acceleration_mps2=.1,
+            max_reverse_deceleration_mps2=.5, max_angular_acceleration_rps2=.4,
+            max_angular_deceleration_rps2=1.,
+        )
+        legacy = {name: value for name, value in motion.items() if name not in DIRECTIONAL_RATE_AXES}
+        cases = [
+            ('forward', motion, [0., 0.], [[.4, .2], [.1, -.5]]),
+            ('reverse', motion, [0., 0.], [[-.3, .5], [-.2, -.2]]),
+            ('forward to reverse', motion, [.3, .2], [[-.3, -.4], [.1, -.1], [0., 0.]]),
+            ('reverse to forward', motion, [-.2, -.3], [[.3, .4], [-.1, .2], [0., 0.]]),
+            ('positive to negative turn', motion, [0., .4], [[0., -.4], [0., 0.]]),
+            ('negative to positive turn', motion, [0., -.4], [[0., .4], [0., 0.]]),
+            ('arc-only turn reversal', dict(motion, allow_in_place_rotation=False, min_turning_radius_m=.8),
+             [.2, .1], [[.3, -.2]]),
+            ('legacy turn reversal', legacy, [0., .4], [[0., -.4]]),
+        ]
+        for name, selected, initial, targets in cases:
+            with self.subTest(case=name):
+                controller = DwaController(fixture.cfg, selected, fixture.geometry)
+                model = controller._model(scene)
+                grid, _, dynamic = model.navigation_grid(scene)
+                start = np.array([2., 2., .15])
+                path = np.array([start, [3., 2., .2]])
+                choices = np.array(targets)
+                ranked, rejected, _ = batch.evaluate(
+                    controller, scene, model, [], grid, dynamic, choices, start,
+                    np.asarray(initial), path, segments(path), 0.,
+                )
+                self.assertEqual(rejected, 0)
+                self.assertEqual(len(ranked), len(choices))
+                horizon = controller.settings['prediction_s']
+                steps = max(2, int(np.ceil(horizon / controller.settings['sample_s'])))
+                for index, target in enumerate(choices):
+                    expected, _ = ramp_path(
+                        start, initial, target, selected, horizon, horizon / steps, timed=True,
+                    )
+                    np.testing.assert_allclose(batch.trajectory(index), expected, rtol=0., atol=1e-10)
 
     def test_unmatched_person_circle_is_preserved_in_gpu_fallback(self):
         import torch
@@ -119,7 +176,12 @@ class DeviceBoundaryTests(unittest.TestCase):
             np.testing.assert_allclose(b['velocity'],a['velocity'],atol=1e-10)
             if a['status']=='candidate':
                 np.testing.assert_allclose(gpu.result['trajectory']['points'],cpu.result['trajectory']['points'],atol=1e-10)
-        scene=tracked_scene([track(3.5,3.5,id='a'),track(4.5,3.5,id='b')])
+        first=track(3.5,3.5,(0.,-.6,0.),id='a')
+        covariance=np.eye(10)*.03
+        covariance[0,1]=covariance[1,0]=.01
+        covariance[0,7]=covariance[7,0]=.015
+        first['covariance']=covariance.ravel().tolist()
+        scene=tracked_scene([first,track(4.5,3.5,id='b',velocity=None)])
         model=PeopleModel(scene,fixture.cfg['people'])
         social=dict(source='synthetic',stamp_s=10.,clock_domain='synthetic',local_identity=['test',0,'odom'],groups=[[list(k) for k in model.ids]])
         social['binding']=fingerprint(social);request=dict(fixture.req,social=social)
@@ -128,11 +190,17 @@ class DeviceBoundaryTests(unittest.TestCase):
         batch.bind(snapshot)
         cpu=DwaController(fixture.cfg,fixture.motion,fixture.geometry)
         gpu=DwaController(fixture.cfg,motion,fixture.geometry,device_batch=batch)
-        a=cpu.command(request,scene,fixture.feedback,reference,now=10.,clock_domain='synthetic')
+        cpu.diagnostics=gpu.diagnostics=True
+        feedback=dict(fixture.feedback,velocity=[.45,0.])
+        a=cpu.command(request,scene,feedback,reference,now=10.03,clock_domain='synthetic')
         self.assertEqual(a['status'],'candidate',a)
         with torch.cuda.stream(torch.cuda.Stream(priority=-1)):
-            b=gpu.command(request,scene,fixture.feedback,reference,now=10.,clock_domain='synthetic')
+            b=gpu.command(request,scene,feedback,reference,now=10.03,clock_domain='synthetic')
         self.assertEqual(a['status'],b['status']);np.testing.assert_allclose(a['velocity'],b['velocity'],atol=1e-10)
+        np.testing.assert_allclose(
+            [[row[key] for key in ('index','cost','without_people')] for row in a['sampling']['scores']],
+            [[row[key] for key in ('index','cost','without_people')] for row in b['sampling']['scores']],atol=1e-10,rtol=0.)
+        self.assertGreater(metrics.summary()['transfer_bytes']['h2d:dwa_risk_fields'],0)
         self.assertGreater(metrics.summary()['transfer_bytes']['h2d:dwa_groups'],0)
         self.assertGreater(metrics.summary()['transfer_bytes']['d2h:dwa_candidate_summaries'],0)
 

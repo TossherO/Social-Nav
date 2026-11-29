@@ -46,11 +46,10 @@ class Observation:
     def from_scene(cls, scene, *, rgb=None, source=None, geometry=None, sensors=None, include_local_grid=False,
                    follow_candidates=None, fast_png=False):
         from navigation.planning.footprint import VehicleGeometry
-        from .. import ROOT
         scene.verify()
         s = scene.record
         if geometry is None:
-            geometry = VehicleGeometry.historical(ROOT/'configs/wheelchair_geometry_reference.json')
+            geometry = VehicleGeometry.historical()
             geometry_reference = 'historical_assumed_not_current_calibration'
         else:
             geometry_reference = dict(kind='runtime_vehicle_geometry',assumed=geometry.assumed,source=copy.deepcopy(geometry.source))

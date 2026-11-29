@@ -54,7 +54,7 @@ class ReferenceQuery:
     """Own reference-search state independently of the worker's transport."""
     def __init__(self,planning,geometry):
         from .planner import Planner
-        self.planner=Planner(planning,geometry,require_actual_start=True)
+        self.planner=Planner(planning,geometry,require_actual_start=True,retain_reference_prefix=True)
         self.epoch=None
         self.display_map=None
 
@@ -62,13 +62,18 @@ class ReferenceQuery:
         self.display_map=None
         if job['epoch']!=self.epoch:
             self.planner.reset();self.epoch=job['epoch']
+        elif job.get('fresh_route'):
+            self.planner._previous_reference=None
         captured=[]
         def capture(grid,local_from_map):
             captured.append((grid,local_from_map))
+        progress=({'verified_reference_cursor':job['verified_reference_cursor']}
+                  if job.get('verified_reference_cursor') else {})
         result=self.planner.query(job['request'],scene=scene,asset=asset,
             now=query_time(job),clock_domain=scene.record['clock_domain'],
+            people_detour=job.get('people_detour'),start_motion=job.get('start_motion'),
             reference_obstacles=job.get('reference_obstacles',()),
-            on_mapped_grid=capture if job.get('display_enabled') else None)
+            on_mapped_grid=capture if job.get('display_enabled') else None,**progress)
         envelope=reference_envelope(result,job['request'],scene,asset)
         if captured:
             grid,local_from_map=captured[0]

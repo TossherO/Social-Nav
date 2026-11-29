@@ -234,11 +234,20 @@ def finish_bag(bag, output, report, clock_group):
 
 def record(args):
     # Resolve and announce local output before any writes; never replace a bag.
-    requested = Path(args.output_root).expanduser().absolute()
+    if args.output_bag is None:
+        requested = Path(args.output_root).expanduser().absolute()
+        output = requested/(args.kind+'_'+datetime.datetime.now().strftime('%Y%m%d_%H%M%S_%f'))
+        bag = output/(args.kind+'.bag')
+    else:
+        bag = Path(args.output_bag).expanduser().absolute()
+        output = bag.parent
+        requested = output.parent
+        if bag.suffix != '.bag' or bag.resolve() != bag:
+            raise ValueError('--output-bag 需要以 .bag 结尾的真实文件路径')
+        if output.exists():
+            raise FileExistsError('录包需要一个新的专用子目录，目录已存在：'+str(output))
     if requested.resolve() != requested:
         raise ValueError('输出根目录含软链接，请显式传入其真实路径：'+str(requested.resolve()))
-    output = requested/(args.kind+'_'+datetime.datetime.now().strftime('%Y%m%d_%H%M%S_%f'))
-    bag = output/(args.kind+'.bag')
     command = [RECORDER, '--lz4', '--buffsize', '512', '--min-space', '1G', '-O', str(bag)]
     if args.duration is not None:
         command += ['--duration', str(args.duration)]
@@ -351,7 +360,9 @@ def main(argv=None):
     sensor.add_argument('--dry-run', action='store_true', help='只打印计划，不启动 master 或设备')
     capture = commands.add_parser('record', help='录制五个原始话题，Ctrl+C 后自动检查和生成摘要')
     capture.add_argument('kind', choices=('mapping', 'navigation'))
-    capture.add_argument('--output-root', default='/home/tl/rosbag', help='新采集目录的父目录')
+    destination = capture.add_mutually_exclusive_group()
+    destination.add_argument('--output-root', default='/home/tl/rosbag', help='新采集目录的父目录')
+    destination.add_argument('--output-bag', help='指定 bag 文件路径，其直接父目录由录制程序新建')
     capture.add_argument('--duration', type=positive, help='可选自动停止秒数；默认由 Ctrl+C 停止')
     capture.add_argument('--topic-timeout', type=positive, default=10., help='等待五个话题数据的秒数')
     capture.add_argument('--clock-group', help='可选：由操作者明确声明的连续驱动会话标识')

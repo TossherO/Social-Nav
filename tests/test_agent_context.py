@@ -266,6 +266,7 @@ class AgentContextTests(unittest.TestCase):
         self.assertAlmostEqual(actual['body']['width_m'],.8)
         self.assertEqual(actual['motion']['max_forward_mps'],.37)
         self.assertFalse(actual['motion']['allow_reverse'])
+        self.assertNotIn('min_turning_radius_m', actual['motion'])
         self.assertFalse(actual['physical_platform_performance_verified'])
 
     def test_candidate_checks_static_footprint_and_candidate_camera_pose(self):

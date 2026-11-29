@@ -2,6 +2,7 @@
 import copy
 import json
 import os
+import re
 import socket
 import threading
 import time
@@ -9,8 +10,69 @@ import math
 import uuid
 
 
+class CommissioningStartCheck:
+    def __init__(self, plan, asset, geometry, motion, planning):
+        from navigation.safety.config import load_safety_config
+
+        self.plan, self.asset, self.geometry, self.motion = plan, asset, geometry, motion
+        self.margin = planning['safety_margin_m']
+        settings = load_safety_config()
+        self.max_scene_age = min(settings['max_input_age_s'], planning['max_geometry_age_s'])
+        self.max_pose_age = min(settings['feedback_max_age_s'], motion['state_max_age_s'])
+        self._cache = None
+        self._lock = threading.Lock()
+
+    def check(self, observation):
+        from navigation.control.commissioning import map_status, state_matches_scene
+        from navigation.planning.footprint import footprint_status
+        from navigation.planning.inputs import validate_grid
+        from perception.environment.navigation import navigation_geometry
+        from perception.mapping_localization.context import pose_matrix
+
+        result = dict(ready=False, reason='commissioning_observation_unavailable', footprint_status=None,
+                      scene_stamp_s=None, association_stamp_s=None, local_identity=None)
+        if observation is None or observation[0] is None:
+            return result
+        scene, row, source_now, source_mono = observation
+        record = scene.record
+        stamp = record['as_of']
+        measured = record['prior'].get('measurement_stamp_s')
+        result.update(scene_stamp_s=stamp, association_stamp_s=measured,
+                      local_identity=[record[k] for k in ('session_id', 'generation', 'frame_id')])
+        try:
+            now = source_now + (time.monotonic() - source_mono)
+            if (record['clock_domain'] != 'runtime_live' or not 0 <= now - stamp <= self.max_scene_age or
+                    record['localization']['status'] != 'valid' or record['geometry']['status'] != 'valid'):
+                return dict(result, reason='commissioning_scene_invalid_or_stale')
+            reason = map_status(scene, self.asset, now)
+            if reason:
+                return dict(result, reason=reason)
+            if not state_matches_scene(row, scene, now, self.max_pose_age):
+                return dict(result, reason='commissioning_localization_unavailable')
+            with self._lock:
+                if self._cache is None or self._cache[0] is not scene:
+                    scene.verify()
+                    validate_grid(scene.geometry)
+                    self._cache = scene, navigation_geometry(scene, now=now, asset=self.asset, check_asset=True)
+                grid = self._cache[1]
+            pose = self.geometry.pose(pose_matrix(row['position'], row['quaternion_xyzw']))
+            status = footprint_status(grid, self.geometry, pose, self.margin)
+            now = source_now + (time.monotonic() - source_mono)
+            if not 0 <= now - stamp <= self.max_scene_age:
+                return dict(result, reason='commissioning_scene_invalid_or_stale')
+            if not 0 <= now - measured <= scene.geometry.metadata['navigation_fusion']['max_association_age_s']:
+                return dict(result, reason='commissioning_map_association_unavailable')
+            if not state_matches_scene(row, scene, now, self.max_pose_age):
+                return dict(result, reason='commissioning_localization_unavailable')
+        except (ValueError, KeyError, TypeError):
+            return dict(result, reason='commissioning_scene_binding_invalid')
+        return dict(result, ready=status == 'free', reason=None if status == 'free' else 'motion_sweep_' + status,
+                    footprint_status=status)
+
+
 class InteractiveSession:
-    def __init__(self, *, live, safety, output, execute=False, bag_shadow=None):
+    def __init__(self, *, live, safety, output, execute=False, bag_shadow=None, commissioning=None,
+                 commissioning_vehicle_limits=None):
         self.live, self.safety, self.output, self.execute = live, safety, output, execute
         self.bag_shadow = bag_shadow
         self.lock = threading.RLock()
@@ -26,6 +88,16 @@ class InteractiveSession:
         self.goal_intent = None
         self.offset_s = self.stamp_s = None
         self.playback_epoch = None
+        self.commissioning = commissioning
+        self.commissioning_observation = None
+        self.commissioning_vehicle_limits = commissioning_vehicle_limits
+        self.commissioning_previous_token = None
+        self.commissioning_control_token = None if commissioning is None else commissioning.plan.token
+        self.commissioning_tokens = set() if commissioning is None else {commissioning.plan.token}
+        self.commissioning_goal = None
+        self.commissioning_retiring = False
+        self.commissioning_cancel_sent = False
+        self.commissioning_arm_sent = False
 
     def note_command(self, kind, value):
         with self.lock:
@@ -71,6 +143,8 @@ class InteractiveSession:
         if kind == 'arm':
             if not self.live or not self.execute:
                 raise ValueError('This session has no enabled hardware output')
+            if self.commissioning is not None:
+                return self._arm_commissioning(value)
             if set(value) != {'enabled'} or type(value['enabled']) is not bool:
                 raise ValueError('Arming requires a Boolean enabled value')
             self.safety.command('arm', value)
@@ -91,13 +165,141 @@ class InteractiveSession:
             self.source_ended = packet['source_ended']
             self.offset_s, self.stamp_s = packet['offset_s'], packet['stamp_s']
 
-    def publish_observation(self, scene, row, *, goal_intent=None, token=None):
+    def publish_observation(self, scene, row, *, goal_intent=None, token=None, commissioning_clock=None):
         with self.lock:
             if token is None or token == self.command_generation:
                 self.goal_intent = copy.deepcopy(goal_intent)
             self.observation = dict(localization=copy.deepcopy(row),
                 prior=None if scene is None else copy.deepcopy(scene.record['prior']),
                 scene_stamp_s=None if scene is None else scene.record['as_of'])
+            if self.commissioning is not None:
+                self.commissioning_observation = (None if commissioning_clock is None else
+                    (scene, self.observation['localization'], *commissioning_clock))
+
+    def require_commissioning_start(self, request=None):
+        with self.lock:
+            observation = self.commissioning_observation
+            start = self.commissioning.check(observation)
+            if not start['ready']:
+                raise ValueError(start['reason'])
+            if request is not None and not self.commissioning.plan.matches(request, observation[0]):
+                raise ValueError('commissioning_goal_mismatch')
+            reason = self._commissioning_start_gate(self._chassis_status())
+            if reason is not None:
+                raise ValueError(reason)
+
+    def _commissioning_start_gate(self, chassis, *, allow_armed=False):
+        if self.commissioning_retiring:
+            return 'commissioning_stopped'
+        if self.commissioning.plan.reusable:
+            if not (self._commissioning_ack(chassis, 'disarmed') or
+                    allow_armed and self._commissioning_ack(chassis, 'armed')):
+                return 'commissioning_disarm_ack_unavailable'
+            if chassis.get('commissioning_retired') is True:
+                return 'commissioning_stopped'
+        return None
+
+    def _commissioning_ack(self, chassis, state):
+        plan = self.commissioning.plan
+        return (self.commissioning_control_token == plan.token and chassis is not None and
+                chassis.get('status_fresh') is True and chassis.get('state') == state and
+                chassis.get('commissioning_token') == plan.token and
+                chassis.get('commissioning_binding') == plan.binding)
+
+    def _commissioning_retired(self, chassis):
+        return (self.commissioning_retiring and self.commissioning_goal is None and
+                self._commissioning_ack(chassis, 'disarmed') and chassis.get('commissioning_retired') is True)
+
+    def prepare_commissioning(self, value):
+        """Stage a frozen plan for the control loop after CPU and chassis retirement."""
+        with self.lock:
+            if (not self.live or not self.execute or self.commissioning is None or
+                    not self.commissioning.plan.reusable):
+                raise ValueError('Commissioning preparation requires a reusable live velocity test session')
+            if (not isinstance(value, dict) or set(value) != {'previous_token', 'token'} or
+                    any(not isinstance(token, str) or re.fullmatch('[0-9a-f]{32}', token) is None
+                        for token in value.values())):
+                raise ValueError('Invalid commissioning preparation tokens')
+            previous, token = value['previous_token'], value['token']
+            plan = self.commissioning.plan
+            if token == plan.token and previous == self.commissioning_previous_token:
+                return None
+            if previous != plan.token or token in self.commissioning_tokens:
+                raise ValueError('commissioning_segment_mismatch')
+            if not self._commissioning_retired(self._chassis_status()):
+                raise ValueError('commissioning_previous_segment_not_retired')
+            prepared = plan.next_segment(token, self.commissioning.motion,
+                                         vehicle_limits=self.commissioning_vehicle_limits)
+            self.safety.command('commissioning_prepare', value)
+            self.commissioning.plan = prepared
+            self.commissioning_previous_token = previous
+            self.commissioning_tokens.add(token)
+            self.commissioning_retiring = self.commissioning_cancel_sent = self.commissioning_arm_sent = False
+            self.command_generation += 1
+            self.goal_intent = None
+            return prepared
+
+    def submit_commissioning_intent(self, kind, value):
+        """Forward an intent exactly once for the installed plan."""
+        with self.lock:
+            plan = self.commissioning.plan
+            if kind == 'goal':
+                if not plan.matches(value):
+                    raise ValueError('commissioning_goal_mismatch')
+                if self.commissioning_retiring:
+                    raise ValueError('commissioning_stopped')
+                if self.commissioning_goal is not None:
+                    if value != self.commissioning_goal:
+                        raise ValueError('commissioning_goal_changed')
+                    return False
+                self.require_commissioning_start(value)
+                self.safety.command(kind, value)
+                self.commissioning_goal = copy.deepcopy(value)
+            else:
+                if value['task_id'] != plan.goal_id or value['goal_revision'] != 1:
+                    raise ValueError('commissioning_cancel_mismatch')
+                if self.commissioning_cancel_sent:
+                    return False
+                self.safety.command(kind, value)
+                self.commissioning_retiring = self.commissioning_cancel_sent = True
+            return True
+
+    def _arm_commissioning(self, value):
+        with self.lock:
+            plan = self.commissioning.plan
+            fields = {'enabled', 'commissioning_token'}
+            if (not isinstance(value, dict) or type(value.get('enabled')) is not bool or
+                    (set(value) != fields and (plan.reusable or set(value) != {'enabled'}))):
+                raise ValueError('Commissioning arming requires a Boolean and the current token')
+            if value.get('commissioning_token', plan.token) != plan.token:
+                raise ValueError('commissioning_segment_mismatch')
+            if value['enabled']:
+                if self.commissioning_retiring:
+                    raise ValueError('commissioning_stopped')
+                if self.commissioning_arm_sent:
+                    raise ValueError('Commissioning requires a new segment to arm again')
+                if self.commissioning_goal is None:
+                    raise ValueError('Commissioning requires an accepted velocity test goal before arming')
+                self.require_commissioning_start()
+            elif self.commissioning_retiring:
+                return dict(accepted=True, execution_feedback=False)
+            self.safety.command('arm', dict(enabled=value['enabled'], commissioning_token=plan.token))
+            if value['enabled']:
+                self.commissioning_arm_sent = True
+            else:
+                self.commissioning_retiring = True
+            return dict(accepted=True, execution_feedback=False)
+
+    def commissioning_command_applied(self, kind, value):
+        with self.lock:
+            if kind == 'commissioning_prepare' and value == self.commissioning.plan:
+                self.commissioning_control_token = value.token
+            elif kind == 'cancel' and value['task_id'] == self.commissioning.plan.goal_id:
+                self.commissioning_goal = None
+
+    def commissioning_request_current(self, request):
+        with self.lock:
+            return not self.commissioning_retiring and request == self.commissioning_goal
 
     def freeze_review(self, scene, device, row, *, epoch, max_grid_age_s, max_association_age_s):
         """Pin the first eligible scene for this pause, independently of display sampling."""
@@ -169,20 +371,41 @@ class InteractiveSession:
             (self.output/'preview.json').write_text(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False))
             return True
 
+    def _chassis_status(self):
+        if not self.execute:
+            return None
+        try:
+            chassis = json.loads((self.output/'chassis/status.json').read_text())
+        except (FileNotFoundError, json.JSONDecodeError):
+            return None
+        if not isinstance(chassis, dict):
+            return None
+        stamp = chassis.get('status_mono')
+        age = None if type(stamp) not in (int, float) else time.monotonic() - stamp
+        chassis['status_age_s'] = age
+        chassis['status_fresh'] = age is not None and 0 <= age <= .5
+        if not chassis['status_fresh']:
+            chassis.update(reported_state=chassis.get('state'), state='unavailable', reason='chassis_status_stale')
+        return chassis
+
+    def _commissioning_segment_status(self, chassis):
+        if self._commissioning_retired(chassis):
+            state = 'retired'
+        elif self.commissioning_retiring:
+            state = 'retiring'
+        elif self.commissioning_goal is not None:
+            state = 'goal_accepted'
+        elif self._commissioning_start_gate(chassis) is not None:
+            state = 'preparing'
+        else:
+            state = 'ready'
+        return dict(token=self.commissioning.plan.token, previous_token=self.commissioning_previous_token,
+                    state=state)
+
     def status(self):
         with self.lock:
-            chassis=None
-            if self.execute:
-                try:chassis=json.loads((self.output/'chassis/status.json').read_text())
-                except (FileNotFoundError,json.JSONDecodeError):pass
-                if chassis is not None:
-                    stamp=chassis.get('status_mono')
-                    age=None if type(stamp) not in (int,float) else time.monotonic()-stamp
-                    chassis['status_age_s']=age
-                    chassis['status_fresh']=age is not None and 0<=age<=.5
-                    if not chassis['status_fresh']:
-                        chassis.update(reported_state=chassis.get('state'),state='unavailable',reason='chassis_status_stale')
-            return dict(live=self.live, hardware_enabled=self.execute,
+            chassis = self._chassis_status()
+            result = dict(live=self.live, hardware_enabled=self.execute,
                         ros_master_uri=os.environ.get('ROS_MASTER_URI','http://localhost:11311'),
                         chassis=chassis,
                         paused=self.paused, pause_requested=self.pause_requested,
@@ -195,6 +418,15 @@ class InteractiveSession:
                         shadow_navigation=(dict(available=False,enabled=False,state='unavailable')
                                            if self.bag_shadow is None else self.bag_shadow.status()),
                         executable=False, execution_feedback=False)
+            if self.commissioning is not None:
+                result['commissioning_segment'] = self._commissioning_segment_status(chassis)
+                reason = self._commissioning_start_gate(chassis, allow_armed=self.commissioning_arm_sent)
+                observation = self.commissioning_observation
+        if self.commissioning is not None:
+            result['commissioning_start'] = self.commissioning.check(observation)
+            if reason is not None:
+                result['commissioning_start'].update(ready=False, reason=reason)
+        return result
 
     def close(self):
         for channel in (self.parent, self.child):

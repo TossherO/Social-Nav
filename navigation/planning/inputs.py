@@ -8,11 +8,15 @@ from perception.detection_tracking.inference.geometry import validate_transform
 from .backend import ROOT
 
 
+PLANNING_CONFIG_PATH = Path(__file__).with_name('configs') / 'planning.yaml'
+
+
 def load_config(path=None):
-    cfg = yaml.safe_load(Path(path or Path(__file__).with_name('configs')/'planning.yaml').read_text())
-    from .motion import load_motion_config
+    cfg = yaml.safe_load(Path(path or PLANNING_CONFIG_PATH).read_text())
+    cfg.pop('reference', None)
+    from .motion import load_motion_config, planning_motion_constraints
     motion=load_motion_config()
-    cfg['motion_constraints']={k:motion[k] for k in ('min_turning_radius_m','allow_reverse','allow_in_place_rotation')}
+    cfg['motion_constraints']=planning_motion_constraints(motion)
     cfg.setdefault('conditional_obstacle_cost',60)
     if type(cfg['conditional_obstacle_cost']) is not int or not 1<=cfg['conditional_obstacle_cost']<=180:
         raise ValueError('Conditional obstacle cost must be an integer in [1,180]')
@@ -55,6 +59,10 @@ def load_config(path=None):
         if type(cfg[key]) is not int or cfg[key] <= 0: raise ValueError('Invalid '+key)
     if cfg['max_cells'] > 4000000: raise ValueError('Native grid budget is four million cells')
     people=cfg['people']
+    if path is not None:
+        defaults=yaml.safe_load(PLANNING_CONFIG_PATH.read_text())['people']
+        for key,value in defaults.items():
+            if key.startswith('risk_'):people.setdefault(key,value)
     if people.get('prediction_model')!='deterministic':
         raise ValueError('Unknown people prediction model')
     if type(people['required']) is not bool or type(people['max_tracks']) is not int or not 1<=people['max_tracks']<=128:

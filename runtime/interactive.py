@@ -17,6 +17,7 @@ import yaml
 from .command import send_request
 
 ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_MAP_PRESET = ROOT / 'navigation/commissioning/interactive.yaml'
 
 
 def resolve(value):
@@ -30,7 +31,8 @@ def session_inputs(config_path):
     from perception.mapping_localization.results import map_fingerprint
     config = yaml.safe_load(Path(config_path).read_text())
     config = dict({key: str(resolve(config[key])) for key in
-              ('map', 'static_map', 'initial_pose_hint', 'motion_config')},
+              ('map', 'static_map', 'initial_pose_hint')},
+              motion_config=str(resolve(config['motion_config'])) if config.get('motion_config') else None,
               coverage=str(resolve(config['coverage'])) if config.get('coverage') else None,
               catalog=str(resolve(config['catalog'])) if config.get('catalog') else None,
               motion_profile=config.get('motion_profile'))
@@ -138,12 +140,33 @@ def require_rviz_tools(python='/usr/bin/python3'):
     verify_rviz_tools(python)
 
 
-def session_notice(status, *, selected=False, candidate=False):
+def check_ros_master(rosgraph, *, commissioning):
+    name = '/social_nav_interactive'
+    master = rosgraph.Master(name)
+    try:
+        master.getPid()
+    except Exception as error:
+        raise RuntimeError('ROS master unavailable; source ros1_env.sh and start roscore first') from error
+    if not commissioning:
+        return
+    try:
+        master.lookupNode(name)
+    except rosgraph.MasterError as error:
+        if str(error) == 'unknown node [%s]' % name:
+            return
+        raise
+    raise RuntimeError('ROS 已注册交互节点 '+name+'，请先结束已有的导航或观察会话。')
+
+
+def session_notice(status, *, selected=False, candidate=False, commissioning=False):
     """Operator-visible state independent of the missing map-to-local transform."""
     if not selected:
         if candidate:
             return ('initial_pose_preview', 'PREVIEW ONLY: align the scan with the map.\nReselect as needed, then Confirm Initial Pose or c + Enter.', False)
-        return ('waiting_for_initial_pose', 'Use Ground Pose Estimate to select\nthe actual LiDAR XY and heading on the ground.', False)
+        text = 'Use Ground Pose Estimate to select\nthe actual LiDAR XY and heading on the ground.'
+        if commissioning:
+            text = 'VELOCITY TEST\n'+text
+        return ('waiting_for_initial_pose', text, False)
     observation = (status or {}).get('observation') or {}
     row = observation.get('localization') or {}
     if not row:
@@ -161,11 +184,13 @@ def session_notice(status, *, selected=False, candidate=False):
             return ('paused_ready', 'END OF BAG: select a goal for frozen planning.', False)
         return ('paused_ready', 'PAUSED: select a goal for frozen planning.\nr + Enter resumes playback.', False)
     if status.get('live'):
+        if commissioning:
+            return ('ready', 'VELOCITY TEST | Map localization ready.\nStart the segment in the velocity test panel.\nCancel or Exit stops this session.', False)
         return ('ready', 'Map localization ready. Select a goal.\ns cancels; q exits.', False)
     return ('ready', 'Map localization ready. Select a goal.\np + Enter pauses; s cancels; q exits.', False)
 
 
-def panel_controls(status, *, live, execute, preview_selected, preview_ready, runtime_ready):
+def panel_controls(status, *, live, execute, preview_selected, preview_ready, runtime_ready, commissioning=False):
     status = status or {}
     ended = bool(status.get('source_ended'))
     paused = status.get('pause_requested', status.get('paused', False))
@@ -176,7 +201,8 @@ def panel_controls(status, *, live, execute, preview_selected, preview_ready, ru
                 review=not live and bool(status.get('review_available')),
                 shadow_start=not live and bool(shadow.get('available')) and not shadow.get('enabled', False),
                 shadow_stop=not live and bool(shadow.get('enabled')),
-                arm=live and execute and bool(status), cancel=runtime_ready, exit=True)
+                arm=live and execute and bool(status) and not commissioning,
+                cancel=runtime_ready or commissioning, exit=True)
 
 
 def cancel_operator_goal(bridge, send, *, bag_ready, execute):
@@ -191,10 +217,24 @@ def cancel_operator_goal(bridge, send, *, bag_ready, execute):
             send('arm', dict(enabled=False))
 
 
-def motion_selection(config, *, path=None, profile=None):
-    """A custom file uses its own default unless a profile is explicitly selected."""
+def motion_selection(config, *, path=None, profile=None, vehicle_profile=None):
+    """Floor presets describe maps. Older/custom presets may also specify motion."""
+    from navigation.planning.motion import DEFAULT_MOTION_CONFIG
     if profile is None and path is None:profile=config.get('motion_profile')
-    return resolve(path or config['motion_config']), profile
+    preset_path=config.get('motion_config')
+    if not path and preset_path:
+        # Archived floor presets referred to this checkout-wide default, not a frozen file.
+        preset_path=resolve(preset_path)
+        if preset_path == ROOT/'navigation/planning/configs/motion.yaml' and not preset_path.exists():
+            preset_path=None
+    return resolve(path or preset_path or vehicle_profile or DEFAULT_MOTION_CONFIG), profile
+
+
+def session_child_command(command, parent_signal):
+    """Attach a Linux child to its launcher while keeping separate process groups."""
+    return ['setpriv', '--pdeathsig', parent_signal, 'bash', '-c',
+            '[[ "$PPID" == "$1" ]] || exit 1; shift; exec "$@"',
+            'watch-interactive-session', str(os.getpid()), *command]
 
 
 def adjust_initial_pose(pose, command, *, step_m=.05, step_rad=math.pi/36):
@@ -216,7 +256,8 @@ def adjust_initial_pose(pose, command, *, step_m=.05, step_rad=math.pi/36):
 
 
 def runtime_command(args, config, pose):
-    motion_path, profile = motion_selection(config, path=args.motion_config, profile=args.motion_profile)
+    motion_path, profile = motion_selection(config, path=args.motion_config, profile=args.motion_profile,
+                                            vehicle_profile=args.vehicle_profile)
     command = [sys.executable, '-B', '-m', 'runtime', '--mode', 'localization',
                '--map', config['map'], '--static-map', config['static_map'],
                '--pose', *map(str, pose),
@@ -269,6 +310,8 @@ def runtime_command(args, config, pose):
         command += ['--vehicle-profile', str(resolve(args.vehicle_profile))]
     if args.execute:
         command += ['--execute', '--chassis-port', args.chassis_port]
+    if args.commissioning_request is not None:
+        command += ['--commissioning-request', str(resolve(args.commissioning_request))]
     return command
 
 
@@ -277,7 +320,7 @@ def parser():
     source = p.add_mutually_exclusive_group(required=True)
     source.add_argument('--bag')
     source.add_argument('--live', action='store_true')
-    p.add_argument('--config', default=str(ROOT/'navigation/planning/configs/interactive.yaml'))
+    p.add_argument('--config', default=str(DEFAULT_MAP_PRESET))
     p.add_argument('--output', required=True)
     p.add_argument('--gpu')
     p.add_argument('--start', type=float, default=0.)
@@ -308,6 +351,7 @@ def parser():
                    help='Bag only: accept all confidence scores for tracked person point extraction')
     p.add_argument('--execute', action='store_true', help='Enable supervised live hardware output; separate arming is still required')
     p.add_argument('--chassis-port')
+    p.add_argument('--commissioning-request', help='Frozen velocity test request; RViz selects the initial pose and the velocity panel starts the test')
     p.add_argument('--no-rviz', action='store_true', help='Use an already open RViz or ROS test publisher')
     return p
 
@@ -332,6 +376,16 @@ def main(argv=None):
         p.error('--pause-at must be finite and nonnegative')
     if args.execute and not (args.live and args.vehicle_profile and args.chassis_port):
         p.error('--execute requires --live, --vehicle-profile and --chassis-port')
+    commissioning = args.commissioning_request is not None
+    if commissioning:
+        if not (args.live and args.execute and args.motion_config):
+            p.error('--commissioning-request requires --live, --execute and a frozen --motion-config')
+        if args.motion_profile is not None:
+            p.error('--commissioning-request needs a flat --motion-config without --motion-profile')
+        if args.pose_file or args.handoff_seed or args.no_rviz or args.agent_observations:
+            p.error('--commissioning-request requires choosing and confirming the initial pose in RViz')
+        if not resolve(args.commissioning_request).is_file():
+            p.error('--commissioning-request must point to a file')
     if args.agent_execution and not (args.execute and args.agent_observations):
         p.error('--agent-execution requires --execute and --agent-observations')
     if args.agent_follow_candidates and not args.agent_observations:
@@ -374,13 +428,15 @@ def main(argv=None):
     if args.vehicle_profile:
         from navigation.control.vehicle import load_vehicle_profile
         from navigation.planning.motion import load_motion_config
-        motion_path, profile = motion_selection(config, path=args.motion_config, profile=args.motion_profile)
-        load_vehicle_profile(resolve(args.vehicle_profile), load_motion_config(motion_path,profile=profile),
-                             require_execution=args.execute)
+        motion_path, profile = motion_selection(config, path=args.motion_config, profile=args.motion_profile,
+                                                vehicle_profile=args.vehicle_profile)
+        load_vehicle_profile(resolve(args.vehicle_profile), load_motion_config(motion_path,profile=profile,live=args.live),
+                             require_execution=args.execute, commissioning=commissioning)
     output = resolve(args.output); output.mkdir(parents=True, exist_ok=False); args.output = str(output)
     (output/'session.json').write_text(json.dumps(dict(source='live' if args.live else 'bag', config=config,
         start=args.start, rate=args.rate, pause_at=args.pause_at, execute_requested=args.execute,
         owner_pid=os.getpid(),agent_observations=args.agent_observations,
+        commissioning_request=str(resolve(args.commissioning_request)) if commissioning else None,
         initial_pose_reference='rslidar', map_frame=asset.manifest['frame_id'],
         navigation_window=asset.navigation_window,
         initial_guess_source=config['initial_pose_hint'],pose_file=args.pose_file,handoff_seed=args.handoff_seed), ensure_ascii=False, indent=2))
@@ -393,11 +449,10 @@ def main(argv=None):
     from std_srvs.srv import SetBool, SetBoolResponse, Trigger, TriggerResponse
     from visualization_msgs.msg import Marker, MarkerArray
     import rosgraph
-    try:
-        rosgraph.Master('/social_nav_interactive').getPid()
-    except Exception as error:
-        raise RuntimeError('ROS master unavailable; source ros1_env.sh and start roscore first') from error
+    check_ros_master(rosgraph, commissioning=commissioning)
     rospy.init_node('social_nav_interactive', disable_signals=True)
+    if commissioning and rospy.get_param('/use_sim_time', False):
+        raise ValueError('Velocity testing requires the live ROS sensor clock; disable /use_sim_time')
     stopped = threading.Event(); selection = []; lock = threading.Lock()
     signal.signal(signal.SIGINT, lambda *_: stopped.set())
     signal.signal(signal.SIGTERM, lambda *_: stopped.set())
@@ -446,7 +501,8 @@ def main(argv=None):
 
     def show_notice(status=None):
         nonlocal last_notice
-        state,text,error = session_notice(status,selected=bool(selection),candidate=args.live and initial_preview.pose is not None)
+        state,text,error = session_notice(status,selected=bool(selection),candidate=args.live and initial_preview.pose is not None,
+                                         commissioning=commissioning)
         key=(state,text)
         if key==last_notice:return
         last_notice=key
@@ -513,7 +569,7 @@ def main(argv=None):
         runtime_ready = runtime is not None and runtime.poll() is None and socket_path.exists()
         controls = panel_controls(status, live=args.live, execute=args.execute,
                                   preview_selected=preview_selected, preview_ready=preview_ready,
-                                  runtime_ready=runtime_ready)
+                                  runtime_ready=runtime_ready, commissioning=commissioning)
         status = status or {}
         playback_state = None
         if not args.live and status:
@@ -700,6 +756,9 @@ def main(argv=None):
         return dict(accepted=True,message=text)
 
     def cancel():
+        if commissioning:
+            stopped.set()
+            return dict(accepted=True, state='stopping', message='正在停止速度测试会话。')
         bag_ready=not args.live and runtime is not None and runtime.poll() is None and socket_path.exists()
         return cancel_operator_goal(bridge,send,bag_ready=bag_ready,execute=args.execute)
 
@@ -718,6 +777,8 @@ def main(argv=None):
     def set_armed(enabled):
         if not args.execute:
             raise ValueError('Execution is not enabled for this session')
+        if commissioning and enabled:
+            raise ValueError('Start the segment in the velocity test panel')
         return send('arm', dict(enabled=enabled))
 
     def run_operator_command(command):
@@ -808,9 +869,10 @@ def main(argv=None):
     subscribers = [rospy.Subscriber('/initialpose', PoseWithCovarianceStamped, initial, queue_size=1),
                    rospy.Subscriber('/social_nav_interactive/initial_pose_candidate', PoseWithCovarianceStamped, initial, queue_size=1),
                    rospy.Subscriber('/social_nav_interactive/panel_command', String, panel_command, queue_size=10),
-                   rospy.Subscriber('/move_base_simple/goal', PoseStamped, goal, queue_size=1),
-                   rospy.Subscriber('/clicked_point', PointStamped, point, queue_size=1),
                    rospy.Subscriber('/social_nav_interactive/confirm_initial_pose', Empty, confirm_initial_topic, queue_size=1)]
+    if not commissioning:
+        subscribers.extend([rospy.Subscriber('/move_base_simple/goal', PoseStamped, goal, queue_size=1),
+                            rospy.Subscriber('/clicked_point', PointStamped, point, queue_size=1)])
     if args.live:
         subscribers.append(rospy.Subscriber(sensor_settings['pointcloud_topic'], PointCloud2, scan_for_initial_preview, queue_size=1, buff_size=4*1024*1024))
     services = [rospy.Service('/social_nav_interactive/pause', SetBool, pause_service),
@@ -827,7 +889,7 @@ def main(argv=None):
                 run_operator_command(command)
             if command == 'exit':
                 return
-    if sys.stdin.isatty():
+    if sys.stdin is not None and sys.stdin.isatty():
         threading.Thread(target=keyboard, daemon=True, name='interactive-keyboard').start()
 
     def publish_path(publisher, poses, frame, stamp):
@@ -848,6 +910,9 @@ def main(argv=None):
             manager=view['Visualization Manager']
             manager['Global Options']['Fixed Frame']=grid.metadata['frame_id']
             manager['Views']['Current']['Focal Point']=dict(X=float(xy[0]),Y=float(xy[1]),Z=z)
+            if commissioning:
+                manager['Tools'] = [tool for tool in manager['Tools']
+                                    if tool['Class'] not in ('social_nav_rviz/GroundGoal', 'rviz/PublishPoint')]
             static_resolution=float(grid.metadata['resolution'])
             local_resolution=float(ground_config['resolution'])
             cell_sizes={
@@ -863,7 +928,10 @@ def main(argv=None):
                 if tool['Class'] in ('social_nav_rviz/GroundInitialPose','social_nav_rviz/GroundGoal'):
                     tool['Cell size']=static_resolution
             view_path=output/'view.rviz';view_path.write_text(yaml.safe_dump(view,sort_keys=False))
-            rviz = subprocess.Popen(['rviz', '-d', str(view_path)])
+            rviz_command = ['rviz', '-d', str(view_path)]
+            if commissioning:
+                rviz_command = session_child_command(rviz_command, 'SIGTERM')
+            rviz = subprocess.Popen(rviz_command)
         state_pub.publish(String(data=json.dumps(dict(state='initializing' if selection else 'waiting_for_initial_pose', reference='rslidar', executable=False))))
         publish_panel_state()
         show_notice()
@@ -871,22 +939,29 @@ def main(argv=None):
         print(('Cross-floor provisional start loaded; wait for map localization. ' if args.handoff_seed else
                'Saved bag start loaded; wait for map localization. ' if seed is not None else
                'RViz: Ground Pose Estimate selects LiDAR start. ')+
-              'Ground Nav Goal selects pose; Publish Point selects XY.', flush=True)
+              ('Start the segment in the velocity test panel after localization.'
+               if commissioning else 'Ground Nav Goal selects pose; Publish Point selects XY.'), flush=True)
         terminal_actions = ['s cancels/disarms', 'q exits']
         if args.live:
             terminal_actions.insert(0, 'c confirms the live initial pose')
         else:
             terminal_actions[:0] = ['p pauses', 'r resumes', 'shadow_start / shadow_stop control shadow navigation']
-        if args.execute:
+        if args.execute and not commissioning:
             terminal_actions.append('a arms')
         print('Terminal (press Enter after each command): '+', '.join(terminal_actions)+'.', flush=True)
         while not stopped.is_set() and not rospy.is_shutdown():
+            if commissioning and rviz.poll() is not None:
+                if rviz.returncode:
+                    raise RuntimeError('RViz exited with status %s' % rviz.returncode)
+                break
             draw_initial_preview()
             status = None
             with lock:
-                if runtime is None and selection:
+                if runtime is None and selection and not stopped.is_set():
                     command = runtime_command(args, config, selection[0])
                     (output/'command.json').write_text(json.dumps(command, ensure_ascii=False, indent=2))
+                    if commissioning:
+                        command = session_child_command(command, 'SIGINT')
                     log = (output/'runtime.log').open('x')
                     runtime = subprocess.Popen(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
             if runtime is not None:
@@ -895,7 +970,7 @@ def main(argv=None):
                     break
                 if socket_path.exists():
                     try:
-                        status = send('session_status', {})
+                        status = send('session_status', {}, timeout=.15 if commissioning else 2.)
                         if status.get('accepted') is False:
                             raise OSError(status.get('error', 'Cannot read interactive session status'))
                         show_notice(status)
@@ -945,7 +1020,7 @@ def main(argv=None):
     finally:
         if runtime is not None and runtime.poll() is None:
             try:
-                send('override', dict(manual_override=False, emergency_stop=True))
+                send('override', dict(manual_override=False, emergency_stop=True), timeout=.15 if commissioning else 2.)
             except Exception:
                 pass
             runtime.send_signal(signal.SIGINT)

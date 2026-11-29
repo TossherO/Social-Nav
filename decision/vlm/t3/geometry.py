@@ -724,6 +724,7 @@ def observation_goals(context, observation, camera, camera_from_lidar):
 def check_navigation(candidate_set,scene,planning,motion,vehicle,*,now):
     """Bounded offline preflight of at most eight goals, without changing candidates."""
     from navigation.tasks import TaskPolicy
+    from navigation.planning.motion import planning_motion_constraints
     from navigation.planning.reference import planning_config
     from navigation.planning.planner import Planner
     from .inference import binding
@@ -734,7 +735,7 @@ def check_navigation(candidate_set,scene,planning,motion,vehicle,*,now):
                     not np.allclose(context['base_from_lidar'],vehicle.base_from_lidar)):
         raise ValueError('Seating and navigation vehicle hypotheses differ')
     cfg=planning_config(planning)
-    cfg['motion_constraints']={k:motion[k] for k in ('min_turning_radius_m','allow_reverse')}
+    cfg['motion_constraints']=planning_motion_constraints(motion)
     planner=Planner(cfg,vehicle,require_actual_start=True);results=[]
     for candidate in candidate_set['candidates']:
         if candidate['geometry']=='blocked' or candidate['motion']=='wait' or (candidate['motion']=='reverse' and not motion['allow_reverse']):

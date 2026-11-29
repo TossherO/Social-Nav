@@ -1,4 +1,5 @@
 """Vehicle-specific motion and serial fields; synthetic profiles only."""
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -8,8 +9,13 @@ import yaml
 
 from navigation.control.chassis import DriveState
 from navigation.control.chassis_protocol import decode_feedback,encode_command_units
-from navigation.control.vehicle import controller_settings,load_vehicle_profile
+from navigation.control.commissioning import CommissioningPlan
+from navigation.control.vehicle import (
+    commissioning_speed_caps, controller_settings, load_commissioning_vehicle_profile,
+    load_observation_geometry, load_vehicle_profile,
+)
 from navigation.planning.motion import load_motion_config
+from navigation.kinematics import DIRECTIONAL_RATE_AXES
 from navigation.planning.inputs import load_config as planning_config
 from navigation.safety.config import load_safety_config
 from tests.chassis_fixtures import frame
@@ -23,6 +29,8 @@ class VehicleExecutionConfigTests(unittest.TestCase):
         self.motion.update(max_forward_mps=.1,max_reverse_mps=.05,max_angular_rps=.2)
         self.motion['max_acceleration_mps2']=.1
         self.motion['max_angular_acceleration_rps2']=.15
+        for field in DIRECTIONAL_RATE_AXES:
+            self.motion.pop(field)
 
     def profile(self):
         p=yaml.safe_load(Path('navigation/control/vehicle.example.yaml').read_text())
@@ -36,21 +44,164 @@ class VehicleExecutionConfigTests(unittest.TestCase):
         p['execution_max_longitudinal_speed_mps']=.10
         return p
 
-    def load(self,p):
+    def load(self,p, *, motion=None, commissioning=False):
         with tempfile.TemporaryDirectory() as folder:
             path=Path(folder)/'vehicle.yaml';path.write_text(yaml.safe_dump(p))
-            return load_vehicle_profile(path,self.motion,require_execution=True)
+            return load_vehicle_profile(path,self.motion if motion is None else motion,
+                                        require_execution=True,commissioning=commissioning)
 
-    def test_safety_and_dwa_share_prediction_horizon(self):
+    def commissioning_profile(self):
+        profile = self.profile()
+        profile['commissioning_limits'] = dict(
+            max_forward_mps=.4, max_reverse_mps=.16, max_angular_rps=.87,
+            execution_max_longitudinal_speed_mps=.46, execution_max_angular_rps=.95,
+            feedback_max_linear_mps=.58, feedback_max_angular_rps=1.02)
+        return profile
+
+    def test_explicit_motion_file_cannot_exceed_a_vehicle_axis_rate_cap(self):
+        profile = self.profile()
+        for field, axis in DIRECTIONAL_RATE_AXES.items():
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
+                self.load(profile, motion=dict(self.motion, **{field: profile['measured_limits'][axis] + .01}))
+
+    def test_commissioning_profile_is_scoped_to_a_dedicated_session(self):
+        profile = self.commissioning_profile()
+        base = profile['measured_limits']
+        motion = dict(self.motion, **commissioning_speed_caps(profile))
+        _, normal, _ = self.load(profile)
+        self.assertEqual(normal['execution_max_longitudinal_speed_mps'], .1)
+        self.assertEqual(normal['controller'], profile['controller'])
+        self.assertNotIn('commissioning_baseline', normal)
+        with self.assertRaisesRegex(ValueError, 'exceeds measured limit'):
+            self.load(profile, motion=motion)
+
+        profile['commissioning_only'] = True
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'vehicle.yaml'
+            path.write_text(yaml.safe_dump(profile))
+            for load in (lambda: load_observation_geometry(path), lambda: load_vehicle_profile(path, self.motion),
+                         lambda: load_vehicle_profile(path, self.motion, require_execution=True)):
+                with self.assertRaisesRegex(ValueError, 'dedicated commissioning session'):
+                    load()
+        _, selected, returned = self.load(profile, motion=motion, commissioning=True)
+        self.assertEqual(returned['measured_limits'], base)
+        self.assertEqual(selected['commissioning_baseline']['max_reverse_mps'], .05)
+        self.assertEqual(selected['commissioning_baseline']['feedback_max_linear_mps'], .15)
+        self.assertEqual(selected['commissioning_baseline']['execution_max_angular_rps'], .2)
+        self.assertEqual(selected['controller'], dict(velocity_limit_field=1500,
+                             feedback_max_linear_mps=.58, feedback_max_angular_rps=1.02))
+        self.assertEqual(selected['execution_max_longitudinal_speed_mps'], .46)
+        self.assertEqual(selected['execution_max_angular_rps'], .95)
+        self.assertEqual(selected['max_acceleration_mps2'], self.motion['max_acceleration_mps2'])
+        self.assertEqual(selected['max_angular_acceleration_rps2'], self.motion['max_angular_acceleration_rps2'])
+
+    def test_invalid_commissioning_declarations_cannot_override_measured_limits(self):
+        for name, value, error in (
+                ('max_reverse_mps', True, 'Positive commissioning speed limit'),
+                ('max_angular_rps', 32.768, 'controller wire'),
+                ('max_forward_mps', 1.51, 'controller wire'),
+                ('execution_max_angular_rps', .86, 'does not cover commands'),
+                ('execution_max_longitudinal_speed_mps', .39, 'does not cover commands'),
+                ('feedback_max_angular_rps', 40, 'serial feedback bound'),
+                ('feedback_max_linear_mps', .3, 'serial feedback bound'),
+                ('feedback_max_linear_mps', float('inf'), 'Positive commissioning speed limit')):
+            profile = self.commissioning_profile()
+            profile['commissioning_limits'][name] = value
+            with self.subTest(name=name, value=value), self.assertRaisesRegex(ValueError, error):
+                self.load(profile, commissioning=True)
+        profile = self.commissioning_profile()
+        del profile['commissioning_limits']['max_reverse_mps']
+        with self.assertRaisesRegex(ValueError, 'needs all command'):
+            self.load(profile, commissioning=True)
+        profile = self.commissioning_profile()
+        profile['controller']['feedback_max_angular_rps'] = .15
+        with self.assertRaisesRegex(ValueError, 'controller feedback bound'):
+            self.load(profile, commissioning=True)
+        profile = self.profile()
+        _, normal, _ = self.load(profile)
+        _, fallback, _ = self.load(profile, commissioning=True)
+        self.assertEqual({k: v for k, v in normal.items() if k != 'vehicle_source'},
+                         {k: v for k, v in fallback.items() if k != 'vehicle_source'})
+        with self.assertRaisesRegex(ValueError, 'exceeds measured limit'):
+            self.load(profile, motion=dict(self.motion, max_forward_mps=.4), commissioning=True)
+
+    def test_referenced_commissioning_profile_is_checked_and_can_be_frozen(self):
+        vehicle = self.commissioning_profile()
+        limits = vehicle.pop('commissioning_limits')
+        stop_response = dict(forward=[[.3, .5]], reverse=[[.2, .6]], spin=[[.9, 1.9]])
+        extension = dict(format='wheelchair_commissioning_profile', vehicle_id='other_vehicle',
+                         commissioning_limits=limits, commissioning_stop_response=stop_response)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            formal = root/'configs'/'vehicle.yaml'
+            formal.parent.mkdir()
+            path = root/'commissioning.yaml'
+            vehicle['commissioning_profile'] = '../commissioning.yaml'
+            formal.write_text(yaml.safe_dump(vehicle))
+
+            # Ordinary loading succeeds while the optional panel file is absent.
+            self.assertEqual(load_observation_geometry(formal).source['vehicle_id'], vehicle['vehicle_id'])
+            _, normal, _ = load_vehicle_profile(formal, self.motion, require_execution=True)
+            self.assertNotIn('commissioning_source', normal)
+            self.assertNotIn('commissioning_stop_response', normal)
+            with self.assertRaises(FileNotFoundError):
+                load_commissioning_vehicle_profile(formal, self.motion)
+            path.write_text(yaml.safe_dump(extension))
+            with self.assertRaisesRegex(ValueError, 'vehicle_id does not match'):
+                load_commissioning_vehicle_profile(formal, self.motion)
+
+            extension['vehicle_id'] = vehicle['vehicle_id']
+            path.write_text(yaml.safe_dump(extension))
+            motion, _, selected_profile, selected = load_commissioning_vehicle_profile(formal, self.motion)
+            self.assertEqual(motion['max_angular_rps'], limits['max_angular_rps'])
+            self.assertEqual(selected['commissioning_stop_response'], stop_response)
+            self.assertNotIn('commissioning_profile', selected_profile)
+            snapshot = root/'snapshot.yaml'
+            snapshot.write_text(yaml.safe_dump(dict(selected_profile, commissioning_only=True)))
+            path.unlink()
+            formal.unlink()
+
+            _, revived, _ = load_vehicle_profile(snapshot, motion, require_execution=True, commissioning=True)
+            self.assertEqual(revived['commissioning_source'], selected['commissioning_source'])
+            self.assertEqual(revived['commissioning_stop_response'], stop_response)
+            self.assertEqual(revived['controller'], selected['controller'])
+            self.assertEqual(revived['execution_max_angular_rps'], selected['execution_max_angular_rps'])
+
+    def test_commissioning_plan_limits_pure_and_combined_targets(self):
+        profile = self.commissioning_profile()
+        motion = dict(self.motion, **commissioning_speed_caps(profile))
+        _, selected, _ = self.load(profile, motion=motion, commissioning=True)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'request.json'
+
+            def load(v, w, **changes):
+                path.write_text(json.dumps(dict(token='a'*32, linear_mps=v, angular_rps=w, hold_s=2.)))
+                return CommissioningPlan.load(path, dict(selected, **changes), vehicle_limits=profile['measured_limits'])
+
+            for target in ((.4, 0.), (-.16, 0.), (0., .87), (0., -.87), (.1, .2)):
+                with self.subTest(target=target):
+                    self.assertEqual(load(*target).target, target)
+            for target in ((.4, .0001), (-.16, .2), (.1, -.87)):
+                with self.subTest(target=target), self.assertRaisesRegex(ValueError, 'Combined commissioning'):
+                    load(*target)
+            with self.assertRaisesRegex(ValueError, 'selected vehicle motion profile'):
+                load(.401, 0.)
+            with self.assertRaisesRegex(ValueError, 'wire resolution'):
+                load(.0009, 0.)
+            with self.assertRaisesRegex(ValueError, 'velocity limit field'):
+                load(.4, 0., controller=dict(selected['controller'], velocity_limit_field=390))
+
+    def test_execution_horizon_is_separate_from_dwa(self):
         from navigation.control.dwa import DwaController
         from navigation.safety.guard import LocalSafety
         geometry,motion,_=self.load(self.profile())
         planning=planning_config()
         dwa=DwaController(planning,motion,geometry,execution=True)
         guard=LocalSafety(geometry,motion,planning['safety_margin_m'],execution=True)
-        self.assertEqual(dwa.settings['prediction_s'],guard.settings['prediction_s'])
+        self.assertEqual(guard.settings['prediction_s'],0.3)
+        self.assertEqual(dwa.settings['prediction_s'],0.5)
         self.assertEqual(dwa.settings['sample_s'],guard.settings['sample_s'])
-        self.assertEqual(guard.settings,load_safety_config())
+        self.assertEqual(guard.settings,load_safety_config(navigation_execution=True))
 
     def test_wheelchair_trial_profile_loads_for_execution(self):
         trial=load_motion_config(profile='trial')
@@ -65,6 +216,31 @@ class VehicleExecutionConfigTests(unittest.TestCase):
         for value in (None,True,-.1,.11):
             p=self.profile();p['minimum_command_speeds']=dict(forward_mps=value,reverse_mps=.05,angular_rps=.2)
             with self.subTest(value=value),self.assertRaises(ValueError):self.load(p)
+
+    def test_wheelchair_formal_commands_and_directional_serial_feedback(self):
+        path='configs/wheelchair_vehicle.yaml'
+        for profile in ('normal','trial'):
+            motion=load_motion_config(profile=profile)
+            with self.subTest(profile=profile):
+                _,selected,_=load_vehicle_profile(path,motion,require_execution=True)
+                self.assertEqual((selected['max_forward_mps'],selected['max_reverse_mps'],
+                                  selected['max_angular_rps']),(1.,.3,.8))
+                with self.assertRaisesRegex(ValueError,'Selected motion exceeds measured limit'):
+                    load_vehicle_profile(path,dict(motion,max_forward_mps=1.001),require_execution=True)
+                for units,accepted in (([1000,0],True),([1001,0],False),([-301,0],False)):
+                    drive=DriveState(selected)
+                    drive.state,drive.phase,drive.heartbeat='armed',10.,10.
+                    drive.decision=dict(allowed=True,units=units,expires_mono=10.1)
+                    drive.observe(decode_feedback(frame()),10.)
+                    expected=(*units,1) if accepted else (0,0,3)
+                    self.assertEqual(drive.command(10.),expected)
+                for written,reported,accepted in ((1000,1.,True),(1000,1.002,False),
+                        (1000,-.801,False),(-300,.8,True),(-300,.801,False),(0,.801,False)):
+                    drive=DriveState(selected)
+                    drive.state='armed'
+                    drive.written((written,0,1),10.)
+                    drive.observe(decode_feedback(frame(velocity=reported)),10.01)
+                    self.assertEqual(drive.state,'armed' if accepted else 'disarmed',(written,reported))
 
     def test_legacy_speed_field_migrates_without_changing_its_value(self):
         p=self.profile();p['execution_max_planar_speed_mps']=p.pop('execution_max_longitudinal_speed_mps')

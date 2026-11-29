@@ -1,5 +1,4 @@
 """Pure orchestration and alignment tests; no devices or ROS are opened."""
-import importlib.util
 import json
 from pathlib import Path
 import tempfile
@@ -7,18 +6,9 @@ import time
 import unittest
 from unittest.mock import MagicMock, patch
 
-HERE = Path(__file__).resolve().parents[1] / 'navigation/commissioning'
-
-
-def load(name):
-    spec = importlib.util.spec_from_file_location(name, HERE / (name + '.py'))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-program = load('video_silence')
-alignment = load('video_alignment')
+from navigation.commissioning.diagnostics import measure
+from navigation.commissioning.diagnostics import video_alignment as alignment
+from navigation.commissioning.diagnostics import video_silence as program
 
 
 class VideoSilenceTests(unittest.TestCase):
@@ -48,9 +38,9 @@ class VideoSilenceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, \
              patch.object(program.subprocess, 'Popen', side_effect=[marker, observer]), \
              patch.object(program, 'marker_ready', return_value=True), \
-             patch.object(program.helper, 'master_available', return_value=True), \
-             patch.object(program.helper, 'observer_ready', return_value=False), \
-             patch.object(program.helper, 'stop_process'), \
+             patch.object(measure, 'master_available', return_value=True), \
+             patch.object(measure, 'observer_ready', return_value=False), \
+             patch.object(measure, 'stop_process'), \
              patch.object(program, '_run_segment') as probe:
             self.assertEqual(program.execute(output_parent=Path(directory)), 1)
             run = next(Path(directory).iterdir())
@@ -83,9 +73,9 @@ class VideoSilenceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, \
              patch.object(program.subprocess, 'Popen', side_effect=[marker, observer]) as popen, \
              patch.object(program, 'marker_ready', return_value=True), \
-             patch.object(program.helper, 'master_available', return_value=True), \
-             patch.object(program.helper, 'observer_ready', return_value=True), \
-             patch.object(program.helper, 'stop_process') as stop, \
+             patch.object(measure, 'master_available', return_value=True), \
+             patch.object(measure, 'observer_ready', return_value=True), \
+             patch.object(measure, 'stop_process') as stop, \
              patch.object(program, '_run_segment', side_effect=fake_probe) as probe, \
              patch.object(program.time, 'sleep'):
             self.assertEqual(program.execute(output_parent=Path(directory)), 0)

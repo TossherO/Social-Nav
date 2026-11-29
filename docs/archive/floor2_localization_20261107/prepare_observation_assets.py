@@ -1,4 +1,4 @@
-"""Prepare map-bound observation assets in a new outputs directory."""
+"""Reproduce the November 7 floor-two observation assets from their original inputs."""
 import argparse
 import hashlib
 import json
@@ -12,7 +12,7 @@ from perception.environment.storage import StaticEnvironmentMap
 from perception.mapping_localization.coverage import save_coverage, asset_digest
 from perception.mapping_localization.results import map_fingerprint
 
-ROOT=Path(__file__).resolve().parents[2]
+ROOT=Path(__file__).resolve().parents[3]
 parser=argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--output', required=True, help='New directory below outputs; never overwrites current commissioning assets')
 OUT=Path(parser.parse_args().output).expanduser().resolve()

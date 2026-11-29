@@ -1,0 +1,21 @@
+format: wheelchair_commissioning_profile
+vehicle_id: wheelchair_tl_local
+
+# 超过该前进速度的测速段单独测试直行，并检查扩展段制动轨迹。
+commissioning_baseline_forward_mps: 0.80
+
+# 测速面板的单轴试验上限。定位和串口反馈分别检查所测速度。
+commissioning_limits:
+  max_forward_mps: 1.20
+  max_reverse_mps: 0.40
+  max_angular_rps: 1.00
+  execution_max_longitudinal_speed_mps: 1.20
+  execution_max_angular_rps: 1.00
+  feedback_max_linear_mps: 1.20
+  feedback_max_angular_rps: 1.00
+
+# 手柄回中后的名义响应。每行是停前速率与减速度幅值，仅用于测速估算。
+commissioning_stop_response:
+  forward: [[0.284, 0.46], [0.939, 1.28]]
+  reverse: [[0.219, 0.60]]
+  spin: [[0.962, 1.95]]

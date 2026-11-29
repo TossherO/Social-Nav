@@ -145,7 +145,9 @@ class RuntimeDisplay:
                 ('navigation_window',Marker),('reference_search_map',PointCloud2),
                 ('static_basemap',PointCloud2),('basemap_source',String),('rgb',Image),('path',Path),('lidar_path',Path),
                 ('reference',Path),('trajectory',Path),('navigation',MarkerArray),('occupancy',OccupancyGrid),
-                ('raw_occupancy',OccupancyGrid),('people',MarkerArray)]}
+                ('raw_occupancy',OccupancyGrid),('people',MarkerArray),('person_risk',MarkerArray)]}
+        self.risk_lead_s=float(rospy.get_param('~people_prediction_s',1.))
+        self.last_risk_key=None
         self.buffer=DisplayBuffer(settings);self.error=None;self.published=Counter()
         self.navigation_basemap_samples=deque(maxlen=512)
         self.replay=replay
@@ -214,10 +216,14 @@ class RuntimeDisplay:
         if self.buffer.settings['navigation_hz']==0:return
         def make_item():
             packet=None
-            if self.subscribed(*NAVIGATION_TOPICS,'reference_search_map','basemap_source'):
+            show_risk=self.subscribed('person_risk')
+            if self.subscribed(*NAVIGATION_TOPICS,'reference_search_map','basemap_source') or show_risk:
                 from .navigation import display_packet
                 packet=display_packet(result,reference,request,scene,row,control,reason,
                     now=now,clock_domain=clock_domain,clock_rate=clock_rate,clock_mono=clock_mono,goal_hint=goal_hint,search_map=search_map)
+                if show_risk and scene is not None:
+                    # Only keep immutable host metadata, without retaining device-backed grids.
+                    packet['risk_source']=(scene.record,scene.geometry.metadata)
             with self.navigation_lock:self.navigation_result=True
             return dict(row),packet,grid
         self.buffer.offer('navigation',('control',now),make_item,now=time.monotonic())
@@ -365,8 +371,53 @@ class RuntimeDisplay:
         else:
             if self.frozen:return
             row,packet,source=item;self.last_navigation=(row,packet);self.last_navigation_source=source
+            if self.subscribed('person_risk'):
+                self._publish_person_risk(row,packet)
             self._refresh_navigation(new=True)
             self._show_basemap()
+
+    def _publish_person_risk(self,row,packet):
+        from types import SimpleNamespace
+        from geometry_msgs.msg import Point
+        from std_msgs.msg import ColorRGBA
+        from visualization_msgs.msg import Marker,MarkerArray
+        from navigation.planning.people import PeopleModel
+        from .navigation import person_heatmap
+        source=None if packet is None else packet.get('risk_source')
+        valid=source is not None and row['health']==0 and all(
+            row[k]==source[0][k] for k in ('session_id','generation','frame_id')) and (
+                0<=packet['now_s']-source[0]['as_of']<=self.max_grid_age)
+        key=(source[0]['input_fingerprint'] if valid else None,self._connection_epoch('person_risk'))
+        if key==self.last_risk_key:return
+        self.last_risk_key=key
+        clear=Marker();clear.action=Marker.DELETEALL
+        markers=[clear]
+        if valid:
+            record,meta=source
+            model=PeopleModel(SimpleNamespace(record=record,geometry=SimpleNamespace(metadata=meta)),
+                              self.navigation_view.planning['people'])
+            origin=np.asarray(meta['origin_xy'])
+            bounds=[origin,origin+np.asarray(meta['shape'])[::-1]*meta['resolution']]
+            xy,values,labels=person_heatmap(model,bounds,self.risk_lead_s)
+            if len(xy):
+                cube=self._header(Marker(),record['frame_id'],record['as_of'])
+                cube.type=Marker.CUBE_LIST;cube.pose.orientation.w=1.;cube.ns='person_centres'
+                cube.scale.x=cube.scale.y=max(.2,max(bounds[1]-origin)/160);cube.scale.z=.01
+                world=np.asarray(record['localization']['world_from_lidar'])
+                z=float((world@self.navigation_view.geometry.lidar_from_base)[2,3])+.04
+                cube.points=[Point(float(x),float(y),z) for x,y in xy]
+                cube.colors=[ColorRGBA(1.,float(1.-v),0.,float(.18+.62*v)) for v in values]
+                cube.color.a=1.
+                cube.lifetime=self.rospy.Duration.from_sec(self.max_grid_age)
+                markers.append(cube)
+                for i,(identity,centre) in enumerate(labels):
+                    label=self._header(Marker(),record['frame_id'],record['as_of'])
+                    label.type=Marker.TEXT_VIEW_FACING;label.ns='forecast';label.id=i
+                    label.pose.position=Point(*map(float,centre),z+.18);label.pose.orientation.w=1.
+                    label.scale.z=.18;label.color=ColorRGBA(1.,1.,1.,1.);label.lifetime=cube.lifetime
+                    label.text=f'{identity}  +{self.risk_lead_s:g}s'
+                    markers.append(label)
+        self.publishers['person_risk'].publish(MarkerArray(markers=markers))
 
     def _refresh_navigation(self,*,new=False):
         if self.buffer.settings['navigation_hz']==0:return

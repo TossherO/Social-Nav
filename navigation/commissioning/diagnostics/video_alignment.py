@@ -69,7 +69,7 @@ def selected_events(rows,report):
 
 
 def main(argv=None):
-    parser=argparse.ArgumentParser(description=__doc__)
+    parser=argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--run',required=True,help='Completed video_silence run directory')
     parser.add_argument('--marks',required=True,help='CSV with marker_id,video_time_before_s,video_time_after_s')
     args=parser.parse_args(argv)

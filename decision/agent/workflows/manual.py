@@ -84,7 +84,7 @@ def display_final_yaw(pose, route):
 def floor_files(floor):
     import yaml
     from .. import ROOT
-    filename={'floor1':'interactive_agent_floor1.yaml','floor2':'interactive_agent.yaml'}[floor]
+    filename={'floor1':'interactive_floor1.yaml','floor2':'interactive.yaml'}[floor]
     path=ROOT/'navigation/commissioning'/filename
     return path,ROOT/yaml.safe_load(path.read_text())['catalog']
 

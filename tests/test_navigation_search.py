@@ -8,8 +8,11 @@ import numpy as np
 from navigation.planning.backend import FootprintSearch
 from navigation.planning.footprint import VehicleGeometry, swept_check, wrap
 from navigation.planning.inputs import load_config
+from navigation.planning.motion import twists
 from navigation.planning.planner import Planner
+from navigation.planning.pose_grid import PoseGrid
 from navigation.planning.reference import planning_config
+from navigation.planning.rollout import reference_actions
 from perception.environment.layers import GridSnapshot
 from tests.navigation_fixtures import asset, bundle, request
 
@@ -105,11 +108,122 @@ class SearchCacheTests(unittest.TestCase):
 
 
 @unittest.skipUnless(POSE_SEARCH_LIBRARY.is_file(), 'Build the standalone native pose-search library')
+class DifferentialSearchTests(unittest.TestCase):
+    def setUp(self):
+        config=planning_config(load_config())
+        config['pose_search']['native_library']=str(POSE_SEARCH_LIBRARY)
+        config['motion_constraints']=dict(allow_in_place_rotation=True,allow_reverse=True)
+        geometry=VehicleGeometry([[-.2,-.2],[.2,-.2],[.2,.2],[-.2,.2]],np.eye(4),source='synthetic')
+        self.planner=Planner(config,geometry,require_actual_start=True)
+
+    def query(self,goal,cells=None):
+        result=self.planner.query(request(start=[2.,2.,0.],goal=goal),asset=asset(cells))
+        self.assertEqual(result['status'],'path_found',result)
+        self.assertEqual(result['footprint_check']['status'],'free')
+        path=np.asarray(result['path'])
+        np.testing.assert_allclose(path[0],[2.,2.,0.])
+        np.testing.assert_allclose(path[-1,:2],goal[:2],atol=1e-6)
+        self.assertAlmostEqual(wrap(path[-1,2]-goal[2]),0.,places=6)
+        detail=result['search_attempts'][-1]
+        self.assertNotIn('min_turning_radius_m',detail)
+        return twists(path,np.ones(len(path)-1)),detail
+
+    def test_exact_endpoint_can_use_an_arc_tighter_than_the_search_samples(self):
+        radius=.14;angle=.5
+        for direction in (-1,1):
+            with self.subTest(direction=direction):
+                goal=[2.+direction*radius*np.sin(angle),2.+direction*radius*(1.-np.cos(angle)),angle]
+                rates,_=self.query(goal)
+                np.testing.assert_allclose(rates[:,1],0.,atol=1e-9)
+                self.assertTrue(np.all(direction*rates[:,0]>0.))
+                np.testing.assert_allclose(abs(rates[:,0]/rates[:,2]),radius,atol=1e-9)
+
+    def test_coincident_heading_uses_a_spin_instead_of_a_driven_loop(self):
+        from navigation.control.vehicle import load_observation_geometry
+        geometry=load_observation_geometry(Path(__file__).resolve().parents[1]/'configs/wheelchair_vehicle.yaml')
+        self.planner=Planner(self.planner.config,geometry,require_actual_start=True)
+        rates,detail=self.query([2.,2.,np.pi/2])
+        np.testing.assert_allclose(rates[:,:2],0.,atol=1e-9)
+        self.assertTrue(np.all(rates[:,2]>0))
+        self.assertEqual(detail['expanded'],0)
+
+    def test_obstacle_detour_prefers_gentle_moving_arcs_when_clear(self):
+        cells=np.zeros((60,60),np.int8)
+        cells[31:35,12:34]=100
+        rates,detail=self.query([2.,4.6,np.pi],cells)
+        self.assertGreater(detail['expanded'],0)
+        moving_arc=(abs(rates[:,0])>1e-7)&(abs(rates[:,2])>1e-7)
+        radii=abs(rates[moving_arc,0]/rates[moving_arc,2])
+        self.assertTrue(len(radii))
+        self.assertTrue(np.all(radii>1.05),radii)
+
+
+@unittest.skipUnless(POSE_SEARCH_LIBRARY.is_file(), 'Build the standalone native pose-search library')
+class StartMotionTests(unittest.TestCase):
+    start=[2.,2.,0.]
+    motion=[1.,.8,.68,.544]
+
+    def setUp(self):
+        from navigation.control.vehicle import load_observation_geometry
+        self.config=planning_config(load_config())
+        self.config['motion_constraints']=dict(allow_in_place_rotation=True,allow_reverse=True)
+        self.geometry=load_observation_geometry(Path(__file__).resolve().parents[1]/'configs/wheelchair_vehicle.yaml')
+        self.backend=FootprintSearch(POSE_SEARCH_LIBRARY)
+        self.addCleanup(self.backend.close)
+
+    def grid(self,cells=None):
+        return PoseGrid(asset(cells).snapshot,self.geometry,self.config,local=True,backend=self.backend)
+
+    def check_path(self,grid,goal,**options):
+        path,detail=grid.search(self.start,goal,**options)
+        self.assertIsNotNone(path,detail)
+        np.testing.assert_allclose(path[-1,:2],goal[:2],atol=1e-6)
+        self.assertAlmostEqual(wrap(path[-1,2]-goal[2]),0.,places=6)
+        self.assertEqual(swept_check(grid.snapshot,self.geometry,path,self.config['safety_margin_m'],
+            self.config['max_path_samples'],prefix=False)['status'],'free')
+        return int(reference_actions(path)[1][0]), detail
+
+    def test_analytic_connector_accounts_for_initial_braking(self):
+        self.config['pose_search']['max_expansions']=1
+        grid=self.grid()
+        goal=[1.7,1.7,-np.pi/2]
+        self.assertEqual(self.check_path(grid,goal)[0],-2)
+        action,detail=self.check_path(grid,goal,start_motion=self.motion)
+        self.assertEqual(detail['expanded'],1)
+        self.assertEqual(detail['endpoint_connections_checked'],1)
+        self.assertEqual(action,1)
+        self.assertEqual(detail['start_motion'],self.motion)
+
+    def test_search_accounts_for_braking_at_first_edge_and_leaves_required_reverse_available(self):
+        goal=[1.7,2.,0.]
+        grid=self.grid()
+        self.assertEqual(self.check_path(grid,goal)[0],-1)
+        self.assertEqual(self.check_path(grid,goal,start_motion=[0.,0.,0.,0.])[0],-1)
+        action,detail=self.check_path(grid,goal,start_motion=self.motion)
+        self.assertGreater(detail['expanded'],1)
+        self.assertEqual(action,1)
+        cells=np.full((60,60),100,np.int8)
+        cells[16:24,7:29]=0
+        self.assertEqual(self.check_path(self.grid(cells),goal,start_motion=self.motion)[0],-1)
+
+    def test_start_motion_is_optional_and_requires_valid_data_and_new_native_symbol(self):
+        grid=self.grid()
+        goal=[1.7,2.,0.]
+        for invalid in ([1.,0.], [1.,0.,np.inf,0.], [.2,0.,-.2,0.]):
+            with self.assertRaisesRegex(ValueError,'signed braking travel'):
+                grid.search(self.start,goal,start_motion=invalid)
+        self.backend.motion_call=None
+        self.assertEqual(self.check_path(grid,goal)[0],-1)
+        with self.assertRaisesRegex(RuntimeError,'Rebuild .* measured start motion'):
+            grid.search(self.start,goal,start_motion=self.motion)
+
+
+@unittest.skipUnless(POSE_SEARCH_LIBRARY.is_file(), 'Build the standalone native pose-search library')
 class ReferenceTangentTests(unittest.TestCase):
     def setUp(self):
         self.config=planning_config(load_config())
         self.config['pose_search']['native_library']=str(POSE_SEARCH_LIBRARY)
-        self.config['motion_constraints'].update(allow_in_place_rotation=False,allow_reverse=False)
+        self.config['motion_constraints']=dict(allow_in_place_rotation=False,allow_reverse=False,min_turning_radius_m=1.05)
         self.geometry=VehicleGeometry([[-.15,-.15],[.15,-.15],[.15,.15],[-.15,.15]],np.eye(4),source='synthetic')
         self.start=[2.,2.,0.]
         self.planner=Planner(self.config,self.geometry,require_actual_start=True)

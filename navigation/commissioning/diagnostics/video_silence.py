@@ -2,7 +2,6 @@
 import argparse
 from datetime import datetime
 import hashlib
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -14,18 +13,16 @@ import time
 
 from navigation.control.ground_probe import probe_profile, validate_silence
 from navigation.control.response_probe import _run_segment
+from navigation.commissioning.diagnostics import measure
 
-ROOT=Path(__file__).resolve().parents[2]
-HELPER=ROOT/'navigation/commissioning/measure_remaining.py'
-spec=importlib.util.spec_from_file_location('local_measure_remaining',HELPER)
-helper=importlib.util.module_from_spec(spec);spec.loader.exec_module(helper)
-PORT=helper.PORT
+ROOT=measure.ROOT
+PORT=measure.PORT
 SPEED=.10
 PULSE_S=1.5
 SILENCE_S=1.5
-SOURCES=(Path(__file__).resolve(),ROOT/'navigation/commissioning/video_sync_marker.py',
-    ROOT/'navigation/commissioning/video_alignment.py',HELPER,
-    ROOT/'navigation/commissioning/measure_observer.py',
+SOURCES=(Path(__file__).resolve(),measure.DIAGNOSTICS/'video_sync_marker.py',
+    measure.DIAGNOSTICS/'video_alignment.py',Path(measure.__file__).resolve(),
+    measure.DIAGNOSTICS/'measure_observer.py',
     ROOT/'navigation/control/ground_probe.py',ROOT/'navigation/control/response_probe.py',
     ROOT/'navigation/control/chassis_protocol.py')
 
@@ -84,7 +81,7 @@ def execute(*, output_parent=None):
         with (output/'marker.console.log').open('x') as marker_log, \
              (output/'observer.console.log').open('x') as observer_log, \
              (output/'sensors.console.log').open('x') as sensor_log:
-            marker=subprocess.Popen([sys.executable,'-B',str(ROOT/'navigation/commissioning/video_sync_marker.py'),
+            marker=subprocess.Popen([sys.executable,'-B','-m','navigation.commissioning.diagnostics.video_sync_marker',
                 '--events',str(output/'marker_events.jsonl'),'--ready',str(output/'marker_ready.json'),
                 '--stop-file',str(output/'MARKER_STOP')],cwd=ROOT,stdout=marker_log,stderr=subprocess.STDOUT,start_new_session=True)
             deadline=time.monotonic()+8.
@@ -92,17 +89,17 @@ def execute(*, output_parent=None):
                 if marker.poll() is not None or time.monotonic()>=deadline:
                     raise RuntimeError('Video marker unavailable; no motion sent')
                 time.sleep(.1)
-            if not helper.master_available():
+            if not measure.master_available():
                 sensors=subprocess.Popen(['bash','perception/capture/start_sensors.sh'],cwd=ROOT,
                     stdout=sensor_log,stderr=subprocess.STDOUT,start_new_session=True)
                 deadline=time.monotonic()+15.
-                while not helper.master_available():
+                while not measure.master_available():
                     if sensors.poll() is not None or time.monotonic()>=deadline:raise RuntimeError('Sensor master did not start')
                     time.sleep(.1)
-            observer=subprocess.Popen([sys.executable,'-B',str(ROOT/'navigation/commissioning/measure_observer.py'),
+            observer=subprocess.Popen([sys.executable,'-B','-m','navigation.commissioning.diagnostics.measure_observer',
                 '--output',str(output)],cwd=ROOT,stdout=observer_log,stderr=subprocess.STDOUT,start_new_session=True)
             deadline=time.monotonic()+15.
-            while not helper.observer_ready(output,observer):
+            while not measure.observer_ready(output,observer):
                 if observer.poll() is not None or (output/'observer_error.json').exists() or time.monotonic()>=deadline:
                     raise RuntimeError('Independent LIO not ready; no motion sent')
                 time.sleep(.1)
@@ -119,9 +116,9 @@ def execute(*, output_parent=None):
             expected=dict(profile=selected['profile'],silence_s=SILENCE_S)
             summary.update(probe_exit_code=code,command_sequence_completed=raw.get('completed',False),
                 stop_feedback_observed=raw.get('stop_feedback_observed',False),
-                probe_checks_passed=(code in (0,1) and helper.stage_ok(raw,expected)),
+                probe_checks_passed=(code in (0,1) and measure.stage_ok(raw,expected)),
                 probe_error=raw.get('error'),
-                independent_observer_valid_at_end=helper.observer_ready(output,observer),
+                independent_observer_valid_at_end=measure.observer_ready(output,observer),
                 marker_alive_at_end=marker_ready(output/'marker_ready.json',marker,minimum_id=2))
             # Preserve transitions following active-zero recovery for the video.
             time.sleep(1.)
@@ -131,7 +128,7 @@ def execute(*, output_parent=None):
     finally:
         (output/'STOP').write_text('Stop sensor-only observer after probe.\n')
         for name,process in (('observer',observer),('owned_sensors',sensors)):
-            try:helper.stop_process(process)
+            try:measure.stop_process(process)
             except Exception as error:summary[name+'_cleanup_error']=str(error)
         (output/'MARKER_STOP').write_text('Stop display marker.\n')
         if marker is not None:
@@ -148,8 +145,10 @@ def execute(*, output_parent=None):
 
 
 def main(argv=None):
-    parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--execute',action='store_true',help='Run the single supervised physical test after camera and site preparation')
+    parser=argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    mode=parser.add_mutually_exclusive_group()
+    mode.add_argument('--dry-run',action='store_true',help='Print the measurement plan (default)')
+    mode.add_argument('--execute',action='store_true',help='Run the single supervised physical test after camera and site preparation')
     args=parser.parse_args(argv)
     if not args.execute:
         print(json.dumps(make_plan(),ensure_ascii=False,indent=2,allow_nan=False));return 0

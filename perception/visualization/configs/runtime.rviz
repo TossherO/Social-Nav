@@ -27,6 +27,11 @@ Visualization Manager:
       Enabled: true
       Marker Topic: /social_nav_runtime_view/people
       Queue Size: 1
+    - Class: rviz/MarkerArray
+      Name: Predicted person centres
+      Enabled: false
+      Marker Topic: /social_nav_runtime_view/person_risk
+      Queue Size: 1
     - Class: rviz/PointCloud2
       Name: Navigation basemap
       Enabled: true

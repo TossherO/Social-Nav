@@ -5,11 +5,51 @@ import numpy as np
 from perception.environment.context import fingerprint
 from navigation.control.tracking import goal_feedback,GoalMonitor,load_config as goal_config
 from navigation.safety.guard import LocalSafety
-from navigation.kinematics import ramp_path,velocity_step,turning_residual
+from navigation.kinematics import DIRECTIONAL_RATE_AXES,ramp_path,stopping_time,velocity_step,turning_residual
 from navigation.planning.inputs import load_config
 from navigation.planning.motion import load_motion_config
 from navigation.planning.footprint import VehicleGeometry
 from tests.navigation_fixtures import bundle,request
+
+
+class DirectionalKinematicsTests(unittest.TestCase):
+    motion = dict(max_acceleration_mps2=.30, max_forward_deceleration_mps2=1.,
+                  max_reverse_acceleration_mps2=.10, max_reverse_deceleration_mps2=.50,
+                  max_angular_acceleration_rps2=.40, max_angular_deceleration_rps2=1.,
+                  allow_reverse=True, allow_in_place_rotation=False, min_turning_radius_m=1.)
+
+    def test_batch_uses_all_six_rates_in_both_turn_directions(self):
+        before = [[0., 0.], [.2, 0.], [0., 0.], [-.2, 0.], [0., 0.], [0., .3], [0., -.3]]
+        target = [[.3, 0.], [0., 0.], [-.3, 0.], [0., 0.], [0., -.3], [0., 0.], [0., 0.]]
+        expected = [[.03, 0.], [.1, 0.], [-.01, 0.], [-.15, 0.], [0., -.04], [0., .2], [0., -.2]]
+        np.testing.assert_allclose(velocity_step(before, target, self.motion, .1), expected)
+        np.testing.assert_allclose(stopping_time([[.2, .35], [-.2, .35]], self.motion), [.35, .4])
+
+    def test_mixed_reversals_preserve_geometry_and_stop_first(self):
+        before = np.array([.12, .08])
+        target = np.array([-.2, -.1])
+        after = velocity_step(before, target, self.motion, .05)
+        np.testing.assert_allclose(after, before * (1. - .05 / stopping_time(before, self.motion)))
+        stopped = velocity_step(after, target, self.motion, .2)
+        np.testing.assert_array_equal(stopped, [0., 0.])
+        after = velocity_step(stopped, target, self.motion, .1)
+        np.testing.assert_allclose(after, [-.01, -.005])
+        turn_target = [.15, -.1]
+        straight = velocity_step(before, turn_target, self.motion, .1)
+        np.testing.assert_array_equal(straight, [.15, 0.])
+        after = velocity_step(straight, turn_target, self.motion, .1)
+        np.testing.assert_allclose(after, [.15, -.04])
+        self.assertGreaterEqual(turning_residual(after, self.motion), 0.)
+
+    def test_acceleration_override_does_not_change_directional_braking(self):
+        target = [[-.2, 0.], [0., 0.]]
+        before = [[0., 0.], [-.2, .1]]
+        after = velocity_step(before, target, self.motion, .1, acceleration_limits=[.2, .3])
+        np.testing.assert_allclose(after, [[-.02, 0.], [-.15, .075]])
+
+    def test_legacy_angular_axis_keeps_symmetric_crossing(self):
+        motion = dict(max_acceleration_mps2=.3, max_angular_acceleration_rps2=.4)
+        np.testing.assert_allclose(velocity_step([0., .01], [0., -.3], motion, .1), [0., -.03])
 
 
 class ControlTests(unittest.TestCase):
@@ -22,6 +62,18 @@ class ControlTests(unittest.TestCase):
         self.assertLess(result['simulated_s'],20.)
         self.assertLess(np.max(abs(np.array([h['pose'][2] for h in result['history']]))),.2)
         self.assertLess(np.linalg.norm(np.array(result['final_pose'])[:2]-[8.,2.]),.12)
+
+    def test_formal_minimum_turn_command_does_not_oscillate_on_noisy_straight(self):
+        from navigation.control.vehicle import load_vehicle_profile
+        from navigation.simulation import run_case
+        geometry,motion,_=load_vehicle_profile('configs/wheelchair_vehicle.yaml',self.motion,require_execution=True)
+        result=run_case('straight',self.config,motion,geometry,max_s=20.,plant_delay_s=.2,
+            plant_acceleration_scale=.75,feedback_noise_m=.02,feedback_noise_rad=.02)
+        self.assertTrue(result['completed'])
+        self.assertFalse(result['collision'])
+        velocities=np.asarray([tick['velocity'] for tick in result['history']])
+        np.testing.assert_allclose(velocities[:,1],0.,atol=1e-9)
+        self.assertGreaterEqual(velocities[:,0].min(),0.)
 
     def setUp(self):
         self.motion=load_motion_config();self.config=load_config()
@@ -44,7 +96,8 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(self.gate(proposal)['reason'],'unsupported_control_mode')
 
     def test_prediction_reaches_target_with_bounded_acceleration(self):
-        path,velocity=ramp_path(np.zeros(3),np.zeros(2),[.5,0.],self.motion,1.5)
+        duration=.5/self.motion['max_acceleration_mps2']
+        path,velocity=ramp_path(np.zeros(3),np.zeros(2),[.5,0.],self.motion,duration)
         self.assertGreater(path[-1,0],0.)
         np.testing.assert_allclose(velocity,[.5,0.])
 
@@ -65,8 +118,9 @@ class ControlTests(unittest.TestCase):
                 controller=DwaController(cfg,motion,self.geometry);guard=LocalSafety(self.geometry,motion,.05,simulation=True)
                 pose=np.array([2.,2.,0.]);velocity=np.zeros(2);commands=[];brakes=0
                 queue=[np.zeros(2),np.zeros(2)]  # Synthetic 0.2 s delay, not a measured chassis value.
-                plant=dict(motion,max_acceleration_mps2=motion['max_acceleration_mps2']*.75,
-                    max_angular_acceleration_rps2=motion['max_angular_acceleration_rps2']*.75)
+                plant=dict(motion)
+                for field in ('max_acceleration_mps2', 'max_angular_acceleration_rps2', *DIRECTIONAL_RATE_AXES):
+                    plant[field] *= .75
                 for i in range(40):
                     now=10.+i*.1;scene=scene_at(now)
                     feedback=dict(self.feedback,stamp_s=now,pose=pose.tolist(),velocity=velocity.tolist())
@@ -87,16 +141,16 @@ class ControlTests(unittest.TestCase):
                     self.assertTrue(abs(linear)<1e-9 or abs(linear)>=.1-1e-9)
                     self.assertTrue(abs(angular)<1e-9 or abs(angular)>=.2-1e-9)
 
-    def test_braking_sweep_blocks_obstacle_beyond_the_next_command_step(self):
-        cells=np.zeros((60,60),np.int8);cells[18:23,30]=100;self.scene=bundle(cells)
+    def test_prediction_sweep_blocks_obstacle_beyond_the_next_command_step(self):
+        cells=np.zeros((60,60),np.int8);cells[18:23,25]=100;self.scene=bundle(cells)
         r=self.gate(self.proposal([.8,0.]),dict(self.feedback,velocity=[.8,0.]))
         self.assertEqual(r['reason'],'motion_sweep_occupied')
         self.assertEqual(r['velocity'],[0.,0.]);self.assertEqual(r['state'],'stop_request')
 
     def test_unknown_cannot_be_cleared_by_control(self):
-        cells=np.zeros((60,60),np.int8);cells[:,30:]=-1;self.scene=bundle(cells)
+        cells=np.zeros((60,60),np.int8);cells[:,25:]=-1;self.scene=bundle(cells)
         r=self.gate(self.proposal([.8,0.]),dict(self.feedback,velocity=[.8,0.]))
-        self.assertEqual(r['reason'],'motion_sweep_unknown');self.assertEqual(cells[20,30],-1)
+        self.assertEqual(r['reason'],'motion_sweep_unknown');self.assertEqual(cells[20,25],-1)
 
     def test_independent_gate_rejects_when_its_own_people_check_finishes_late(self):
         model=self.guard._people(self.scene);original=model.check;clock=[0.]
@@ -157,7 +211,7 @@ class ControlTests(unittest.TestCase):
         with self.assertRaises(ValueError):LocalSafety(self.geometry,self.motion,.05)
 
     def test_safety_independently_rejects_spin_and_near_spin_proposals(self):
-        self.motion['allow_in_place_rotation']=False
+        self.motion.update(allow_in_place_rotation=False,min_turning_radius_m=1.05)
         self.guard=LocalSafety(self.geometry,self.motion,.05,simulation=True)
         for v in (0.,.001):
             r=self.gate(self.proposal([v,.2]))
@@ -165,12 +219,13 @@ class ControlTests(unittest.TestCase):
             self.assertEqual(r['velocity'],[0.,0.])
 
     def test_turning_brake_respects_cone_acceleration_and_has_no_residual_spin(self):
+        self.motion.update(allow_in_place_rotation=False,min_turning_radius_m=1.05)
         v=np.array([.25,.22]);trace=[v.copy()]
         for _ in range(30):
             after=velocity_step(v,[0.,0.],self.motion,.1)
             self.assertGreaterEqual(turning_residual(after,self.motion),-1e-9)
-            self.assertLessEqual(abs(after[0]-v[0]),self.motion['max_acceleration_mps2']*.1+1e-9)
-            self.assertLessEqual(abs(after[1]-v[1]),self.motion['max_angular_acceleration_rps2']*.1+1e-9)
+            self.assertLessEqual(abs(after[0]-v[0]),self.motion['max_forward_deceleration_mps2']*.1+1e-9)
+            self.assertLessEqual(abs(after[1]-v[1]),self.motion['max_angular_deceleration_rps2']*.1+1e-9)
             trace.append(after.copy());v=after
         np.testing.assert_allclose(v,[0.,0.],atol=1e-12)
         from navigation.planning.motion import twists

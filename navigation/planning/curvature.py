@@ -5,9 +5,10 @@ families. Free final heading is sampled; mixed forward/reverse words are not
 enumerated. Collision and motion limits are checked by each consumer.
 """
 import numpy as np
-from navigation.kinematics import turning_residual
+from navigation.kinematics import minimum_turning_radius,turning_residual
 from .motion import twists
 from .footprint import wrap,compact_poses
+from .rollout import project_action,reference_actions
 
 
 def motion_valid(poses,policy):
@@ -15,6 +16,23 @@ def motion_valid(poses,policy):
     return bool(np.max(abs(rates[:,1]),initial=0.)<=1e-6 and
         np.min(turning_residual(rates[:,[0,2]],policy),initial=0.)>=-1e-7 and
         (policy['allow_reverse'] or np.min(rates[:,0],initial=0.)>=-1e-7))
+
+
+def _sample_connection(start,goal,heading,segments,step,offset):
+    pose=start.copy();pieces=[pose[None,:].copy()]
+    for curvature,distance in segments:
+        if distance<1e-9:continue
+        n=max(1,int(np.ceil(max(distance/step,abs(curvature*distance)/.1))))
+        travel=np.arange(1,n+1)*distance/n;angle=curvature*travel
+        chord=travel*np.sinc(angle/(2*np.pi));yaw=pose[2]+angle/2
+        piece=pose+np.c_[chord*np.cos(yaw),chord*np.sin(yaw),angle]
+        pieces.append(piece);pose=piece[-1]
+    poses=np.vstack(pieces);poses[:,2]-=offset
+    if len(poses)==1:poses=np.vstack([poses,poses])
+    if np.linalg.norm(poses[-1,:2]-goal[:2])>1e-6 or abs(wrap(poses[-1,2]-heading+offset))>1e-6:
+        raise RuntimeError('Invalid constant-curvature endpoint')
+    poses[-1,:2]=goal[:2]
+    return poses
 
 
 def connections(start,goal,radius,step=.15,*,reverse=False):
@@ -61,58 +79,65 @@ def connections(start,goal,radius,step=.15,*,reverse=False):
                     (sign/radius,radius*mod(sign*(heading-yaw23)))]
                 candidates.append((sum(length for _,length in segments),segments,heading))
     for length,segments,heading in sorted(candidates,key=lambda item:item[0]):
-        pose=a.copy();pieces=[pose[None,:].copy()]
-        for curvature,distance in segments:
-            if distance<1e-9:continue
-            n=max(1,int(np.ceil(distance/step)))
-            travel=np.arange(1,n+1)*distance/n;angle=curvature*travel
-            chord=travel*np.sinc(angle/(2*np.pi));yaw=pose[2]+angle/2
-            piece=pose+np.c_[chord*np.cos(yaw),chord*np.sin(yaw),angle]
-            pieces.append(piece);pose=piece[-1]
-        poses=np.vstack(pieces);poses[:,2]-=offset
-        if len(poses)==1:poses=np.vstack([poses,poses])
-        if np.linalg.norm(poses[-1,:2]-goal[:2])>1e-6 or abs(wrap(poses[-1,2]-heading+offset))>1e-6:
-            raise RuntimeError('Invalid constant-curvature endpoint')
-        poses[-1,:2]=goal[:2]
-        yield poses,float(length)
+        yield _sample_connection(a,goal,heading,segments,step,offset),float(length)
 
 
-def reference_tails(reference,start,policy):
+def reconnect_paths(start,goal,policy,max_length,*,reverse):
+    step=.1
+    radius=minimum_turning_radius(policy)
+    if radius is None:
+        offset=np.pi if reverse else 0.
+        a=np.asarray(start,float).copy();a[2]+=offset
+        heading=goal[2]+offset;angle=wrap(heading-a[2])
+        mid=a[2]+angle/2
+        delta=goal[:2]-a[:2];chord=np.linalg.norm(delta)
+        if chord>max_length:return
+        longitudinal=delta@np.array([np.cos(mid),np.sin(mid)])
+        lateral=delta@np.array([-np.sin(mid),np.cos(mid)])
+        if longitudinal>1e-8 and abs(lateral)<=1e-9:
+            distance=longitudinal/np.sinc(angle/(2*np.pi))
+            if distance<=max_length:
+                yield _sample_connection(a,goal,heading,[(angle/distance,distance)],step,offset)
+        # Sample gentle and tight circles on the scale of the gap to the old route.
+        radii=(2*chord,chord/2) if chord>1e-8 else ()
+    else:
+        radii=(radius,)
+    for radius in radii:
+        for path,total in connections(start,goal,radius,step,reverse=reverse):
+            if total>max_length:break
+            yield path
+
+
+def reference_tails(reference,start,policy,*,preserve_start=False):
     """Retain nearby geometric guidance; consumers must certify actual-start motion."""
-    reference=np.asarray(reference);start=np.asarray(start)
-    delta=np.diff(reference[:,:2],axis=0);length=np.linalg.norm(delta,axis=1)
-    if not len(length):return
-    fraction=np.clip(np.sum((start[:2]-reference[:-1,:2])*delta,axis=1)/np.maximum(length**2,1e-15),0,1)
-    distance=np.linalg.norm(start[:2]-reference[:-1,:2]-fraction[:,None]*delta,axis=1)
-    yaws=reference[:-1,2]+fraction*wrap(np.diff(reference[:,2]))
-    angles=abs(wrap(yaws-start[2]));i=int(np.argmin(distance+.05*angles))
-    if distance[i]>.25:return
-    yaw=yaws[i]
-    if abs(wrap(yaw-start[2]))>.4:return
-    # This tail starts on the old route, not at the actual robot pose. Keep that
-    # distinction explicit in the planner result; local trajectory generation
-    # still starts at the current observed pose and checks all motion limits.
+    reference,direction,cuts=reference_actions(reference);start=np.asarray(start)
+    if not len(direction):return
+    if preserve_start:
+        for lo,hi in zip(cuts[:-1],cuts[1:]):
+            _,_,_,target=project_action(start,reference[lo:hi+1],direction[lo])
+            if np.linalg.norm(target[:2]-start[:2])<=.25 and abs(wrap(target[2]-start[2]))<=.4:
+                # Only the controller can confirm which stop points have been passed.
+                yield reference
+                break
+        return
+    end=cuts[1];action=direction[0]
+    i,_,progress,target=project_action(start,reference[:end+1],action)
+    if np.linalg.norm(target[:2]-start[:2])>.25 or abs(wrap(target[2]-start[2]))>.4:return
     yield reference[i:]
-    turns=wrap(np.diff(reference[:,2]));mid=reference[:-1,2]+turns/2
-    direction=np.where(length>1e-7,np.where(np.sum(delta*np.c_[np.cos(mid),np.sin(mid)],axis=1)<0,-1,1),
-                       np.where(turns<0,-2,2))
-    end=i+1
-    while end<len(direction) and direction[end]==direction[i]:end+=1
-    # Do not shortcut a later direction change or a planned turn.
-    if abs(direction[i])==2 and np.linalg.norm(reference[i,:2]-start[:2])<1e-6:
-        done=wrap(start[2]-reference[i,2]);total=turns[i]
-        if done*total>=-1e-10 and abs(done)<=abs(total)+1e-6:
-            candidate=compact_poses(np.vstack([start,reference[i+1:]]))
-            if len(candidate)>=2 and motion_valid(candidate,policy):yield candidate
-    arc=np.r_[0.,np.cumsum(length)];progress=arc[i]+fraction[i]*length[i]
+    if abs(action)==2:
+        if np.linalg.norm(reference[0,:2]-start[:2])<1e-6:
+            done=np.sign(action)*wrap(start[2]-reference[0,2])
+            total=np.sum(abs(wrap(np.diff(reference[:end+1,2]))))
+            if -1e-10<=done<total-1e-7:
+                candidate=compact_poses(np.vstack([start,reference[i+1:]]))
+                if len(candidate)>=2 and motion_valid(candidate,policy):yield candidate
+        return
+    arc=np.r_[0.,np.cumsum(np.linalg.norm(np.diff(reference[:end+1,:2],axis=0),axis=1))]
     indices=sorted(set(min(end,int(np.searchsorted(arc,progress+d))) for d in (.2,.5,.8,1.5,2.5)))
+    reverse=action<0
+    if reverse and not policy['allow_reverse']:return
     for index in indices:
-        # A connector must keep the current section's travel direction. It
-        # still passes exact-start kinematic and complete swept-grid checks.
-        directions=(True,) if direction[i]==-1 else (False,) if direction[i]==1 else ()
-        for reverse in directions:
-            if reverse and not policy['allow_reverse']:continue
-            for path,total in connections(start,reference[index],policy['min_turning_radius_m'],.1,reverse=reverse):
-                if total>1.6*max(.1,arc[index]-progress)+.2:break
-                candidate=np.vstack([path,reference[index+1:]])
-                if motion_valid(candidate,policy):yield compact_poses(candidate)
+        max_length=1.6*max(.1,arc[index]-progress)+.2
+        for path in reconnect_paths(start,reference[index],policy,max_length,reverse=reverse):
+            candidate=np.vstack([path,reference[index+1:]])
+            if motion_valid(candidate,policy):yield candidate

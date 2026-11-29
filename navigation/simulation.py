@@ -9,9 +9,9 @@ import numpy as np
 from perception.environment.context import fingerprint
 from perception.environment.layers import GridSnapshot,load_config as environment_config
 from perception.environment.scene import assemble_scene
-from navigation.kinematics import advance,velocity_step,turning_residual
+from navigation.kinematics import DIRECTIONAL_RATE_AXES,advance,velocity_step,turning_residual
 from navigation.planning.inputs import load_config
-from navigation.planning.motion import load_motion_config
+from navigation.planning.motion import load_motion_config, planning_motion_constraints
 from navigation.planning.footprint import VehicleGeometry,swept_check
 from navigation.planning.motion import interpolate_se2
 from navigation.planning.continuity import reference_envelope
@@ -87,7 +87,7 @@ class PlanarWorld:
 
 def run_case(kind,planning,motion,geometry,*,max_s=75.,progress=False,global_period_s=None,plant_delay_s=.1,plant_acceleration_scale=1.,feedback_noise_m=0.,feedback_noise_rad=0.):
     planning=copy.deepcopy(planning)
-    planning['motion_constraints']={k:motion[k] for k in ('min_turning_radius_m','allow_reverse','allow_in_place_rotation')}
+    planning['motion_constraints']=planning_motion_constraints(motion)
     global_period_s=3. if global_period_s is None else global_period_s
     world=PlanarWorld(kind);pose=np.array([2.,2.,0.]);velocity=np.zeros(2);dt=.1
     goal=[8.,6.,np.pi/2] if kind in ('turn','turn_stop') else [8.,2.,0.]
@@ -100,7 +100,7 @@ def run_case(kind,planning,motion,geometry,*,max_s=75.,progress=False,global_per
     from navigation.planning.planner import Planner
     from navigation.planning.reference import planning_config
     planning=planning_config(planning)
-    planner=Planner(planning,geometry,require_actual_start=True)
+    planner=Planner(planning,geometry,require_actual_start=True,retain_reference_prefix=True)
     policy=None
     if kind=='follow':
         from runtime.follow import FollowRunner
@@ -111,7 +111,9 @@ def run_case(kind,planning,motion,geometry,*,max_s=75.,progress=False,global_per
     reference=None;last_reference=-np.inf;scene=None;history=[];references=[];reasons=Counter();compute=[];control_compute=[];policy_compute=[]
     delay_ticks=int(np.ceil(plant_delay_s/dt));queue=[np.zeros(2) for _ in range(delay_ticks)];cancelled=False;resume=False;follow_held=False
     plant_motion=dict(motion)
-    for key in ('max_acceleration_mps2','max_angular_acceleration_rps2'):plant_motion[key]*=plant_acceleration_scale
+    for key in ('max_acceleration_mps2', 'max_angular_acceleration_rps2', *DIRECTIONAL_RATE_AXES):
+        if key in plant_motion:
+            plant_motion[key] *= plant_acceleration_scale
     rng=np.random.default_rng(7)
     for index in range(int(max_s/dt)):
         t=round(index*dt,8);now=10.+t
@@ -163,7 +165,9 @@ def run_case(kind,planning,motion,geometry,*,max_s=75.,progress=False,global_per
             from navigation.planning.continuity import context_binding
             if (reference is None or t-last_reference>=global_period_s-1e-8 or
                     reference['context_binding']!=context_binding(request,scene,None)):
-                r=planner.query(request,scene=scene,now=now,clock_domain='simulation')
+                from navigation.planning.motion import reference_start_motion
+                r=planner.query(request,scene=scene,now=now,clock_domain='simulation',
+                                start_motion=reference_start_motion(feedback,scene,motion))
                 reference=reference_envelope(r,request,scene,None);last_reference=t
                 references.append(dict(t=t,result=r))
             plan=reference
@@ -172,6 +176,8 @@ def run_case(kind,planning,motion,geometry,*,max_s=75.,progress=False,global_per
         packet=control.step(request,scene,feedback,now=now,clock_domain='simulation',dt=dt,result=plan,
             active=policy_active and not (cancelled or dropout),manual_override=manual,emergency_stop=emergency)
         proposal,command=packet['proposal'],packet['command']
+        if proposal and proposal.get('reference_replan_required'):
+            planner.reset();reference=None
         plan=packet['result']
         control_compute.append((time.perf_counter()-control_began)*1000)
         reasons[command['reason'] or 'allowed']+=1
@@ -291,7 +297,7 @@ def main():
     p.add_argument('--plant-acceleration-scale',type=float,default=1.)
     p.add_argument('--feedback-noise-m',type=float,default=0.)
     p.add_argument('--feedback-noise-rad',type=float,default=0.)
-    p.add_argument('--min-turning-radius-m',type=float,help='Explicit assumed radius for sensitivity comparison')
+    p.add_argument('--min-turning-radius-m',type=float,help='Use an arc-only vehicle with this minimum radius for comparison')
     p.add_argument('--collision-backend',choices=['cpu','cuda'],default='cpu')
     p.add_argument('--max-s',type=float,default=75.,help='Logical simulation time budget per case')
     args=p.parse_args()
@@ -305,8 +311,9 @@ def main():
     if args.min_turning_radius_m is not None:
         if not np.isfinite(args.min_turning_radius_m) or args.min_turning_radius_m<=0:p.error('Turning radius must be positive and finite')
         motion['min_turning_radius_m']=args.min_turning_radius_m
+        motion['allow_in_place_rotation']=False
         motion['turning_radius_source']='explicit_simulation_comparison_not_measured'
-    planning['motion_constraints']={k:motion[k] for k in ('min_turning_radius_m','allow_reverse','allow_in_place_rotation')}
+    planning['motion_constraints']=planning_motion_constraints(motion)
     results=[];data=dict(scope='simulation_only_no_chassis',planning=planning,motion=motion,controller='dwa',cases=results,run_complete=False)
     for kind in args.case or ['straight','turn','dynamic','faults']:
         r=run_case(kind,planning,motion,geometry,max_s=args.max_s,progress=True,plant_delay_s=args.plant_delay_s,

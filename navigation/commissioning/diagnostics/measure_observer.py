@@ -7,25 +7,26 @@ import signal
 import threading
 import time
 
-import numpy as np
-import rosbag
-import rospy
-from sensor_msgs.msg import PointCloud2, Imu
-import yaml
-
-from perception.mapping_localization.configuration import algorithm_config
-from perception.sensors.observations import bag_observations
-from perception.mapping_localization.context import pose_matrix
-from perception.mapping_localization.runtime import LocalizationSession
-
 
 def main(output):
+    import numpy as np
+    import rosbag
+    import rospy
+    from sensor_msgs.msg import PointCloud2, Imu
+    import yaml
+
+    from perception.mapping_localization.configuration import algorithm_config
+    from perception.sensors.observations import bag_observations
+    from perception.mapping_localization.context import pose_matrix
+    from perception.mapping_localization.runtime import LocalizationSession
+
     root = Path(output).resolve()
+    repository = Path(__file__).resolve().parents[3]
     config, _ = algorithm_config(mode='odometry')
     config_path = root/'algorithm.yaml'
     with config_path.open('x') as stream:
         yaml.safe_dump(config, stream)
-    geometry = yaml.safe_load(Path('configs/wheelchair_vehicle.yaml').read_text())['geometry']
+    geometry = yaml.safe_load((repository/'configs/wheelchair_vehicle.yaml').read_text())['geometry']
     lidar_from_base = np.linalg.inv(np.asarray(geometry['base_from_lidar'], dtype=float))
     stop = threading.Event()
     signal.signal(signal.SIGINT, lambda *_: stop.set())
@@ -127,6 +128,6 @@ def main(output):
 
 
 if __name__ == '__main__':
-    parser=argparse.ArgumentParser(description=__doc__)
+    parser=argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--output',required=True)
     raise SystemExit(main(parser.parse_args().output))

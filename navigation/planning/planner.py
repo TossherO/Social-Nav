@@ -12,6 +12,7 @@ from .footprint import footprint_status, footprint_details, goal_obstruction, pa
 from .inputs import (association_status, scene_status, cell_of, validate_grid, request_status,
                      validate_map_keepout_circle, navigation_grid, navigation_binding, outside)
 from .curvature import motion_valid,reference_tails
+from .rollout import distinct_reference_indices,project_action,reference_actions,shared_suffix
 
 
 def se2(pose):
@@ -24,6 +25,40 @@ def transform_poses(poses, transform):
     result[:, :2] = result[:, :2] @ transform[:2, :2].T+transform[:2, 2]
     result[:, 2] += np.arctan2(transform[1, 0], transform[0, 0])
     return result
+
+
+def compare_person_detour(people, geometry, start, original, alternative, settings):
+    """Compare travel time and footprint exposure on the same source-clock horizon."""
+    remaining=people.config['horizon_s']-(people.as_of-people.origin)
+    horizon=min(remaining,people.config['horizon_s'])
+    if horizon<=0 or not people.tracks:return None
+    times=np.linspace(0,horizon,max(2,int(np.ceil(horizon/people.config['sample_s']))+1))
+    # Elapsed blockage provides an estimate of additional waiting. Keep the
+    # exposure comparison inside the forecast even when arrival takes longer.
+    wait=settings['wait_s']
+    def cost(path,delay):
+        poses,directions,cuts=reference_actions(path)
+        if len(directions):
+            edge,_,_,projected=project_action(start,poses[:cuts[1]+1],directions[0])
+            poses=np.vstack((start,projected,poses[edge+1:]))
+        else:poses=np.vstack((start,poses))
+        poses[:,2]=np.unwrap(poses[:,2])
+        delta=np.diff(poses,axis=0)
+        lengths=np.linalg.norm(delta[:,:2],axis=1)
+        heading=(poses[1:,2]+poses[:-1,2])/2
+        reverse=(delta[:,0]*np.cos(heading)+delta[:,1]*np.sin(heading))<0
+        seconds=np.maximum(lengths/np.where(reverse,settings['reverse_mps'],settings['linear_mps']),
+                           abs(delta[:,2])/settings['angular_rps'])
+        eta=np.r_[delay,delay+np.cumsum(seconds)]
+        samples=np.stack([np.interp(times,eta,poses[:,i]) for i in range(3)],axis=1)
+        peak,mean=people.risk(samples,times,geometry)
+        return dict(travel_s=float(eta[-1]),peak=peak,mean=mean,
+                    cost_s=float(eta[-1]+mean*horizon))
+    hold=cost(original,wait)
+    bypass=cost(alternative,0.)
+    return dict(wait=hold,detour=bypass,wait_assumed_s=wait,horizon_s=horizon,
+                prefer_detour=bypass['cost_s']<hold['cost_s'] and
+                (bypass['peak']<hold['peak'] or bypass['mean']<hold['mean']))
 
 
 def mapped_endpoint_reason(grid, geometry, start, goal, margin):
@@ -124,10 +159,11 @@ def follow_goal_alternatives(grid,geometry,start,goal,margin):
 
 
 class Planner:
-    def __init__(self, config, geometry, backend=None, *, require_actual_start=False):
+    def __init__(self, config, geometry, backend=None, *, require_actual_start=False,retain_reference_prefix=False):
         self.config, self.geometry = copy.deepcopy(config), geometry
         self.backend = backend
         self.require_actual_start = require_actual_start
+        self.retain_reference_prefix=retain_reference_prefix
         # One immutable input's private costmap is reused for algorithm comparisons.
         self._cost_binding, self._costs, self._clearance = None, None, None
         self._mapped_cost_input=None
@@ -170,7 +206,8 @@ class Planner:
             scene_binding=record['input_fingerprint'],bounds=bounds,overlay_current=False,
             geometry_only=geometry_only,confirmed_free=confirmed_free)
 
-    def _mapped_reference(self, scene, asset, contact, local_from_map, blocked, follow_last_position, timing):
+    def _mapped_reference(self, scene, asset, contact, local_from_map, blocked, follow_last_position, timing,
+                          people_background=None):
         from perception.environment.free_memory import remembered_free
         from .overlay import reference_overlay,retain_obstacles
         source=navigation_grid(asset)
@@ -181,7 +218,7 @@ class Planner:
         cacheable=isinstance(blocked,(list,tuple)) and all(type(index) is int for index in blocked)
         key=(asset.manifest['snapshot_id'],asset.manifest['layers_sha256'],r['input_fingerprint'],
             source.metadata['frame_id'],source.metadata['resolution'],tuple(source.metadata['origin_xy']),
-            tuple(source.metadata['shape']),tuple(blocked),follow_last_position) if cacheable else None
+            tuple(source.metadata['shape']),tuple(blocked),follow_last_position,people_background is not None) if cacheable else None
         cached=self._reference_work
         if key is not None and cached is not None and cached[0] is source and cached[1]==key:
             return cached[2:],True
@@ -195,7 +232,9 @@ class Planner:
         retained=retain_obstacles(revised,blocked)
         timing['reference_retained_obstacles']=(time.perf_counter()-began)*1000
         began=time.perf_counter()
-        measured,overlay=reference_overlay(retained,contact,scene.geometry.layers['occupancy'],local_from_map,scene)
+        measured,overlay=reference_overlay(retained,contact if people_background is None else people_background,
+            scene.geometry.layers['occupancy'],local_from_map,scene,
+            people_contact=contact if people_background is not None else None)
         timing['reference_current_overlay']=(time.perf_counter()-began)*1000
         began=time.perf_counter()
         search=measured if follow_last_position else reference_grid(measured,geometry_only=True)
@@ -207,7 +246,7 @@ class Planner:
         return (measured,search,overlay),False
 
     def query(self, request, *, scene=None, asset=None, now=None, clock_domain=None, reference_obstacles=(),
-              on_mapped_grid=None):
+              on_mapped_grid=None, people_detour=None, verified_reference_cursor=None, start_motion=None):
         begin = time.perf_counter()
         request = copy.deepcopy(request)
         result = dict(status='invalid_input', reason=None, executable=False, current_path_valid=False,
@@ -223,10 +262,15 @@ class Planner:
                 local_generation=scene.record['generation'], association=scene.record['prior'])
         result['input_binding'] = binding
         try:
+            if start_motion is not None:
+                if scene is None or start_motion['scene_binding']!=binding['scene']:
+                    raise ValueError('Reference start motion has a different source scene')
+                binding['start_motion']=copy.deepcopy(start_motion)
             if asset is not None and (request.get('mode') in ('static','mapped') or
                                       request.get('completion_policy')=='continuous'):
                 binding['navigation_grid']=navigation_binding(asset)
-            self._query(request, scene, asset, now, clock_domain, result, reference_obstacles, on_mapped_grid)
+            self._query(request, scene, asset, now, clock_domain, result, reference_obstacles, on_mapped_grid,
+                        people_detour, verified_reference_cursor)
         except (ValueError, KeyError, TypeError) as error:
             result.update(status='invalid_input', reason=str(error), path=[], current_path_valid=False)
         except (OSError, RuntimeError) as error:
@@ -246,7 +290,8 @@ class Planner:
                 verified_as_of=result['input_binding']['as_of'])
         return result
 
-    def _query(self, r, scene, asset, now, clock, out, reference_obstacles, on_mapped_grid):
+    def _query(self, r, scene, asset, now, clock, out, reference_obstacles, on_mapped_grid, people_detour,
+               verified_reference_cursor):
         prepare_begin=time.perf_counter()
         if scene is not None: scene.verify()
         timing=out['timing_ms']
@@ -288,7 +333,8 @@ class Planner:
         else:
             if scene is None: raise ValueError('Local/mapped query needs a complete scene')
             from .people import PeopleModel
-            local_grid,_,dynamic=PeopleModel(scene,self.config['people']).navigation_grid(scene,include_confirmed_free=True)
+            people=PeopleModel(scene,self.config['people'])
+            local_grid,_,dynamic=people.navigation_grid(scene,include_confirmed_free=True)
             out['dynamic_geometry']=dynamic
             reason = scene_status(scene, now, clock, self.config) or request_status(r,scene,now,clock)
             if reason:
@@ -366,8 +412,17 @@ class Planner:
         if mode=='mapped':
             reference_begin=time.perf_counter()
             local_from_map=se2(local_pose)@np.linalg.inv(se2(start))
+            background=None
+            if people.delegated and people_detour is None and not follow_last_position:
+                cells=contact_grid.layers['occupancy']
+                timed=(cells==100)&(local_grid.layers['occupancy']==0)
+                if timed.any():
+                    occupancy=cells.copy()
+                    occupancy[timed]=0
+                    occupancy.flags.writeable=False
+                    background=GridSnapshot(contact_grid.metadata,dict(occupancy=occupancy))
             (measured_grid,grid,overlay),reused=self._mapped_reference(
-                scene,asset,contact_grid,local_from_map,reference_obstacles,follow_last_position,timing)
+                scene,asset,contact_grid,local_from_map,reference_obstacles,follow_last_position,timing,background)
             out['prior_revision']=copy.deepcopy(measured_grid.metadata['prior_revision'])
             out['reference_overlay']=copy.deepcopy(overlay)
             out['reference_overlay']['retained_occupied_cells']=retained_count
@@ -481,19 +536,32 @@ class Planner:
                 previous_path=previous['path']
                 if mapped_local:previous_path=transform_poses(previous_path,map_from_local)
                 if local_approach:previous_path=transform_poses(previous_path,np.linalg.inv(map_from_local))
-                tails=reference_tails(previous_path,start,self.config['motion_constraints']) if (
+                start_index=0
+                cursor=verified_reference_cursor or {}
+                if (self.retain_reference_prefix and cursor.get('result_binding')==previous['source_result'] and
+                        type(cursor.get('path_index')) is int):
+                    indices=distinct_reference_indices(previous['path'])
+                    _,_,cuts=reference_actions(previous['path'])
+                    if cursor['path_index'] in indices[cuts[:-1]]:start_index=cursor['path_index']
+                tails=reference_tails(previous_path[start_index:],start,self.config['motion_constraints'],
+                    preserve_start=self.retain_reference_prefix or not self.require_actual_start) if (
                     np.linalg.norm(np.asarray(previous_path[-1])[:2]-goal[:2])<=1e-6) else ()
                 for candidate in tails:
                     actual_start=bool(np.linalg.norm(candidate[0,:2]-start[:2])<1e-6 and abs(wrap(candidate[0,2]-start[2]))<1e-6)
-                    if self.require_actual_start and not actual_start:continue
+                    if self.require_actual_start and not (actual_start or self.retain_reference_prefix):continue
                     if swept_check(grid,self.geometry,candidate,self.config['safety_margin_m']+.002,
                             self.config['max_path_samples'],prefix=False)['status']=='free':
                         poses=candidate
+                        source_path,_,_=reference_actions(previous_path)
+                        retained_path,_,_=reference_actions(candidate)
+                        retained=shared_suffix(source_path,retained_path)
                         out['reference_continuity']=dict(source_result=previous['source_result'],
                             origin_result=previous['origin_result'],origin_as_of=previous['origin_as_of'],
                             verified_as_of=out['input_binding']['as_of'],
                             current_scene_binding=out['input_binding']['scene'],
                             start_is_actual=actual_start,
+                            source_path_start_index=len(source_path)-retained,
+                            retained_path_start_index=len(retained_path)-retained,
                             method='retained_route_tail_and_full_current_grid_sweep')
                         break
         out['search_geometry']=self.config['search_geometry']
@@ -532,7 +600,9 @@ class Planner:
             limit=min(.18,self.config['pose_search']['max_search_s']) if alternatives else search_budget
             began_check=0.
             for endpoint in alternatives or [goal]:
-                candidate,detail=self._pose_grid.search(start,endpoint,guide=poses,max_search_s=limit)
+                motion=out['input_binding'].get('start_motion')
+                motion_args={'start_motion':motion['velocity_and_stopping_travel']} if motion else {}
+                candidate,detail=self._pose_grid.search(start,endpoint,guide=poses,max_search_s=limit,**motion_args)
                 detail['geometry_cache_reused']=reused
                 attempts.append(dict(backend='bounded_curvature_hybrid_astar',**detail))
                 goal=endpoint
@@ -554,6 +624,17 @@ class Planner:
             uncertain=check['status'] in ('unknown','uncertified_clearance','budget_exceeded','search_budget_exceeded')
             out.update(status='unavailable' if uncertain else 'no_path',
                        reason='returned_path_'+check['status']); return
+        if mode=='mapped' and people_detour is not None and people.delegated:
+            old=np.asarray(people_detour['path'],float)
+            if people_detour['frame_id']==grid.metadata['frame_id']:
+                old=transform_poses(old,local_from_map)
+            elif people_detour['frame_id']!=scene.record['frame_id']:
+                raise ValueError('Unexpected frame for people detour')
+            comparison=compare_person_detour(people,self.geometry,local_pose,old,
+                transform_poses(poses,local_from_map),people_detour)
+            out['people_detour']=comparison
+            if comparison and not comparison['prefer_detour']:
+                out.update(status='unavailable',reason='waiting_for_person');return
         if local_approach and has_work_extent and not path_within_work_extent(
                 work_grid,self.geometry,transform_poses(poses,map_from_local),self.config['safety_margin_m'],
                 self.config['max_path_samples']):

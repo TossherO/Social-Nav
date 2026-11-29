@@ -6,11 +6,88 @@ import numpy as np
 from perception.environment.context import fingerprint
 from navigation.control.dwa import DwaController
 from navigation.control.runtime import DwaNavigationControl
+from navigation.kinematics import motion_rates
 from navigation.planning.planner import Planner
 from navigation.planning.motion import load_motion_config
 from navigation.planning.continuity import reference_envelope
 from navigation.planning.reference import ReferenceRuntime
-from tests.navigation_fixtures import FakeWorker, bundle, dwa_fixture, request, scene_at
+from tests.navigation_fixtures import FakeWorker, bundle, dwa_fixture, dwa_inputs, request, scene_at
+
+
+class TightArcTests(unittest.TestCase):
+    velocities=([.025,.4],[.24,.4])
+
+    def setUp(self):
+        fixture=dwa_inputs()
+        self.cfg,self.motion,self.geometry=fixture.cfg,fixture.motion,fixture.geometry
+        self.scene=bundle();self.feedback=fixture.feedback
+        self.motion.pop('min_turning_radius_m',None)
+        angles=np.linspace(0.,1.4,15)
+        path=np.c_[2.+.18*np.sin(angles),2.+.18*(1.-np.cos(angles)),angles]
+        self.req=dict(fixture.req,goal=path[-1].tolist(),goal_behavior='pass_through')
+        result=dict(status='path_found',request=self.req,path=path.tolist(),frame_id=self.req['frame_id'],
+            input_binding=dict(as_of=self.scene.record['as_of'],clock_domain=self.scene.record['clock_domain']))
+        result['result_binding']=fingerprint(result)
+        self.reference=reference_envelope(result,self.req,self.scene,None)
+
+    def command(self,controller,velocity):
+        result=controller.command(self.req,self.scene,dict(self.feedback,velocity=velocity),self.reference,
+            now=10.,clock_domain='synthetic')
+        self.assertEqual(result['status'],'candidate',result)
+        return result
+
+    def test_tight_arc_candidates_and_speed_recovery(self):
+        from navigation.planning.motion import twists
+        for velocity,recovering in zip(self.velocities,(False,True)):
+            with self.subTest(velocity=velocity):
+                controller=DwaController(self.cfg,self.motion,self.geometry);controller.diagnostics=True
+                result=self.command(controller,velocity)
+                sampling=result['sampling']
+                self.assertEqual(sampling['empty_window'],recovering)
+                self.assertLess(sampling['speed_limits']['pursuit'],self.motion['max_angular_rps']*1.05)
+                choices=np.asarray(sampling['choices'])
+                moving=choices[(choices[:,0]>0.)&(choices[:,1]>0.)]
+                self.assertGreater(len(moving),0)
+                self.assertTrue(np.all(moving[:,0]<1.05*moving[:,1]))
+                self.assertLessEqual(abs(choices[:,1]).max(),self.motion['max_angular_rps']+1e-9)
+                if recovering:
+                    np.testing.assert_allclose(moving,[[sampling['speed'],velocity[1]]],atol=1e-12)
+                else:
+                    forward_accel,forward_brake,_,_,angular_accel,angular_brake=motion_rates(self.motion)
+                    np.testing.assert_allclose(sampling['low'],[max(0.,velocity[0]-forward_brake*.1),
+                        max(0.,velocity[1]-angular_brake*.1)])
+                    np.testing.assert_allclose(sampling['high'],[velocity[0]+forward_accel*.1,
+                        velocity[1]+angular_accel*.1])
+                points=np.asarray(controller.result['trajectory']['points'])
+                times=np.diff(points[:,0]);rates=twists(points[:,1:],times)[:,2]
+                change=np.diff(np.r_[velocity[1],rates])
+                angular_accel,angular_brake=motion_rates(self.motion)[-2:]
+                self.assertTrue(np.all(change<=angular_accel*times+1e-9))
+                self.assertTrue(np.all(change>=-angular_brake*times-1e-9))
+
+    def test_arc_only_speed_recovery_obeys_its_explicit_radius(self):
+        motion=dict(self.motion,allow_in_place_rotation=False,min_turning_radius_m=1.05)
+        controller=DwaController(self.cfg,motion,self.geometry);controller.diagnostics=True
+        result=self.command(controller,[.24,.2])
+        sampling=result['sampling']
+        self.assertTrue(sampling['empty_window'])
+        np.testing.assert_allclose(sampling['choices'],[[0.,0.],
+            [sampling['speed'],sampling['speed']/motion['min_turning_radius_m']]],atol=1e-12)
+
+    def test_gpu_tight_arc_matches_cpu_decision_and_trajectory(self):
+        import torch
+        if not torch.cuda.is_available():self.skipTest('CUDA unavailable')
+        from perception.environment.device import DeviceGridSnapshot
+        from navigation.control.device import DeviceDwaBatch
+        batch=DeviceDwaBatch();batch.bind(DeviceGridSnapshot.seal(self.scene.geometry.metadata,
+            {k:torch.tensor(v,device='cuda') for k,v in self.scene.geometry.layers.items()}))
+        for velocity in self.velocities:
+            with self.subTest(velocity=velocity):
+                cpu=DwaController(self.cfg,self.motion,self.geometry)
+                gpu=DwaController(self.cfg,self.motion,self.geometry,device_batch=batch)
+                a=self.command(cpu,velocity);b=self.command(gpu,velocity)
+                np.testing.assert_allclose(a['velocity'],b['velocity'],atol=1e-10)
+                np.testing.assert_allclose(cpu.result['trajectory']['points'],gpu.result['trajectory']['points'],atol=1e-9)
 
 
 class DwaTests(unittest.TestCase):
@@ -39,6 +116,35 @@ class DwaTests(unittest.TestCase):
         self.assertTrue(content_valid(self.controller.result))
         again=self.controller.command(self.req,self.scene,self.feedback,self.reference,now=10.,clock_domain='synthetic')
         self.assertLessEqual(again['velocity'][0],self.motion['max_acceleration_mps2']*.1+1e-9)
+
+    def test_short_join_skips_unknown_endpoints_before_sweeping(self):
+        start=np.array([2.,2.,0.]);velocity=np.zeros(2)
+        path=np.array([[2.35,2.,0.],[2.5,2.,0.]])
+        projection=(0,0.,0.,path[0])
+        def check_pose(pose):
+            return 'free' if np.array_equal(pose,start) else 'unknown'
+        with patch('navigation.control.dwa.reconnect_paths') as connectors:
+            with self.assertRaisesRegex(ValueError,'^reference_join_unknown$'):
+                self.controller._reference_join(start,velocity,velocity,path,1,projection,None,check_pose)
+        connectors.assert_not_called()
+
+    def test_short_join_sweeps_distinct_candidates_at_multiple_endpoints(self):
+        start=np.array([2.,2.,0.]);velocity=np.zeros(2)
+        path=np.array([[2.35,2.,0.],[2.5,2.,0.],[2.6,2.,0.]])
+        projection=(0,0.,0.,path[0]);checked=[]
+        def connect(_,endpoint,*args,**kwargs):
+            for offset in (0.,0.,.001,.002):
+                middle=(start+endpoint)/2+[0.,offset,0.]
+                yield np.vstack([start,middle,endpoint])
+        def blocked(candidate):
+            checked.append(candidate)
+            return 'occupied'
+        with patch('navigation.control.dwa.reconnect_paths',side_effect=connect), \
+                patch('navigation.control.dwa.motion_valid',return_value=True):
+            with self.assertRaisesRegex(ValueError,'^reference_join_short_connection_candidates_exhausted$'):
+                self.controller._reference_join(start,velocity,velocity,path,1,projection,blocked,lambda _: 'free')
+        self.assertEqual([pose[-1,0] for pose in checked],[2.35,2.35,2.5,2.5])
+        self.assertEqual([round(pose[1,1],3) for pose in checked],[2.,2.001,2.,2.001])
 
     def test_follow_adjustment_is_used_for_control_without_changing_requested_goal(self):
         cells=np.zeros((60,60),np.int8)
@@ -85,8 +191,9 @@ class DwaTests(unittest.TestCase):
         feedback=dict(self.feedback,velocity=[.084,-.018])
         result=controller.command(self.req,self.scene,feedback,self.reference,now=10.,clock_domain='synthetic')
         self.assertEqual(result['status'],'candidate',result)
-        self.assertAlmostEqual(result['velocity'][0],.12);self.assertEqual(result['velocity'][1],0.)
-        self.assertIn([.12,0.],result['sampling']['choices'])
+        reachable=.084+motion['max_acceleration_mps2']*.1
+        self.assertAlmostEqual(result['velocity'][0],reachable);self.assertEqual(result['velocity'][1],0.)
+        self.assertIn([round(reachable,12),0.],result['sampling']['choices'])
         points=np.asarray(controller.result['trajectory']['points'])
         self.assertNotEqual(points[1,3],points[0,3])  # Existing yaw rate is predicted, not erased.
         checked=LocalSafety(self.geometry,motion,.05,simulation=True).gate(
@@ -100,11 +207,11 @@ class DwaTests(unittest.TestCase):
         self.assertEqual(result['status'],'path_found',result)
         ref=reference_envelope(result,req,self.scene,None)
         controller=DwaController(self.cfg,motion,self.geometry);controller.diagnostics=True
-        feedback=dict(self.feedback,velocity=[.24,.06])
+        feedback=dict(self.feedback,velocity=[.30,.06])
         output=controller.command(req,self.scene,feedback,ref,now=10.,clock_domain='synthetic')
         self.assertEqual(output['status'],'candidate',output)
         self.assertTrue(output['sampling']['empty_window'])
-        self.assertGreater(output['velocity'][0],.1);self.assertLess(output['velocity'][0],.24)
+        self.assertGreater(output['velocity'][0],.1);self.assertLess(output['velocity'][0],.30)
         self.assertEqual(output['velocity'][1],0.);self.assertFalse(output['minimum_command_blocked'])
 
     def test_startup_target_cannot_bypass_independent_obstacle_check(self):
@@ -116,7 +223,7 @@ class DwaTests(unittest.TestCase):
             request_binding=fingerprint(self.req),scene_binding=scene.record['input_fingerprint'],
             trajectory_as_of=10.,trajectory_binding='test_startup')
         checked=LocalSafety(self.geometry,motion,.05,simulation=True).gate(
-            proposal,self.req,scene,self.feedback,now=10.,clock_domain='synthetic',dt=.1)
+            proposal,self.req,scene,dict(self.feedback,pose=[2.03,2.,0.]),now=10.,clock_domain='synthetic',dt=.1)
         self.assertEqual(checked['state'],'stop_request')
         self.assertEqual(checked['reason'],'motion_sweep_occupied')
 
@@ -132,7 +239,9 @@ class DwaTests(unittest.TestCase):
         self.assertEqual(result['sampling']['speed_limits']['goal_approach'],.1)
         self.assertEqual(result['velocity'],[.1,0.])
         self.assertFalse(result['minimum_command_blocked'])
-        braking=controller.command(req,self.scene,dict(self.feedback,pose=[2.06,2.,0.],velocity=[.1,0.]),ref,now=10.,clock_domain='synthetic')
+        approaching=controller.command(req,self.scene,dict(self.feedback,pose=[2.04,2.,0.],velocity=[.1,0.]),ref,now=10.,clock_domain='synthetic')
+        self.assertFalse(approaching['approach_brake'])
+        braking=controller.command(req,self.scene,dict(self.feedback,pose=[2.05,2.,0.],velocity=[.1,0.]),ref,now=10.,clock_domain='synthetic')
         self.assertTrue(braking['approach_brake'])
         self.assertEqual(braking['velocity'],[0.,0.])
 
@@ -182,6 +291,30 @@ class DwaTests(unittest.TestCase):
         self.assertEqual(result['ranked_candidates'],result['certification_attempts']+result['unattempted_candidates'])
         self.assertFalse(result['selection_stopped_early'])
 
+    def test_timed_people_scoring_keeps_speed_slows_and_waits(self):
+        from perception.environment.context import fingerprint
+        from tests.test_navigation_prediction import track,tracked_scene
+        path=np.c_[np.linspace(2.,6.,21),np.full(21,2.),np.zeros(21)]
+        request=dict(self.req,goal=path[-1].tolist(),goal_behavior='pass_through')
+        settings=dict(self.controller.settings,max_compute_s=1.,certification_budget_s=.5)
+        for y,v,action in ((2.7,1.,'keep'),(1.,1.,'slow'),(2.,0.,'wait')):
+            with self.subTest(action=action):
+                scene=tracked_scene([track(3.35,y,(0.,v,0.))])
+                reference_result=dict(status='path_found',request=request,path=path.tolist(),frame_id=request['frame_id'],
+                    input_binding=dict(as_of=scene.record['as_of'],clock_domain=scene.record['clock_domain']))
+                reference_result['result_binding']=fingerprint(reference_result)
+                reference=reference_envelope(reference_result,request,scene,None)
+                controller=DwaController(self.cfg,self.motion,self.geometry,settings=settings)
+                feedback=dict(self.feedback,pose=[2.,2.,0.],velocity=[.45,0.])
+                result=controller.command(request,scene,feedback,reference,now=10.,clock_domain='synthetic')
+                self.assertEqual(result['status'],'candidate',result)
+                self.assertTrue(controller.result['trajectory']['people_check']['valid'])
+                if action=='keep':self.assertGreaterEqual(result['velocity'][0],.45)
+                elif action=='slow':self.assertTrue(0.<result['velocity'][0]<.45,result)
+                else:
+                    self.assertEqual(result['velocity'],[0.,0.])
+                    self.assertTrue(result['yielding_to_person'])
+
     def test_late_people_check_cannot_publish_a_previously_free_candidate(self):
         model=self.controller._model(self.scene);original=model.check;clock=[0.]
         def late(*args,**kwargs):
@@ -217,14 +350,14 @@ class DwaTests(unittest.TestCase):
             self.assertFalse(result['executable'])
 
     def test_new_thin_wall_forces_deceleration_and_never_uses_reference_as_free_space(self):
-        # Keep the wall inside the current profile's predicted stopping range.
-        cells=np.zeros((60,60),np.int8);cells[:,28]=100;current=bundle(cells)
+        # Faster candidates reach the wall within the prediction horizon.
+        cells=np.zeros((60,60),np.int8);cells[:,24]=100;current=bundle(cells)
         f=dict(self.feedback,velocity=[.4,0.])
         r=self.controller.command(self.req,current,f,self.reference,now=10.,clock_domain='synthetic')
         self.assertEqual(r['status'],'candidate',r)
         self.assertLessEqual(r['velocity'][0],.4+1e-9)
         self.assertGreater(sum(r['rejections'].values()),0)
-        self.assertEqual(current.geometry.layers['occupancy'][20,28],100)
+        self.assertEqual(current.geometry.layers['occupancy'][20,24],100)
 
     def test_speed_recovery_keeps_actual_initial_state_and_can_reduce_without_full_stop(self):
         f=dict(self.feedback,velocity=[.95,0.])
@@ -269,11 +402,19 @@ class DwaTests(unittest.TestCase):
                 runtime.tick(now=10.1,clock_domain='synthetic')
                 self.assertEqual(runtime.worker.job['request'],renewed)
 
-    def test_progress_monitor_distinguishes_reverse_and_rotation_from_stopping(self):
+    def test_zero_velocity_without_obstacle_evidence_does_not_request_detour(self):
         with ReferenceRuntime(self.cfg,self.motion,self.geometry,worker_factory=FakeWorker) as runtime:
-            for i,velocity in enumerate(([-.2,0.],[-.2,0.],[0.,.2],[0.,.2],[0.,0.],[0.,0.])):
-                runtime.note_control(dict(proposal=dict(status='candidate',velocity=velocity)),monotonic_s=i)
-                self.assertEqual(runtime.need_replan,i==5)
+            from tests.navigation_fixtures import scene_at
+            for i,velocity in enumerate(([-.2,0.],[0.,.2],[0.,0.],[0.,0.])):
+                stamp=10.+i
+                scene=scene_at(stamp)
+                runtime.update(self.req,scene,None,now=stamp)
+                before=runtime.need_replan
+                outcome=runtime.note_control(dict(request=self.req,stamp_s=stamp,clock_domain='synthetic',
+                    scene_binding=scene.record['input_fingerprint'],feedback={'status':'valid'},
+                    proposal=dict(status='candidate',velocity=velocity)))
+                self.assertEqual(outcome['status'],'clear' if any(velocity) else 'unknown')
+                self.assertEqual(before,runtime.need_replan)
 
     def test_reference_recovers_after_short_outage_without_refreshing_source_time(self):
         with ReferenceRuntime(self.cfg,self.motion,self.geometry,worker_factory=FakeWorker) as runtime:

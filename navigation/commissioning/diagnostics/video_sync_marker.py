@@ -7,7 +7,7 @@ import time
 
 
 def main(argv=None):
-    parser=argparse.ArgumentParser(description=__doc__)
+    parser=argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--events',required=True)
     parser.add_argument('--ready',required=True)
     parser.add_argument('--stop-file',required=True)

@@ -33,7 +33,8 @@ with log.open('a') as out:
 if 'load_vehicle_profile' in source and os.environ.get('TEST_PROFILE_FAIL'): sys.exit(1)
 if 'rosgraph' in source and os.environ.get('TEST_CLOCK_FAIL'): sys.exit(1)
 if 'follow_settings' in source: sys.exit('fixture stopped at T2 asset validation')
-if 's.bind(' in source: sys.exit('fixture stopped before ROS starts')
+if 's.bind(' in source and not os.environ.get('TEST_REPLAY_CONFIG'): sys.exit('fixture stopped before ROS starts')
+if 'yaml.safe_load' in source and 'catalog' in source: sys.exit('fixture stopped after selecting the floor preset')
 ''')
         fake.chmod(0o755)
         taskset=self.root/'taskset'
@@ -45,7 +46,7 @@ with pathlib.Path(os.environ['TEST_LAUNCH_LOG']).open('a') as out: out.write('ta
         self.log=self.root/'calls'
         self.env=dict(os.environ,SOCIAL_NAV_PYTHON=str(fake),TEST_LAUNCH_LOG=str(self.log),
                       PATH=str(self.root)+os.pathsep+os.environ['PATH'])
-        for key in ('TEST_PROFILE_FAIL','TEST_CLOCK_FAIL'):
+        for key in ('TEST_PROFILE_FAIL','TEST_CLOCK_FAIL','TEST_REPLAY_CONFIG'):
             self.env.pop(key,None)
 
     def run_script(self,script,*args,**env):
@@ -63,22 +64,25 @@ with pathlib.Path(os.environ['TEST_LAUNCH_LOG']).open('a') as out: out.write('ta
         obs=shlex.split(observe.stdout);exe=shlex.split(execute.stdout)
         self.assertNotIn('--execute',obs);self.assertNotIn('--chassis-port',obs)
         self.assertIn('--execute',exe);self.assertIn('--chassis-port',exe)
-        self.assertIn('navigation/commissioning/interactive_observation.yaml',obs)
-        self.assertIn('navigation/commissioning/interactive.yaml',exe)
         for command in (obs,exe):
+            self.assertEqual(command[command.index('--config')+1],'navigation/commissioning/interactive.yaml')
             self.assertNotIn('--motion-profile',command)
         for flag in ('--environment-update-hz','--environment-window-m','--vehicle-profile'):
             self.assertEqual(obs[obs.index(flag)+1],exe[exe.index(flag)+1])
         self.assertEqual(self.calls(),'')
 
-    def test_agent_observation_uses_agent_map_without_enabling_execution(self):
-        result=self.run_script('scripts/interactive.sh','observe','--dry-run','--agent-observations')
-        self.assertEqual(result.returncode,0,result.stderr)
-        command=shlex.split(result.stdout)
-        self.assertEqual(command[command.index('--config')+1],'navigation/commissioning/interactive_agent.yaml')
-        self.assertIn('--agent-observations',command)
-        self.assertNotIn('--execute',command)
-        self.assertNotIn('--chassis-port',command)
+    def test_agent_observation_selects_floor_without_enabling_execution(self):
+        for floor_args,preset in (((),'interactive.yaml'),
+                                  (('--floor','floor2'),'interactive.yaml'),
+                                  (('--floor','floor1'),'interactive_floor1.yaml')):
+            with self.subTest(floor_args=floor_args):
+                result=self.run_script('scripts/interactive.sh','observe','--dry-run','--agent-observations',*floor_args)
+                self.assertEqual(result.returncode,0,result.stderr)
+                command=shlex.split(result.stdout)
+                self.assertEqual(command[command.index('--config')+1],f'navigation/commissioning/{preset}')
+                self.assertIn('--agent-observations',command)
+                self.assertNotIn('--execute',command)
+                self.assertNotIn('--chassis-port',command)
         self.assertEqual(self.calls(),'')
 
     def test_follow_observation_defaults_to_jpeg_80_and_allows_png(self):
@@ -140,6 +144,7 @@ with pathlib.Path(os.environ['TEST_LAUNCH_LOG']).open('a') as out: out.write('ta
         result=self.run_script('scripts/interactive.sh','preflight')
         self.assertEqual(result.returncode,0,result.stderr)
         self.assertIn("'runtime.preflight'",self.calls())
+        self.assertIn("'--config', 'navigation/commissioning/interactive.yaml'",self.calls())
 
     def test_explicit_python_takes_precedence_over_local_activation(self):
         activate=self.root/'outputs/runtime/environment/activate.sh'
@@ -172,6 +177,17 @@ with pathlib.Path(os.environ['TEST_LAUNCH_LOG']).open('a') as out: out.write('ta
         self.assertIn('fixture stopped before ROS starts',result.stderr)
         self.assertEqual(self.calls(),"python ['-B', '-', '11329']\n")
 
+    def test_replay_selects_the_matching_floor_preset(self):
+        bag=self.root/'fixture.bag';bag.touch()
+        for floor,preset in (('floor1','interactive_floor1.yaml'),('floor2','interactive.yaml')):
+            with self.subTest(floor=floor):
+                result=self.run_script('scripts/t2_bag_replay.sh','--bag',str(bag),'--t2-backend','dspark',
+                                       '--floor',floor,TEST_REPLAY_CONFIG='1')
+                self.assertEqual(result.returncode,1,result.stderr)
+                self.assertIn('fixture stopped after selecting the floor preset',result.stderr)
+                self.assertIn(repr(f'navigation/commissioning/{preset}'),self.calls())
+                self.log.unlink()
+
     def test_invalid_mode_never_starts(self):
         for kind,argument in [('observe','--execute'),('execute','--start')]:
             result=self.run_script('scripts/interactive.sh',kind,argument)
@@ -184,6 +200,13 @@ with pathlib.Path(os.environ['TEST_LAUNCH_LOG']).open('a') as out: out.write('ta
         self.assertIn("'runtime.interactive'",self.calls())
         self.assertIn("'--bag'",self.calls())
         self.assertNotIn('taskset',self.calls())
+
+    def test_commissioning_forwards_frozen_profile_and_request_to_interactive(self):
+        options = ('--live', '--execute', '--vehicle-profile', 'frozen vehicle.yaml',
+                   '--motion-config', 'frozen motion.yaml', '--commissioning-request', 'request.json')
+        result = self.run_script('scripts/interactive.sh', *options)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls(), "python "+repr(['-B', '-m', 'runtime.interactive', *options])+"\n")
 
 
 if __name__=='__main__':unittest.main()

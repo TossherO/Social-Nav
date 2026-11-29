@@ -10,6 +10,7 @@ from navigation.planning.people import PeopleModel,social_groups
 from navigation.planning.footprint import VehicleGeometry
 from navigation.planning.motion import load_motion_config
 from navigation.safety.guard import LocalSafety
+from navigation.safety.config import load_safety_config
 from navigation.tasks import TaskPolicy
 from tests.navigation_fixtures import grid,request,asset
 from tests.test_environment_scene import person
@@ -48,6 +49,35 @@ class PredictionTests(unittest.TestCase):
         self.assertEqual(model.summary()['unknown_velocities'],1)
         self.assertEqual(model.summary()['unknown_velocity_policy'],'current_occupancy_hold_not_measured_motion')
 
+    def test_gaussian_preserves_position_velocity_cross_covariance_and_unknown_occupancy(self):
+        moving=track(3.,4.,(.5,-1.,0.))
+        P=np.diag([.09,.16,.04,.05]);P[0,2]=P[2,0]=.03;P[1,3]=P[3,1]=-.04
+        full=np.zeros((10,10));indices=[0,1,7,8];full[np.ix_(indices,indices)]=P
+        moving['covariance']=full.ravel().tolist()
+        unknown=track(4.,4.,None,id='b');unknown['covariance']=None
+        model=PeopleModel(tracked_scene([moving,unknown]),self.cfg)
+        centers,cov,radii=model.gaussians([10.,12.])
+        F=np.c_[np.eye(2),2*np.eye(2)]
+        process=(.5*self.cfg['risk_acceleration_sigma_mps2']*2**2)**2
+        np.testing.assert_allclose(centers,[[[3.,4.],[4.,4.]],[[4.,2.],[4.,4.]]])
+        np.testing.assert_allclose(cov[1,0],F@P@F.T+process*np.eye(2))
+        np.testing.assert_allclose(cov[:,1],np.broadcast_to(self.cfg['risk_fallback_position_sigma_m']**2*np.eye(2),(2,2,2)))
+        np.testing.assert_allclose(radii,self.cfg['body_radius_m'])
+
+    def test_soft_risk_uses_the_footprint_and_arrival_time(self):
+        target=track(3.,1.,(0.,1.,0.));target['covariance']=None
+        model=PeopleModel(tracked_scene([target]),self.cfg)
+        pose=[[2.55,2.,0.]]
+        peak,mean=model.risk(pose,[1.],self.geometry)
+        self.assertEqual((peak,mean),(1.,1.))
+        self.assertLess(model.risk(pose,[0.],self.geometry)[0],.06)
+        # The same poses include a longer dwell at the conflict in the second trajectory.
+        timed_poses=[[2.,2.,0.],[2.55,2.,0.],[2.55,2.,0.],[2.,2.,0.]]
+        self.assertGreater(model.risk(timed_poses,[0.,.75,1.25,2.],self.geometry)[1],
+            model.risk(timed_poses,[0.,.1,.25,2.],self.geometry)[1])
+        expired=PeopleModel(tracked_scene([track(stamp=8.)]),self.cfg)
+        self.assertEqual(expired.risk(pose,[1.],self.geometry),(0.,0.))
+
     def test_retired_people_model_is_rejected_explicitly(self):
         with self.assertRaisesRegex(ValueError,'Unsupported people prediction model'):
             PeopleModel(tracked_scene([]),dict(self.cfg,prediction_model='bounded'))
@@ -81,7 +111,7 @@ class PredictionTests(unittest.TestCase):
         self.assertGreater(grouped,individual);np.testing.assert_array_equal(before,scene.geometry.layers['occupancy'])
 
     def test_independent_safety_rejects_future_crossing_even_for_a_bound_proposal(self):
-        scene=tracked_scene([track(2.8,3.5,(0.,-1.5,0.))]);motion=load_motion_config();req=request('local')
+        scene=tracked_scene([track(2.65,3.,(0.,-1.5,0.))]);motion=load_motion_config();req=request('local')
         guard=LocalSafety(self.geometry,motion,.05,people_settings=self.cfg,simulation=True)
         f=dict(status='valid',source='synthetic',pose=[2,2,0],velocity=[.6,0],stamp_s=10.,clock_domain='synthetic',local_identity=['test',0,'odom'])
         p=dict(status='candidate',control_mode='dwa',velocity=[.7,0],request_binding=fingerprint(req),scene_binding=scene.record['input_fingerprint'],trajectory_as_of=10.,trajectory_binding='synthetic')
@@ -92,19 +122,23 @@ class PredictionTests(unittest.TestCase):
         motion=load_motion_config();req=request('local')
         feedback=dict(status='valid',source='synthetic',pose=[2.,2.,0.],velocity=[.3,0.],stamp_s=10.,
             clock_domain='synthetic',local_identity=['test',0,'odom'])
-        def check(person,age):
+        def check(person,age,settings=None):
             scene=tracked_scene([person])
             proposal=dict(status='candidate',control_mode='dwa',velocity=[.336,0.],request_binding=fingerprint(req),
                 scene_binding=scene.record['input_fingerprint'],trajectory_as_of=10.,trajectory_binding='synthetic')
-            guard=LocalSafety(self.geometry,motion,.05,people_settings=self.cfg,shadow=True)
+            guard=LocalSafety(self.geometry,motion,.05,settings=settings,people_settings=self.cfg,shadow=True)
             return guard.gate(proposal,req,scene,feedback,now=10.+age,clock_domain='synthetic',dt=.1)
         for age in (0.,.1):
-            far=check(track(3.,3.5,(0.,-1.,0.)),age)
+            person=track(3.,3.5,(0.,-1.,0.))
+            current=check(person,age)
+            self.assertEqual(current['state'],'allowed',current)
+            self.assertAlmostEqual(current['people_check']['hard_horizon_s'],age+0.5)
+            far=check(person,age,dict(load_safety_config(),prediction_s=1.5))
             self.assertEqual(far['state'],'allowed',far)
             self.assertAlmostEqual(far['people_check']['hard_horizon_s'],age+1.)
             self.assertFalse(far['people_check']['full_forecast_clear'])
             self.assertGreater(far['people_check']['future_conflict_duration_s'],0.)
-            near=check(track(2.8,3.,(0.,-1.5,0.)),age)
+            near=check(track(2.5,2.9,(0.,-1.5,0.)),age)
             self.assertEqual(near['reason'],'predicted_people_collision')
             self.assertEqual(near['velocity'],[0.,0.])
 
@@ -116,14 +150,15 @@ class PredictionTests(unittest.TestCase):
             clock_domain='synthetic',local_identity=['test',0,'odom'])
         proposal=dict(status='candidate',control_mode='dwa',velocity=[.8,0.],request_binding=fingerprint(req),
             scene_binding=scene.record['input_fingerprint'],trajectory_as_of=10.,trajectory_binding='synthetic')
-        result=LocalSafety(self.geometry,motion,.05,people_settings=self.cfg,shadow=True).gate(
+        result=LocalSafety(self.geometry,motion,.05,settings=dict(load_safety_config(),prediction_s=1.5),
+            people_settings=self.cfg,shadow=True).gate(
             proposal,req,scene,feedback,now=10.,clock_domain='synthetic',dt=.1)
         self.assertEqual(result['reason'],'motion_sweep_occupied')
         self.assertEqual(result['velocity'],[0.,0.])
 
     def test_independent_gate_rejects_people_collision_without_changing_the_selected_velocity(self):
         geometry=self.geometry;motion=load_motion_config()
-        scene=tracked_scene([track(2.8,3.5,(0.,-1.5,0.))]);req=request('local')
+        scene=tracked_scene([track(2.65,3.,(0.,-1.5,0.))]);req=request('local')
         feedback=dict(status='valid',source='synthetic',pose=[2.,2.,0.],velocity=[.6,0.],stamp_s=10.,clock_domain='synthetic',local_identity=['test',0,'odom'])
         proposal=dict(status='candidate',control_mode='dwa',velocity=[.7,0.],request_binding=fingerprint(req),
             scene_binding=scene.record['input_fingerprint'],trajectory_as_of=10.,trajectory_binding='synthetic_checked')

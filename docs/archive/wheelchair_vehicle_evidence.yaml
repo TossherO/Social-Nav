@@ -1,0 +1,118 @@
+# 本车试验参数的来源及历史依据。以下路径均相对于仓库根目录。
+# 当时采用了用户确认用于试验的候选协议。厂商协议、固件断发时限和保证制动能力均未获独立确认。
+# 车辆标识的来源说明。
+identity:
+  # 来源或数据类型。
+  kind: local_software_label
+  # 该记录或判断的适用范围。
+  scope: this_wheelchair_and_current_test_records
+  # 该记录的补充说明。
+  note: 本机轮椅标识，不代表厂商型号或控制器序列号。
+# 用户对试验参数适用性的判断。
+user_trial_assessment:
+  # 记录日期。
+  date: '2026-11-08'
+  # 记录的声明。
+  statement: 用户确认填写的数值适合作为本次试验参数，并要求整理档案中的注释和状态。
+  # 该记录或判断的适用范围。
+  scope: 用户对试验参数适用性的判断，不代表已取得固件资料或完成物理上界验证。
+# 当前速度与反馈门限的来源及适用范围。
+user_selected_speed_thresholds:
+  # 该状态不代表已测得实际运动能力。
+  status: user_selected_software_thresholds_not_physical_limits
+  # 选择依据和未覆盖的实际响应。
+  note: 用户要求按当前运动档位设置软件临界值；实际速度上界、超调与新速度下停车时间尚未确认。
+# 用户选择的试验假设及其来源。
+requested_scheme_one:
+  # 记录日期。
+  date: '2026-11-08'
+  # 当前状态。
+  status: user_selected_assumptions_not_verified_vehicle_capability
+  # 可追溯的来源记录路径。
+  reference: outputs/navigation/vehicle_profile_review_20261108/empirical_draft/vehicle_evidence.yaml
+  # 该记录的补充说明。
+  note: 用户明确要求将方案一的加速度和制动假设写入执行档案；这些数值尚无本车物理上界或保证制动依据。
+# 车辆轮廓及雷达到车体的外参。
+geometry:
+  # 确认状态说明。
+  confirmation: user_confirmed_current_rectangular_footprint_and_lidar_to_base_transform
+  # 可追溯的来源记录路径。
+  reference: docs/archive/wheelchair_geometry_reference.json
+  # 来源文件的 SHA-256 摘要。
+  reference_sha256: f43c11c01e0236abc63a2ef35454aafaf590d70a50203fe33caa746ba02c7679
+# 实机执行准备及其限制。
+execution_preparation:
+  # 当前状态。
+  status: candidate_settings_not_physical_acceptance
+  # 底盘通信记录的来源。
+  wire_reference: outputs/navigation/ground_probe/turns_higher_speed_20261107/review.json
+  # 时序分析的来源。
+  timing_reference: outputs/navigation/combined_stop_20261107/analysis.json
+  # 该记录的补充说明。
+  note: 起步观测包含爬升和死区，预算及填写的制动和超时数值均为假设，未确认固件超时或保证制动能力。
+# 待补充的本车测量及已有观察。
+remaining_measurements:
+  # 可追溯的来源记录路径。
+  reference: outputs/navigation/remaining_measurements/review_20261108/report.md
+  # 已有观察覆盖的动作阶段。
+  observed_stages: [left_braking, right_braking, forward_silence]
+  # 现场操作人员报告。
+  operator_report: automatic_stop_without_intervention_electric_mode_normal
+  # 是否已确认控制器固件的失联超时配置。
+  configured_firmware_watchdog_known: false
+  # 是否已确认可保证的制动能力。
+  guaranteed_braking_confirmed: false
+# 实机执行条件审查记录。
+execution_audit:
+  # 可追溯的来源记录路径。
+  reference: outputs/navigation/vehicle_profile_review_20261108/report.md
+  # 当前状态。
+  status: incomplete_execution_requirements
+# 底盘控制器资料核查记录。
+controller_source_review:
+  # 可追溯的来源记录路径。
+  reference: outputs/navigation/vehicle_profile_review_20261108/source_review.md
+  # 协议文档与观测帧长度是否存在冲突。
+  protocol_document_conflicts_with_observed_frame_lengths: true
+  # 是否已确认固件失联超时。
+  firmware_watchdog_known: false
+# 经验观察与离线场景推测的记录。
+empirical_draft:
+  # 可追溯的来源记录路径。
+  reference: outputs/navigation/vehicle_profile_review_20261108/empirical_draft/report.md
+  # 当前状态。
+  status: approximate_observations_and_offline_scenarios_not_execution_limits
+# 停车时间窗口敏感性分析的记录。
+stopping_window_sensitivity:
+  # 可追溯的来源记录路径。
+  reference: outputs/navigation/vehicle_profile_review_20261108/empirical_draft/stopping_windows.json
+  # 当前状态。
+  status: threshold_sensitive_not_firmware_timeout_or_guaranteed_stop
+# 陀螺仪转向与停车观察的记录。
+gyro_turn_observations:
+  # 可追溯的来源记录路径。
+  reference: outputs/navigation/vehicle_profile_review_20261108/empirical_draft/gyro_stopping.json
+  # 当前状态。
+  status: same_imu_as_lio_not_independent_calibration
+# 倒车观察的记录。
+reverse_observation:
+  # 可追溯的来源记录路径。
+  reference: outputs/navigation/vehicle_profile_review_20261108/offline_trajectory/report.md
+  # 现场操作人员报告。
+  operator_report: reverse_automatic_stop_without_intervention
+  # 是否已确认可保证的制动能力。
+  guaranteed_braking_confirmed: false
+# 视频与断发观察的记录。
+video_silence_observation:
+  # 可追溯的来源记录路径。
+  reference: outputs/navigation/video_silence/20261108_183312_622008/review/report.md
+  # 当前状态。
+  status: aborted_on_candidate_reverse_then_active_zero
+  # 是否已确认固件失联超时。
+  firmware_watchdog_known: false
+# 独立停车链路的审查记录。
+independent_stop_chain_review:
+  # 可追溯的来源记录路径。
+  reference: outputs/navigation/vehicle_profile_review_20261108/loss_boundary/report.md
+  # 当前状态。
+  status: communication_loss_stop_not_confirmed

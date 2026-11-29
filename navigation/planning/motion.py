@@ -1,35 +1,116 @@
 """Explicit offline motion assumptions and causal velocity from algorithm poses."""
 from pathlib import Path
 import json
+import math
 import numpy as np
 import yaml
 from perception.environment.context import fingerprint
 from perception.environment.storage import content_hash
 from perception.mapping_localization.context import pose_matrix
+from navigation.kinematics import DIRECTIONAL_RATE_AXES, minimum_turning_radius, stopping_travel, validate_directional_rates
 from .backend import ROOT
 from .footprint import wrap
 
 
-def load_motion_config(path=None, *, profile=None):
-    default=Path(__file__).with_name('configs')/'motion.yaml'
-    source=Path(path or default)
+DEFAULT_MOTION_CONFIG = ROOT / 'configs' / 'wheelchair_vehicle.yaml'
+MOTION_LIMIT_FIELDS = ('max_forward_mps', 'max_reverse_mps', 'max_angular_rps',
+                       'max_acceleration_mps2', 'max_angular_acceleration_rps2')
+_VEHICLE_FORMAT = 'wheelchair_vehicle_profile'
+_DAILY_PROFILE = 'navigation_motion'
+_DAILY_ALIASES = (None, _DAILY_PROFILE, 'normal', 'trial')
+
+
+def _normalize_forward_acceleration(settings):
+    """Keep one internal forward rate for new configurations and old frozen runs."""
+    if 'max_forward_acceleration_mps2' not in settings:
+        return settings
+    if 'max_acceleration_mps2' in settings:
+        raise ValueError('Motion configuration declares both max_forward_acceleration_mps2 and max_acceleration_mps2')
+    settings = dict(settings)
+    value = settings.pop('max_forward_acceleration_mps2')
+    if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+        raise ValueError('Expected a positive finite max_forward_acceleration_mps2')
+    settings['max_acceleration_mps2'] = value
+    return settings
+
+
+def motion_profile_name(document, profile=None):
+    """Record the canonical vehicle profile or the selected name in an older snapshot."""
+    if not isinstance(document, dict):
+        raise ValueError('Motion configuration must be a mapping')
+    if document.get('format') == _VEHICLE_FORMAT and profile in _DAILY_ALIASES:
+        return _DAILY_PROFILE
+    return document.get('default_profile') if profile is None else profile
+
+
+def _vehicle_motion(document):
+    from navigation.control.config import load_motion_estimation_config
+
+    measured = document.get('measured_limits')
+    if not isinstance(measured, dict):
+        raise ValueError('measured_limits must be a mapping')
+    limits = {}
+    for field in MOTION_LIMIT_FIELDS:
+        value = measured.get(field)
+        if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+            raise ValueError('Positive measured limit required: ' + field)
+        limits[field] = value
+
+    if _DAILY_PROFILE in document:
+        navigation = document[_DAILY_PROFILE]
+        if not isinstance(navigation, dict):
+            raise ValueError('navigation_motion must be a mapping')
+        motion = {**limits, **_normalize_forward_acceleration(navigation)}
+    else:
+        # Older vehicle profiles did not select their own navigation settings.
+        motion = load_motion_config()
+        for field in DIRECTIONAL_RATE_AXES:
+            motion.pop(field, None)
+
+    for field, limit in limits.items():
+        value = motion[field]
+        if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+            raise ValueError('Invalid motion setting: ' + field)
+        if value > limit:
+            if field == 'max_acceleration_mps2' and 'max_forward_acceleration_mps2' in document.get(_DAILY_PROFILE, {}):
+                raise ValueError('max_forward_acceleration_mps2 exceeds measured limit: max_acceleration_mps2')
+            raise ValueError('Selected motion exceeds measured limit: ' + field)
+
+    estimation = load_motion_estimation_config()
+    validate_directional_rates(motion, limits)
+    if _DAILY_PROFILE in document and estimation.keys() & document[_DAILY_PROFILE].keys():
+        raise ValueError('Motion estimation settings belong in the control configuration')
+    return {**motion, **estimation}
+
+
+def load_motion_config(path=None, *, profile=None, live=False):
+    source=Path(path or DEFAULT_MOTION_CONFIG).expanduser()
     cfg=yaml.safe_load(source.read_text())
-    if not isinstance(cfg,dict):raise ValueError('Motion configuration must be a mapping')
-    if 'profiles' in cfg or 'common' in cfg or 'default_profile' in cfg:
+    name = motion_profile_name(cfg, profile)
+    if cfg.get('format') == _VEHICLE_FORMAT:
+        if name != _DAILY_PROFILE:
+            if live:
+                raise ValueError('Only navigation_motion can be selected from a vehicle profile in a live session')
+            raise ValueError(f'Unknown motion profile: {name}. Use --motion-config for an offline comparison.')
+        if source.resolve() == DEFAULT_MOTION_CONFIG and _DAILY_PROFILE not in cfg:
+            raise ValueError('Default vehicle configuration requires navigation_motion')
+        cfg = _vehicle_motion(cfg)
+    elif 'profiles' in cfg or 'common' in cfg or 'default_profile' in cfg:
         if set(cfg)!={'default_profile','common','profiles'} or not isinstance(cfg['common'],dict) or not isinstance(cfg['profiles'],dict):
             raise ValueError('Motion profiles require default_profile, common and profiles')
-        name=cfg['default_profile'] if profile is None else profile
         if not isinstance(name,str) or name not in cfg['profiles'] or not isinstance(cfg['profiles'][name],dict):
             raise ValueError('Unknown motion profile: '+str(name))
-        selected=cfg['profiles'][name]
-        required={'max_forward_mps','max_reverse_mps','max_angular_rps','max_acceleration_mps2','max_angular_acceleration_rps2'}
-        if not required<=selected.keys() or set(selected)&set(cfg['common']):
+        selected=_normalize_forward_acceleration(cfg['profiles'][name])
+        common=_normalize_forward_acceleration(cfg['common'])
+        if not set(MOTION_LIMIT_FIELDS)<=selected.keys() or set(selected)&set(common):
             raise ValueError('Motion profile must declare all limits without overriding common settings')
-        cfg=dict(cfg['common'],**selected)
+        cfg=dict(common,**selected)
     elif profile is not None:
         raise ValueError('A flat motion configuration does not define profiles')
     else:
-        defaults=yaml.safe_load(default.read_text())['common']
+        from navigation.control.config import load_motion_estimation_config
+        cfg=_normalize_forward_acceleration(cfg)
+        defaults = load_motion_estimation_config()
         for key in ('stationary_min_window_s','stationary_position_span_m','stationary_yaw_span_rad',
                     'stationary_max_linear_mps','stationary_max_angular_rps'):
             cfg.setdefault(key,defaults[key])
@@ -44,7 +125,11 @@ def load_motion_config(path=None, *, profile=None):
     cfg.setdefault('allow_in_place_rotation',False)
     if cfg['model']!='differential' or any(type(cfg[k]) is not bool for k in ('parameters_assumed','allow_reverse','allow_in_place_rotation')):
         raise ValueError('Explicit differential model and assumption/reverse flags are required')
+    if minimum_turning_radius(cfg) is None:
+        # Older differential-drive profiles also recorded a search radius.
+        cfg.pop('min_turning_radius_m', None)
     if cfg.get('collision_backend','cpu') not in ('cpu','cuda'):raise ValueError('Unknown collision backend')
+    validate_directional_rates(cfg)
     for k,v in cfg.items():
         if k not in ('model','parameters_assumed','allow_reverse','allow_in_place_rotation','performance_reference','performance_profile','parameter_provenance','collision_backend','collision_library'):
             if not np.isfinite(v) or v<=0:raise ValueError('Invalid motion setting: '+k)
@@ -55,9 +140,46 @@ def load_motion_config(path=None, *, profile=None):
     return cfg
 
 
+def planning_motion_constraints(motion):
+    constraints = dict(allow_reverse=motion['allow_reverse'],
+                       allow_in_place_rotation=motion.get('allow_in_place_rotation', False))
+    radius = minimum_turning_radius(motion)
+    if radius is not None:
+        constraints['min_turning_radius_m'] = radius
+    return constraints
+
+
 def identity(scene):
     r=scene.record
     return [r['session_id'],r['generation'],r['frame_id']]
+
+
+def reference_start_motion(state, scene, limits):
+    """Bind measured longitudinal and angular motion to the source of this search."""
+    if not isinstance(state, dict) or state.get('status') != 'valid' or state.get('local_identity') != identity(scene):
+        return None
+    record = scene.record
+    stamp = state.get('stamp_s')
+    if (state.get('clock_domain') != record['clock_domain'] or not isinstance(stamp, (float, int))
+            or not 0 <= record['as_of'] - stamp <= limits['state_max_age_s']):
+        return None
+    velocity = np.asarray(state.get('velocity'), float)
+    if not np.isfinite(velocity).all():
+        return None
+    source = state.get('source', '')
+    if source == 'causal_algorithm_pose_intervals' and state.get('input_fingerprint') and velocity.shape == (3,):
+        if abs(velocity[1]) > limits['max_initial_lateral_mps']:
+            return None
+        velocity = velocity[[0, 2]]
+        source_binding = state['input_fingerprint']
+    elif record['clock_domain'] == 'simulation' and velocity.shape == (2,) and source.startswith('synthetic_'):
+        source_binding = fingerprint(state)
+    else:
+        return None
+
+    travel = stopping_travel(velocity, limits)
+    return dict(scene_binding=record['input_fingerprint'], stamp_s=stamp, source=source,
+                source_binding=source_binding, velocity_and_stopping_travel=velocity.tolist() + travel.tolist())
 
 
 def estimate_motion(rows,scene,geometry,config):

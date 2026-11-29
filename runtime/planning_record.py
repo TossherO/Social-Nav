@@ -66,6 +66,8 @@ class PlanningRecorder:
                         name=self._save_scene(job['scene'])
                         fields={k:job[k] for k in ('job_id','epoch','request','now','clock_rate','sent_mono')}
                         fields['reference_obstacles']=job.get('reference_obstacles',())
+                        fields.update((key,job[key]) for key in ('start_motion','fresh_route',
+                            'verified_reference_cursor','people_detour','reference_obstacle_version') if key in job)
                         self._json(self.directory/'queries'/(str(job['job_id'])+'.json'),dict(fields,scene_binding=name))
                         self.jobs.add(job['job_id'])
                     if reply is not None and reply[0]['job_id'] not in self.replies:

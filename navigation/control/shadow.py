@@ -9,15 +9,22 @@ import yaml
 from perception.environment.context import fingerprint
 from perception.mapping_localization.context import pose_matrix
 from navigation.planning.motion import estimate_motion,identity
+from .config import load_control_section
 from .tracking import goal_feedback
 
 TOPICS=dict(observation='/navigation/shadow/observation',proposal='/navigation/shadow/proposal',
     state='/navigation/shadow/state',velocity='/navigation/shadow/velocity',override='/navigation/shadow/override')
 
 
-def load_config(path=None):
-    cfg=yaml.safe_load(Path(path or Path(__file__).with_name('shadow.yaml')).read_text())
-    if any(not np.isfinite(v) or v<=0 for v in cfg.values()) or not .01<=cfg['period_s']<=.2:
+def load_config(path=None, *, period_s=None):
+    cfg = load_control_section('shadow', path)
+    if period_s is not None:
+        cfg['period_s'] = period_s
+    elif not path or 'period_s' not in cfg:
+        runtime = Path(__file__).resolve().parents[2] / 'configs/runtime.yaml'
+        cfg['period_s'] = yaml.safe_load(runtime.read_text())['control_period_s']
+    if (any(type(v) not in (int, float) or not np.isfinite(v) or v <= 0 for v in cfg.values())
+            or not .01 <= cfg['period_s'] <= .2):
         raise ValueError('Invalid shadow timing')
     if type(cfg['inbox_size']) is not int or not 2<=cfg['inbox_size']<=64:raise ValueError('Invalid shadow inbox')
     return cfg
@@ -77,16 +84,32 @@ class _ShadowOutput:
 
 class DwaShadowController(_ShadowOutput):
     """Direct bounded velocity selection, sharing the existing private wire envelope."""
-    def __init__(self,planning,motion,geometry,*,asset=None,settings=None,dwa_settings=None,device_batch=None,execution=False):
+    def __init__(self,planning,motion,geometry,*,asset=None,settings=None,dwa_settings=None,device_batch=None,execution=False,commissioning=None):
         from .dwa import DwaController
         super().__init__(motion,geometry,asset,settings)
         self.controller=DwaController(planning,motion,geometry,asset=asset,settings=dwa_settings,device_batch=device_batch,execution=execution)
         self.last_offered=None
+        self.commissioning=None
+        if commissioning is not None:
+            from .commissioning import CommissioningWindow
+            if not execution:raise ValueError('Commissioning requires hardware execution')
+            self.commissioning=CommissioningWindow(commissioning)
 
     def accept(self,result,request,scene,*,now,clock_domain):
         if result is None:return False
         binding=result['binding'];changed=binding!=self.last_offered;self.last_offered=binding
         return changed
+
+    def prepare_commissioning(self, plan):
+        from .commissioning import CommissioningWindow
+
+        if self.commissioning is None or not self.commissioning.plan.reusable:
+            raise ValueError('Controller has no reusable commissioning plan')
+        if self.commissioning.plan == plan:
+            return
+        self.commissioning.stop()
+        self.controller.clear()
+        self.commissioning = CommissioningWindow(plan)
 
     def step(self,request,scene,rows,result,*,now,clock_domain,mono=None,reason=None,dt=None,goal_diagnostic=True):
         mono=time.monotonic() if mono is None else mono;began=time.perf_counter()
@@ -94,16 +117,48 @@ class DwaShadowController(_ShadowOutput):
         if request is None:reason=reason or 'no_active_goal'
         if scene is None:reason=reason or 'observation_unavailable'
         proposal=feedback=diagnostic=None
+        commissioning_fields = {} if self.commissioning is None else {'commissioning_token': self.commissioning.plan.token}
         if reason:self.controller.clear()
         else:
             feedback=observed_feedback(rows,scene,self.geometry,self.motion,now=now)
-            proposal=self.controller.command(request,scene,feedback,result,now=now,clock_domain=clock_domain,dt=self.settings['period_s'] if dt is None else dt)
-            if goal_diagnostic:
+            if self.commissioning is not None:
+                try:
+                    proposal=self._commissioning_proposal(request,scene,feedback,now,clock_domain)
+                except ValueError as error:
+                    reason=str(error)
+            else:
+                proposal=self.controller.command(request,scene,feedback,result,now=now,clock_domain=clock_domain,dt=self.settings['period_s'] if dt is None else dt)
+            if goal_diagnostic and self.commissioning is None:
                 diagnostic=goal_feedback(request,scene,feedback,self.controller.goal_settings,now=now,clock_domain=clock_domain,
                     active=True,geometry=self.geometry,asset=self.asset,planning=self.controller.planning)
         return self._output(request,scene,began,now=now,clock_domain=clock_domain,
             proposal=proposal,feedback=feedback,reason=reason,result_accepted=self.controller.result is not None,
-            recorded_goal_diagnostic=diagnostic,execution_feedback=False)
+            recorded_goal_diagnostic=diagnostic,execution_feedback=False,**commissioning_fields)
+
+    def _commissioning_proposal(self,request,scene,feedback,now,clock_domain):
+        from .commissioning import CONTROL_MODE,ramp_target
+        from .stop_response import estimate_stop
+        from navigation.planning.inputs import scene_status
+        window=self.commissioning
+        if not window.plan.matches(request,scene):raise ValueError('commissioning_goal_mismatch')
+        start,expiry=window.active()
+        mono=time.monotonic()
+        reason=scene_status(scene,now,clock_domain,self.controller.planning)
+        if reason:raise ValueError(reason)
+        if feedback['status']!='valid':raise ValueError('commissioning_feedback_invalid')
+        source=scene.record['input_fingerprint']
+        proposal=dict(status='candidate',reason=None,velocity=ramp_target(window.plan,mono-start),
+            control_mode=CONTROL_MODE,executable=False,request_binding=fingerprint(request),scene_binding=source,
+            source_scene_binding=source,trajectory_as_of=feedback['stamp_s'],
+            commissioning_pulse=list(window.pulse),commissioning_expiry_mono=expiry)
+        if 'commissioning_stop_response' in self.motion and not all(window.plan.target):
+            v, w = feedback['velocity']
+            axis_velocity = (v, 0.) if window.plan.linear_mps else (0., w)
+            if any(axis_velocity):
+                proposal['nominal_axis_stop_from_feedback'] = estimate_stop(
+                    self.motion['commissioning_stop_response'], *axis_velocity)
+        proposal['trajectory_binding']=fingerprint(proposal)
+        return proposal
 
 
 def publisher(rospy,topic,message_type,**options):

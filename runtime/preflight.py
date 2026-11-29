@@ -93,7 +93,7 @@ def inspect(config_path, *, motion_path=None, motion_profile=None, vehicle_profi
 
     config = check('interactive_config', lambda: yaml_file(config_path))
     if config is not None:
-        for key in ('map', 'static_map', 'initial_pose_hint', 'motion_config'):
+        for key in ('map', 'static_map', 'initial_pose_hint'):
             check(key, lambda key=key: asset(key, config.get(key)))
         if config.get('coverage'):
             check('coverage', lambda: asset('coverage', config['coverage']))
@@ -121,9 +121,9 @@ def inspect(config_path, *, motion_path=None, motion_profile=None, vehicle_profi
     def load_motion():
         from navigation.planning.motion import load_motion_config
         from .interactive import motion_selection
-        path,profile = motion_selection(config or {},path=motion_path,profile=motion_profile)
+        path,profile = motion_selection(config or {},path=motion_path,profile=motion_profile,vehicle_profile=vehicle_profile)
         asset('selected_motion_config', path)
-        return load_motion_config(path,profile=profile)
+        return load_motion_config(path,profile=profile,live=True)
     motion = check('motion_config_valid', load_motion)
 
     def vehicle():
@@ -159,18 +159,22 @@ def inspect(config_path, *, motion_path=None, motion_profile=None, vehicle_profi
         check('observation_vehicle_profile',observation_geometry)
     libraries = {}
     if settings is not None:
+        from navigation.control.device import DWA_PREDICTION_SYMBOL
+
         specs = {
             'environment': (settings['environment_library'], ['sn_occupancy_new_cuda', 'sn_occupancy_suspend_free_history',
                                                              'sn_occupancy_local_ground_conflicts', 'sn_occupancy_uncertain_person_hits',
                                                              'sn_occupancy_refresh_view_distances', 'sn_occupancy_free_ray_columns',
                                                              'sn_occupancy_clear_observed_columns',
                                                              'sn_navigation_support_with_measured_clear']),
-            'dwa': (settings['dwa_library'], ['sn_dwa_predict']),
+            'dwa': (settings['dwa_library'], [DWA_PREDICTION_SYMBOL]),
             'collision': (settings['collision_library'], ['sn_collision_batch_stream']),
             'lio': ('outputs/runtime/build/localization/libsocial_nav_lio.so', ['sn_lio_create', 'sn_lio_step']),
             'roll': ('outputs/runtime/build/localization/libsocial_nav_roll.so', ['sn_roll_create', 'sn_roll_step']),
             'reference': ('outputs/runtime/build/planning/libsocial_nav_pose_search.so', ['social_nav_pose_plan']),
         }
+        if motion is not None and motion['allow_in_place_rotation']:
+            specs['reference'][1].append('social_nav_pose_supports_differential_arcs')
         for name, (path, symbols) in specs.items():
             found = check(name+'_library', lambda name=name, path=path: asset(name+'_library', path, 'build_on_target'))
             if found:
@@ -232,7 +236,8 @@ def inspect(config_path, *, motion_path=None, motion_profile=None, vehicle_profi
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--config', default='navigation/planning/configs/interactive.yaml')
+    from .interactive import DEFAULT_MAP_PRESET
+    parser.add_argument('--config', default=str(DEFAULT_MAP_PRESET))
     parser.add_argument('--motion-config')
     parser.add_argument('--motion-profile')
     parser.add_argument('--runtime-config')

@@ -17,6 +17,32 @@ from .surface import (DisplaySurface, NavigationGridSurface, complete_display_he
 IDENTITY=('session_id','generation','frame_id')
 
 
+def person_heatmap(model, bounds, lead_s, resolution=.2):
+    """Rasterize the maximum person-centre kernel on the displayed local window."""
+    stamp=model.as_of+lead_s
+    if not model.tracks or lead_s<0 or stamp-model.origin>model.config['horizon_s']:
+        return np.empty((0,2)),np.empty(0),[]
+    centres,covariances,_=model.gaussians([stamp])
+    lo,hi=np.asarray(bounds,float)
+    step=max(resolution,float(max(hi-lo))/160)
+    x=np.arange(lo[0]+step/2,hi[0],step)
+    y=np.arange(lo[1]+step/2,hi[1],step)
+    field=np.zeros((len(y),len(x)))
+    labels=[]
+    for identity,centre,cov in zip(model.ids,centres[0],covariances[0]):
+        radius=3*np.sqrt(np.linalg.eigvalsh(cov)[-1])
+        ix=np.flatnonzero(abs(x-centre[0])<=radius)
+        iy=np.flatnonzero(abs(y-centre[1])<=radius)
+        if not len(ix) or not len(iy):continue
+        dx=x[ix][None,:]-centre[0];dy=y[iy][:,None]-centre[1]
+        inv=np.linalg.inv(cov)
+        value=np.exp(-.5*(inv[0,0]*dx**2+2*inv[0,1]*dx*dy+inv[1,1]*dy**2))
+        field[np.ix_(iy,ix)]=np.maximum(field[np.ix_(iy,ix)],value)
+        labels.append((identity[-1],centre))
+    iy,ix=np.nonzero(field>=.04)
+    return np.column_stack((x[ix],y[iy])),field[iy,ix],labels
+
+
 def display_packet(result,reference,request,scene,row,control,reason,*,now,clock_domain,clock_rate,clock_mono=None,goal_hint=None,search_map=None):
     """Copy only small metadata; finalized results remain immutable shared objects."""
     clock_mono=time.monotonic() if clock_mono is None else clock_mono

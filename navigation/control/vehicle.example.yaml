@@ -31,6 +31,19 @@ measured_limits:
   max_acceleration_mps2: null
   # 规划使用的最大角加速度，单位为弧度每二次方秒。
   max_angular_acceleration_rps2: null
+# 日常导航在上述硬件档案范围内选用的加速度和运动能力。三个速度上限默认继承上方数值。
+navigation_motion:
+  model: differential
+  parameters_assumed: true
+  allow_reverse: null
+  allow_in_place_rotation: null
+  # 仅对无法原地旋转的车辆，在此配置正的 min_turning_radius_m。
+  max_forward_acceleration_mps2: null
+  max_forward_deceleration_mps2: null
+  max_reverse_acceleration_mps2: null
+  max_reverse_deceleration_mps2: null
+  max_angular_acceleration_rps2: null
+  max_angular_deceleration_rps2: null
 # 19200 baud; zero/mode3 -> zero/mode1 -> targets; zero/mode3 to disarm.
 # Confirm feedback payload-byte checksum and both joystick neutral fields as well.
 # 底盘通信协议标识。

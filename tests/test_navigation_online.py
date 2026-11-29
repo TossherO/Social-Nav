@@ -1,8 +1,12 @@
 """Wire goals and ROS bridge revocation; synthetic geometry, no robot execution."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 import numpy as np
+import yaml
 from perception.environment.layers import load_config as environment_config
+from navigation.planning.__main__ import main
 from navigation.planning.inputs import load_config
 from navigation.planning.motion import load_motion_config
 from navigation.planning.footprint import VehicleGeometry
@@ -10,6 +14,33 @@ from navigation.planning.reference import ReferenceRuntime,load_config as refere
 from navigation.planning.online import PlanningBridge,goal_request,planning_scene
 from tests.navigation_fixtures import FakeWorker,scene_at
 from tests.navigation_fixtures import request
+
+
+class OnlineConfigTests(unittest.TestCase):
+    def test_online_reference_settings_follow_config_and_explicit_override(self):
+        planning, reference = load_config(), reference_config()
+        combined = dict(reference, timeout_s=2.5)
+        override = dict(reference, timeout_s=4.0)
+        with TemporaryDirectory() as directory, patch('navigation.planning.online.run') as run:
+            directory = Path(directory)
+            legacy_path = directory / 'planning_legacy.yaml'
+            combined_path = directory / 'planning.yaml'
+            override_path = directory / 'reference_override.yaml'
+            legacy_path.write_text(yaml.safe_dump(planning))
+            combined_path.write_text(yaml.safe_dump(dict(planning, reference=combined)))
+            override_path.write_text(yaml.safe_dump(override))
+            for flags, expected in (
+                ([], reference),
+                (['--config', str(legacy_path)], reference),
+                (['--config', str(combined_path)], combined),
+                (['--config', str(combined_path), '--runtime-config', str(override_path)], override),
+            ):
+                with self.subTest(flags=flags):
+                    run.reset_mock()
+                    main(['online', '--geometry', 'historical', *flags])
+                    run.assert_called_once()
+                    self.assertEqual(run.call_args.args[1], planning)
+                    self.assertEqual(run.call_args.args[4], expected)
 
 
 class OnlineTests(unittest.TestCase):

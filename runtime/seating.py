@@ -16,6 +16,7 @@ from decision.vlm.t3.geometry import (
     segment_candidates, validate_round_table,
 )
 from navigation.planning.footprint import wrap
+from navigation.planning.motion import planning_motion_constraints
 from navigation.planning.planner import transform_poses
 from navigation.tasks import TaskPolicy
 
@@ -324,7 +325,7 @@ class SeatingWorker:
                 raise ValueError('seating_manual_round_front_allowance_out_of_range')
             decision_planning = dict(self.planning, people=dict(self.planning['people'], decision_max_age_s=deadline))
         policy = planning_config(self.planning)
-        policy['motion_constraints'] = {k:self.motion[k] for k in ('min_turning_radius_m','allow_reverse')}
+        policy['motion_constraints'] = planning_motion_constraints(self.motion)
         planner = Planner(policy, self.geometry, require_actual_start=True)
         rejected = {}
         result['attempts'] = []

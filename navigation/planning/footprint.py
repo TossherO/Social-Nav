@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import numpy as np
 from perception.detection_tracking.inference.geometry import validate_transform
+from .backend import ROOT
 
 
 class VehicleGeometry:
@@ -25,7 +26,7 @@ class VehicleGeometry:
         self.lidar_from_base.flags.writeable=False
 
     @classmethod
-    def historical(cls, path):
+    def historical(cls, path=ROOT/'docs/archive/wheelchair_geometry_reference.json'):
         x = json.loads(Path(path).read_text())
         transform = x['jetson_urdf']['base_from_rslidar']
         if transform['rpy_rad'] != [0., 0., 0.]:

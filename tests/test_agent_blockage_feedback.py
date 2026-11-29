@@ -17,7 +17,7 @@ from navigation.planning.motion import load_motion_config
 from navigation.planning.planner import Planner
 from navigation.planning.reference import ReferenceRuntime
 from runtime.command import AgentState
-from runtime.control import control_planning_observation
+from navigation.planning.reference import control_planning_observation
 from tests.navigation_fixtures import FakeWorker, bundle, request, scene_at
 
 
@@ -49,10 +49,11 @@ class BlockageFeedbackTests(unittest.TestCase):
         intent = request('local',goal_behavior='stop')
         packet = dict(request=intent,stamp_s=10.2,clock_domain='synthetic',feedback=dict(status='valid'),
                       scene_binding=scene.record['input_fingerprint'])
-        for reason, status in (('no_admissible_velocity','blocked'), ('certification_time_budget_exceeded','unknown')):
-            packet['proposal']=dict(status='unavailable',reason=reason,unattempted_candidates=0)
+        for reason, kind in (('no_admissible_velocity','local_control_blocked'), ('certification_time_budget_exceeded',None)):
+            packet['proposal']=dict(status='unavailable',reason=reason,unattempted_candidates=0,rejections={'sweep_occupied':3})
             observation=control_planning_observation(packet,scene,.5)
-            self.assertEqual(observation['status'],status)
+            self.assertEqual(observation['status'],'unknown')
+            self.assertEqual(observation['kind'],kind)
             self.assertEqual(observation['source_stamp_s'],10.)
             state=AgentState()
             state.publish_control(packet,control_observation=observation)

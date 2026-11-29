@@ -49,7 +49,7 @@ Pose advance(Pose a,double distance,double curvature) {
 }
 struct Segment {double distance,curvature;};
 // A Dubins connector has at most three segments plus a terminal straight.
-struct Curve {std::array<Segment,4> segments;int count=0;double length=0.;bool reverse=false;size_t order=0;};
+struct Curve {std::array<Segment,4> segments;int count=0;double length=0.,cost=0.;size_t order=0;};
 struct Node {Pose pose;double cost;int parent;Segment edge;};
 struct QueueEntry {double score,cost;int index;bool operator<(const QueueEntry& b)const{return score>b.score;}};
 struct State {double cost;bool closed=false;};
@@ -59,22 +59,32 @@ struct Search {
   int w,h,vertices,max_states,max_expanded,output_capacity;
   double res,state_res,ox,oy,radius,margin,budget,reverse_penalty,turn_weight,approach;
   bool reverse,spin,hard_yaw;Pose start,goal;std::vector<XY> footprint;
+  int initial_action=0;double initial_stop_cost=0.;
   double outer=0.;Clock::time_point began=Clock::now();
   int expanded=0,checks=0,joins=0,code=3;double heuristic_ms=0.;
   HeuristicCache* cache;bool cache_enabled=false,profile=false,heuristic_cached=false,wavefront_complete=false;
   double connect_ms=0.,motion_ms=0.,search_loop_ms=0.;
   std::vector<float> private_potential;std::vector<float>& potential;
   explicit Search(HeuristicCache* value=nullptr):cache(value),potential(value?value->potential:private_potential){}
+  bool differential()const{return radius==0.;}
+  double primitiveStep()const {
+    return std::max(2*res,std::min(.35,differential()?1.5*state_res:radius*pi/12));
+  }
   bool expired()const{return std::chrono::duration<double>(Clock::now()-began).count()>budget;}
   int cell(const Pose& p)const {
     const int x=int(std::floor((p[0]-ox)/res)),y=int(std::floor((p[1]-oy)/res));
     return x<0||y<0||x>=w||y>=h?-1:y*w+x;
   }
-  uint64_t key(const Pose& p)const {
+  static int action(Segment edge) {
+    if(edge.distance!=0.)return edge.distance>0.?1:2;
+    if(edge.curvature!=0.)return edge.curvature>0.?3:4;
+    return 0;
+  }
+  uint64_t key(const Pose& p,Segment incoming)const {
     const int bin=(int(std::llround(wrap(p[2])*36/pi))+72)%72;
     const int x=int(std::floor((p[0]-ox)/state_res)),y=int(std::floor((p[1]-oy)/state_res));
     const int columns=int(std::ceil(w*res/state_res));
-    return (uint64_t(y)*columns+x)*72+bin;
+    return ((uint64_t(y)*columns+x)*72+bin)*5+action(incoming);
   }
   bool freePose(const Pose& p,double extra=0.) {
     ++checks;const int centre=cell(p);if(centre<0)return false;
@@ -145,12 +155,12 @@ struct Search {
       for(int i=1;i<=n;++i)path.push_back(advance(p,segment.distance*i/n,segment.distance==0.?angle*i/n:segment.curvature));
     }
   }
-  std::vector<Curve> curves(Pose from,Pose to,bool backwards)const {
+  std::vector<Curve> curves(Pose from,Pose to,bool backwards,double radius)const {
     if(backwards){from[2]+=pi;to[2]+=pi;}
     std::vector<Curve> out;
     out.reserve(8);
     auto add=[&](std::initializer_list<Segment> segments) {
-      Curve c;c.reverse=backwards;
+      Curve c;
       for(auto s:segments) {c.length+=s.distance;if(s.distance>1e-9){if(backwards){s.distance=-s.distance;s.curvature=-s.curvature;}c.segments[c.count++]=s;}}
       out.push_back(std::move(c));
     };
@@ -180,18 +190,68 @@ struct Search {
     }
     return out;
   }
-  double connectionCost(const Curve& curve)const {
+  Curve directArc(const Pose& from)const {
+    if(!hard_yaw)return {};
+    const double angle=wrap(goal[2]-from[2]),heading=from[2]+angle/2;
+    const double dx=goal[0]-from[0],dy=goal[1]-from[1];
+    const double chord=dx*std::cos(heading)+dy*std::sin(heading);
+    if(std::abs(chord)<1e-8||std::abs(angle)<1e-8||(chord<0.&&!reverse)||
+        std::abs(-dx*std::sin(heading)+dy*std::cos(heading))>1e-9)return {};
+    const double distance=chord*(angle/2)/std::sin(angle/2);
+    Curve curve;
+    curve.segments[0]={distance,angle/distance};
+    curve.count=1;curve.length=std::abs(distance);
+    return curve;
+  }
+  double motionCost(Segment edge,Segment incoming)const {
+    const int before=action(incoming),after=action(edge);
+    const double angle=edge.distance==0.?edge.curvature:edge.distance*edge.curvature;
+    const double turn_scale=differential()?outer:radius;
+    const double travel=edge.distance==0.?outer*std::abs(angle):std::abs(edge.distance);
+    // A tight moving arc restricts tracking speed even on an open floor.
+    const double tightness=differential()&&edge.distance!=0.?outer*std::abs(edge.curvature):0.;
+    double value=(travel+turn_weight*turn_scale*std::abs(angle)*(1.+.5*tightness))*
+                 (edge.distance<0.?reverse_penalty:1.);
+    // A gear change or a transition to/from a spin entails a stop. Charge the
+    // transition once, independent of primitive size or connector segmentation.
+    if(before!=after&&(before||after>=3))value+=turn_weight*outer;
+    // Only the first emitted action depends on the measured motion at start.
+    // Translation and yaw travel during braking are expressed in footprint metres.
+    if(before==0&&initial_action!=0&&after!=initial_action)value+=initial_stop_cost;
+    return value;
+  }
+  double clearanceCost(const Pose& from,Segment edge) {
+    const bool rotating=edge.distance==0.;
+    const double travel=rotating?outer*std::abs(edge.curvature):std::abs(edge.distance);
+    const double swept=rotating?travel:travel*(1.+outer*std::abs(edge.curvature));
+    const int count=std::max(1,int(std::ceil(swept/std::max(2*res,.25))));
     double value=0.;
-    const double direction_cost=curve.reverse?reverse_penalty:1.;
+    for(int i=0;i<count;++i) {
+      const double fraction=(i+.5)/count;
+      const Pose pose=advance(from,edge.distance*fraction,rotating?edge.curvature*fraction:edge.curvature);
+      const int c=cell(pose);
+      if(c>=0)value+=.25*costs[c]/254.;
+      // Prefer a buffer around the oriented footprint, including its corners.
+      // A narrow route can still pass the separate hard swept-footprint check.
+      if(!freePose(pose,.15))value+=.50;
+    }
+    return travel*value/count;
+  }
+  double curveCost(const Pose& from,const Curve& curve,Segment incoming,bool clearance_penalty=false) {
+    Pose pose=from;
+    double value=0.;
     for(int i=0;i<curve.count;++i) {
       const auto edge=curve.segments[i];
-      const double motion_cost=edge.distance==0.?outer*std::abs(edge.curvature)*(1.+turn_weight):
-        std::abs(edge.distance)*(1.+turn_weight*radius*std::abs(edge.curvature));
-      value+=motion_cost*direction_cost;
+      value+=motionCost(edge,incoming);
+      if(clearance_penalty) {
+        value+=clearanceCost(pose,edge);
+        pose=advance(pose,edge.distance,edge.curvature);
+      }
+      incoming=edge;
     }
     return value;
   }
-  Curve forwardTangent(const Pose& from)const {
+  Curve forwardTangent(const Pose& from,double radius)const {
     const double dx=goal[0]-from[0],dy=goal[1]-from[1];
     const double c=std::cos(from[2]),s=std::sin(from[2]);
     const double x=c*dx+s*dy,y=-s*dx+c*dy,lateral=std::abs(y);
@@ -209,22 +269,43 @@ struct Search {
     candidate.length=arc+straight;
     return candidate;
   }
-  bool connect(const Pose& p,Curve& chosen,bool prefer_tangent=false) {
+  bool connect(const Pose& p,Segment incoming,Curve& chosen,bool prefer_tangent=false) {
     ScopeTime timer(profile?&connect_ms:nullptr);
     ++joins;
     const double distance=std::hypot(goal[0]-p[0],goal[1]-p[1]);
     const double straight=hard_yaw?std::min(approach,distance/2):0.;
+    // The moving primitives sample yaw changes for a grid-scale translation.
+    // Endpoint connectors use the corresponding gentle and tight circle sizes.
+    const double gentle_radius=differential()?primitiveStep()/(pi/12):radius;
+    const double tight_radius=differential()?primitiveStep()/(pi/3):radius;
+    double best=std::numeric_limits<double>::infinity();
     for(int trial=0;trial<(straight>1e-6?2:1);++trial) {
       const double ending=trial==0?straight:0.;Pose anchor=goal;
       if(ending){anchor[0]-=ending*std::cos(goal[2]);anchor[1]-=ending*std::sin(goal[2]);}
       std::vector<Curve> candidates;
       candidates.reserve(reverse?288:144);
+      if(differential()) {
+        Curve direct=directArc(p);
+        if(direct.count)candidates.push_back(direct);
+      }
+      if(prefer_tangent&&!hard_yaw) {
+        const Curve tangent=forwardTangent(p,gentle_radius);
+        if(tangent.count&&tangent.length<=1.1*distance+1e-7) {
+          const double extra=gentle_radius*sample_yaw*sample_yaw/8+.001;
+          if(1+samples(tangent.segments[0])+samples(tangent.segments[1])<=output_capacity&&
+              freeCurve(p,tangent,extra)) {
+            chosen=tangent;
+            best=chosen.cost=curveCost(p,chosen,incoming,true);
+          }
+        }
+      }
       if(spin)for(int direction=0;direction<(reverse?2:1);++direction) {
-        Curve c;c.reverse=direction==1;
-        const double yaw=distance<1e-8?p[2]:std::atan2(goal[1]-p[1],goal[0]-p[0])+(c.reverse?pi:0.);
+        Curve c;
+        const bool backwards=direction==1;
+        const double yaw=distance<1e-8?p[2]:std::atan2(goal[1]-p[1],goal[0]-p[0])+(backwards?pi:0.);
         const double first=wrap(yaw-p[2]),last=hard_yaw?wrap(goal[2]-yaw):0.;
         if(std::abs(first)>1e-8)c.segments[c.count++]={0.,first};
-        if(distance>1e-8)c.segments[c.count++]={c.reverse?-distance:distance,0.};
+        if(distance>1e-8)c.segments[c.count++]={backwards?-distance:distance,0.};
         if(std::abs(last)>1e-8)c.segments[c.count++]={0.,last};
         c.length=distance+outer*(std::abs(first)+std::abs(last));c.order=candidates.size();
         candidates.push_back(c);
@@ -234,42 +315,43 @@ struct Search {
         if(!hard_yaw)for(int k=0;k<16;++k)headings.push_back(k*pi/8);
         for(double heading:headings) {
           anchor[2]=heading;
-          for(auto curve:curves(p,anchor,direction==1)) {
-            // A reversing connector must not acquire a forward terminal segment.
-            if(ending&&direction==1)continue;
-            if(ending){curve.segments[curve.count++]={ending,0.};curve.length+=ending;}
-            curve.order=candidates.size();
-            candidates.push_back(std::move(curve));
+          // A reversing connector must not acquire a forward terminal segment.
+          if(ending&&direction==1)continue;
+          for(double connector_radius:{gentle_radius,tight_radius}) {
+            for(auto curve:curves(p,anchor,direction==1,connector_radius)) {
+              if(ending){curve.segments[curve.count++]={ending,0.};curve.length+=ending;}
+              curve.order=candidates.size();
+              candidates.push_back(std::move(curve));
+            }
+            if(!differential())break;
           }
         }
       }
-      // Only the first twelve are checked. Explicit insertion order retains
-      // stable-sort ties while avoiding sorting the discarded candidates.
+      for(auto& curve:candidates)curve.cost=curveCost(p,curve,incoming);
+      // Compare the hard-certified curves in increasing motion cost. An
+      // untested curve's motion cost bounds its cost after clearance.
       std::partial_sort(candidates.begin(),candidates.begin()+std::min(size_t(12),candidates.size()),candidates.end(),
         [&](const Curve& a,const Curve& b){
-          const double ca=a.length*(a.reverse?reverse_penalty:1.),cb=b.length*(b.reverse?reverse_penalty:1.);
-          return ca==cb?a.order<b.order:ca<cb;
+          return a.cost==b.cost?a.order<b.order:a.cost<b.cost;
         });
       int tried=0;
       for(const auto& curve:candidates) {
-        if(expired()||tried++>=12)break;
+        if(expired()||tried++>=12||curve.cost>=best)break;
+        if(differential()) {
+          int count=1;
+          for(int i=0;i<curve.count;++i)count+=samples(curve.segments[i]);
+          if(count>output_capacity)continue;
+        }
         if(freeCurve(p,curve)) {
-          chosen=curve;
-          const double direct_limit=1.1*distance+1e-7;
-          if(prefer_tangent&&!hard_yaw&&curve.length<=direct_limit&&!expired()) {
-            const Curve tangent=forwardTangent(p);
-            // The Python certificate sweeps between published samples by linear
-            // interpolation. Cover the arc/chord difference plus sweep tolerance.
-            const double extra=radius*sample_yaw*sample_yaw/8+.001;
-            if(tangent.count&&tangent.length<=direct_limit&&connectionCost(tangent)<connectionCost(curve)&&
-                1+samples(tangent.segments[0])+samples(tangent.segments[1])<=output_capacity&&
-                freeCurve(p,tangent,extra)&&!expired())chosen=tangent;
+          const double cost=curveCost(p,curve,incoming,true);
+          if(cost<best) {
+            chosen=curve;
+            best=chosen.cost=cost;
           }
-          return true;
         }
       }
     }
-    return false;
+    return std::isfinite(best);
   }
   void wavefront() {
     const auto t=Clock::now();const int g=cell(goal);
@@ -309,17 +391,20 @@ struct Search {
     double estimate=i>=0&&std::isfinite(potential[i])?std::max(d,double(potential[i])):d;
     if(hard_yaw&&!reverse&&!spin) {
       double dubins=std::numeric_limits<double>::infinity();
-      for(const auto& curve:curves(p,goal,false))dubins=std::min(dubins,curve.length);
+      for(const auto& curve:curves(p,goal,false,radius))dubins=std::min(dubins,curve.length);
       estimate=std::max(estimate,dubins);
     }
     return estimate;
   }
   std::vector<Pose> solve(int& visited) {
     if(!freePose(start)){code=4;return {};}
+    // Every exact-yaw connection has this same endpoint. A different route
+    // cannot make an occupied terminal footprint feasible.
+    if(hard_yaw&&!freePose(goal))return {};
     Curve ending;
     std::vector<Pose> incumbent;double incumbent_cost=std::numeric_limits<double>::infinity();
-    if(connect(start,ending,true)) {
-      incumbent={start};append(incumbent,ending);incumbent_cost=connectionCost(ending);
+    if(connect(start,{0.,0.},ending,true)) {
+      incumbent={start};append(incumbent,ending);incumbent_cost=ending.cost;
       // A collision-free Dubins word is not necessarily a good obstacle route.
       // Retain long analytic detours as an incumbent while searching multi-bend
       // alternatives; return immediately only near the obstacle-free lower bound.
@@ -327,9 +412,12 @@ struct Search {
       if(spin&&hard_yaw)lower=std::max(lower,outer*std::abs(wrap(goal[2]-start[2])));
       if(hard_yaw&&!reverse&&!spin) {
         lower=std::numeric_limits<double>::infinity();
-        for(const auto& curve:curves(start,goal,false))lower=std::min(lower,curve.length);
+        for(const auto& curve:curves(start,goal,false,radius))lower=std::min(lower,curve.length);
       }
-      if(ending.length<=1.1*lower+1e-7){code=0;visited=1;return incumbent;}
+      if(ending.length<=1.1*lower+1e-7&&
+          (ending.cost<=1.2*lower+1e-7||std::hypot(start[0]-goal[0],start[1]-goal[1])<1e-7)) {
+        code=0;visited=1;return incumbent;
+      }
     }
     wavefront();if(expired()){code=incumbent.empty()?1:0;return incumbent;}
     // An occupied/unknown barrier separating the base centre is a proof only
@@ -345,16 +433,22 @@ struct Search {
       code=5;return {};
     }
     ScopeTime loop_timer(profile?&search_loop_ms:nullptr);
-    const double step=std::max(2*res,std::min(.35,radius*pi/12));
+    const double step=primitiveStep();
+    std::vector<double> curvatures;
+    if(differential()) {
+      for(double angle:{-pi/3,-pi/6,-pi/12,0.,pi/12,pi/6,pi/3})curvatures.push_back(angle/step);
+    } else {
+      for(double turn:{-1.,-.5,0.,.5,1.})curvatures.push_back(turn/radius);
+    }
     std::vector<Node> nodes;nodes.reserve(std::min(max_states,50000));
     std::unordered_map<uint64_t,State> states;states.reserve(std::min(max_states,100000));
     std::priority_queue<QueueEntry> queue;
-    nodes.push_back({start,0.,-1,{0.,0.}});states[key(start)]={0.,false};queue.push({heuristic(start),0.,0});
+    nodes.push_back({start,0.,-1,{0.,0.}});states[key(start,nodes.back().edge)]={0.,false};queue.push({heuristic(start),0.,0});
     while(!queue.empty()&&expanded<max_expanded&&int(states.size())<max_states) {
       if(expired()){code=1;break;}
       auto entry=queue.top();queue.pop();Node node=nodes[entry.index];
       if(entry.score>=incumbent_cost)break;
-      auto& state=states.find(key(node.pose))->second;
+      auto& state=states.find(key(node.pose,node.edge))->second;
       if(entry.cost>state.cost+1e-9)continue;
       // One expansion per discretized state. Weighted Hybrid A* is bounded and
       // approximate; repeatedly refining almost identical poses wastes its
@@ -363,8 +457,8 @@ struct Search {
       state.closed=true;
       ++expanded;
       if(expanded%16==0||std::hypot(node.pose[0]-goal[0],node.pose[1]-goal[1])<step) {
-        if(connect(node.pose,ending)) {
-          const double value=node.cost+connectionCost(ending);
+        if(connect(node.pose,node.edge,ending)) {
+          const double value=node.cost+ending.cost;
           if(value<incumbent_cost) {
             std::vector<int> chain;int root=entry.index;
             for(;nodes[root].parent>=0;root=nodes[root].parent)chain.push_back(root);
@@ -376,23 +470,21 @@ struct Search {
           }
         }
       }
-      for(int direction=0;direction<(reverse?2:1);++direction)for(double turn:{-1.,-.5,0.,.5,1.}) {
-        Segment edge{direction==0?step:-step,turn/radius};Pose p=advance(node.pose,edge.distance,edge.curvature);
-        const int c=cell(p);if(c<0||cells[c]!=0)continue;
-        const double cost=node.cost+step*(1.+turn_weight*std::abs(turn)+.25*costs[c]/254.)*(direction==1?reverse_penalty:1.);
-        const auto id=key(p);
-        auto old=states.find(id);if(old!=states.end()&&(old->second.closed||cost>=old->second.cost))continue;
-        if(!freeMotion(node.pose,edge.distance,edge.curvature))continue;
+      auto try_edge=[&](Segment edge) {
+        const Pose p=advance(node.pose,edge.distance,edge.curvature);
+        const int c=cell(p);if(c<0||cells[c]!=0)return;
+        const auto id=key(p,edge);
+        const double base=node.cost+motionCost(edge,node.edge);
+        auto old=states.find(id);if(old!=states.end()&&(old->second.closed||base>=old->second.cost))return;
+        if(!freeMotion(node.pose,edge.distance,edge.curvature))return;
+        const double cost=base+clearanceCost(node.pose,edge);
+        if(old!=states.end()&&cost>=old->second.cost)return;
         states[id]={cost,false};nodes.push_back({p,cost,entry.index,edge});queue.push({cost+1.2*heuristic(p),cost,int(nodes.size()-1)});
+      };
+      for(int direction=0;direction<(reverse?2:1);++direction)for(double curvature:curvatures) {
+        try_edge({direction==0?step:-step,curvature});
       }
-      if(spin)for(double angle:{-pi/12,pi/12}) {
-        Segment edge{0.,angle};Pose p=advance(node.pose,0.,angle);
-        const double cost=node.cost+outer*std::abs(angle)*(1.+turn_weight);
-        const auto id=key(p);auto old=states.find(id);
-        if(old!=states.end()&&(old->second.closed||cost>=old->second.cost))continue;
-        if(!freeMotion(node.pose,0.,angle))continue;
-        states[id]={cost,false};nodes.push_back({p,cost,entry.index,edge});queue.push({cost+1.2*heuristic(p),cost,int(nodes.size()-1)});
-      }
+      if(spin)for(double angle:{-pi/12,pi/12})try_edge({0.,angle});
     }
     visited=int(states.size());if(!incumbent.empty()){code=0;return incumbent;}
     if(code!=1)code=queue.empty()?3:2;return {};
@@ -400,7 +492,7 @@ struct Search {
 };
 }
 
-// params: radius, margin, max_states, max_expanded, seconds, capability flags
+// params: radius (0 for differential-drive arcs), margin, max_states, max_expanded, seconds, capability flags
 // (bit 0 reverse, bit 1 in-place rotation),
 // reverse_penalty, turn_weight, preferred_final_straight, state_resolution_m.
 // stats: elapsed_ms, expanded, visited, collision_checks, heuristic_ms, joins, reason.
@@ -409,7 +501,7 @@ struct Search {
 static int plan_search(HeuristicCache* cache,int options,const int8_t* cells,const uint8_t* costs,const float* clearance,
     int width,int height,double resolution,const double* origin,const double* polygon,int vertices,
     const double* start,const double* goal,int hard_yaw,const double* params,
-    double* output,int capacity,double* stats,int stats_size) noexcept {
+    double* output,int capacity,double* stats,int stats_size,const double* initial_motion=nullptr) noexcept {
   try {
     if(!cells||!costs||!clearance||!origin||!polygon||!start||!goal||!params||!output||!stats||
         width<1||height<1||int64_t(width)*height>4000000||vertices<3||vertices>16||capacity<2||
@@ -417,7 +509,8 @@ static int plan_search(HeuristicCache* cache,int options,const int8_t* cells,con
     for(int i=0;i<10;++i)if(!std::isfinite(params[i]))return -1;
     for(int i=0;i<3;++i)if(!std::isfinite(start[i])||!std::isfinite(goal[i]))return -1;
     for(int i=0;i<2*vertices;++i)if(!std::isfinite(polygon[i]))return -1;
-    if(params[0]<=0||params[1]<0||params[2]<1||params[2]>600000||params[3]<1||params[4]<=0||params[4]>5||params[9]<=0||params[9]>1)return -1;
+    if(params[0]<0||(params[0]==0.&&!(int(params[5])&2))||params[1]<0||params[2]<1||params[2]>600000||
+        params[3]<1||params[4]<=0||params[4]>5||params[9]<=0||params[9]>1)return -1;
     Search s(cache);s.cache_enabled=options&1;s.profile=options&2;
     s.cells=cells;s.costs=costs;s.clearance=clearance;s.w=width;s.h=height;s.res=resolution;s.ox=origin[0];s.oy=origin[1];s.vertices=vertices;
     s.radius=params[0];s.margin=params[1];s.max_states=int(params[2]);s.max_expanded=int(params[3]);s.budget=params[4];s.reverse=int(params[5])&1;s.spin=int(params[5])&2;
@@ -427,6 +520,16 @@ static int plan_search(HeuristicCache* cache,int options,const int8_t* cells,con
     s.start={start[0],start[1],start[2]};s.goal={goal[0],goal[1],goal[2]};
     if(s.cell(s.start)<0||s.cell(s.goal)<0)return -1;
     for(int i=0;i<vertices;++i){s.footprint.push_back({polygon[2*i],polygon[2*i+1]});s.outer=std::max(s.outer,std::hypot(polygon[2*i],polygon[2*i+1]));}
+    if(initial_motion) {
+      for(int i=0;i<4;++i)if(!std::isfinite(initial_motion[i]))return -1;
+      for(int i=0;i<2;++i) {
+        const double rate=initial_motion[i],travel=initial_motion[i+2];
+        if((rate<=0.&&travel>0.)||(rate>=0.&&travel<0.))return -1;
+      }
+      s.initial_action=Search::action({initial_motion[0],initial_motion[1]});
+      s.initial_stop_cost=std::abs(initial_motion[2])+s.outer*std::abs(initial_motion[3]);
+      if(!std::isfinite(s.initial_stop_cost))return -1;
+    }
     int visited=0;auto result=s.solve(visited);
     const double elapsed=std::chrono::duration<double,std::milli>(Clock::now()-s.began).count();
     const double values[11]={elapsed,double(s.expanded),double(visited),double(s.checks),s.heuristic_ms,
@@ -442,6 +545,7 @@ extern "C" void* social_nav_pose_create() noexcept {
   try{return new HeuristicCache;}catch(...){return nullptr;}
 }
 extern "C" int social_nav_pose_supports_rotation() noexcept {return 1;}
+extern "C" int social_nav_pose_supports_differential_arcs() noexcept {return 1;}
 extern "C" void social_nav_pose_destroy(void* context) noexcept {
   delete static_cast<HeuristicCache*>(context);
 }
@@ -452,6 +556,15 @@ extern "C" int social_nav_pose_plan_cached(void* context,const int8_t* cells,con
   if(!context)return -1;
   return plan_search(static_cast<HeuristicCache*>(context),options,cells,costs,clearance,width,height,resolution,
     origin,polygon,vertices,start,goal,hard_yaw,params,output,capacity,stats,11);
+}
+// Optional initial_motion is [v, omega, signed braking travel, signed braking yaw].
+extern "C" int social_nav_pose_plan_cached_with_start_motion(void* context,const int8_t* cells,const uint8_t* costs,const float* clearance,
+    int width,int height,double resolution,const double* origin,const double* polygon,int vertices,
+    const double* start,const double* goal,int hard_yaw,const double* params,
+    double* output,int capacity,double* stats,int options,const double* initial_motion) noexcept {
+  if(!context||!initial_motion)return -1;
+  return plan_search(static_cast<HeuristicCache*>(context),options,cells,costs,clearance,width,height,resolution,
+    origin,polygon,vertices,start,goal,hard_yaw,params,output,capacity,stats,11,initial_motion);
 }
 extern "C" int social_nav_pose_plan(const int8_t* cells,const uint8_t* costs,const float* clearance,
     int width,int height,double resolution,const double* origin,const double* polygon,int vertices,

@@ -237,20 +237,143 @@ class ReferenceOverlayTests(unittest.TestCase):
         self.assertNotEqual(blocked['status'],'path_found')
         self.assertNotIn('reference_continuity',blocked)
 
+    def test_timed_person_only_delegates_verified_free_background(self):
+        contact=self.local.layers['occupancy'].copy()
+        contact[20,20]=contact[25,25]=contact[30,30]=100
+        physical=GridSnapshot(self.local.metadata,dict(occupancy=contact))
+        merged,report=reference_overlay(self.prior,self.local,self.local.layers['occupancy'],
+            np.eye(3),self.scene,people_contact=physical)
+        self.assertGreater(report['timed_people_cells'],0)
+        self.assertEqual(merged.layers['occupancy'][25,25],0)
+        self.assertEqual(merged.layers['occupancy'][20,20],100)
+        self.assertEqual(merged.layers['occupancy'][30,30],100)
+        self.assertEqual(physical.layers['occupancy'][25,25],100)
+
+    def test_wait_or_change_corridor_depends_on_pedestrian_motion(self):
+        from navigation.planning.people import PeopleModel
+        from navigation.planning.planner import compare_person_detour
+        from perception.visualization.navigation import person_heatmap
+        from tests.navigation_fixtures import square_vehicle_geometry
+        from tests.test_navigation_prediction import track,tracked_scene
+        straight=[[2.,2.,0.],[6.,2.,0.]]
+        detour=[[2.,2.,0.],[2.8,3.,.5],[4.4,3.,0.],[6.,2.,0.]]
+        settings=dict(wait_s=2.,linear_mps=.8,reverse_mps=.3,angular_rps=.8)
+        for velocity,should_detour in [((0.,0.,0.),True),((0.,1.,0.),False)]:
+            model=PeopleModel(tracked_scene([track(3.8,2.,velocity)]),load_config()['people'])
+            result=compare_person_detour(model,square_vehicle_geometry(),straight[0],straight,detour,settings)
+            self.assertEqual(result['prefer_detour'],should_detour,result)
+            xy,field,labels=person_heatmap(model,[[0,0],[6,6]],1.)
+            self.assertEqual(labels[0][0],'a')
+            self.assertLess(np.linalg.norm(xy[field.argmax()]-[3.8,2.+velocity[1]]),.2)
+
+    @unittest.skipUnless(POSE_LIBRARY.exists(),'native planner unavailable')
+    def test_pedestrian_passage_reuses_short_route_until_detour_is_requested(self):
+        from perception.environment.scene import assemble_scene
+        from perception.environment.layers import load_config as environment_config
+        from tests.navigation_fixtures import square_vehicle_geometry
+        from tests.test_environment_scene import person
+        from tests.test_navigation_prediction import track
+        source=person(10.)
+        source['localization_binding']['session_id']='test'
+        source['covariance_order']=['x','y','z','dx','dy','dz','yaw','vx','vy','vz']
+        source['tracks']=[track(3.2,2.)]
+        raw=bundle().geometry
+        raw.metadata['person_objects']=dict(method='tracked_person_circles',stamp_s=10.,
+            local_identity=['test',0,'odom'],people_source=source['input_fingerprint'],
+            objects=[dict(identity=['tracker_session',7,'a'],xy=[3.2,2.],radius_m=.42)])
+        scene=assemble_scene(raw,clock_domain='synthetic',settings=environment_config()['scene'],people=source)
+        cfg=load_config();cfg['algorithm']='hybrid_astar'
+        cfg['pose_search']['native_library']=str(POSE_LIBRARY)
+        cfg['local_replanning']['enabled']=False
+        planner=Planner(cfg,square_vehicle_geometry())
+        req=request('mapped',goal=[4.8,2.])
+        # Two doors in one wall. The person fills the opening on the straight route.
+        wall=np.zeros((60,60),np.int8)
+        wall[:,31:33]=100
+        wall[15:26,31:33]=0
+        wall[33:49,31:33]=0
+        source_map=asset(wall)
+        def query(**kwargs):
+            return planner.query(req,scene=scene,asset=source_map,now=10.,clock_domain='synthetic',**kwargs)
+        original=query()
+        self.assertEqual(original['status'],'path_found',original['reason'])
+        self.assertGreater(original['reference_overlay']['timed_people_cells'],0)
+        alternate=query(people_detour=dict(path=original['path'],frame_id='map',wait_s=5.,
+                    linear_mps=.8,reverse_mps=.3,angular_rps=.8))
+        self.assertEqual(alternate['status'],'path_found',alternate.get('people_detour') or alternate['reason'])
+        self.assertTrue(alternate['people_detour']['prefer_detour'])
+        self.assertGreater(np.max(np.array(alternate['path'])[:,1]),3.3)
+
     def test_sustained_control_stall_requests_replan_without_mistaking_turns(self):
         from navigation.planning.reference import ReferenceRuntime
         from navigation.planning.motion import load_motion_config
         from tests.navigation_fixtures import FakeWorker
         geometry=VehicleGeometry([[-.2,-.2],[.2,-.2],[.2,.2],[-.2,.2]],np.eye(4),source='synthetic')
         with ReferenceRuntime(load_config(),load_motion_config(),geometry,worker_factory=FakeWorker) as runtime:
-            turn=dict(proposal=dict(status='candidate',velocity=[0.,.2]))
-            runtime.note_control(turn,monotonic_s=1.);runtime.note_control(turn,monotonic_s=3.)
+            from tests.navigation_fixtures import scene_at
+            goal=request('local')
+            def observe(stamp,proposal):
+                scene=scene_at(stamp)
+                runtime.update(goal,scene,None,now=stamp)
+                return runtime.note_control(dict(stamp_s=stamp,request=goal,feedback={'status':'valid'},
+                    clock_domain='synthetic',scene_binding=scene.record['input_fingerprint'],proposal=proposal))
+            turn=dict(status='candidate',velocity=[0.,.2])
+            blocked=dict(status='unavailable',reason='no_admissible_velocity',
+                         unattempted_candidates=0,rejections={'sweep_occupied':3})
+            self.assertEqual(observe(10.,turn)['status'],'clear')
+            runtime.need_replan=False
+            for stamp in (10.,10.,10.25,10.5,10.75):
+                self.assertEqual(observe(stamp,blocked)['status'],'unknown')
             self.assertFalse(runtime.need_replan)
-            stop=dict(proposal=dict(status='candidate',velocity=[0.,0.]))
-            runtime.note_control(stop,monotonic_s=4.);runtime.note_control(stop,monotonic_s=4.9)
-            self.assertFalse(runtime.need_replan)
-            runtime.note_control(stop,monotonic_s=5.);self.assertTrue(runtime.need_replan)
-            runtime.note_control(turn,monotonic_s=5.1);self.assertIsNone(runtime.control_blocked_since)
+            self.assertEqual(observe(11.,blocked)['status'],'blocked')
+            self.assertTrue(runtime.need_replan)
+            observe(11.1,turn)
+            self.assertIsNone(runtime.control_blocked_since)
+
+    def test_short_crossing_keeps_reference_and_persistent_block_compares_one_alternative(self):
+        from navigation.planning.continuity import reference_envelope
+        from navigation.planning.motion import load_motion_config
+        from navigation.planning.reference import ReferenceRuntime
+        from perception.environment.context import fingerprint
+        from tests.navigation_fixtures import FakeWorker,scene_at,square_vehicle_geometry
+        geometry=square_vehicle_geometry()
+        goal=request('mapped',goal=[4.,2.])
+        source=asset()
+        with ReferenceRuntime(load_config(),load_motion_config(),geometry,worker_factory=FakeWorker) as owner:
+            planner=Planner(owner.planning,geometry)
+            first=scene_at(10.)
+            owner.update(goal,first,None,source,now=10.)
+            owner.tick(now=10.,clock_domain='synthetic')
+            result=planner.query(goal,scene=first,asset=source,now=10.,clock_domain='synthetic')
+            owner.worker.reply(reference_envelope(result,goal,first,source))
+            owner.tick(now=10.,clock_domain='synthetic')
+            original=owner.current['binding']
+            def cycle(stamp,yielding):
+                scene=scene_at(stamp)
+                owner.update(goal,scene,None,source,now=stamp)
+                outcome=owner.note_control(dict(request=goal,stamp_s=stamp,clock_domain='synthetic',
+                    scene_binding=scene.record['input_fingerprint'],feedback={'status':'valid'},
+                    proposal=dict(status='candidate',velocity=[0.,0.] if yielding else [.1,0.],
+                        yielding_to_person=yielding,reference_binding=original)))
+                owner.last_sent=-np.inf
+                owner.tick(now=stamp,clock_domain='synthetic')
+                return outcome
+            for stamp,yielding in [(10.1,True),(10.3,False),(10.4,True),(10.7,True),(11.,True),(11.3,True)]:
+                cycle(stamp,yielding)
+                self.assertIsNone(owner.worker.job)
+                self.assertEqual(owner.current['binding'],original)
+            outcome=cycle(11.5,True)
+            self.assertEqual(outcome['kind'],'waiting_for_person')
+            job=owner.worker.job
+            self.assertGreaterEqual(job['people_detour']['wait_s'],1.)
+            failure=planner.query(goal,scene=job['scene'],asset=source,now=11.5,clock_domain='synthetic')
+            failure.update(status='no_path',reason='returned_path_no_curvature_route',path=[])
+            del failure['result_binding']
+            failure['result_binding']=fingerprint(failure)
+            owner.worker.reply(reference_envelope(failure,goal,job['scene'],source))
+            status=owner.tick(now=11.5,clock_domain='synthetic')
+            self.assertEqual(status['result']['binding'],original)
+            self.assertEqual(status['planning_observation']['reason'],'waiting_for_person')
 
     def test_reference_remembers_hit_until_new_local_free_even_without_an_active_goal(self):
         from navigation.planning.reference import ReferenceRuntime

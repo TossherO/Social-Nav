@@ -1,4 +1,4 @@
-"""Finite-radius native search with shared map fields and independent certification."""
+"""Native pose search with shared map fields and independent certification."""
 from .backend import FootprintSearch
 from .costmap import build_costmap
 from .curvature import motion_valid
@@ -15,13 +15,14 @@ class PoseGrid:
         self.backend=backend or FootprintSearch(config['pose_search'].get('native_library',config['native_library']),
             cache_heuristic=config['pose_search'].get('cache_heuristic',True))
 
-    def search(self,start,goal,guide=None,*,max_search_s=None):
+    def search(self,start,goal,guide=None,*,max_search_s=None,start_motion=None):
         # The reverse wavefront uses the full current grid rather than a short
         # list of waypoints; one search can follow arbitrarily many bends.
         config=self.config if max_search_s is None else dict(self.config,
             pose_search=dict(self.config['pose_search'],max_search_s=max_search_s))
+        search_options={} if start_motion is None else {'start_motion':start_motion}
         poses,detail=self.backend.search(self.snapshot,self.geometry,config,self.clearance,self.costs,start,goal,
-            state_resolution_m=self.state_resolution)
+            state_resolution_m=self.state_resolution,**search_options)
         if poses is None:return None,detail
         poses=compact_poses(poses)
         import numpy as np

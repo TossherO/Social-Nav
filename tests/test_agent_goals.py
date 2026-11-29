@@ -337,10 +337,9 @@ class IndoorGoalTests(unittest.TestCase):
         saved.catalog,saved.current = catalog,SimpleNamespace(record=record)
         with self.assertRaisesRegex(ValueError,'not localized'):
             saved.spatial_inputs()
-        runtime = object.__new__(RuntimeShadowNavigation)
-        runtime.catalog,runtime.clock_domain = catalog,'bag'
+        value = dict(observation=record, control=dict(stamp_s=10., clock_domain='bag'))
+        runtime = RuntimeShadowNavigation(catalog, SimpleNamespace(snapshot=lambda **_: value))
         runtime._asset = SimpleNamespace(snapshot=None)
-        runtime.value = dict(observation=record)
         runtime.snapshot = lambda:dict(stamp_s=10.,input_stale=False,localization_status='valid',
             session_id='local',generation=1,frame_id='odom',map_binding=record['map_binding'])
         inputs = runtime.spatial_inputs()

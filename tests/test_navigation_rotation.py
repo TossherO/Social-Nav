@@ -43,6 +43,25 @@ class RotationTests(unittest.TestCase):
         self.assertEqual(allowed['state'],'allowed',allowed)
         self.assertFalse(allowed['executable'])
 
+    def test_rotation_window_reaches_zero_without_sampling_past_it(self):
+        controller=DwaController(self.cfg,self.motion,self.geometry);controller.diagnostics=True
+        feedback=dict(self.feedback,velocity=[0.,-.06])
+        result=controller.command(self.req,self.scene,feedback,self.reference(),now=10.,clock_domain='synthetic')
+        self.assertEqual(result['status'],'candidate',result)
+        np.testing.assert_allclose(result['sampling']['low'],[0.,-.1])
+        np.testing.assert_array_equal(result['sampling']['high'],[0.,0.])
+        self.assertEqual(result['velocity'],[0.,0.])
+
+    def test_rotation_overspeed_keeps_a_bounded_recovery_target(self):
+        controller=DwaController(self.cfg,self.motion,self.geometry);controller.diagnostics=True
+        feedback=dict(self.feedback,velocity=[0.,.96])
+        result=controller.command(self.req,self.scene,feedback,self.reference(),now=10.,clock_domain='synthetic')
+        self.assertEqual(result['status'],'candidate',result)
+        sampling=result['sampling']
+        self.assertTrue(sampling['empty_window'])
+        self.assertIn([0.,sampling['speed_limits']['angular_approach']],sampling['choices'])
+        np.testing.assert_array_equal(sampling['initial'],feedback['velocity'])
+
     def test_startup_rotation_is_a_scored_and_checked_candidate(self):
         motion=dict(self.motion,minimum_command_speeds=dict(forward_mps=.1,reverse_mps=.1,angular_rps=.2))
         controller=DwaController(self.cfg,motion,self.geometry);controller.diagnostics=True
@@ -67,7 +86,7 @@ class RotationTests(unittest.TestCase):
         self.assertAlmostEqual(limit,.2)
         self.assertEqual(result['velocity'],[0.,.2])
         self.assertFalse(result['minimum_command_blocked'])
-        braking=controller.command(self.req,self.scene,dict(feedback,pose=[2.,2.,.12],velocity=[0.,.2]),self.reference(),now=10.,clock_domain='synthetic')
+        braking=controller.command(self.req,self.scene,dict(feedback,pose=[2.,2.,.15],velocity=[0.,.2]),self.reference(),now=10.,clock_domain='synthetic')
         self.assertTrue(braking['approach_brake'])
         self.assertEqual(braking['velocity'],[0.,0.])
 

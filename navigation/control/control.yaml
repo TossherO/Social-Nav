@@ -1,0 +1,98 @@
+# 局部控制算法和影子运行的参数。
+
+# DWA 速度采样、计算预算与参考路径评分。预测时长和采样间隔由安全配置提供。
+dwa:
+  # DWA 线速度采样数量。
+  linear_samples: 3
+  # DWA 角速度采样数量。
+  angular_samples: 7
+  # 每次选择允许评估的候选数上限。
+  max_candidates: 32
+  # 一次计算的协作式时间预算，单位为秒。候选及其预测扫掠共用几何查询预算。
+  max_compute_s: 0.08
+  # 轨迹安全认证的时间预算，单位为秒。
+  certification_budget_s: 0.05
+  # 一次调用共享的几何认证检查次数上限。
+  certification_max_checks: 2000
+  # 沿路线或参考路径选取目标的前视距离，单位为米。
+  lookahead_m: 0.8
+  # 接近停靠点、换向点或旋转终点时，将剩余距离或角度换算为速度上限的时间尺度。
+  goal_approach_time_s: 1.5
+  # 参考路径参与评分的窗口长度，单位为米。
+  path_window_m: 3.0
+  # 路径偏离代价权重。
+  path_weight: 8.0
+  # 路径进展评分权重。
+  progress_weight: 2.0
+  # 朝向评分权重。
+  heading_weight: 0.8
+  # 障碍净距评分权重。
+  clearance_weight: 0.03
+  # 速度变化代价权重。
+  change_weight: 0.1
+  # 行人软评分的共同时间轴，单位为秒。
+  people_risk_horizon_s: 3.0
+  people_risk_sample_s: 0.25
+  # 分别对全程峰值、时间平均风险和停车等待时长计价。
+  people_risk_peak_weight: 2.0
+  people_risk_mean_weight: 2.0
+  people_wait_weight: 0.04
+  # 从近端候选延伸到参考动作时允许的位置和朝向偏差。
+  people_risk_join_distance_m: 0.26
+  people_risk_join_yaw_rad: 0.35
+  # 参考路径允许的最大年龄，单位为秒。
+  reference_max_age_s: 5.0
+
+# 跟踪反馈和目标到达判定。
+tracking:
+  # 观察数据允许的最大年龄，单位为秒。
+  observation_max_age_s: 0.5
+  # 运动反馈允许的最大年龄，单位为秒。
+  feedback_max_age_s: 0.15
+  # 目标位置到达容差，单位为米。
+  goal_position_tolerance_m: 0.12
+  # 目标朝向到达容差，单位为弧度。
+  goal_yaw_tolerance_rad: 0.12
+  # 判定停止时允许的线速度上限，单位为米每秒。
+  stopped_linear_mps: 0.03
+  # 判定停止时允许的角速度上限，单位为弧度每秒。
+  stopped_angular_rps: 0.03
+  # 到达后保持停止状态所需时间，单位为秒。
+  goal_dwell_s: 0.5
+
+# 影子输入缓冲与超时。控制周期由 configs/runtime.yaml 的 control_period_s 提供。
+shadow:
+  # 数据包超时时间，单位为秒。
+  packet_timeout_s: 0.3
+  # 源时钟停滞的判定时长，单位为秒。
+  clock_stall_s: 0.3
+  # 地图数据超时时间，单位为秒。
+  grid_timeout_s: 0.5
+  # 输入队列容量。
+  inbox_size: 12
+
+# 从过去的定位位姿估计运动状态并判定静止。
+motion_estimation:
+  # 根据估计速度识别倒车和模型无法解释的初始侧移，两项单位均为 m/s。
+  reverse_tolerance_mps: 0.005
+  max_initial_lateral_mps: 0.08
+  # 初始估计速度相对档位上限的容许倍数。
+  max_initial_profile_ratio: 2.0
+  # 在线规划接受定位结果的最长时间间隔，单位为秒。
+  max_result_age_s: 0.5
+  # 运动状态估计使用的历史时间窗口，单位为秒。
+  state_window_s: 0.35
+  # 状态估计中最新位姿允许的最大年龄，单位为秒。
+  state_max_age_s: 0.15
+  # 状态估计中相邻位姿允许的最大时间间隔，单位为秒。
+  state_max_gap_s: 0.16
+  # 判定静止所需的最短位姿窗口，单位为秒。
+  stationary_min_window_s: 0.2
+  # 静止判定允许的位置变化范围，单位为米。
+  stationary_position_span_m: 0.01
+  # 静止判定允许的偏航角变化范围，单位为弧度。
+  stationary_yaw_span_rad: 0.01
+  # 静止判定允许的线速度上限，单位为米每秒。
+  stationary_max_linear_mps: 0.03
+  # 静止判定允许的角速度上限，单位为弧度每秒。
+  stationary_max_angular_rps: 0.04

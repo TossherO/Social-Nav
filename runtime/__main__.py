@@ -67,6 +67,7 @@ def parser():
                    help='Bag only: accept all confidence scores for tracked person point extraction')
     p.add_argument('--execute',action='store_true',help='Enable supervised live hardware output; separate operator arming required')
     p.add_argument('--chassis-port',help='Exclusive serial device, only with --execute')
+    p.add_argument('--commissioning-request',help='Frozen live velocity test plan; uses existing hardware arming and safety')
     p.add_argument('--commands',help='Explicit timed goal/cancel/override list for causal shadow replay')
     p.add_argument('--route',help='Source-bound recorded demonstration route JSON; bag shadow replay only')
     p.add_argument('--route-floor',help='Explicit floor selection within --route; never inferred from the elevator')
@@ -95,6 +96,15 @@ def _runtime_inputs(args):
         raise ValueError('--catalog requires --static-map')
     if args.execute and (not args.live or not args.interactive_session or not args.vehicle_profile or not args.chassis_port):
         raise ValueError('--execute requires --live --interactive-session --vehicle-profile and --chassis-port')
+    if args.commissioning_request is not None:
+        if not (args.live and args.execute and args.interactive_session and args.mode=='localization' and
+                args.map_directory and args.static_map and args.pose is not None and np.isfinite(args.pose).all()):
+            raise ValueError('Commissioning requires --live --execute --interactive-session --mode localization, --map, --static-map and a confirmed --pose')
+        if not args.motion_config or args.motion_profile is not None:
+            raise ValueError('Commissioning requires a frozen --motion-config without --motion-profile')
+        if (args.goal is not None or args.commands or args.route or args.agent_observations or args.agent_execution or
+                args.agent_follow_candidates or args.agent_seating or args.source_run):
+            raise ValueError('Commissioning is a dedicated fixed-map velocity test session')
     if args.agent_execution and not (args.execute and args.agent_observations):
         raise ValueError('--agent-execution requires --execute and --agent-observations')
     if args.agent_follow_candidates and (not args.agent_observations or args.no_image):
@@ -167,6 +177,8 @@ def _runtime_inputs(args):
     settings=runtime_settings(args.runtime_config)
     from perception.environment.layers import load_config as environment_config
     env_config=environment_config();env_config['compute'].update(backend='cuda',device=0)
+    if args.commissioning_request is not None and not env_config.get('navigation_support',{}).get('enabled'):
+        raise ValueError('Commissioning requires enabled static background support')
     if args.test_person_extraction:
         if bag is None or args.live:
             raise ValueError('--test-person-extraction requires bag playback')
@@ -227,9 +239,44 @@ def main():
 
 def _run(args, resources, handles):
     source, mode, bag, config, settings, env_config, timing = _runtime_inputs(args)
+    is_commissioning = args.commissioning_request is not None
     schedule = load_command_schedule(args.commands)
     from .static_map import load_static_map
     asset=load_static_map(args.static_map,args.catalog) if args.static_map else None
+    if is_commissioning:
+        from navigation.control.commissioning import CommissioningPlan,check_map_asset
+        roll=config['roll']
+        check_map_asset(Path(roll['saveKeyframeMapDirectory']).parent,asset,roll['localization_coverage'])
+    from perception.mapping_localization.results import file_fingerprint
+    from navigation.planning.inputs import load_config as planning_config
+    from navigation.planning.motion import DEFAULT_MOTION_CONFIG, load_motion_config, motion_profile_name, planning_motion_constraints
+    from navigation.planning.footprint import VehicleGeometry
+    motion_path=Path(args.motion_config or args.vehicle_profile or DEFAULT_MOTION_CONFIG).expanduser().resolve()
+    motion_document=yaml.safe_load(motion_path.read_text())
+    if is_commissioning and isinstance(motion_document,dict) and (
+            'profiles' in motion_document or motion_document.get('format') == 'wheelchair_vehicle_profile'):
+        raise ValueError('Commissioning requires a flat --motion-config')
+    profile_name=motion_profile_name(motion_document,args.motion_profile)
+    motion_source=dict(path=str(motion_path),fingerprint=file_fingerprint(motion_path),
+        profile=profile_name)
+    if motion_document.get('format')=='wheelchair_vehicle_profile':
+        from navigation.control.config import DEFAULT_CONTROL_CONFIG
+        motion_source['motion_estimation']=dict(path=str(DEFAULT_CONTROL_CONFIG),fingerprint=file_fingerprint(DEFAULT_CONTROL_CONFIG))
+    planning=planning_config();motion=load_motion_config(motion_path,profile=args.motion_profile,live=args.live)
+    if args.vehicle_profile:
+        from navigation.control.vehicle import load_vehicle_profile
+        geometry,motion,vehicle_profile=load_vehicle_profile(args.vehicle_profile,motion,require_execution=args.execute,
+                                                              commissioning=is_commissioning)
+    elif settings.get('observation_vehicle_profile'):
+        from navigation.control.vehicle import load_observation_geometry
+        geometry=load_observation_geometry(ROOT/settings['observation_vehicle_profile'])
+    else:
+        geometry=VehicleGeometry.historical(ROOT/planning['geometry_reference'])
+    commissioning=None
+    commissioning_vehicle_limits=None
+    if is_commissioning:
+        commissioning_vehicle_limits=vehicle_profile['measured_limits']
+        commissioning=CommissioningPlan.load(args.commissioning_request,motion,vehicle_limits=commissioning_vehicle_limits)
     with_rgb=bool((args.display and settings['display']['rgb_hz']>0) or args.record_views or
         args.record_decision_inputs or args.agent_observations)
     import torch
@@ -243,10 +290,6 @@ def _run(args, resources, handles):
     from .environment import EnvironmentFault,LatestMapWorker
     from perception.environment.scene import assemble_scene
     from perception.mapping_localization.context import pose_matrix
-    from perception.mapping_localization.results import file_fingerprint
-    from navigation.planning.inputs import load_config as planning_config
-    from navigation.planning.motion import load_motion_config
-    from navigation.planning.footprint import VehicleGeometry
     from navigation.planning.reference import ReferenceRuntime
     from navigation.control.device import DeviceDwaBatch
     from navigation.control.shadow import DwaShadowController,load_config as shadow_config
@@ -276,21 +319,8 @@ def _run(args, resources, handles):
         from .decision import DecisionRecorder
         decision_recorder = resources['decision_inputs'] = DecisionRecorder(output/'decision_inputs',metrics=metrics,
             image_policy=det_cfg['image_association'],camera_calibration=args.camera_calibration)
-    motion_path=Path(args.motion_config or ROOT/'navigation/planning/configs/motion.yaml').expanduser().resolve()
-    motion_document=yaml.safe_load(motion_path.read_text())
-    motion_source=dict(path=str(motion_path),fingerprint=file_fingerprint(motion_path),
-        profile=args.motion_profile or (motion_document.get('default_profile') if isinstance(motion_document,dict) else None))
-    planning=planning_config();motion=load_motion_config(motion_path,profile=args.motion_profile)
-    if args.vehicle_profile:
-        from navigation.control.vehicle import load_vehicle_profile
-        geometry,motion,_=load_vehicle_profile(args.vehicle_profile,motion,require_execution=args.execute)
-    elif settings.get('observation_vehicle_profile'):
-        from navigation.control.vehicle import load_observation_geometry
-        geometry=load_observation_geometry(ROOT/settings['observation_vehicle_profile'])
-    else:
-        geometry=VehicleGeometry.historical(ROOT/planning['geometry_reference'])
     environment = resources['environment'] = LocalEnvironmentMap(env_config,tree_factory=factory)
-    planning['motion_constraints']={k:motion[k] for k in ('min_turning_radius_m','allow_reverse','allow_in_place_rotation')}
+    planning['motion_constraints']=planning_motion_constraints(motion)
     planning['pose_search']['native_library']=str(ROOT/'outputs/runtime/build/planning/libsocial_nav_pose_search.so')
     motion.update(collision_backend='cuda',collision_library=str(ROOT/settings['collision_library']))
     if asset is not None and asset.snapshot.metadata.get('projection_strategy') in ('docker_assume_free', 'ground_relative_assume_free'):
@@ -309,8 +339,9 @@ def _run(args, resources, handles):
         person_min_score=env_config.get('dynamic',{}).get('min_score'),
         worker_factory=lambda *parts:Worker(*parts,metrics=metrics))
     batch=DeviceDwaBatch(device=device,library=ROOT/settings['dwa_library'],metrics=metrics)
-    shadow=shadow_config();shadow['period_s']=settings['control_period_s']
-    controller=DwaShadowController(planning,motion,geometry,asset=asset,device_batch=batch,settings=shadow,execution=args.execute)
+    shadow=shadow_config(period_s=settings['control_period_s'])
+    controller=DwaShadowController(planning,motion,geometry,asset=asset,device_batch=batch,settings=shadow,
+                                   execution=args.execute,commissioning=commissioning)
     planning_recorder=None
     if args.record_planning:
         from .planning_record import PlanningRecorder
@@ -332,22 +363,25 @@ def _run(args, resources, handles):
     state_parent, state_input = _socket_pair(handles)
     safety = resources['safety'] = SafetyProcess(state_parent,planning,motion,geometry,clock_domain=clock_domain,asset=asset,
         slots=settings['shared_safety_slots'],slot_bytes=settings['shared_safety_slot_bytes'],settings=shadow,
-        chassis_port=args.chassis_port,chassis_output=output/'chassis',trace_timing=args.trace_timing)
+        chassis_port=args.chassis_port,chassis_output=output/'chassis',trace_timing=args.trace_timing,
+        commissioning=commissioning,vehicle_limits=commissioning_vehicle_limits)
     main_pose,pose_input=_socket_pair(handles, socket.AF_UNIX, socket.SOCK_DGRAM);main_pose.setblocking(False)
     from .association import AssociationInbox
     association_socket,association_input=_socket_pair(handles, socket.AF_UNIX, socket.SOCK_DGRAM)
     associations = resources['associations'] = AssociationInbox(association_socket,metrics)
     interactive=None
     if args.interactive_session:
-        from .session import InteractiveSession
+        from .session import CommissioningStartCheck,InteractiveSession
         bag_shadow = None
         if args.bag_shadow:
             from .bag_shadow import BagShadow
             bag_shadow = resources['bag_shadow'] = BagShadow(bag, config, settings, geometry, asset,
                 start=args.start, duration=args.duration, cache=ROOT/'outputs/runtime/shadow_routes',
                 route_run=args.shadow_route_run, output=output)
+        start_check=None if commissioning is None else CommissioningStartCheck(commissioning,asset,geometry,motion,planning)
         interactive = resources['interactive_session'] = InteractiveSession(live=args.live,safety=safety,output=output,
-                                                                          execute=args.execute,bag_shadow=bag_shadow)
+            execute=args.execute,bag_shadow=bag_shadow,commissioning=start_check,
+            commissioning_vehicle_limits=commissioning_vehicle_limits)
         if display is not None and not args.live:
             display.on_review_displayed=interactive.confirm_review_display
     commands = resources['commands'] = CommandInbox(output/'commands.sock',safety,session=interactive,agent_execution=args.agent_execution,
@@ -397,8 +431,9 @@ def _run(args, resources, handles):
     streams = {name: handles.enter_context((output / (name + '.jsonl')).open('x')) for name in names}
     def record(name,value):
         streams[name].write(json.dumps(value,allow_nan=False,separators=(',',':'))+'\n')
-        # T2 outcomes are consumed by the offline replay monitor while the run is active.
-        if name=='reference' and value.get('event','').startswith('follow_t2_'):
+        # Segment archives and the T2 replay monitor read these streams before shutdown.
+        if ((commissioning is not None and name in ('localization', 'safety', 'control')) or
+                (name=='reference' and value.get('event','').startswith('follow_t2_'))):
             streams[name].flush()
     scene=None;next_env=-np.inf;next_export=-np.inf;control_loop=None;safety_telemetry=None;initial_goal=None;map_worker=None;map_stream=None;scan_inbox=None;input_epoch=None
     if args.goal is not None:
@@ -526,13 +561,17 @@ def _run(args, resources, handles):
             metrics.add('startup',time.perf_counter()-startup)
             run_start=time.monotonic();cpu_start=time.process_time()
             parent.settimeout(settings['sensor_input_timeout_s'])
+            def record_localization(packet, row):
+                if commissioning is not None:
+                    row=dict(row,**{key:packet[key] for key in ('source_mono','source_clock_s','producer_complete_mono') if key in packet})
+                record('localization',row)
             if map_worker is not None:
                 from .scan_inbox import LatestScanInbox
                 def observe_scan(packet):
                     nonlocal first_observation
                     metrics.trace('scan_received',measurement_stamp_s=packet['stamp_s'])
                     if first_observation is None:first_observation=packet['stamp_s']
-                    record('localization',dict(packet['state'],clock_domain=clock_domain))
+                    record_localization(packet,dict(packet['state'],clock_domain=clock_domain))
                 scan_inbox = resources['scan_inbox'] = LatestScanInbox(wire,observe_scan,map_worker.invalidate,settings['finalization_timeout_s'])
             while True:
                 with metrics.span('input_wait'):packet=wire.recv() if scan_inbox is None else scan_inbox.recv()
@@ -553,7 +592,7 @@ def _run(args, resources, handles):
                         item=schedule.popleft();commands.offer(item['kind'],item['value'])
                     if control_loop.error:raise RuntimeError(control_loop.error)
                     if safety_telemetry.error:raise RuntimeError(safety_telemetry.error)
-                    if scan_inbox is None:record('localization',row)
+                    if scan_inbox is None:record_localization(packet,row)
                     elif packet['_input_epoch']!=input_epoch:
                         pipeline.reset();input_epoch=packet['_input_epoch']
                     pose=pose_matrix(row['position'],row['quaternion_xyzw']) if row['health']==0 else None
@@ -685,6 +724,12 @@ def _run(args, resources, handles):
             runtime=dict(summary='summary.json',internal_ros_transport=False,core_image_association=False,
                 rgb_requested=with_rgb))
         manifest['termination']=report['termination']
+        if commissioning is not None:
+            manifest['commissioning']=dict(goal_id=commissioning.goal_id,uses_commissioning_limits='commissioning_baseline' in motion,
+                linear_mps=commissioning.linear_mps,
+                angular_rps=commissioning.angular_rps,hold_s=commissioning.hold_s,target_hold_s=commissioning.target_hold_s,
+                linear_accel_mps2=commissioning.linear_accel_mps2,angular_accel_rps2=commissioning.angular_accel_rps2,
+                max_window_s=commissioning.window_s)
         manifest['start']=args.start;manifest['duration']=args.duration
         manifest['association_coverage']=args.coverage
         if asset is not None:

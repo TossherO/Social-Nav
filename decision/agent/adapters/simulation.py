@@ -31,8 +31,7 @@ class SimulationNavigation:
         # Offline development only: allow a bounded CPU search through U-turns.
         # This never modifies the online planning configuration.
         self.planning['pose_search']['max_search_s'] = 2.0
-        self.planning['motion_constraints'] = {k: self.motion[k] for k in ('min_turning_radius_m', 'allow_reverse', 'allow_in_place_rotation')}
-        self.geometry = VehicleGeometry.historical(ROOT/'configs/wheelchair_geometry_reference.json')
+        self.geometry = VehicleGeometry.historical(self.planning['geometry_reference'])
         self.world = PlanarWorld('agent')
         self.planner = Planner(self.planning, self.geometry, require_actual_start=True)
         self.control = DwaNavigationControl(self.planning, self.motion, self.geometry, simulation=True)

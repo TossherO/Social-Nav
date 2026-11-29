@@ -8,7 +8,9 @@ import yaml
 from perception.environment.context import fingerprint
 from perception.environment.layers import GridSnapshot
 from .continuity import context_binding,check_reference,goal_binding,local_goal
-from .inputs import association_status,scene_status,request_status,navigation_grid,navigation_binding
+from .inputs import (
+    PLANNING_CONFIG_PATH, association_status, navigation_binding, navigation_grid, request_status, scene_status,
+)
 from .footprint import footprint_status,swept_check
 from perception.environment.navigation import navigation_geometry
 from .overlay import ReferenceObstacles,retain_obstacles
@@ -46,6 +48,37 @@ def blockage_kind(result, request):
     return None
 
 
+def control_planning_observation(packet, scene, max_age_s):
+    """Classify one complete control outcome in its original measurement frame."""
+    request=packet.get('request')
+    if request is None or scene is None or packet.get('reason'):
+        return None
+    record=scene.record
+    if (packet.get('scene_binding')!=record['input_fingerprint'] or
+            packet.get('clock_domain')!=record['clock_domain'] or
+            not 0<=packet['stamp_s']-record['as_of']<=max_age_s or
+            (packet.get('feedback') or {}).get('status')!='valid'):
+        return None
+    proposal=packet.get('proposal') or {}
+    reason=proposal.get('reason')
+    rejects={k for k,v in (proposal.get('rejections') or {}).items() if v}
+    complete=proposal.get('unattempted_candidates')==0
+    status,kind='unknown',None
+    if proposal.get('reference_replan_required'):
+        kind='reference_join_failed'
+    elif proposal.get('yielding_to_person') or (complete and (reason=='predicted_people_collision' or
+            reason=='no_admissible_velocity' and rejects=={'predicted_people_collision'})):
+        kind='waiting_for_person'
+    elif reason=='no_admissible_velocity' and complete and rejects:
+        if rejects=={'sweep_occupied'}:kind='local_control_blocked'
+        elif rejects<={'coarse_obstacle_or_unknown','sweep_occupied','sweep_unknown'}:kind='passage_unconfirmed'
+    elif proposal.get('status')=='candidate':
+        v,w=proposal.get('velocity') or (0.,0.)
+        if abs(v)>=.03 or abs(w)>=.05:status='clear'
+    return planning_observation(request,record,source='dwa',status=status,reason=reason or kind,
+                                max_age_s=max_age_s,kind=kind)
+
+
 def blocked_position(result, request):
     reason=result['reason']
     if reason in ('goal_occupied','goal_footprint_occupied'):
@@ -58,9 +91,17 @@ def blocked_position(result, request):
     return None
 
 
-def load_config(path=None):
-    settings=yaml.safe_load(Path(path or Path(__file__).with_name('configs')/'reference.yaml').read_text())
-    if any(type(v) not in (int,float) or not np.isfinite(v) or v<=0 for v in settings.values()):raise ValueError('Invalid reference budgets')
+def load_config(path=None, *, planning_path=None):
+    """Read the planning reference section or an explicit standalone reference override."""
+    document = yaml.safe_load(Path(path or planning_path or PLANNING_CONFIG_PATH).read_text())
+    if not isinstance(document, dict):
+        raise ValueError('Invalid reference budgets')
+    if not path and planning_path and 'reference' not in document:
+        document = yaml.safe_load(PLANNING_CONFIG_PATH.read_text())
+    settings = document.get('reference', document) if path else document['reference']
+    if not isinstance(settings, dict) or any(
+            type(v) not in (int,float) or not np.isfinite(v) or v<=0 for v in settings.values()):
+        raise ValueError('Invalid reference budgets')
     if settings['revalidate_s']>=settings['max_age_s']:raise ValueError('Reference refresh must precede expiry')
     return settings
 
@@ -75,6 +116,8 @@ def planning_config(planning,settings=None):
 class ReferenceRuntime:
     def __init__(self,planning,motion,geometry,settings=None,*,person_min_score=None,worker_factory=Worker):
         self.motion=motion;self.geometry=geometry;self.settings=copy.deepcopy(settings) if settings is not None else load_config()
+        if 'control_blockage_confirm_s' not in self.settings:
+            self.settings['control_blockage_confirm_s']=load_config()['control_blockage_confirm_s']
         self.planning=planning_config(planning,self.settings)
         self.obstacles=ReferenceObstacles(confirm_scans=self.settings.get('person_obstacle_confirm_scans',2),
                                           confirm_window_s=self.settings.get('person_obstacle_confirm_window_s',.5),
@@ -95,6 +138,10 @@ class ReferenceRuntime:
         self._display_failure_map=None
         self.retry_after_observation=None
         self.control_blocked_since=None
+        self.blockage_key=None
+        self.last_blockage_stamp=None
+        self.force_new_route_after=None
+        self.path_cursor=None
         self.follow_key=None
         self.follow_revision=-1
 
@@ -134,6 +181,10 @@ class ReferenceRuntime:
         self._display_reference_map=self._display_failure_map=None
         self.retry_after_observation=None
         self.control_blocked_since=None
+        self.blockage_key=None
+        self.last_blockage_stamp=None
+        self.force_new_route_after=None
+        self.path_cursor=None
         if self.worker.job is not None:self.worker.restart()
         self.start_evidence=None
         self._event('invalidated',reason=reason)
@@ -172,12 +223,13 @@ class ReferenceRuntime:
         local_from_map=se2(self.geometry.pose(world))@np.linalg.inv(se2(self.geometry.pose(matrix@world)))
         version=self.obstacles.version
         added=self.obstacles.update(scene,navigation_grid(asset),local_from_map,key)
-        if self.obstacles.version!=version:
+        if self.obstacles.version!=version and (self.reference is None or
+                added and not self._avoids_obstacles(self.reference,scene,asset)):
             self.need_replan=True
             self.next_retry=-np.inf
             self._display_failure_map=None
             self.planning_observation=None
-            if added and self.reference is not None and not self._avoids_obstacles(self.reference,scene,asset):
+            if self.reference is not None:
                 self.reference=self.current=None
                 self._display_reference_map=None
                 self.reason='reference_obstructed_by_new_observation'
@@ -194,6 +246,8 @@ class ReferenceRuntime:
         # Recheck just the new reference exclusions. The original result and the
         # controller still perform their own complete geometry checks.
         poses=self._path_in_frame(result,scene,frame)
+        if self.path_cursor and self.path_cursor[0]==envelope['binding']:
+            poses=poses[self.path_cursor[1]:]
         empty=GridSnapshot(work_grid.metadata,dict(occupancy=np.zeros(work_grid.metadata['shape'],np.int8)))
         excluded=retain_obstacles(empty,blocked)
         if local_approach:
@@ -263,7 +317,8 @@ class ReferenceRuntime:
         if req is not None:self.cancelled[req['task_id']]=req['goal_revision']
         self.invalidate('cancel')
 
-    def update(self,request,scene,state,asset=None,*,now,clock_rate=1.,follow_key=None,locked_follow_goal=False,**unused):
+    def update(self,request,scene,state,asset=None,*,now,clock_rate=1.,follow_key=None,locked_follow_goal=False,
+               motion_source=None,**unused):
         self.start_evidence=None
         self.start_status=None
         try:
@@ -305,7 +360,8 @@ class ReferenceRuntime:
                             goal=request['goal'],as_of=scene.record['as_of'])
             new_scene=self.latest is None or self.latest['scene'] is not scene
             self.latest=dict(request=copy.deepcopy(request),scene=scene,asset=asset,context=context,
-                received_mono=time.monotonic(),clock_rate=clock_rate,locked_follow_goal=locked_follow_goal)
+                state=state,motion_source=motion_source,received_mono=time.monotonic(),
+                clock_rate=clock_rate,locked_follow_goal=locked_follow_goal)
             pose=self.geometry.pose(scene.record['localization']['world_from_lidar'])
             grid=navigation_geometry(scene,now=now,asset=asset,check_asset=True,include_confirmed_free=True)
             start_status=footprint_status(grid,self.geometry,pose,self.planning['safety_margin_m'])
@@ -351,21 +407,45 @@ class ReferenceRuntime:
             return False
 
     def note_control(self,packet,*,monotonic_s=None):
-        """Request an early refresh after sustained lack of local progress.
-
-        This is only a planning hint: DWA and independent safety continue to
-        check every candidate, without waiting for the background worker.
-        """
-        proposal=packet.get('proposal') or {};velocity=proposal.get('velocity') or [0.,0.]
-        goal=packet.get('recorded_goal_diagnostic') or {}
-        stopped=(proposal.get('status')=='candidate' and len(velocity)>=2 and
-            abs(velocity[0])<.03 and abs(velocity[1])<.05 and not goal.get('reached_xy',False))
-        blocked=proposal.get('reason')=='no_admissible_velocity' or stopped
-        if not blocked:
-            self.control_blocked_since=None;return
-        now=time.monotonic() if monotonic_s is None else monotonic_s
-        if self.control_blocked_since is None:self.control_blocked_since=now
-        elif now-self.control_blocked_since>=1.:self.need_replan=True
+        """Only distinct, goal-matched source scans can establish sustained blockage."""
+        if self.latest is None:return None
+        observed=control_planning_observation(packet,self.latest['scene'],self.planning['max_geometry_age_s'])
+        if observed is None:return None
+        expected=self.current['result']['request'] if self.current and self.follow_key else self.latest['request']
+        if observed['goal_binding']!=goal_binding(expected) or observed['request_id']!=expected['request_id']:
+            return None
+        proposal=packet['proposal']
+        reference_binding=proposal.get('reference_binding')
+        if reference_binding and (self.reference is None or self.reference['binding']!=reference_binding):
+            return None
+        if self.reference and proposal.get('reference_binding')==self.reference['binding']:
+            index=proposal.get('verified_path_index')
+            if type(index) is int and 0<=index<len(self.reference['result']['path']):
+                self.path_cursor=self.reference['binding'],index
+        kind=observed['kind']
+        if kind=='reference_join_failed':
+            if self.reference and proposal.get('reference_binding')==self.reference['binding']:
+                self.force_new_route_after=self.sequence
+                self.reference=self.current=self._display_reference_map=None
+                self.need_replan=True
+                self.next_retry=-np.inf
+                self.reason=proposal.get('reason') or kind
+        if kind not in ('local_control_blocked','waiting_for_person','passage_unconfirmed'):
+            self.blockage_key=self.control_blocked_since=self.last_blockage_stamp=None
+            return observed
+        stamp=observed['source_stamp_s']
+        key=(observed['goal_binding'],kind)
+        if self.blockage_key!=key or self.last_blockage_stamp is None or (
+                stamp-self.last_blockage_stamp>self.planning['max_geometry_age_s']):
+            self.blockage_key=key
+            self.control_blocked_since=self.last_blockage_stamp=stamp
+        if stamp>self.last_blockage_stamp:
+            self.last_blockage_stamp=stamp
+            if stamp-self.control_blocked_since>=self.settings['control_blockage_confirm_s']:
+                self.need_replan=True
+        if kind=='local_control_blocked' and stamp-self.control_blocked_since>=self.settings['control_blockage_confirm_s']:
+            observed['status']='blocked'
+        return observed
 
     def tick(self,*,now,clock_domain):
         mono=time.monotonic()
@@ -403,6 +483,12 @@ class ReferenceRuntime:
                     self._display_failure_map=None
                 if reply['error']:raise ValueError(reply['error'])
                 if not same_context:raise ValueError('superseded_context')
+                if job.get('people_detour') and self.blockage_key!=(goal_binding(job['request']),'waiting_for_person'):
+                    transient_input=True
+                    raise ValueError('people_blockage_cleared')
+                if self.force_new_route_after is not None and job['job_id']<=self.force_new_route_after:
+                    transient_input=True
+                    raise ValueError('reference_predates_failed_join')
                 if (self.start_occupied_stamp_s is not None and
                         job['scene'].record['as_of']<=self.start_occupied_stamp_s):
                     transient_input=True
@@ -433,6 +519,15 @@ class ReferenceRuntime:
                     if result.get('reason') in ('navigation_prior_future_or_stale','geometry_future_or_stale'):
                         transient_input=True;self.failure=None;self.planning_observation=None
                         raise ValueError(result['reason'])
+                    if job.get('people_detour') and self.reference is not None and result.get('reason') in (
+                            'waiting_for_person','returned_path_no_curvature_route','returned_path_occupied'):
+                        # The temporary search included the person's current footprint. Its negative
+                        # outcome does not invalidate a corridor on the underlying measured map.
+                        self.need_replan=False
+                        self.planning_observation=planning_observation(requested,job['scene'].record,
+                            source='reference',status='unknown',reason='waiting_for_person',
+                            max_age_s=self.settings['max_age_s'],kind='waiting_for_person')
+                        raise ValueError('waiting_for_person')
                     # A negative result withdraws the path for that goal. A
                     # compatible active path may still work up to its endpoint
                     # while a different pending follow goal is unreachable.
@@ -469,6 +564,7 @@ class ReferenceRuntime:
                         raise ValueError('pending_follow_goal_changed')
                     self.follow_revision=requested['goal_revision']
                 self.reference=self.current=reply['result'];self.need_replan=False;self.failure=None;self.retry_after_observation=None
+                self.force_new_route_after=None
                 self._display_reference_map=snapshot;self._display_failure_map=None
                 self.planning_observation=planning_observation(requested,job['scene'].record,
                     source='reference',status='clear',reason=None,max_age_s=self.settings['max_age_s'],
@@ -526,6 +622,25 @@ class ReferenceRuntime:
                 asset=item['asset'],sent_mono=mono,now=now,clock_rate=item['clock_rate'],
                 reference_obstacles=self._retained_obstacles(scene,item['asset']),
                 reference_obstacle_version=self.obstacles.version)
+            from .motion import reference_start_motion
+            state=item['motion_source'](scene) if item.get('motion_source') else item.get('state')
+            motion=reference_start_motion(state,scene,self.motion)
+            if motion is not None:job['start_motion']=motion
+            if self.force_new_route_after is not None:
+                job['fresh_route']=True
+            elif self.reference and self.path_cursor and self.path_cursor[0]==self.reference['binding']:
+                job['verified_reference_cursor']=dict(result_binding=self.reference['result']['result_binding'],
+                                                       path_index=self.path_cursor[1])
+            if (self.reference and self.blockage_key==(goal_binding(item['request']),'waiting_for_person') and
+                    self.last_blockage_stamp is not None and
+                    0<=r['as_of']-self.last_blockage_stamp<=self.planning['max_geometry_age_s'] and
+                    self.last_blockage_stamp-self.control_blocked_since>=self.settings['control_blockage_confirm_s']):
+                prior=self.reference['result']
+                index=self.path_cursor[1] if self.path_cursor and self.path_cursor[0]==self.reference['binding'] else 0
+                job['people_detour']=dict(path=prior['path'][index:],frame_id=prior['frame_id'],
+                    wait_s=self.last_blockage_stamp-self.control_blocked_since,
+                    linear_mps=self.motion['max_forward_mps'],reverse_mps=self.motion['max_reverse_mps'],
+                    angular_rps=self.motion['max_angular_rps'])
             if self.display_enabled and (self.display_subscribed is None or self.display_subscribed()):
                 job['display_enabled']=True
             self.worker.send(job);self.last_sent=mono;self.retry_after_observation=None
@@ -534,7 +649,9 @@ class ReferenceRuntime:
         return self.status(now=now,clock_domain=clock_domain)
 
     def _retry_period(self):
-        return self.settings['retry_s'] if self.follow_key is None else self.settings['follow_retry_s']
+        if self.follow_key is not None or self.force_new_route_after is not None or self.reason=='reference_obstructed_by_new_observation':
+            return min(self.settings['retry_s'],self.settings['follow_retry_s'])
+        return self.settings['retry_s']
 
     def _compatible_follow(self,request,item):
         latest=item['request']

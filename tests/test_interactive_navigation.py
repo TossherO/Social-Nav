@@ -1,8 +1,12 @@
 """Interactive bag clocks, frozen planning and driver guards; no real hardware."""
 import copy
+import contextlib
+import io
 import json
 from pathlib import Path
 import socket
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -104,6 +108,94 @@ class PlaybackTests(unittest.TestCase):
         command=runtime_command(args,config,[0.,0.,0.,0.,0.,0.])
         self.assertEqual(command[command.index('--roll-gravity-deg')+1],'6.0')
 
+    def test_velocity_test_uses_mapped_pose_and_flat_motion_without_rviz_arming(self):
+        from runtime.interactive import panel_controls, parser, runtime_command, session_notice
+
+        args=parser().parse_args(['--live','--execute','--vehicle-profile','vehicle.yaml',
+                                  '--chassis-port','/dev/test-only','--output','/tmp/example',
+                                  '--motion-config','/tmp/frozen.yaml','--commissioning-request','/tmp/request.json'])
+        command=runtime_command(args,dict(map='map',static_map='prior',motion_config='default.yaml',
+                                          motion_profile='trial'),[0.]*6)
+        fields={name:command[command.index(name)+1] for name in
+                ('--mode','--map','--static-map','--motion-config','--commissioning-request','--output')}
+        self.assertEqual(fields,{'--mode':'localization','--map':'map','--static-map':'prior',
+                                 '--motion-config':'/tmp/frozen.yaml','--commissioning-request':'/tmp/request.json',
+                                 '--output':'/tmp/example/run'})
+        self.assertNotIn('--motion-profile',command)
+        for flag in ('--pose','--execute','--live','--display','--interactive-session'):
+            self.assertIn(flag,command)
+        status=dict(live=True,observation=dict(localization=dict(health=0,has_map_pose=True),prior=dict(valid=True)))
+        controls=panel_controls(status,live=True,execute=True,preview_selected=False,preview_ready=False,
+                                runtime_ready=True,commissioning=True)
+        self.assertEqual({key for key, enabled in controls.items() if enabled},{'cancel','exit'})
+        controls=panel_controls(None,live=True,execute=True,preview_selected=True,preview_ready=True,
+                                runtime_ready=False,commissioning=True)
+        self.assertEqual({key for key, enabled in controls.items() if enabled},{'adjust','confirm','cancel','exit'})
+        self.assertIn('velocity test panel',session_notice(status,selected=True,commissioning=True)[1])
+
+    def test_velocity_test_rejects_noninteractive_or_nonexecuting_launch(self):
+        from runtime.interactive import main
+
+        common=['--output','/tmp/example','--motion-config','/tmp/frozen.yaml',
+                '--commissioning-request','/tmp/request.json']
+        live=['--live','--execute','--vehicle-profile','vehicle.yaml','--chassis-port','/dev/test-only']
+        for flags, error in [
+            (['--live'],'requires --live, --execute'),
+            (['--bag','/tmp/test.bag'],'requires --live, --execute'),
+            (live+['--pose-file','/tmp/pose.json'],'choosing and confirming the initial pose in RViz'),
+            (live+['--no-rviz'],'choosing and confirming the initial pose in RViz'),
+            (live+['--agent-observations'],'choosing and confirming the initial pose in RViz'),
+            (live+['--motion-profile','trial'],'without --motion-profile'),
+        ]:
+            with self.subTest(flags=flags), contextlib.redirect_stderr(io.StringIO()) as stderr:
+                with self.assertRaises(SystemExit):
+                    main(common+flags)
+                self.assertIn(error,stderr.getvalue())
+
+    def test_velocity_test_only_proceeds_when_ros_reports_no_interactive_node(self):
+        from runtime.interactive import check_ros_master
+
+        class MasterError(Exception):
+            pass
+
+        master=Mock()
+        rosgraph=SimpleNamespace(Master=Mock(return_value=master),MasterError=MasterError)
+        check_ros_master(rosgraph,commissioning=False)
+        master.lookupNode.assert_not_called()
+        with self.assertRaisesRegex(RuntimeError,'请先结束已有'):
+            check_ros_master(rosgraph,commissioning=True)
+        master.lookupNode.assert_called_once_with('/social_nav_interactive')
+        master.lookupNode.side_effect=MasterError('unknown node [/social_nav_interactive]')
+        check_ros_master(rosgraph,commissioning=True)
+        master.lookupNode.side_effect=OSError('master disconnected')
+        with self.assertRaisesRegex(OSError,'master disconnected'):
+            check_ros_master(rosgraph,commissioning=True)
+
+    def test_velocity_test_child_receives_sigint_on_launcher_death(self):
+        with tempfile.TemporaryDirectory() as folder:
+            ready=Path(folder)/'ready'
+            interrupted=Path(folder)/'interrupted'
+            child_code = ('import pathlib, signal, sys; '
+                          'signal.signal(signal.SIGINT, lambda *_: (pathlib.Path(sys.argv[2]).touch(), sys.exit(23))); '
+                          'pathlib.Path(sys.argv[1]).touch(); signal.alarm(8); signal.pause()')
+            launcher_code = ('import signal, subprocess, sys; from runtime.interactive import session_child_command; '
+                             'subprocess.Popen(session_child_command([sys.executable, "-c", *sys.argv[1:]], "SIGINT"), '
+                             'start_new_session=True); signal.pause()')
+            with subprocess.Popen([sys.executable,'-c',launcher_code,child_code,str(ready),str(interrupted)],
+                                  stdin=subprocess.DEVNULL,start_new_session=True) as launcher:
+                try:
+                    deadline=time.monotonic()+5
+                    while not ready.exists() and launcher.poll() is None and time.monotonic()<deadline:
+                        time.sleep(.02)
+                    self.assertTrue(ready.exists())
+                finally:
+                    launcher.kill()
+                    launcher.wait(timeout=5)
+                deadline=time.monotonic()+5
+                while not interrupted.exists() and time.monotonic()<deadline:
+                    time.sleep(.02)
+                self.assertTrue(interrupted.exists())
+
     def test_local_window_override_reaches_runtime(self):
         from runtime.interactive import parser,runtime_command
         args=parser().parse_args(['--live','--output','/tmp/example','--environment-window-m','12'])
@@ -146,8 +238,7 @@ class PlaybackTests(unittest.TestCase):
             hint.write_text(json.dumps(dict(map=dict(fingerprint='map-fingerprint'))))
             configuration=root/'interactive.yaml'
             configuration.write_text(yaml.safe_dump(dict(map=directory, static_map=directory,
-                catalog=str(catalog_path), initial_pose_hint=str(hint),
-                motion_config='navigation/planning/configs/motion.yaml')))
+                catalog=str(catalog_path), initial_pose_hint=str(hint))))
             with patch('perception.mapping_localization.results.map_fingerprint', return_value='map-fingerprint'), \
                     patch('perception.mapping_localization.coverage.full_map_coverage'):
                 config, interactive_asset, _=session_inputs(configuration)
@@ -469,7 +560,7 @@ class DriverTests(unittest.TestCase):
         result=safety.tick(10.,mono=0.,clock_now=lambda:10.)
         self.assertEqual(result['state'],'allowed',result)
         self.assertEqual(result['check']['status'],'free')
-        self.assertAlmostEqual(result['motion_sweep']['points'][-1][0], safety.guard.settings['prediction_s'])
+        self.assertGreater(result['motion_sweep']['points'][-1][0], safety.guard.settings['prediction_s'])
         self.assertEqual([x/1000 for x in result['wire_velocity_units']],result['velocity'])
         self.assertLessEqual(result['remaining_validity_s'],.15)
         self.assertEqual(packet,original)

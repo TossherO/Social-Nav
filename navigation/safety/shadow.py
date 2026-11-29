@@ -23,8 +23,12 @@ def chassis_authorization(result, *, arm, emergency, manual, active_goal, clock_
     if emergency or manual or active_goal is None:allowed=False
     if result is not None and result.get('request')!=active_goal:allowed=False
     completed=time.monotonic() if result is None else result['decision_complete_mono']
-    packet=dict(mono=time.monotonic(),arm=arm['enabled'],arm_revision=arm['revision'],
-        allowed=allowed,units=units,expires_mono=completed+min(.15,(result or {}).get('remaining_validity_s',0.)))
+    mono=time.monotonic()
+    expiry=completed+min(.15,(result or {}).get('remaining_validity_s',0.))
+    if result is not None and 'commissioning_expiry_mono' in result:
+        expiry=min(expiry,result['commissioning_expiry_mono'])
+        allowed=allowed and mono<expiry
+    packet=dict(mono=mono,arm=arm['enabled'],arm_revision=arm['revision'],allowed=allowed,units=units,expires_mono=expiry)
     feedback=(result or {}).get('feedback') or {}
     packet['diagnostics']=dict(reason=(result or {}).get('reason'),
         safety_sequence=(result or {}).get('sequence_id'),decision_complete_mono=completed,
@@ -35,13 +39,15 @@ def chassis_authorization(result, *, arm, emergency, manual, active_goal, clock_
     return packet
 
 
-def _association_remaining(scene, now):
-    """Bound authorization by the original association when static support is used."""
+def _association_remaining(scene, now, *, required=False):
+    """Bound authorization by the original association when execution depends on it."""
     proof=scene.geometry.metadata.get('navigation_fusion')
     if proof is None:
+        if required:raise ValueError('commissioning_fusion_unavailable')
         return None
-    source=scene.geometry.layers['navigation_source']
-    if not ((source==3)|(source==10)).any():return None
+    if not required:
+        source=scene.geometry.layers['navigation_source']
+        if not ((source==3)|(source==10)).any():return None
     measured=scene.record['prior'].get('measurement_stamp_s')
     limit=proof['max_association_age_s']
     if measured is None or not np.isfinite(measured) or not np.isfinite(limit):
@@ -104,11 +110,21 @@ class ObservationInbox:
         return key,selected[0]
 
 class ShadowSafety:
-    def __init__(self,planning,motion,geometry,*,clock_domain,settings=None,asset=None,scene_settings=None,execution=False):
+    def __init__(self,planning,motion,geometry,*,clock_domain,settings=None,asset=None,scene_settings=None,execution=False,commissioning=None):
         if execution and clock_domain!='runtime_live':raise ValueError('Hardware safety requires live measurements')
         self.execution=execution
         self.settings=settings or load_config();self.clock_domain=clock_domain;self.motion=motion;self.geometry=geometry
-        self.guard=LocalSafety(geometry,motion,planning['safety_margin_m'],people_settings=planning['people'],shadow=not execution,execution=execution,asset=asset)
+        self.guard=LocalSafety(geometry,motion,planning['safety_margin_m'],people_settings=planning['people'],shadow=not execution,execution=execution,asset=asset,commissioning=commissioning)
+        self.commissioning_window=None
+        self.commissioning_last_wire=None
+        self.commissioning_goal=None
+        self.commissioning_association=None
+        self.commissioning_previous_token=None
+        self.commissioning_tokens=set()
+        if commissioning is not None:
+            from navigation.control.commissioning import CommissioningWindow
+            self.commissioning_window=CommissioningWindow(commissioning)
+            self.commissioning_tokens.add(commissioning.token)
         self.lock=threading.RLock();self.inbox=ObservationInbox(self.settings['inbox_size']);self.rows=deque(maxlen=256)
         self.packet=None;self.packet_received=self.grid_received=None;self.active_goal=None;self.cancelled={}
         self.manual=False;self.emergency=False;self.sequence=0;self.last_packet=None;self.barrier=None
@@ -123,6 +139,11 @@ class ShadowSafety:
 
     def push_grid(self,snapshot,*,mono=None):
         with self.lock:
+            if self.commissioning_window is not None and self.commissioning_goal is not None:
+                from navigation.control.commissioning import association_identity,grid_map_status
+                if (grid_map_status(snapshot,self.asset,snapshot.metadata['stamp_s']) or
+                        association_identity(snapshot.metadata['association'])!=self.commissioning_association):
+                    self.commissioning_window.stop()
             self.inbox.push_grid(snapshot);self.grid_received=time.monotonic() if mono is None else mono
             self.scene_fault=None
 
@@ -131,6 +152,8 @@ class ShadowSafety:
             self.scene_epoch+=1;self.scene_fault=reason
             self.inbox.clear()
             self.packet=self.packet_received=self.grid_received=None
+            if self.commissioning_window is not None and self.commissioning_goal is not None:
+                self.commissioning_window.stop()
             self.wake.set()
 
     def push_record(self,record):
@@ -142,12 +165,19 @@ class ShadowSafety:
     def push_state(self,row):
         with self.lock:
             previous=self.rows[-1] if self.rows else None
+            if self.commissioning_window is not None and self.commissioning_goal is not None:
+                from navigation.control.commissioning import mapped_state
+                if (not mapped_state(row) or previous is not None and
+                        any(row.get(k)!=previous.get(k) for k in ('map_frame','map_revision'))):
+                    self.commissioning_window.stop()
             changed=(previous is None or row['stamp_s']!=previous['stamp_s'] or
                 any(row.get(k)!=previous.get(k) for k in ('health','status','has_map_pose','map_frame','map_revision')) or
                 any(row[k]!=previous[k] for k in ('session_id','generation','frame_id')))
             if self.rows and (row['stamp_s']<self.rows[-1]['stamp_s'] or
                     [row[k] for k in ('session_id','generation','frame_id')]!=[self.rows[-1][k] for k in ('session_id','generation','frame_id')]):
                 self.rows.clear();self.active_goal=None;self.barrier='localization_reset'
+                if self.commissioning_window is not None and self.commissioning_goal is not None:
+                    self.commissioning_window.stop()
             self.rows.append(copy.deepcopy(row))
             # Live execution must recertify promptly when a new pose arrives,
             # without changing the age limit or refreshing its source timestamp.
@@ -179,10 +209,52 @@ class ShadowSafety:
             rows=list(self.rows)
         return scene,key,rows
 
+    def prepare_commissioning(self,value,*,vehicle_limits=None):
+        from navigation.control.commissioning import CommissioningWindow
+        with self.lock:
+            window=self.commissioning_window
+            if window is None or not isinstance(value,dict) or set(value)!={'previous_token','token'}:
+                raise ValueError('invalid_commissioning_prepare')
+            previous,token=value['previous_token'],value['token']
+            if token==window.plan.token and previous==self.commissioning_previous_token and previous is not None:
+                return False
+            if (not isinstance(token,str) or token in self.commissioning_tokens or previous!=window.plan.token or
+                    not window.stopped or self.active_goal is not None or self.manual or self.emergency):
+                raise ValueError('commissioning_prepare_requires_retired_segment')
+            try:
+                plan=window.plan.next_segment(token,self.motion,vehicle_limits=vehicle_limits)
+            except OSError as error:
+                raise ValueError('commissioning_segment_unavailable') from error
+            guard=LocalSafety(self.geometry,self.motion,self.guard.margin,settings=self.guard.settings,
+                people_settings=self.guard.people_settings,execution=True,asset=self.asset,commissioning=plan)
+            self.guard=guard
+            self.commissioning_previous_token=previous
+            self.commissioning_tokens.add(token)
+            self.commissioning_window=CommissioningWindow(plan)
+            self.commissioning_goal=self.commissioning_association=self.commissioning_last_wire=None
+            self.packet=self.packet_received=None
+            # Keep localization and its inbox, but invalidate any in-flight gate.
+            self.scene_epoch+=1
+            self.wake.set()
+            return True
+
     def command(self,kind,value):
         with self.lock:
             if kind=='goal':
                 request=goal_request(value)
+                if self.commissioning_window is not None:
+                    from navigation.control.commissioning import association_identity,grid_map_status
+                    if not self.commissioning_window.plan.matches(request):raise ValueError('commissioning_goal_mismatch')
+                    if self.commissioning_goal is not None and request!=self.commissioning_goal:
+                        raise ValueError('commissioning_goal_changed')
+                    if self.commissioning_window.stopped:raise ValueError('commissioning_stopped')
+                    if self.commissioning_goal is None:
+                        grid=self.inbox.latest
+                        if grid is None:raise ValueError('current_grid_unavailable')
+                        reason=grid_map_status(grid,self.asset,grid.metadata['stamp_s'])
+                        if reason:raise ValueError(reason)
+                        self.commissioning_association=association_identity(grid.metadata['association'])
+                    self.commissioning_goal=copy.deepcopy(request)
                 if request['goal_revision']<=self.cancelled.get(request['task_id'],-1):raise ValueError('cancelled_goal_revision')
                 old=self.active_goal
                 if old is not None and old['task_id']==request['task_id']:
@@ -192,6 +264,9 @@ class ShadowSafety:
             elif kind=='cancel':
                 if not isinstance(value,dict) or not isinstance(value.get('task_id'),str) or type(value.get('goal_revision')) is not int or value['goal_revision']<0:
                     raise ValueError('invalid_shadow_cancel')
+                if self.commissioning_window is not None and (
+                        value['task_id']!=self.commissioning_window.plan.goal_id or value['goal_revision']!=1):
+                    raise ValueError('commissioning_goal_mismatch')
                 self.cancelled[value['task_id']]=max(value['goal_revision'],self.cancelled.get(value['task_id'],-1))
                 if (self.active_goal is not None and value['task_id']==self.active_goal['task_id'] and
                         value['goal_revision']>=self.active_goal['goal_revision']):self.active_goal=None
@@ -199,12 +274,17 @@ class ShadowSafety:
                 if set(value)!={'manual_override','emergency_stop'} or any(type(v) is not bool for v in value.values()):raise ValueError('invalid_shadow_override')
                 self.manual,self.emergency=value['manual_override'],value['emergency_stop']
             else:raise ValueError('unknown_shadow_command')
+            if self.commissioning_window is not None and kind in ('cancel','override'):
+                self.commissioning_window.stop()
             self.wake.set()
 
     def push_packet(self,packet,*,mono=None):
         if packet.get('packet_binding')!=fingerprint({k:v for k,v in packet.items() if k!='packet_binding'}):raise ValueError('shadow_packet_binding_invalid')
         if packet.get('executable') is not False or packet.get('task_completed') is not False:raise ValueError('invalid_shadow_scope')
         with self.lock:
+            window=self.commissioning_window
+            if window is not None and window.plan.reusable and packet.get('commissioning_token')!=window.plan.token:
+                return
             key=(packet['producer_id'],packet['sequence_id'])
             if self.last_packet is not None and key[0]==self.last_packet[0] and key[1]<=self.last_packet[1]:raise ValueError('late_shadow_packet')
             if self.packet is not None and packet['stamp_s']<self.packet['stamp_s']:raise ValueError('older_shadow_producer')
@@ -218,6 +298,34 @@ class ShadowSafety:
             # periodic tick into two checks of the same proposal every period.
             if changed:self.wake.set()
 
+    def _commissioning_wire(self,proposal,request,scene):
+        from navigation.control.commissioning import CONTROL_MODE,ramp_target
+        from navigation.kinematics import velocity_step
+        window=self.commissioning_window
+        start,expiry=window.active()
+        mono=time.monotonic()
+        velocity=proposal.get('velocity')
+        if (proposal.get('control_mode')!=CONTROL_MODE or not window.plan.matches(request,scene) or
+                not window.plan.allows(velocity) or proposal.get('commissioning_pulse')!=list(window.pulse)):
+            raise ValueError('commissioning_proposal_invalid')
+        radius=ramp_target(window.plan,mono-start)
+        if any(abs(v)>abs(bound)+1e-9 for v,bound in zip(velocity,radius)):
+            raise ValueError('commissioning_ramp_exceeded')
+        previous=self.commissioning_last_wire
+        if previous is None:return [0,0],expiry
+        if mono >= previous['expires_mono']:
+            if any(previous['units']):
+                window.stop()
+                raise ValueError('commissioning_previous_authorization_expired')
+            return [0,0],expiry
+        elapsed=max(0.,mono-previous['mono'])
+        units=np.asarray(previous['units'])
+        rates=np.array(window.plan.rates)
+        desired=velocity_step(units/1000.,velocity,self.guard.reference_motion,elapsed,acceleration_limits=rates)
+        maximum_step=(rates*elapsed*1000.).astype(int)
+        step=np.clip((desired*1000.).astype(int)-units,-maximum_step,maximum_step)
+        return (units+step).tolist(),expiry
+
     def tick(self,now,*,mono=None,clock_now=None,trace_scenes=False):
         mono=time.monotonic() if mono is None else mono;began=time.perf_counter();self.sequence+=1
         out=dict(sequence_id=self.sequence,stamp_s=now,clock_domain=self.clock_domain,velocity=[0.,0.],
@@ -226,8 +334,14 @@ class ShadowSafety:
         try:
             with self.lock:
                 out['scene_epoch']=self.scene_epoch
+                guard=self.guard
+                window=self.commissioning_window
+                association=self.commissioning_association
+                if window is not None:out['commissioning_token']=window.plan.token
                 reason=self.clock.update(now,mono)
-                if reason=='clock_reversed':self.active_goal=None;self.packet=None;self.last_packet=None;self.rows.clear()
+                if reason=='clock_reversed':
+                    self.active_goal=None;self.packet=None;self.last_packet=None;self.rows.clear()
+                    if self.commissioning_window is not None:self.commissioning_window.stop()
                 if reason:raise ValueError(reason)
                 if self.barrier:
                     reason=self.barrier;self.barrier=None;raise ValueError(reason)
@@ -254,6 +368,7 @@ class ShadowSafety:
                 request=copy.deepcopy(self.active_goal)
             t=time.perf_counter();source_scene=self._source_scene(packet['scene_binding'])
             out['timing_ms']['source_join']=(time.perf_counter()-t)*1000
+            pending=guard.last_target if self.execution else None
             for attempt in range(2):
                 check_now=now if clock_now is None else clock_now()
                 if check_now<now:raise ValueError('clock_reversed')
@@ -265,11 +380,26 @@ class ShadowSafety:
                         snapshot_id=scene.geometry.metadata['snapshot_id'],
                         source_clock_s=clock_now() if clock_now is not None else check_now))
                 if context_binding(request,source_scene,self.asset)!=context_binding(request,scene,self.asset):raise ValueError('shadow_context_changed')
+                if window is not None:
+                    from navigation.control.commissioning import association_identity,map_status,state_matches_scene
+                    reason=map_status(source_scene,self.asset,check_now)
+                    if reason:raise ValueError(reason)
+                    if not state_matches_scene(rows[-1] if rows else None,scene,check_now,
+                            guard.settings['feedback_max_age_s']):
+                        raise ValueError('commissioning_localization_unavailable')
+                    if (association_identity(source_scene.record['prior'])!=association or
+                            association_identity(scene.record['prior'])!=association):
+                        raise ValueError('commissioning_association_changed')
                 out['timing_ms']['observation_join']=out['timing_ms'].get('observation_join',0.)+(time.perf_counter()-t)*1000
                 proposal=copy.deepcopy(original)
                 if self.execution and proposal.get('status')=='candidate':
                     # Check the exact quantized wire target, retaining original packet provenance.
-                    out['wire_velocity_units']=[int(float(x)*1000.) for x in proposal['velocity']]
+                    if window is None:
+                        out['wire_velocity_units']=[int(float(x)*1000.) for x in proposal['velocity']]
+                    else:
+                        with self.lock:
+                            if window is not self.commissioning_window:raise ValueError('commissioning_segment_changed')
+                            out['wire_velocity_units'],out['commissioning_expiry_mono']=self._commissioning_wire(proposal,request,scene)
                     proposal['velocity']=[x/1000. for x in out['wire_velocity_units']]
                 proposal['gate_input_scene_binding']=proposal['scene_binding'];proposal['scene_binding']=scene.record['input_fingerprint']
                 t=time.perf_counter();feedback=observed_feedback(rows,scene,self.geometry,self.motion,now=check_now)
@@ -279,7 +409,7 @@ class ShadowSafety:
                     trajectory_source_scene_binding=proposal.get('source_scene_binding'),
                     request=request,proposal_binding=packet['packet_binding'],trajectory_binding=proposal.get('trajectory_binding'),
                     trajectory_as_of=proposal.get('trajectory_as_of'),feedback=feedback,people_status=scene.record['people']['status'])
-                t=time.perf_counter();gate=self.guard.gate(proposal,request,scene,feedback,now=check_now,clock_domain=self.clock_domain,dt=self.settings['period_s'])
+                t=time.perf_counter();gate=guard.gate(proposal,request,scene,feedback,now=check_now,clock_domain=self.clock_domain,dt=self.settings['period_s'],pending=pending)
                 out['timing_ms']['independent_gate']=out['timing_ms'].get('independent_gate',0.)+(time.perf_counter()-t)*1000
                 out.update(velocity=gate['velocity'],state=gate['state'],reason=gate['reason'],
                     check=gate.get('check'),people_check=gate.get('people_check'),
@@ -294,27 +424,29 @@ class ShadowSafety:
                     if (latest is None or latest['health']!=0 or
                             [latest[k] for k in ('session_id','generation','frame_id')]!=feedback['local_identity']):
                         raise ValueError('localization_changed_during_gate')
+                    if window is not None and window.stopped:
+                        raise ValueError('commissioning_stopped')
                     changed=self.inbox.selection()[0]!=selection
                 if gate['state']!='allowed' or not changed:break
                 if attempt or time.perf_counter()-began>=self.settings['period_s']:
                     raise ValueError('observation_changed_during_gate')
             if out['state']=='allowed' and clock_now is not None:
                 final_now=clock_now()
-                if not now<=final_now or not 0<=final_now-proposal['trajectory_as_of']<=self.guard.settings['max_input_age_s']:
+                if not now<=final_now or not 0<=final_now-proposal['trajectory_as_of']<=guard.settings['max_input_age_s']:
                     raise ValueError('proposal_expired_during_gate')
                 if not 0<=final_now-packet['stamp_s']<=self.settings['packet_timeout_s']:raise ValueError('proposal_clock_or_age_invalid')
-                if not 0<=final_now-feedback['stamp_s']<=self.guard.settings['feedback_max_age_s']:
+                if not 0<=final_now-feedback['stamp_s']<=guard.settings['feedback_max_age_s']:
                     raise ValueError('feedback_expired_during_gate')
-                if not 0<=final_now-scene.record['as_of']<=self.guard.settings['max_input_age_s']:
+                if not 0<=final_now-scene.record['as_of']<=guard.settings['max_input_age_s']:
                     raise ValueError('geometry_expired_during_gate')
                 from navigation.planning.inputs import request_status
                 reason=request_status(request,scene,final_now,self.clock_domain)
                 if reason:raise ValueError(reason+'_during_gate')
-                association_remaining=_association_remaining(scene,final_now)
-                out['remaining_trajectory_validity_s']=self.guard.settings['max_input_age_s']-(final_now-proposal['trajectory_as_of'])
+                association_remaining=_association_remaining(scene,final_now,required=window is not None)
+                out['remaining_trajectory_validity_s']=guard.settings['max_input_age_s']-(final_now-proposal['trajectory_as_of'])
                 out['remaining_validity_s']=min(out['remaining_trajectory_validity_s'],
-                    self.guard.settings['feedback_max_age_s']-(final_now-feedback['stamp_s']),
-                    self.guard.settings['max_input_age_s']-(final_now-scene.record['as_of']),
+                    guard.settings['feedback_max_age_s']-(final_now-feedback['stamp_s']),
+                    guard.settings['max_input_age_s']-(final_now-scene.record['as_of']),
                     self.settings['packet_timeout_s']-(final_now-packet['stamp_s']))
                 if association_remaining is not None:
                     out['remaining_association_validity_s']=association_remaining
@@ -322,10 +454,18 @@ class ShadowSafety:
                 if 'valid_until_s' in request:
                     out['remaining_request_validity_s']=request['valid_until_s']-final_now
                     out['remaining_validity_s']=min(out['remaining_validity_s'],out['remaining_request_validity_s'])
+                if window is not None:
+                    with self.lock:
+                        if window is not self.commissioning_window:raise ValueError('commissioning_segment_changed')
+                        latest=self.rows[-1] if self.rows else None
+                        if not state_matches_scene(latest,scene,final_now,guard.settings['feedback_max_age_s']):
+                            raise ValueError('commissioning_localization_unavailable')
+                        _,expiry=window.active()
+                    out['commissioning_expiry_mono']=min(out['commissioning_expiry_mono'],expiry)
                 out['completion_freshness_checked']=True
             if time.perf_counter()-began>self.settings['period_s']:raise ValueError('gate_deadline_exceeded')
         except (ValueError,KeyError,TypeError,RuntimeError) as error:
-            self.guard.last_target=np.zeros(2);out.update(velocity=[0.,0.],state='stop_request',reason=str(error))
+            guard.last_target=np.zeros(2);out.update(velocity=[0.,0.],state='stop_request',reason=str(error))
         out['timing_ms']['total']=(time.perf_counter()-began)*1000
         return out
 

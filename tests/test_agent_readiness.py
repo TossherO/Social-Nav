@@ -4,6 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 from decision.agent import ROOT
 from decision.agent.tools.places import Catalog
 from decision.agent.workflows.interaction import dispatch
@@ -108,11 +109,31 @@ class AgentReadinessTests(unittest.TestCase):
         finally:
             actor.close()
 
-    def runtime(self):
+    def runtime(self, **snapshot_fields):
         value=dict(control=dict(clock_domain='runtime_bag',stamp_s=10.,request=None,feedback={},
-                    localization={'session_id':'s','generation':0,'frame_id':'odom','health':0}),received_age_s=.01)
+                    localization={'session_id':'s','generation':0,'frame_id':'odom','health':0}),received_age_s=.01, **snapshot_fields)
         client=SimpleNamespace(snapshot=lambda **kw:value,exchange=lambda *a:{'accepted':True})
         return RuntimeShadowNavigation(self.catalog,client),value,client
+
+    def test_runtime_geometry_is_selected_without_reading_the_archive(self):
+        vehicle = dict(footprint=[[-.3,-.4],[.9,-.4],[.9,.4],[-.3,.4]],
+                       base_from_lidar=[[1,0,0,.4],[0,1,0,.1],[0,0,1,.2],[0,0,0,1]],
+                       source={'vehicle_id':'test-chair'}, assumed=False, motion={'allow_reverse':False})
+        with patch('navigation.planning.footprint.VehicleGeometry.historical',
+                   side_effect=AssertionError('Unexpected historical geometry load')):
+            nav,_,_ = self.runtime(vehicle_context=vehicle)
+            self.assertEqual(nav.geometry.footprint.tolist(),vehicle['footprint'])
+            self.assertEqual(nav.geometry.base_from_lidar.tolist(),vehicle['base_from_lidar'])
+            self.assertEqual(nav.geometry.source,vehicle['source'])
+            self.assertFalse(nav.geometry.assumed)
+            self.assertEqual(nav.motion,vehicle['motion'])
+            with self.assertRaises(ValueError):
+                self.runtime(vehicle_context=dict(vehicle,footprint=[]))
+
+    def test_runtime_without_vehicle_uses_archived_geometry(self):
+        nav,_,_ = self.runtime()
+        self.assertTrue(nav.geometry.assumed)
+        self.assertEqual(Path(nav.geometry.source['path']),ROOT/'docs/archive/wheelchair_geometry_reference.json')
 
     def test_runtime_cancel_requires_processed_identity(self):
         nav,value,_=self.runtime()

@@ -95,8 +95,8 @@ with socket.socket() as s:
     try: s.bind(('127.0.0.1', int(sys.argv[1])))
     except OSError as error: raise SystemExit('回放 ROS 端口不可用，请使用 --ros-port 指定其他端口：'+str(error))
 PY
-if [[ "$floor" == floor1 ]]; then config=navigation/commissioning/interactive_agent_floor1.yaml
-else config=navigation/commissioning/interactive_agent.yaml; fi
+if [[ "$floor" == floor1 ]]; then config=navigation/commissioning/interactive_floor1.yaml
+else config=navigation/commissioning/interactive.yaml; fi
 catalog=$("$replay_python" -B - "$config" <<'PY'
 import sys, yaml
 print(yaml.safe_load(open(sys.argv[1]))['catalog'])

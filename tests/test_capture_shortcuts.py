@@ -45,6 +45,21 @@ class CaptureShortcutsTests(unittest.TestCase):
                     with capture.exclusive('sensors'):
                         pass
 
+    def test_named_bag_uses_final_filename_from_record_start(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bag = Path(directory)/'capture'/'spin_right_w-0.4radps.bag'
+            cli = ['record','navigation','--dry-run','--output-bag',str(bag)]
+            with contextlib.redirect_stdout(io.StringIO()) as stdout:
+                self.assertEqual(capture.main(cli),0)
+            command = json.loads(stdout.getvalue())['command']
+            self.assertEqual(command[command.index('-O')+1],str(bag))
+            self.assertFalse(bag.parent.exists())
+            bag.parent.mkdir()
+            bag.write_bytes(b'previous recording')
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(capture.main(cli),1)
+            self.assertEqual(bag.read_bytes(),b'previous recording')
+
     def test_finish_checks_topics_and_records_full_bag_hash(self):
         class FakeBag:
             def __init__(self, *_): pass
@@ -59,13 +74,13 @@ class CaptureShortcutsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, \
                 patch.dict(sys.modules, {'rosbag': SimpleNamespace(Bag=FakeBag)}), \
                 contextlib.redirect_stdout(io.StringIO()):
-            output = Path(directory); bag = output/'mapping.bag'; bag.write_bytes(b'synthetic bag')
+            output = Path(directory); bag = output/'spin_left_w+0.4radps.bag'; bag.write_bytes(b'synthetic bag')
             report = {'complete': True}
             capture.finish_bag(bag, output, report, None)
             self.assertEqual(report['sha256'], hashlib.sha256(b'synthetic bag').hexdigest())
             self.assertEqual(set(report['bag_info']['topic_counts']), set(capture.TOPICS))
             self.assertTrue(json.loads((output/'capture.json').read_text())['bag_closed_and_index_readable'])
-            self.assertIn(report['sha256'], (output/'SHA256SUMS').read_text())
+            self.assertEqual((output/'SHA256SUMS').read_text(),report['sha256']+'  '+bag.name+'\n')
 
     def test_incomplete_or_missing_topic_bag_is_not_marked_complete(self):
         class MissingTopics:

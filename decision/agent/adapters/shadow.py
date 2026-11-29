@@ -92,7 +92,7 @@ class SavedShadowNavigation:
     def __init__(self, catalog, observation):
         from navigation.planning.footprint import VehicleGeometry
         self.catalog = catalog
-        self.geometry = VehicleGeometry.historical(ROOT/'configs/wheelchair_geometry_reference.json')
+        self.geometry = VehicleGeometry.historical()
         self.current = observation.verify()
         self.clock_domain = observation.record['clock_domain']
         self.handle = self.request = None
@@ -125,8 +125,6 @@ class SavedShadowNavigation:
 
     def spatial_inputs(self):
         from perception.environment.scene import SceneInputs
-        from perception.environment.storage import StaticEnvironmentMap
-        from navigation.planning.footprint import VehicleGeometry
         r = self.current.record
         origin = mapped_origin(self.catalog, r)
         if (r['localization_status'] != 'valid' or origin['origin_pose'] is None or
@@ -149,19 +147,13 @@ class SavedShadowNavigation:
 
     def check_route(self, place):
         from perception.environment.scene import SceneInputs
-        from perception.environment.storage import StaticEnvironmentMap
         from navigation.planning.inputs import load_config
         from navigation.planning.reference import planning_config
         from navigation.planning.planner import Planner
-        from navigation.planning.footprint import VehicleGeometry
-        from navigation.planning.motion import load_motion_config
         if self._planner is None:
             self._asset = load_catalog_map(self.catalog)
             cfg = planning_config(load_config())
-            motion = load_motion_config()
-            cfg['motion_constraints'] = {k: motion[k] for k in ('min_turning_radius_m', 'allow_reverse', 'allow_in_place_rotation')}
-            geom = VehicleGeometry.historical(ROOT/'configs/wheelchair_geometry_reference.json')
-            self._planner = Planner(cfg, geom, require_actual_start=True)
+            self._planner = Planner(cfg, self.geometry, require_actual_start=True)
         path = ROOT/self.current.record['source']['scene']
         scene = SceneInputs.load(path)
         if scene.record['input_fingerprint'] != self.current.record['scene_binding']:
@@ -193,16 +185,17 @@ class RuntimeShadowNavigation:
     def __init__(self, catalog, client):
         from navigation.planning.footprint import VehicleGeometry
         self.catalog, self.client = catalog, client
-        self.geometry = VehicleGeometry.historical(ROOT/'configs/wheelchair_geometry_reference.json')
         self.value = client.snapshot(with_image=False)
+        if self.value['control'] is None:
+            raise ValueError('Runtime has not published control state')
         self._image_observation = None
         vehicle = self.value.get('vehicle_context')
         if vehicle is not None:
             self.geometry = VehicleGeometry(vehicle['footprint'],vehicle['base_from_lidar'],
                 source=vehicle['source'],assumed=vehicle['assumed'])
             self.motion = copy.deepcopy(vehicle['motion'])
-        if self.value['control'] is None:
-            raise ValueError('Runtime has not published control state')
+        else:
+            self.geometry = VehicleGeometry.historical()
         self.clock_domain = self.value['control']['clock_domain']
         self.handle = self.request = None
         self.follow_active = False
@@ -213,8 +206,6 @@ class RuntimeShadowNavigation:
         self._asset = None
 
     def spatial_inputs(self):
-        from perception.environment.storage import StaticEnvironmentMap
-        from navigation.planning.footprint import VehicleGeometry
         if self._asset is None:
             self._asset = load_catalog_map(self.catalog)
         record = self.value.get('observation') or {}
@@ -232,7 +223,7 @@ class RuntimeShadowNavigation:
                     local_grid_map_from_local=(record.get('local_grid') or {}).get('map_from_local') if grid is not None else None,
                     pose=record.get('map_base_pose') if current else None,local_pose=record.get('base_pose') if current else None,
                     stamp_s=record.get('stamp_s') if current else None,clock_domain=self.clock_domain,
-                    geometry=getattr(self,'geometry',None) or VehicleGeometry.historical(ROOT/'configs/wheelchair_geometry_reference.json'),
+                    geometry=self.geometry,
                     sensors=copy.deepcopy(record.get('sensors')) if current else None)
 
     def reference_grid(self):

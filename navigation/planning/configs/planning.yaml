@@ -42,7 +42,7 @@ pose_search:
   max_search_s: 0.8
   # 目标附近要求的直线接近长度，单位为米。
   goal_approach_straight_m: 0.6
-  # 搜索转弯半径增加的余量，单位为米。
+  # 仅对有物理最小转弯半径的车型，增大搜索圆弧半径的余量，单位为米。
   radius_margin_m: 0.05
   # 搜索状态的空间分辨率，单位为米。
   state_resolution_m: 0.2
@@ -73,6 +73,12 @@ people:
   horizon_s: 6.0
   # 时间采样间隔，单位为秒。
   sample_s: 0.1
+  # 软风险椭圆的最小位置标准差及缺失协方差时的标准差。
+  risk_sigma_min_m: 0.12
+  risk_fallback_position_sigma_m: 0.20
+  risk_fallback_velocity_sigma_mps: 0.25
+  # 用于已有速度轨迹的过程噪声，单位为 m/s²。
+  risk_acceleration_sigma_mps2: 0.08
   # 行人前方个人空间距离，单位为米。
   personal_front_m: 0.8
   # 行人后方个人空间距离，单位为米。
@@ -99,4 +105,32 @@ max_association_age_s: 0.5
 native_library: outputs/navigation/build/libsocial_nav_global_planner.so
 # Explicitly selected historical geometry, never current hardware confirmation.
 # 未指定车辆档案时使用的历史几何参考文件。
-geometry_reference: configs/wheelchair_geometry_reference.json
+geometry_reference: docs/archive/wheelchair_geometry_reference.json
+# 单个异步工作进程的参考路径调度与障碍确认设置。
+reference:
+  # 多帧持续受阻达到该时长后，才提前比较改道，单位为秒。
+  control_blockage_confirm_s: 1.0
+  # 参考路径请求的最短重试间隔，单位为秒。
+  retry_s: 1.0
+  # 连续跟随请求当前目标的最短重算间隔，单位为秒。
+  follow_retry_s: 0.25
+  # 同一跟随对象的新旧目标允许共用已有路径的最大距离，单位为米。
+  follow_goal_delta_m: 0.8
+  # 参考路径失败后的重试等待时间，单位为秒。
+  failure_retry_s: 3.0
+  # 参考路径重新验证的时间间隔，单位为秒。
+  revalidate_s: 3.0
+  # 操作的超时时间，单位为秒。
+  timeout_s: 2.0
+  # 结果允许的最大年龄，单位为秒。
+  max_age_s: 5.0
+  # 启动阶段允许的最长等待时间，单位为秒。
+  startup_timeout_s: 12.0
+  # 终点直线接近段的长度，单位为米。
+  terminal_straight_m: 1.5
+  # 行人附近的同一格进入保留障碍前所需的独立扫描命中次数。
+  person_obstacle_confirm_scans: 2
+  # 上述命中须落在同一时间窗口内，单位为秒。
+  person_obstacle_confirm_window_s: 0.5
+  # 行人覆盖范围外扩后的可疑命中筛查距离，单位为米。
+  person_obstacle_margin_m: 0.20

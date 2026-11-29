@@ -24,6 +24,9 @@ class ChassisTelemetry:
         """Caller owns values until submission, then must leave them unchanged."""
         self.seen[kind] += 1
         row = dict(kind=kind, mono=time.monotonic() if mono is None else mono, **values)
+        if kind == 'wire_target':
+            # Assign before queue admission so a missing write leaves a gap in a live segment export.
+            row['wire_sequence'] = self.seen[kind]
         try:
             self.queue.put_nowait(row)
         except Full:

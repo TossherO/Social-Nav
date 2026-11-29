@@ -1,15 +1,14 @@
 """Feedback validity and measured goal completion for the DWA controller."""
-from pathlib import Path
 import numpy as np
-import yaml
 from perception.environment.context import fingerprint
 from navigation.planning.continuity import context_binding,local_goal
 from navigation.planning.footprint import wrap
 from navigation.planning.inputs import request_status
+from .config import load_control_section
 
 
 def load_config(path=None):
-    cfg=yaml.safe_load(Path(path or Path(__file__).with_name('config.yaml')).read_text())
+    cfg=load_control_section('tracking',path)
     if any(not np.isfinite(v) or v<=0 for v in cfg.values()):raise ValueError('Invalid tracking setting')
     return cfg
 

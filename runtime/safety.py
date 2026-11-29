@@ -14,11 +14,30 @@ from interfaces.shared import SharedArrayReader
 from perception.environment.shared_scene import ScenePool,read_scene
 
 
-def _apply_command(engine, arm, chassis, kind, value):
+def _apply_command(engine, arm, chassis, kind, value, *, vehicle_limits=None):
+    window=getattr(engine,'commissioning_window',None)
     if kind == 'arm':
-        if chassis is None or type(value.get('enabled')) is not bool:
+        if chassis is None or not isinstance(value,dict) or type(value.get('enabled')) is not bool:
             raise ValueError('No live chassis or invalid arming request')
+        if window is not None:
+            if value.get('commissioning_token')!=window.plan.token:
+                raise ValueError('commissioning_arm_token_mismatch')
+            if value['enabled']:
+                if window.stopped or engine.manual or engine.emergency:
+                    raise ValueError('commissioning_arm_unavailable')
+                if not window.plan.matches(engine.active_goal):
+                    raise ValueError('Commissioning requires an accepted velocity test goal before arming')
+                if arm['enabled']:return
+            else:
+                if window.stopped and not arm['enabled']:return
+                window.stop()
         arm.update(enabled=value['enabled'],revision=arm['revision']+1)
+        if window is not None:engine.wake.set()
+    elif kind == 'commissioning_prepare':
+        if chassis is None or window is None or arm['enabled']:
+            raise ValueError('commissioning_prepare_requires_disarm')
+        if engine.prepare_commissioning(value,vehicle_limits=vehicle_limits):
+            arm['revision']+=1
     elif kind == 'goal_hold':
         if chassis is None:
             raise ValueError('Goal hold requires live chassis')
@@ -30,10 +49,11 @@ def _apply_command(engine, arm, chassis, kind, value):
 
 
 def _run(control,pose_fd,output_fd,buffer_fd,owner,slots,slot_bytes,planning,motion,geometry,clock_domain,
-         asset_path,navigation_window,shadow_settings,chassis_fd=None,trace_timing=False):
+         asset_path,navigation_window,shadow_settings,chassis_fd=None,trace_timing=False,commissioning=None,vehicle_limits=None):
     signal.signal(signal.SIGINT,signal.SIG_IGN)
     os.environ['CUDA_VISIBLE_DEVICES']=''
     from navigation.safety.shadow import ShadowSafety,chassis_authorization
+    from navigation.control.commissioning import state_matches_scene
     from perception.environment.storage import StaticEnvironmentMap
     reader=SharedArrayReader(buffer_fd.detach(),owner,slots,slot_bytes)
     pose=Connection(socket.socket(fileno=pose_fd.detach()));output=socket.socket(fileno=output_fd.detach());output.setblocking(False)
@@ -42,7 +62,8 @@ def _run(control,pose_fd,output_fd,buffer_fd,owner,slots,slot_bytes,planning,mot
     chassis=None if chassis_fd is None else socket.socket(fileno=chassis_fd.detach())
     if chassis is not None:chassis.setblocking(False)
     arm=dict(enabled=False,revision=0)
-    engine=ShadowSafety(planning,settings,geometry,clock_domain=clock_domain,asset=asset,settings=shadow_settings,execution=chassis is not None)
+    engine=ShadowSafety(planning,settings,geometry,clock_domain=clock_domain,asset=asset,settings=shadow_settings,
+                        execution=chassis is not None,commissioning=commissioning)
     leases={};clock={};stopping=threading.Event();cpu_start=time.process_time()
     def receive():
         pose_alive=control_alive=True
@@ -58,6 +79,7 @@ def _run(control,pose_fd,output_fd,buffer_fd,owner,slots,slot_bytes,planning,mot
                             clock.update(stamp=message['clock_s'],mono=message['clock_mono'],rate=message['clock_rate'])
                         else:
                             pose_alive=False;engine.rows.clear();engine.barrier='input_disconnected';engine.wake.set()
+                            if engine.commissioning_window is not None:engine.commissioning_window.stop()
                 if control_alive and control in available:
                     try:message=control.recv()
                     except EOFError:
@@ -77,7 +99,7 @@ def _run(control,pose_fd,output_fd,buffer_fd,owner,slots,slot_bytes,planning,mot
                             elif message['kind']=='invalidate_scene':engine.invalidate_scene(message['reason'])
                             elif message['kind']=='packet':engine.push_packet(message['packet'])
                             elif message['kind']=='command':
-                                _apply_command(engine,arm,chassis,message['command'],message['value'])
+                                _apply_command(engine,arm,chassis,message['command'],message['value'],vehicle_limits=vehicle_limits)
                     except (ValueError,KeyError,TypeError) as error:
                         with engine.lock:engine.barrier='input_rejected:'+str(error);engine.wake.set()
         except Exception as error:
@@ -109,10 +131,37 @@ def _run(control,pose_fd,output_fd,buffer_fd,owner,slots,slot_bytes,planning,mot
                     current=result if result is not None and result.get('scene_epoch')==engine.scene_epoch else None
                     packet=chassis_authorization(current,arm=arm,emergency=engine.emergency,
                         manual=engine.manual,active_goal=engine.active_goal,clock_domain=clock_domain)
+                    window=engine.commissioning_window
+                    if window is not None:
+                        if (not arm['enabled'] or window.stopped or not current or
+                                current.get('commissioning_token')!=window.plan.token or 'commissioning_expiry_mono' not in current):
+                            packet['allowed']=False
+                        if packet['allowed']:
+                            selected=engine.inbox.current_scene
+                            latest=engine.rows[-1] if engine.rows else None
+                            check_now=clock['stamp']+(packet['mono']-clock['mono'])*clock['rate']
+                            if (selected is None or current.get('scene_binding')!=selected.record['input_fingerprint'] or
+                                    not state_matches_scene(latest,selected,check_now,engine.guard.settings['feedback_max_age_s'])):
+                                packet['allowed']=False
+                        if not packet['allowed'] and engine.commissioning_last_wire and any(engine.commissioning_last_wire['units']):
+                            window.stop()
+                        if arm['enabled'] and window.stopped:
+                            arm.update(enabled=False,revision=arm['revision']+1)
+                            packet.update(arm=False,arm_revision=arm['revision'],allowed=False,units=[0,0])
+                        packet.update(commissioning_token=window.plan.token,commissioning_binding=window.plan.binding,
+                            commissioning_retired=window.stopped and engine.active_goal is None)
+                        if not packet['allowed']:packet['units']=[0,0]
+                        if not arm['enabled'] and engine.commissioning_previous_token is not None:
+                            packet['commissioning_previous_token']=engine.commissioning_previous_token
+                        if engine.manual or engine.emergency:
+                            packet['diagnostics']['reason']='emergency_stop' if engine.emergency else 'manual_override'
                     try:chassis.send(json.dumps(packet,allow_nan=False).encode())
                     except BlockingIOError:pass
                     except (BrokenPipeError,ConnectionResetError,ConnectionRefusedError) as error:
                         raise RuntimeError('Chassis authorization channel disconnected') from error
+                    else:
+                        if window is not None and packet['allowed']:
+                            engine.commissioning_last_wire=packet
             next_tick=mono+engine.settings['period_s']
             # Only release after a full check, never while its local variables
             # still reference a snapshot removed by the receiver on a reset.
@@ -134,15 +183,19 @@ def _run(control,pose_fd,output_fd,buffer_fd,owner,slots,slot_bytes,planning,mot
 
 
 class SafetyProcess:
-    def __init__(self,pose_socket,planning,motion,geometry,*,clock_domain,asset=None,slots=16,slot_bytes=256*1024,settings=None,chassis_port=None,chassis_output=None,trace_timing=False):
+    def __init__(self,pose_socket,planning,motion,geometry,*,clock_domain,asset=None,slots=16,slot_bytes=256*1024,settings=None,chassis_port=None,chassis_output=None,trace_timing=False,commissioning=None,vehicle_limits=None):
         from contextlib import ExitStack
+        if commissioning is not None and chassis_port is None:raise ValueError('Commissioning requires the live chassis process')
         with ExitStack() as startup:
             self.chassis=None
             if chassis_port is not None:
                 if clock_domain!='runtime_live' or geometry.assumed or motion.get('parameters_assumed',True):
                     raise ValueError('Chassis output requires confirmed live vehicle parameters')
                 from navigation.control.chassis import ChassisProcess
-                self.chassis=ChassisProcess(chassis_port,chassis_output,motion)
+                if commissioning is None:
+                    self.chassis=ChassisProcess(chassis_port,chassis_output,motion)
+                else:
+                    self.chassis=ChassisProcess(chassis_port,chassis_output,motion,commissioning=commissioning,vehicle_limits=vehicle_limits)
                 startup.callback(self.chassis.close)
             self.scenes=ScenePool(slots,slot_bytes);pool=self.scenes.pool
             startup.callback(self.scenes.close)
@@ -156,7 +209,7 @@ class SafetyProcess:
             self.process=context.Process(target=_run,args=(child,DupFd(pose_socket.fileno()),DupFd(child_out.fileno()),DupFd(pool.fd),
                 pool.owner,pool.slots,pool.slot_bytes,planning,motion,geometry,clock_domain,None if asset is None else str(asset.directory),
                 None if asset is None else asset.navigation_window,settings,
-                None if self.chassis is None else DupFd(self.chassis.channel.fileno()),trace_timing),daemon=True)
+                None if self.chassis is None else DupFd(self.chassis.channel.fileno()),trace_timing,commissioning,vehicle_limits),daemon=True)
             self.ready=False;self.pending={}
             self.send_lock=threading.Lock()
             self.process.start()

@@ -1,14 +1,43 @@
 """Shadow transport, independent observations and wall-clock stop semantics."""
 import copy
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import Mock,patch
 import numpy as np
+import yaml
 from perception.environment.context import fingerprint
-from navigation.control.shadow import DwaShadowController,ClockWatch,observed_feedback,publisher
+from navigation.control.config import DEFAULT_CONTROL_CONFIG
+from navigation.control.dwa import load_config as dwa_config
+from navigation.control.shadow import DwaShadowController,ClockWatch,load_config as shadow_config,observed_feedback,publisher
+from navigation.control.tracking import load_config as tracking_config
 from navigation.safety.shadow import ShadowSafety
 from navigation.planning.planner import Planner
 from navigation.planning.continuity import reference_envelope
 from tests.navigation_fixtures import grid, request, shadow_packet_fixture
+
+
+class ControlConfigTests(unittest.TestCase):
+    def test_loaders_accept_consolidated_and_flat_configs(self):
+        sections = yaml.safe_load(DEFAULT_CONTROL_CONFIG.read_text())
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'control.yaml'
+            for section, load in [('dwa', dwa_config), ('tracking', tracking_config), ('shadow', shadow_config)]:
+                with self.subTest(section=section):
+                    self.assertEqual(load(DEFAULT_CONTROL_CONFIG), load())
+                    path.write_text(yaml.safe_dump(sections[section]))
+                    self.assertEqual(load(path), load())
+
+    def test_shadow_uses_runtime_period_and_explicit_offline_period(self):
+        runtime_path = DEFAULT_CONTROL_CONFIG.resolve().parents[2] / 'configs/runtime.yaml'
+        self.assertEqual(shadow_config()['period_s'], yaml.safe_load(runtime_path.read_text())['control_period_s'])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'shadow.yaml'
+            path.write_text(yaml.safe_dump(dict(shadow_config(), period_s=.15)))
+            self.assertEqual(shadow_config(path)['period_s'], .15)
+            self.assertEqual(shadow_config(path, period_s=.17)['period_s'], .17)
+        with self.assertRaisesRegex(ValueError, 'Invalid shadow timing'):
+            shadow_config(period_s=.21)
 
 
 class ChassisAuthorizationTests(unittest.TestCase):

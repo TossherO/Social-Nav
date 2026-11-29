@@ -5,6 +5,7 @@ from .store import encode
 
 
 def robot_context(navigation):
+    from navigation.kinematics import DIRECTIONAL_RATE_AXES
     geometry = getattr(navigation,'geometry',None)
     motion = getattr(navigation,'motion',None)
     body = dict(status='unavailable')
@@ -21,6 +22,12 @@ def robot_context(navigation):
                   source='active_adapter_motion' if motion is not None else 'not_published_by_this_adapter',
                   parameters_assumed=None if motion is None else motion.get('parameters_assumed'),
                   **{key:None if motion is None else motion.get(key) for key in keys})
+    if motion and motion.get('allow_in_place_rotation'):
+        limits.pop('min_turning_radius_m')
+    if motion:
+        limits.update((key, motion[key]) for key in DIRECTIONAL_RATE_AXES if key in motion)
+        if DIRECTIONAL_RATE_AXES.keys() & motion.keys():
+            limits['max_forward_acceleration_mps2'] = limits.pop('max_acceleration_mps2')
     observation = getattr(navigation,'value',{}).get('observation') or getattr(getattr(navigation,'current',None),'record',{}) or {}
     current = navigation.snapshot()
     valid = (not current.get('input_stale') and observation.get('clock_domain') == current.get('clock_domain') and

@@ -55,28 +55,11 @@ def manual_preview_path(reference, request):
     except (TypeError,ValueError,IndexError,KeyError):return None
 
 
-def control_planning_observation(packet, scene, max_age_s):
-    """Tie local control outcomes to a source scan, not to control loop time."""
-    request=packet.get('request')
-    if request is None or scene is None or packet.get('reason'):
-        return None
-    record=scene.record
-    if (packet.get('scene_binding')!=record['input_fingerprint'] or
-            not 0<=packet['stamp_s']-record['as_of']<=max_age_s or
-            (packet.get('feedback') or {}).get('status')!='valid'):
-        return None
-    proposal=packet.get('proposal') or {}
-    reason=proposal.get('reason')
-    blocked=reason=='no_admissible_velocity' and proposal.get('unattempted_candidates')==0
-    velocity=proposal.get('velocity') or [0.,0.]
-    moving=proposal.get('status')=='candidate' and (abs(velocity[0])>=.03 or abs(velocity[1])>=.05)
-    status='blocked' if blocked else 'clear' if moving else 'unknown'
-    from navigation.planning.reference import planning_observation
-    return planning_observation(request,record,source='dwa',status=status,reason=reason,max_age_s=max_age_s,
-        kind='local_control_blocked' if blocked else None)
-
-
 class ControlLoop:
+    def _reference_motion(self,scene):
+        from navigation.planning.motion import estimate_motion
+        return estimate_motion(list(self.rows),scene,self.controller.geometry,self.controller.motion)
+
     def __init__(self,reference,controller,batch,safety,pose_socket,commands,settings,scene_settings,metrics,record,*,asset=None,initial_goal=None,clock_domain='runtime_bag',display=None,route_replay=None,planning_recorder=None,session=None,follow_decision=None):
         self.reference,self.controller,self.batch,self.safety=reference,controller,batch,safety
         self.pose_socket,self.commands=pose_socket,commands;self.settings=settings;self.scene_settings=scene_settings
@@ -210,6 +193,30 @@ class ControlLoop:
                     reference_reason=result['reference']['result'].get('reason')
                     self.session.bag_shadow.note_result(request,status,reference_reason,proposal=result.get('proposal'))
 
+    def _prepare_commissioning(self, plan):
+        if self.request is not None:
+            raise ValueError('Cannot replace a commissioning plan with an active goal')
+        self.controller.prepare_commissioning(plan)
+        self.cancelled_request = None
+        self.reference.invalidate('commissioning_segment_changed')
+        self.session.commissioning_command_applied('commissioning_prepare', plan)
+
+    def _cancel_request(self, cancel):
+        window = getattr(self.controller, 'commissioning', None)
+        if window is not None and (cancel['task_id'] != window.plan.goal_id or cancel['goal_revision'] != 1):
+            return
+        if (self.request is not None and (cancel['task_id'] != self.request['task_id'] or
+                cancel['goal_revision'] < self.request['goal_revision'])):
+            return
+        if self.request is not None:
+            self.reference.cancel(self.request)
+        self.request = None
+        self.controller.controller.clear()
+        self.cancelled_request = cancel
+        if window is not None:
+            window.stop()
+            self.session.commissioning_command_applied('cancel', cancel)
+
     def _work(self):
         try:
             import torch
@@ -262,7 +269,9 @@ class ControlLoop:
                             self.safety.command('cancel',{k:self.request[k] for k in ('task_id','goal_revision')})
                         self.request=None;self.reference.invalidate('bag_pause_or_resume');self.controller.controller.clear()
                     for kind,value in self.commands.drain():
-                        if kind=='shadow_activate' and bag_shadow is not None and bag_shadow.status()['enabled']:
+                        if kind=='commissioning_prepare':
+                            self._prepare_commissioning(value)
+                        elif kind=='shadow_activate' and bag_shadow is not None and bag_shadow.status()['enabled']:
                             if self.request is not None:
                                 cancel={k:self.request[k] for k in ('task_id','goal_revision')}
                                 self.safety.command('cancel',cancel);self.reference.cancel(self.request)
@@ -313,10 +322,8 @@ class ControlLoop:
                                 self.follow_search_intent=None
                                 self.commands.agent_state.publish_follow(dict(status='preempted',handle=old.get('handle'),reason='operator_goal'))
                             self.request=value;self.reference.invalidate('goal_changed');self.controller.controller.clear()
-                        elif kind=='cancel' and (self.request is None or
-                            value['task_id']==self.request['task_id'] and value['goal_revision']>=self.request['goal_revision']):
-                            if self.request is not None:self.reference.cancel(self.request)
-                            self.request=None;self.controller.controller.clear();self.cancelled_request=value
+                        elif kind=='cancel':
+                            self._cancel_request(value)
                     freezing=pause_requested or paused
                     if freezing and active_shadow_goal is not None:
                         active_shadow_goal=self.commands.bag_shadow_goal(active_shadow_goal,None)
@@ -400,7 +407,8 @@ class ControlLoop:
                             self.controller.controller.clear()
                     planning_request=self.request or preview_request or shadow_request
                     if self.session is not None:
-                        self.session.publish_observation(self.scene,self.rows[-1],goal_intent=self.request or shadow_request,token=token)
+                        self.session.publish_observation(self.scene,self.rows[-1],goal_intent=self.request or shadow_request,
+                            token=token,commissioning_clock=(now,mono) if environment_fault is None else None)
                     target=getattr(self,'follow_target',None)
                     follow_key=(target if target is not None and planning_request is not None and
                                 planning_request['request_id']==target[0] and
@@ -414,9 +422,12 @@ class ControlLoop:
                     status=None
                     tracing=self.metrics.trace_path is not None
                     if tracing:query_mono=time.monotonic()
-                    if planning_request is not None and self.scene is not None:
+                    # A commissioning pulse has a fixed body velocity. Independent safety still
+                    # certifies it against the current scene; no reference path is needed.
+                    if (planning_request is not None and self.scene is not None and
+                            getattr(self.controller,'commissioning',None) is None):
                         self.reference.update(planning_request,self.scene,None,self.asset,now=now,
-                            clock_rate=self.clock['clock_rate'],follow_key=follow_key,
+                            clock_rate=self.clock['clock_rate'],follow_key=follow_key,motion_source=self._reference_motion,
                             locked_follow_goal=getattr(self,'follow_held',False))
                         with self.metrics.span('reference_tick'):status=self.reference.tick(now=now,clock_domain=self.clock_domain)
                         self.record('reference',dict(event='status',as_of=now,reason=status['reason'],blocked=self.reference.blocked,
@@ -442,6 +453,10 @@ class ControlLoop:
                             self.follow_issued=(copy.deepcopy(preview_request),copy.deepcopy(selected))
                     display_request=ready_request or planning_request
                     control_request=self.request or shadow_request
+                    if (control_request is not None and self.session is not None and
+                            self.session.commissioning is not None and
+                            not self.session.commissioning_request_current(control_request)):
+                        control_request=None
                     if follow_key is not None and control_request is not None:
                         control_request=ready_request
                         if control_request is not None and not self.commands.follow_goal(self.follow.handle,control_request):
@@ -462,7 +477,7 @@ class ControlLoop:
                     if shadow_request is not None:
                         bag_shadow.note_result(shadow_request,status['status'],status['reason'],
                             proposal=packet.get('proposal'),control_reason=packet.get('reason'))
-                    self.reference.note_control(packet,monotonic_s=mono)
+                    control_observation=self.reference.note_control(packet,monotonic_s=mono)
                     self.safety.packet(packet);self.record('control',packet);self.count+=1
                     if tracing:
                         r=None if self.scene is None else self.scene.record
@@ -519,10 +534,8 @@ class ControlLoop:
                             preview_status['reference_frame']=preview['request']['frame_id']
                             if preview_status['reference_path'] is not None:
                                 preview_status['path_result_binding']=available_reference['result'].get('result_binding')
-                    control_observation=None
-                    if self.request is not None and self.scene is not None and environment_fault is None:
-                        control_observation=control_planning_observation(packet,self.scene,
-                            self.reference.planning['max_geometry_age_s'])
+                    if self.request is None or environment_fault is not None:
+                        control_observation=None
                     mapped_pose=agent_mapped_pose(self.scene,self.rows[-1],self.controller.geometry,now,
                         self.scene_settings['max_association_age_s'],self.clock_domain) if self.commands.agent_state.goal_evidence is not None else None
                     self.commands.agent_state.publish_control(packet,self.rows[-1],map_binding=binding,

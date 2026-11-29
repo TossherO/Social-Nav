@@ -139,10 +139,12 @@ class PlanningRecordTests(unittest.TestCase):
 
     def test_sampling_diagnostic_identifies_speed_recovery_without_changing_proposal(self):
         f = dwa_fixture()
-        feedback = dict(f.feedback,velocity=[.95,0.])
-        plain=f.controller.command(f.req,f.scene,feedback,f.reference,now=10.,clock_domain='synthetic')
+        dt = 0.1
+        observed_speed = f.motion['max_forward_mps'] + 2 * f.motion['max_forward_deceleration_mps2'] * dt
+        feedback = dict(f.feedback, velocity=[observed_speed, 0.])
+        plain=f.controller.command(f.req,f.scene,feedback,f.reference,now=10.,clock_domain='synthetic',dt=dt)
         f.controller.clear();f.controller.diagnostics=True
-        traced=f.controller.command(f.req,f.scene,feedback,f.reference,now=10.,clock_domain='synthetic')
+        traced=f.controller.command(f.req,f.scene,feedback,f.reference,now=10.,clock_domain='synthetic',dt=dt)
         self.assertEqual(plain['velocity'],traced['velocity'])
         self.assertTrue(traced['sampling']['empty_window'])
-        self.assertEqual(traced['sampling']['observation_velocity'],[.95,0.])
+        self.assertEqual(traced['sampling']['observation_velocity'],feedback['velocity'])

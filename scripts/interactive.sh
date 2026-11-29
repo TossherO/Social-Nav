@@ -30,6 +30,7 @@ SOCIAL_NAV_AGENT_FLOOR=''
 SOCIAL_NAV_INITIAL_Z=''
 SOCIAL_NAV_INITIAL_Z_SET=0
 SOCIAL_NAV_MODE_ARG=''
+SOCIAL_NAV_LAUNCH_CONFIG=navigation/commissioning/interactive.yaml
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --agent-observations) SOCIAL_NAV_AGENT_OBSERVATIONS=1 ;;
@@ -76,12 +77,11 @@ case "$SOCIAL_NAV_LAUNCH_KIND" in
       --start|--dry-run) ;;
       *) echo '观察入口只支持 --help 或 --dry-run。' >&2; exit 2;;
     esac
-    SOCIAL_NAV_LAUNCH_CONFIG=navigation/commissioning/interactive_observation.yaml
-    if [[ "$SOCIAL_NAV_AGENT_OBSERVATIONS" == 1 ]]; then
-      SOCIAL_NAV_LAUNCH_CONFIG=navigation/commissioning/interactive_agent.yaml
-      if [[ "$SOCIAL_NAV_AGENT_FLOOR" == floor1 ]]; then SOCIAL_NAV_LAUNCH_CONFIG=navigation/commissioning/interactive_agent_floor1.yaml; fi
-    elif [[ -n "$SOCIAL_NAV_AGENT_FLOOR" ]]; then
+    if [[ -n "$SOCIAL_NAV_AGENT_FLOOR" && "$SOCIAL_NAV_AGENT_OBSERVATIONS" != 1 ]]; then
       echo '--floor 需要 --agent-observations。' >&2; exit 2
+    fi
+    if [[ "$SOCIAL_NAV_AGENT_FLOOR" == floor1 ]]; then
+      SOCIAL_NAV_LAUNCH_CONFIG=navigation/commissioning/interactive_floor1.yaml
     fi
     SOCIAL_NAV_LAUNCH_OUTPUT=live_observation
     ;;
@@ -97,7 +97,6 @@ case "$SOCIAL_NAV_LAUNCH_KIND" in
       --dry-run|--check|--execute) ;;
       *) echo '执行入口只支持 --help、--dry-run、--check 或 --execute。' >&2; exit 2;;
     esac
-    SOCIAL_NAV_LAUNCH_CONFIG=navigation/commissioning/interactive.yaml
     SOCIAL_NAV_LAUNCH_OUTPUT=live_execution
     ;;
   preflight)
@@ -134,7 +133,7 @@ fi
 if [[ "$SOCIAL_NAV_LAUNCH_KIND" == preflight ]]; then
   source perception/scripts/ros1_env.sh
   exec "$SOCIAL_NAV_LAUNCH_PYTHON" -B -m runtime.preflight \
-    --config navigation/commissioning/interactive.yaml --gpu "${GPU_ID:-0}"
+    --config "$SOCIAL_NAV_LAUNCH_CONFIG" --gpu "${GPU_ID:-0}"
 fi
 
 source navigation/commissioning/performance.env
@@ -210,7 +209,7 @@ from navigation.planning.motion import load_motion_config
 try:
     path, profile = motion_selection(yaml.safe_load(Path(sys.argv[1]).read_text()))
     load_vehicle_profile('configs/wheelchair_vehicle.yaml',
-        load_motion_config(path, profile=profile), require_execution=True)
+        load_motion_config(path, profile=profile, live=True), require_execution=True)
 except ValueError as error:
     raise SystemExit('执行准备未通过：'+str(error)+'。未启动 ROS、GPU 计算或底盘串口。')
 print('车辆档案检查通过；实际执行仍需现场准备与单独人工使能。')

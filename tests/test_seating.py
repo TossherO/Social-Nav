@@ -188,7 +188,7 @@ class WindowTests(unittest.TestCase):
                 row.update(observation_id=str(i),world_from_lidar=np.eye(4).tolist(),
                     assets={n:hashlib.sha256((p/n).read_bytes()).hexdigest() for n in ('rgb.png','scan.npy')})
                 (p/'observation.json').write_text(json.dumps(row))
-            ref=Path(__file__).resolve().parents[1]/'configs/wheelchair_geometry_reference.json'
+            ref=Path(__file__).resolve().parents[1]/'docs/archive/wheelchair_geometry_reference.json'
             policy=EdgeGeometryTests().policy()
             context,goals,report=geometry.generate(self.table(),paths,ref,policy)
             self.assertFalse(report['executable']);self.assertEqual(len(goals),8)

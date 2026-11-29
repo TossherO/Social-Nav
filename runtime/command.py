@@ -16,6 +16,8 @@ from .transport import Connection, exchange_request
 
 
 ACTIVE_FOLLOW_STATES = ('starting', 'running', 'searching')
+SESSION_COMMANDS = ('session_status', 'playback', 'arm', 'shadow_navigation', 'save_anomaly_review',
+                    'commissioning_prepare')
 
 
 class AgentState:
@@ -41,12 +43,13 @@ class AgentState:
             self.goal_evidence = GoalObservationEvidence()
 
     def configure_vehicle(self, geometry, motion):
+        from navigation.kinematics import DIRECTIONAL_RATE_AXES
         keys = ('allow_reverse','allow_in_place_rotation','min_turning_radius_m','max_forward_mps','max_reverse_mps',
-                'max_angular_rps','max_acceleration_mps2','max_angular_acceleration_rps2','parameters_assumed')
+                'max_angular_rps','max_acceleration_mps2','max_angular_acceleration_rps2',*DIRECTIONAL_RATE_AXES,'parameters_assumed')
         with self.lock:
             self.vehicle_context = dict(footprint=geometry.footprint.tolist(),base_from_lidar=geometry.base_from_lidar.tolist(),
                 source=copy.deepcopy(geometry.source),assumed=geometry.assumed,
-                motion={k:copy.deepcopy(motion.get(k)) for k in keys})
+                motion={k:copy.deepcopy(motion[k]) for k in keys if k in motion})
 
     def invalidate_environment(self, fault, epoch):
         with self.lock:
@@ -310,6 +313,11 @@ class CommandInbox:
         value=validate(kind,value)
         with self.lock:
             if len(self.pending)>=64:raise RuntimeError('Command inbox is full')
+            if kind in ('goal', 'cancel') and getattr(self.session,'commissioning',None) is not None:
+                if self.session.submit_commissioning_intent(kind, value):
+                    self.session.note_command(kind,value)
+                    self.pending.append((kind,value))
+                return
             if self.agent_owner and self.agent_owner.get('kind')=='follow':
                 self.agent_state.clear_follow_observations(stopped_call_id=self.agent_owner['request_id'])
             self.agent_owner=None
@@ -690,7 +698,7 @@ class CommandInbox:
             try:
                 request=connection.recv()
                 if set(request)!={'kind','value'}:raise ValueError('Use kind and value')
-                if request['kind'] in ('session_status','playback','arm','shadow_navigation','save_anomaly_review'):
+                if request['kind'] in SESSION_COMMANDS:
                     if self.session is None:raise ValueError('Interactive session is not enabled')
                     if request['kind']=='shadow_navigation':
                         with self.lock:
@@ -701,6 +709,13 @@ class CommandInbox:
                                     raise ValueError('Release the current Agent goal before enabling recorded-route planning')
                             reply=self.session.handle(request['kind'],request['value'])
                             if reply['enabled'] and reply['changed']:self.pending.append(('shadow_activate',None))
+                    elif request['kind']=='commissioning_prepare':
+                        with self.lock:
+                            if len(self.pending)>=64:raise RuntimeError('Command inbox is full')
+                            plan=self.session.prepare_commissioning(request['value'])
+                            if plan is not None:
+                                self.pending.append(('commissioning_prepare',plan))
+                        reply=dict(accepted=True, execution_feedback=False)
                     else:
                         reply=self.session.handle(request['kind'],request['value'])
                     connection.send(reply);continue
@@ -783,7 +798,7 @@ class CommandInbox:
 
 def send_request(path,kind,value,*,timeout=2.):
     """Submit one intent; the reply acknowledges receipt, never execution."""
-    if kind not in ('session_status','playback','arm','shadow_navigation','save_anomaly_review'):value=validate(kind,value)
+    if kind not in SESSION_COMMANDS:value=validate(kind,value)
     elif not isinstance(value,dict):raise ValueError('Session commands require an object')
     if not 0<timeout<=10:raise ValueError('Command timeout must be in (0,10] seconds')
     return exchange_request(path,kind,value,timeout=timeout)
