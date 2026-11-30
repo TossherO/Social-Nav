@@ -469,19 +469,23 @@ class ManualUiTests(unittest.TestCase):
 
     def test_floor_preset_and_live_task_monitor(self):
         import os
+        import yaml
+        from decision.agent import ROOT
         os.environ.setdefault('QT_QPA_PLATFORM','offscreen')
         from PyQt5 import QtCore,QtWidgets
         from decision.agent.manual_ui import ManualWindow
         app=QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
         window=ManualWindow(floor='floor2')
         try:
-            self.assertTrue(window.catalog.text().endswith('floor2_catalog.json'))
-            self.assertIn('floor2_current',window.catalog.text())
+            presets=ROOT/'navigation/commissioning'
+            floor2=yaml.safe_load((presets/'interactive.yaml').read_text())
+            self.assertEqual(Path(window.catalog.text()),ROOT/floor2['catalog'])
             if not Path(window.catalog.text()).is_file():
                 self.assertIn('尚无对应语义标注',window.notice.text())
             window.socket.setText('/old/socket')
             window.floor.setCurrentIndex(window.floor.findData('floor1'))
-            self.assertTrue(window.catalog.text().endswith('floor1_catalog.json'))
+            floor1=yaml.safe_load((presets/'interactive_floor1.yaml').read_text())
+            self.assertEqual(Path(window.catalog.text()),ROOT/floor1['catalog'])
             self.assertEqual(window.socket.text(),'')
             window.status=dict(status='waiting_navigation',navigation_status='running',localization_status='valid',
                 input_stale=False,origin_pose=[0.,0.,0.],floor_id='floor1',goal_description='到停靠点',

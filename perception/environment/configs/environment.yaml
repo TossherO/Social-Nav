@@ -104,6 +104,8 @@ ground_tracking:
   support_cell_m: 0.25
   # 候选分格允许的最大竖直跨度，单位为米。
   max_cell_vertical_span_m: 0.30
+  # 候选平面对低处地面样本的拟合误差上限，单位为米。
+  max_low_support_error_m: 0.03
   # 地面外推允许的最大误差，单位为米。
   max_extrapolation_error_m: 0.15
   # 地面参考重获所需的观测次数。

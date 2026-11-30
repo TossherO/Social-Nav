@@ -56,7 +56,6 @@ class PlanningBridge:
         self.asset=asset;self.clock_domain=clock_domain;self.lock=threading.Lock()
         self.rows=deque(maxlen=256);self.commands=deque();self.barrier=None
         self.pending=deque(maxlen=scene_settings['queue_size'])
-        self.reference_pending=deque()
         self.request=None;self.scene=None;self.last_submission=None;self.last_clock=None
         self.reason='waiting_for_goal';self.command_error=None
         self.people=deque(maxlen=64);self.people_changed=False;self.snapshot=None
@@ -79,7 +78,7 @@ class PlanningBridge:
             self.rows.append(copy.deepcopy(row))
 
     def push_grid(self,message):
-        with self.lock:self.pending.append((message,time.monotonic()))
+        with self.lock:self.pending.append(message)
 
     def push_command(self,kind,value):
         with self.lock:
@@ -91,31 +90,7 @@ class PlanningBridge:
         if self.scene is not None or self.runtime.latest is not None or reason in ('seek','localization_reset','command_queue_overflow'):
             self.runtime.invalidate(reason)
         self.scene=None;self.snapshot=None;self.scene_selection=None;self.last_submission=None;self.reason=reason
-        self.reference_pending.clear()
         if drop_goal:self.request=None
-
-    def _observe_reference(self,people,now):
-        # Keep raw geometry available immediately. Commit the persistent ledger
-        # only when the ordered people stream reaches the cutoff or the join expires.
-        mono=time.monotonic()
-        while self.reference_pending:
-            snapshot,arrived=self.reference_pending[0]
-            if local_identity(snapshot.metadata)!=local_identity(self.scene.record):
-                self.reference_pending.popleft()
-                continue
-            stamp=snapshot.metadata['stamp_s']
-            matched=people_for_grid(people,snapshot)
-            caught_up=any(row['stamp_s']>=stamp for row in matched)
-            full=len(self.reference_pending)>self.pending.maxlen
-            if not caught_up and not full and mono-arrived<self.scene_settings['join_wait_s']:
-                break
-            self.reference_pending.popleft()
-            source=latest_past(matched,stamp)
-            if self.scene_selection==(id(snapshot),fingerprint(source)):
-                scene=self.scene
-            else:
-                scene=planning_scene(snapshot,clock_domain=self.clock_domain,settings=self.scene_settings,people=source)
-            self.runtime.observe(scene,self.asset,now=now)
 
     def step(self,now):
         with self.lock:
@@ -157,11 +132,8 @@ class PlanningBridge:
             except (ValueError,TypeError) as error:self.command_error=str(error)
         if pending or people_changed and self.snapshot is not None:
             try:
-                for message,arrived in pending:
-                    snapshot=snapshot_from_message(message)
-                    if self.asset is not None:
-                        self.reference_pending.append((snapshot,arrived))
-                    self.snapshot=snapshot
+                for message in pending:
+                    self.snapshot=snapshot_from_message(message)
                 if self.snapshot is not None:
                     source=latest_past(people_for_grid(people,self.snapshot),self.snapshot.metadata['stamp_s'])
                     selection=(id(self.snapshot),fingerprint(source))
@@ -180,9 +152,6 @@ class PlanningBridge:
                 reason='localization_lifecycle_mismatch'
             elif not 0<=now-latest['stamp_s']<=self.motion['max_result_age_s']:reason='localization_future_or_stale'
             if reason:self._invalidate(reason)
-        if self.scene is not None:
-            try:self._observe_reference(people,now)
-            except (ValueError,KeyError,TypeError) as error:self._invalidate('invalid_environment_grid: '+str(error))
         if self.request is not None and self.scene is not None:
             key=(fingerprint(self.request),self.scene.record['input_fingerprint'])
             if key!=self.last_submission:
@@ -232,8 +201,7 @@ def run(args,planning,motion,geometry,settings):
     clock='ros_sim_time' if rospy.get_param('/use_sim_time',False) else 'ros_time'
     asset=StaticEnvironmentMap(args.static_map) if args.static_map else None
     environment=load_config(args.environment_config)
-    with ReferenceRuntime(planning,motion,geometry,settings,
-                          person_min_score=environment.get('dynamic',{}).get('min_score')) as runtime:
+    with ReferenceRuntime(planning,motion,geometry,settings) as runtime:
         bridge=PlanningBridge(runtime,geometry,motion,environment['scene'],asset=asset,clock_domain=clock)
         state_pub=rospy.Publisher('/navigation/planning/state',String,queue_size=1,latch=True)
         path_pub=rospy.Publisher('/navigation/planning/trajectory',Path,queue_size=1,latch=True)

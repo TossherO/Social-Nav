@@ -48,9 +48,12 @@ navigation_motion:
 # Confirm feedback payload-byte checksum and both joystick neutral fields as well.
 # 底盘通信协议标识。
 protocol: null  # af01_12_bf01_32_payload_sum_mode1_3
-# 定位反馈的平面速度上限，单位米每秒。
+# 定位估计的纵向速度上限，单位为 m/s。倒车可单独指定幅值。
 execution_max_longitudinal_speed_mps: null
+# execution_max_reverse_speed_mps: ...
+# 定位角速度阈值的单位为 rad/s。省略时沿用 measured_limits.max_angular_rps。
+# execution_max_angular_rps: ...
 # Raw wire field meaning must be verified on this controller. Feedback bounds
 # are independent from the enforced host command caps.
 # 底盘控制帧与反馈范围设置。
-controller: null  # {velocity_limit_field: ..., feedback_max_linear_mps: ..., feedback_max_angular_rps: ...}
+controller: null  # {velocity_limit_field: ..., feedback_max_linear_mps: ..., feedback_max_reverse_mps: ..., feedback_max_angular_rps: ...}

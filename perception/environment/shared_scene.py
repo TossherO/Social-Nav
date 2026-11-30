@@ -1,7 +1,7 @@
 """Shared, read-only scene arrays. Only descriptors/metadata travel in IPC."""
 import copy
 from perception.environment.layers import GridSnapshot
-from perception.environment.scene import SceneInputs
+from perception.environment.scene import SceneInputs,people_observation
 from interfaces.shared import SharedArrayPool
 
 
@@ -23,9 +23,20 @@ class ScenePool:
     def close(self):self.pool.close()
 
 
-def read_scene(reader,description):
-    arrays=reader.arrays(description['frame']);grids={}
+def _decode_scene(arrays,description):
+    grids={}
     for name,metadata in description['grids'].items():
         prefix=name+'/'
         grids[name]=GridSnapshot(metadata,{k[len(prefix):]:v for k,v in arrays.items() if k.startswith(prefix)})
-    return SceneInputs(description['record'],grids['geometry'],arrays.get('rgb'),grids.get('prior_geometry')).verify()
+    return SceneInputs(description['record'],grids['geometry'],arrays.get('rgb'),grids.get('prior_geometry'))
+
+
+def read_scene(reader,description):
+    return _decode_scene(reader.arrays(description['frame']),description).verify()
+
+
+def read_safety_scene(reader,description):
+    arrays=reader.arrays(description['frame'],detached=True)
+    scene=_decode_scene(arrays,description)
+    # Restoring the bound people row independently verifies the whole scene.
+    return scene,people_observation(scene)

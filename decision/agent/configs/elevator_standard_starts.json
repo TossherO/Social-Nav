@@ -4,7 +4,8 @@
     "same_frame_map_ids": [
       "roll:1d463d3fc4aabf4bd0e4bafe014212e8514427bf1d75d2917f1051b77279b717",
       "roll:89110cd97e314032b914d10765aea3c421f9a96c5f34da70224ee5a9cc56c234",
-      "roll:f351d7a46cebefe567aa8867b3f4964ff6ee8513fe1f726ab8b33643bb65fc50"
+      "roll:f351d7a46cebefe567aa8867b3f4964ff6ee8513fe1f726ab8b33643bb65fc50",
+      "roll:0fc45b5c47e5ab2e9488018e0890cf5623348e60cbb5ed94e1bde4f829431447"
     ],
     "frame_id": "map",
     "reference": "rslidar",

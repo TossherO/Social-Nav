@@ -1,4 +1,4 @@
-"""A floor's fixed planning raster and projected obstacle indices travel together."""
+"""The fixed floor raster consistently bounds search, costs and display."""
 from pathlib import Path
 import tempfile
 import time
@@ -67,49 +67,36 @@ class NavigationWorkExtentTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'goal_outside'):
             local_goal(cases[-1][0],self.scene,self.geometry,self.asset,self.config)
 
-    def test_retained_cells_and_costs_belong_to_the_floor_and_window(self):
+    def test_work_and_cost_caches_are_scoped_to_the_floor_window(self):
         cells = np.zeros((60,60),np.int8)
         cells[30,31] = cells[20,55] = 100
         scene = bundle(cells)
-        with ReferenceRuntime(self.config,load_motion_config(),self.geometry,worker_factory=FakeWorker) as runtime:
-            runtime.observe(scene,self.asset,now=10.)
-            blocked = runtime._retained_obstacles(scene,self.asset)
-            self.assertEqual(len(blocked),1)
-            grid = self.asset.navigation_snapshot
-            x,y = cell_of(grid,[3.15,3.05])
-            self.assertEqual(blocked,(int(y*grid.metadata['shape'][1]+x),))
-            larger = StaticEnvironmentMap(self.directory,navigation_window=(10,10,80,80))
-            self.assertEqual(runtime._retained_obstacles(scene,larger),())
-            self.assertEqual(runtime._retained_obstacles(bundle(generation=1),self.asset),())
-            planner = Planner(self.config,self.geometry)
-            goal = request('mapped',goal=[3.5,2.,0.])
+        larger = StaticEnvironmentMap(self.directory,navigation_window=(10,10,80,80))
+        planner = Planner(self.config,self.geometry)
+        goal = request('mapped',goal=[3.5,2.,0.])
 
-            def plan(asset, obstacles):
-                return planner.query(goal,asset=asset,scene=scene,now=10.,clock_domain='synthetic',
-                                     reference_obstacles=obstacles)
+        def plan(asset):
+            return planner.query(goal,asset=asset,scene=scene,now=10.,clock_domain='synthetic')
 
-            a = plan(self.asset,blocked)
-            b = plan(self.asset,blocked)
-            self.assertFalse(a['reference_work_reused'])
-            self.assertTrue(b['reference_work_reused'])
-            self.assertTrue(b['costmap_reused'])
-            c = plan(larger,())
-            self.assertFalse(c['reference_work_reused'])
-            self.assertFalse(c['costmap_reused'])
-            self.assertNotIn('reference_continuity',c)
-            self.assertNotEqual(a['input_binding']['navigation_grid'],c['input_binding']['navigation_grid'])
-            session = PlanningSession()
-            self.assertFalse(session.accept(session.begin(goal,scene,larger),a))
+        a = plan(self.asset)
+        b = plan(self.asset)
+        self.assertFalse(a['reference_work_reused'])
+        self.assertTrue(b['reference_work_reused'])
+        self.assertTrue(b['costmap_reused'])
+        c = plan(larger)
+        self.assertFalse(c['reference_work_reused'])
+        self.assertFalse(c['costmap_reused'])
+        self.assertNotIn('reference_continuity',c)
+        self.assertNotEqual(a['input_binding']['navigation_grid'],c['input_binding']['navigation_grid'])
+        session = PlanningSession()
+        self.assertFalse(session.accept(session.begin(goal,scene,larger),a))
 
-    def test_mapped_approach_projects_retained_cells_without_changing_local_evidence(self):
+    def test_mapped_approach_clips_extent_without_changing_local_evidence(self):
         grid = self.asset.navigation_snapshot
-        x,y = cell_of(grid,[3.15,3.05])
-        blocked = (int(y*grid.metadata['shape'][1]+x),)
         local = self.scene.geometry
         transform = np.array([[0.,-1.,5.],[1.,0.,1.],[0.,0.,1.]])
-        constrained = limit_local_grid(local,grid,transform,blocked)
-        x,y = cell_of(local,[2.05,1.85])
-        self.assertEqual(constrained.layers['occupancy'][y,x],100)
+        constrained = limit_local_grid(local,grid,transform)
+        self.assertEqual(constrained.layers['occupancy'][18,20],0)
         self.assertEqual(constrained.layers['occupancy'][20,50],100)
         self.assertFalse(local.layers['occupancy'].any())
         self.assertNotEqual(constrained.metadata['snapshot_id'],local.metadata['snapshot_id'])
@@ -138,14 +125,16 @@ class NavigationWorkExtentTests(unittest.TestCase):
             worker.poll()
             if time.monotonic()>deadline:self.fail('Reference worker did not start')
             time.sleep(.01)
+        cells = np.zeros((60,60),np.int8)
+        cells[30,31] = 100
+        scene = bundle(cells)
         seen = []
         for job_id, asset in enumerate((self.asset,StaticEnvironmentMap(self.directory,navigation_window=(10,10,80,80)))):
             point = [3.15,3.05]
             grid = asset.navigation_snapshot
             x,y = cell_of(grid,point)
-            job = dict(job_id=job_id,epoch=0,request=request('mapped',goal=[3.5,2.,0.]),scene=self.scene,
-                       asset=asset,sent_mono=time.monotonic(),now=10.,clock_rate=.001,display_enabled=True,
-                       reference_obstacles=(int(y*grid.metadata['shape'][1]+x),))
+            job = dict(job_id=job_id,epoch=0,request=request('mapped',goal=[3.5,2.,0.]),scene=scene,
+                       asset=asset,sent_mono=time.monotonic(),now=10.,clock_rate=.001,display_enabled=True)
             worker.send(job)
             deadline = time.monotonic()+5.
             reply = None

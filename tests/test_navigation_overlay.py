@@ -22,86 +22,34 @@ class ReferenceOverlayTests(unittest.TestCase):
         return reference_overlay(self.prior,local or self.local,self.local.layers['occupancy'],
             np.eye(3) if transform is None else transform,self.scene)
 
-    def person_observation(self, stamp, person_xy, target, hit, occupied, *, score=.99):
-        from perception.environment.layers import load_config as environment_config
-        from perception.environment.scene import assemble_scene
-        from tests.test_environment_scene import person
-        from tests.test_navigation_prediction import track
+    def test_expired_obstacle_projects_by_overlap_until_cleared(self):
+        from perception.environment.obstacle_memory import EXPIRY_LAYER
+        from perception.environment.changes import reference_grid
 
-        local = bundle().geometry
-        people = person(stamp)
-        people['tracks'] = [dict(track(*person_xy,stamp=stamp),state='observed')]
-        people['tracks'][0]['box'][7] = score
-        people['localization_binding']['session_id'] = local.metadata['session_id']
-        local.metadata['stamp_s'] = stamp
-        local.metadata['association'].update(stamp_s=stamp,measurement_stamp_s=stamp-.05)
-        cells = local.layers['occupancy']
-        cells[target] = 100 if occupied else -1
-        evidence = np.zeros(cells.shape,bool)
-        evidence[target] = hit
-        local.layers['current_obstacle_hits'] = evidence
-        return assemble_scene(local,clock_domain='synthetic',settings=environment_config()['scene'],people=people)
+        cells = self.local.layers['occupancy']
+        cells[25, 25:28] = -1
+        expiry = np.zeros_like(cells, dtype=bool)
+        expiry[25, 26] = True
+        self.local.layers[EXPIRY_LAYER] = expiry
+        self.prior.layers['occupancy'][25, 26] = 100
+        conditional = np.zeros_like(expiry)
+        conditional[25, 26] = True
+        self.prior.layers['conditional_obstacle'] = conditional
 
-    def test_person_adjacent_reference_hit_needs_two_real_scans(self):
-        from navigation.planning.overlay import ReferenceObstacles
+        transform = np.eye(3)
+        transform[0, 2] = .03
+        def states():
+            overlay, _ = self.apply(transform=transform)
+            return reference_grid(overlay, geometry_only=True).layers['occupancy'][25, 25:28].tolist()
 
-        ledger=ReferenceObstacles()
-        target=(25,25)
-        index=np.ravel_multi_index(target,(60,60))
-        for stamp,person_xy,hit,occupied,retained in [
-                (10.0,(2.55,2.55),True,True,False),
-                (10.0,(4.55,2.55),True,True,False),  # Same scan cannot vote twice.
-                (10.1,(2.55,2.55),True,True,False),
-                (10.2,(4.55,2.55),False,True,False),  # Only the previous hit remains.
-                (10.8,(4.55,2.55),False,True,False),  # Person region is now stale.
-                (10.9,(4.55,2.55),True,True,False),  # The previous vote expired.
-                (11.1,(4.55,2.55),True,True,True),
-                (11.2,(4.55,2.55),False,False,True)]:
-            scene=self.person_observation(stamp,person_xy,target,hit,occupied,score=.30)
-            cells=scene.geometry.layers['occupancy']
-            ledger.update(scene,self.prior,np.eye(3),('floor',0))
-            self.assertEqual(index in ledger.blocked,retained)
-            working,_=reference_overlay(self.prior,scene.geometry,cells,np.eye(3),scene)
-            self.assertEqual(working.layers['occupancy'][target],100 if occupied else 0)
-
-    def test_reference_does_not_keep_a_single_pedestrian_echo(self):
-        from navigation.planning.overlay import ReferenceObstacles
-
-        ledger=ReferenceObstacles()
-        target=(25,25)
-        for stamp,person_xy,hit,occupied in [
-                (10.0,(2.55,2.55),True,True),
-                (10.15,(4.55,2.55),False,True),
-                (10.7,(4.55,2.55),False,True),
-                (12.1,(4.55,2.55),False,False)]:
-            scene=self.person_observation(stamp,person_xy,target,hit,occupied,score=.30)
-            ledger.update(scene,self.prior,np.eye(3),('floor',0))
-            self.assertFalse(ledger.blocked)
-
-    def test_five_scan_confirmation_counts_only_fresh_hits_in_the_window(self):
-        from navigation.planning.motion import load_motion_config
-        from navigation.planning.reference import ReferenceRuntime
-        from navigation.planning.overlay import ReferenceObstacles
-        from tests.navigation_fixtures import FakeWorker
-
-        geometry=VehicleGeometry([[-.2,-.2],[.2,-.2],[.2,.2],[-.2,.2]],np.eye(4),source='synthetic')
-        with ReferenceRuntime(load_config(),load_motion_config(),geometry,person_min_score=.35,worker_factory=FakeWorker) as runtime:
-            self.assertEqual((runtime.obstacles.confirm_scans,runtime.obstacles.confirm_window_s),(2,.5))
-            self.assertEqual(runtime.obstacles.person_min_score,.35)
-            ledger=ReferenceObstacles(confirm_scans=5,confirm_window_s=1.)
-            for stamp,near,hit,retained in [
-                    (10.0,True,True,False),
-                    (10.2,True,True,False),
-                    (10.4,False,True,False),
-                    (10.6,False,True,False),
-                    (10.6,False,True,False),
-                    (10.9,False,False,False),
-                    (11.1,False,True,False),  # The hit at 10.0 has expired.
-                    (11.15,False,True,True)]:
-                xy=(2.55,2.55) if near else (4.55,2.55)
-                scene=self.person_observation(stamp,xy,(25,25),hit,True)
-                ledger.update(scene,self.prior,np.eye(3),('floor',0))
-                self.assertEqual(bool(ledger.blocked),retained)
+        # One pending local cell overlaps a static free cell and a conditional obstacle.
+        self.assertEqual(states(), [-1, -1, 0])
+        cells[25, 25] = 100
+        self.assertEqual(states(), [100, -1, 0])
+        expiry[:] = False
+        cells[25, 25] = -1
+        self.assertEqual(states(), [0, 0, 0])
+        self.assertTrue(self.prior.layers['conditional_obstacle'][25, 26])
 
     def test_existing_local_free_complements_unknown_without_mutating_evidence(self):
         original=self.prior.layers['occupancy'].copy()
@@ -375,48 +323,9 @@ class ReferenceOverlayTests(unittest.TestCase):
             self.assertEqual(status['result']['binding'],original)
             self.assertEqual(status['planning_observation']['reason'],'waiting_for_person')
 
-    def test_reference_remembers_hit_until_new_local_free_even_without_an_active_goal(self):
-        from navigation.planning.reference import ReferenceRuntime
-        from navigation.planning.motion import load_motion_config
-        from perception.environment.scene import assemble_scene
-        from perception.environment.layers import load_config as environment_config
-        from tests.navigation_fixtures import FakeWorker
-
-        geometry=VehicleGeometry([[-.2,-.2],[.2,-.2],[.2,.2],[-.2,.2]],np.eye(4),source='synthetic')
-        source=asset()
-        target=(25,25)
-        index=np.ravel_multi_index(target,(60,60))
-        def observation(stamp,value,measured,*,restored=False,generation=0):
-            local=bundle(generation=generation).geometry
-            local.metadata['stamp_s']=stamp
-            local.metadata['association'].update(stamp_s=stamp,measurement_stamp_s=stamp-.05)
-            local.layers['occupancy'][target]=value
-            local.layers['last_observed']=np.full((60,60),measured)
-            local.layers['near_field_free']=np.zeros((60,60),bool)
-            local.layers['near_field_free'][target]=restored
-            return assemble_scene(local,clock_domain='synthetic',settings=environment_config()['scene'])
-
-        with ReferenceRuntime(load_config(),load_motion_config(),geometry,worker_factory=FakeWorker) as runtime:
-            for tick,value,measured,restored,blocked in [
-                (10.,100,10.,False,True), (13.,-1,13.,False,True),
-                (14.,0,9.,False,True), (15.,0,15.,True,True),
-                (16.,0,16.,False,False), (17.,-1,17.,False,False),
-                (18.,100,18.,False,True)]:
-                runtime.observe(observation(tick,value,measured,restored=restored),source,now=tick)
-                self.assertEqual(index in runtime.obstacles.blocked,blocked)
-            hidden=observation(18.5,-1,18.5)
-            runtime.observe(hidden,source,now=18.5)
-            self.assertTrue(runtime.update(request('mapped'),hidden,None,source,now=18.5))
-            runtime.tick(now=18.5,clock_domain='synthetic')
-            self.assertIn(index,runtime.worker.job['reference_obstacles'])
-            runtime.observe(observation(19.,-1,19.,generation=1),source,now=19.)
-            self.assertFalse(runtime.obstacles.blocked)
-            self.assertEqual(source.snapshot.layers['occupancy'][target],0)
-
     def test_work_cache_keeps_door_evidence_and_rechecks_each_observation(self):
         from types import SimpleNamespace
         from navigation.planning.costmap import build_costmap
-        from navigation.planning.overlay import ReferenceObstacles
         from perception.environment.scene import assemble_scene
         from perception.environment.layers import load_config as environment_config
 
@@ -427,36 +336,35 @@ class ReferenceOverlayTests(unittest.TestCase):
         backend=SimpleNamespace(search=lambda *args: (np.empty((0,2),int),0.))
         planner=Planner(cfg,geometry,backend)
         source=asset()
-        ledger=ReferenceObstacles()
         door=(27,27)
         req=request('mapped')
 
-        def observation(stamp,value,generation=0):
+        def observation(stamp,value,generation=0,*,expired=False):
             local=bundle(generation=generation).geometry
             local.metadata['stamp_s']=stamp
             local.metadata['association'].update(stamp_s=stamp,measurement_stamp_s=stamp-.05)
             local.layers['occupancy'][door]=value
             local.layers['last_observed']=np.full((60,60),stamp)
+            if expired:
+                local.layers['obstacle_expiry_unknown']=local.layers['occupancy']==-1
             return assemble_scene(local,clock_domain='synthetic',settings=environment_config()['scene'])
 
         def query(scene,request=req):
             stamp=scene.record['as_of']
-            return planner.query(request,scene=scene,asset=source,now=stamp,clock_domain='synthetic',
-                reference_obstacles=ledger.blocked)
+            return planner.query(request,scene=scene,asset=source,now=stamp,clock_domain='synthetic')
 
-        for stamp,value,blocked,cost_reused in [
-            (10.,0,False,False),(11.,100,True,False),(12.,-1,True,True),
-            (13.,0,False,False),(14.,0,False,True)
+        for stamp,value,expired,expected,cost_reused in [
+            (10.,0,False,0,False), (11.,100,False,100,False), (12.,-1,False,0,False),
+            (13.,-1,True,-1,False), (14.,0,False,0,False)
         ]:
             with self.subTest(stamp=stamp):
-                scene=observation(stamp,value)
-                ledger.update(scene,source.snapshot,np.eye(3),('map',0))
+                scene=observation(stamp,value,expired=expired)
                 result=query(scene)
                 self.assertFalse(result['reference_work_reused'])
                 self.assertEqual(result['costmap_reused'],cost_reused)
                 self.assertEqual(result['input_binding']['as_of'],stamp)
                 search_grid=planner._reference_work[3]
-                self.assertEqual(search_grid.layers['occupancy'][door],100 if blocked else 0)
+                self.assertEqual(search_grid.layers['occupancy'][door],expected)
                 costs,clearance=build_costmap(search_grid,geometry.inscribed_radius,planner.config,return_clearance=True)
                 np.testing.assert_array_equal(planner._costs,costs)
                 np.testing.assert_array_equal(planner._clearance,clearance)
@@ -467,7 +375,7 @@ class ReferenceOverlayTests(unittest.TestCase):
                 self.assertTrue(repeated['reference_work_reused'])
                 self.assertTrue(repeated['costmap_reused'])
                 self.assertEqual(repeated['reference_overlay']['source_scene'],scene.record['input_fingerprint'])
-                if blocked:
+                if expected==100:
                     rejected=query(scene,dict(req,goal=[2.75,2.75,0.]))
                     self.assertEqual(rejected['reason'],'goal_footprint_occupied')
                     self.assertNotIn('costmap_comparison',rejected['timing_ms'])
@@ -558,11 +466,9 @@ class ReferenceOverlayTests(unittest.TestCase):
         np.testing.assert_allclose(result['path'][-1][:2],req['goal'])
         self.assertEqual(result['local_check']['status'],'unknown')
         self.assertFalse(result['current_path_valid'])
-        blocked=np.ravel_multi_index((20,45),(60,60))
-        result=planner.query(req,scene=scene,asset=source,now=10.,clock_domain='synthetic',
-                             reference_obstacles=[int(blocked)])
+        cells[20,45]=100
+        result=planner.query(req,scene=bundle(cells),asset=source,now=10.,clock_domain='synthetic')
         self.assertEqual(result['status'],'path_found',result)
-        self.assertEqual(result['reference_overlay']['retained_occupied_cells'],1)
         self.assertEqual(result['request'],req)
         self.assertEqual(result['goal'],req['goal'])
         adjusted=result['follow_goal_adjustment']['selected_goal']
@@ -627,7 +533,7 @@ class ReferenceOverlayTests(unittest.TestCase):
             self.assertIsNone(owner.tick(now=10.4,clock_domain='synthetic')['request'])
 
     @unittest.skipUnless(POSE_LIBRARY.is_file(),'Native pose search library not built')
-    def test_no_path_withdraws_previous_reference(self):
+    def test_no_path_withdraws_reference_unless_newer_geometry_already_revalidated_it(self):
         from navigation.planning.reference import ReferenceRuntime
         from navigation.planning.motion import load_motion_config
         from navigation.planning.continuity import reference_envelope
@@ -639,17 +545,27 @@ class ReferenceOverlayTests(unittest.TestCase):
         scene=bundle();req=request('mapped',goal=[4.5,2.]);source=asset()
         result=Planner(cfg,geometry).query(req,scene=scene,asset=source,now=10.,clock_domain='synthetic')
         self.assertEqual(result['status'],'path_found',result)
-        with ReferenceRuntime(cfg,load_motion_config(),geometry,worker_factory=FakeWorker) as runtime:
-            runtime.update(req,scene,None,source,now=10.);runtime.tick(now=10.,clock_domain='synthetic')
-            runtime.worker.reply(reference_envelope(result,req,scene,source));runtime.tick(now=10.,clock_domain='synthetic')
-            self.assertIsNotNone(runtime.reference)
-            runtime.worker.send(dict(job_id=2,epoch=runtime.epoch,context=runtime.context,request=req,scene=scene,sent_mono=0.))
-            result.update(status='no_path',reason='returned_path_no_curvature_route',path=[])
-            result.pop('result_binding');result['result_binding']=fingerprint(result)
-            runtime.worker.reply(reference_envelope(result,req,scene,source))
-            status=runtime.tick(now=10.,clock_domain='synthetic')
-            self.assertIsNone(runtime.reference);self.assertIsNone(runtime.current)
-            self.assertEqual(status['reason'],'reference_has_no_path')
+        from tests.navigation_fixtures import scene_at
+        valid=reference_envelope(result,req,scene,source)
+        negative=dict(result,status='no_path',reason='returned_path_no_curvature_route',path=[])
+        negative.pop('result_binding');negative['result_binding']=fingerprint(negative)
+        for newer in (False,True):
+            with self.subTest(newer=newer), ReferenceRuntime(
+                    cfg,load_motion_config(),geometry,worker_factory=FakeWorker) as runtime:
+                runtime.update(req,scene,None,source,now=10.);runtime.tick(now=10.,clock_domain='synthetic')
+                runtime.worker.reply(valid);runtime.tick(now=10.,clock_domain='synthetic')
+                self.assertIsNotNone(runtime.reference)
+                runtime.worker.send(dict(job_id=2,epoch=runtime.epoch,context=runtime.context,
+                                         request=req,scene=scene,sent_mono=0.))
+                if newer:
+                    runtime.update(req,scene_at(10.2),None,source,now=10.2)
+                runtime.worker.reply(reference_envelope(negative,req,scene,source))
+                status=runtime.tick(now=10.2 if newer else 10.,clock_domain='synthetic')
+                if newer:
+                    self.assertEqual(runtime.current,valid)
+                else:
+                    self.assertIsNone(runtime.reference);self.assertIsNone(runtime.current)
+                    self.assertEqual(status['reason'],'reference_has_no_path')
 
 
 if __name__=='__main__':unittest.main()

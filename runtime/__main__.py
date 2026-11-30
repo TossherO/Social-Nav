@@ -349,7 +349,6 @@ def _run(args, resources, handles):
         from navigation.planning.route_replay import RouteReplay
         route_replay=RouteReplay(args.route,bag,args.route_floor,geometry,planning,settings['route_replay'],asset)
     reference = resources['reference'] = ReferenceRuntime(planning,motion,geometry,
-        person_min_score=env_config.get('dynamic',{}).get('min_score'),
         worker_factory=lambda *parts:Worker(*parts,metrics=metrics))
     batch=DeviceDwaBatch(device=device,library=ROOT/settings['dwa_library'],metrics=metrics)
     shadow=shadow_config(period_s=settings['control_period_s'])
@@ -503,6 +502,7 @@ def _run(args, resources, handles):
                 if current_hits is not None:
                     from perception.environment.layers import GridSnapshot
                     capsule = GridSnapshot(capsule.metadata, dict(capsule.layers, current_obstacle_hits=current_hits))
+                capsule=capsule.with_immutable_layers()
                 current=assemble_scene(capsule,clock_domain=clock_domain,people=job['options']['people'],
                                        stamp_ns=job['stamp_ns'],settings=env_config['scene'])
             metrics.trace('map_ready',measurement_stamp_s=job['stamp'],scene_binding=current.record['input_fingerprint'])
@@ -523,10 +523,11 @@ def _run(args, resources, handles):
         if result is None:control_loop.offer(None,None);return
         current,grid=result
         metrics.trace('map_publish_start',measurement_stamp_s=current.record['as_of'],scene_binding=current.record['input_fingerprint'])
-        safety.scene(current)
+        safety_sent=safety.scene(current)
         if interactive is not None and args.live and planning_recorder is not None:
-            interactive.note_safety_scene(current)
-        metrics.trace('map_safety_sent',measurement_stamp_s=current.record['as_of'],scene_binding=current.record['input_fingerprint'])
+            interactive.note_safety_scene(current if safety_sent else None)
+        metrics.trace('map_safety_sent' if safety_sent else 'map_safety_dropped',
+                      measurement_stamp_s=current.record['as_of'],scene_binding=current.record['input_fingerprint'])
         control_loop.offer(current,grid);counts['maps']+=1
         if display is not None:display.environment(grid,host=current.geometry)
     previous_interrupt=None;stop_requested=False
@@ -719,6 +720,7 @@ def _run(args, resources, handles):
         if cleanup_errors:failure=failure or '; '.join(cleanup_errors)
         if control_loop is not None:counts['controls']=control_loop.count
         if safety_telemetry is not None:counts['safety']=safety_telemetry.count
+        counts['safety_scene_drops']=safety.scenes_dropped
         counts['source_scans']=counts['scans'] if scan_inbox is None else scan_inbox.received
         for stream in streams.values():stream.close()
         report=dict(success=failure is None,error=failure,counts=counts,metrics=metrics.summary(),source_metrics=source_metrics,imu_time_calibration=timing,

@@ -431,24 +431,27 @@ class RuntimeDisplayTests(unittest.TestCase):
 
         asset=prior_asset()
         prior=asset.snapshot.layers['occupancy']
-        prior[0,1:3]=[-1,100]
+        prior[0,1:4]=[-1,100,100]
+        conditional=np.zeros_like(prior,bool)
+        conditional[0,3]=True
+        asset.snapshot.layers['conditional_obstacle']=conditional
         display,received=self.basemap_display(asset)
         display.replay=True
         dtype=[('x','<f4'),('y','<f4'),('z','<f4'),('rgb','<u4')]
         for stamp,cells,expected in (
-            (10.,[100,0,0,-1],[LOCAL_OCCUPIED_COLOR,LOCAL_FREE_COLOR]),
-            (10.1,[-1,0,0,-1],[LOCAL_UNKNOWN_COLOR,LOCAL_FREE_COLOR])):
+            (10.,[100,0,0,100],[LOCAL_OCCUPIED_COLOR,LOCAL_FREE_COLOR,LOCAL_OCCUPIED_COLOR]),
+            (10.1,[-1,0,-1,-1],[LOCAL_UNKNOWN_COLOR,LOCAL_FREE_COLOR,LOCAL_UNKNOWN_COLOR])):
             grid=observation(np.array([cells],np.int8),stamp=stamp)
-            grid.layers['obstacle_expiry_unknown']=np.array([[stamp>10.,False,False,False]])
+            grid.layers['obstacle_expiry_unknown']=np.array([[stamp>10.,False,stamp>10.,stamp>10.]])
             display._publish_basemap_layers(grid,np.eye(4),None,'map',raw_available=True)
             cloud=received['navigation_basemap'][-1]
             self.assertAlmostEqual(cloud.header.stamp.to_sec(),stamp)
             pixels=np.frombuffer(cloud.data,dtype=dtype)
-            np.testing.assert_allclose(pixels['x'],[.05,.15])
+            np.testing.assert_allclose(pixels['x'],[.05,.15,.35])
             np.testing.assert_array_equal(pixels['rgb'],expected)
         self.assertFalse(received['reference_search_map'])
         self.assertTrue(json.loads(received['basemap_source'][-1].data)['replay_static_baseline'])
-        np.testing.assert_array_equal(prior[0,:4],[0,-1,100,0])
+        np.testing.assert_array_equal(prior[0,:4],[0,-1,100,100])
 
     def test_search_publication_is_independent_of_local_overlay_and_pause(self):
         from tests.test_environment_navigation import observation,prior_asset

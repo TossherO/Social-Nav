@@ -217,7 +217,7 @@ class SharedReferenceTests(unittest.TestCase):
             return assemble_scene(local, clock_domain='synthetic', settings=environment_config()['scene'])
 
         first = scene_at(10.)
-        for mode in ('retained', 'local_only', 'off_path', 'mapped', 'no_map'):
+        for mode in ('static_free', 'local_only', 'off_path', 'mapped', 'no_map'):
             for inflight in (False, True):
                 with self.subTest(mode=mode, inflight=inflight):
                     static = np.zeros((60, 60), np.int8)
@@ -237,7 +237,6 @@ class SharedReferenceTests(unittest.TestCase):
 
                         def observe(scene):
                             stamp = scene.record['as_of']
-                            runtime.observe(scene, source, now=stamp)
                             self.assertTrue(runtime.update(goal, scene, None, source, now=stamp, clock_rate=.001))
                             return runtime.tick(now=stamp, clock_domain='synthetic')
 
@@ -253,23 +252,14 @@ class SharedReferenceTests(unittest.TestCase):
                             runtime.worker.reply(envelope)
                             clear = runtime.tick(now=10., clock_domain='synthetic')
                             self.assertEqual('clear', clear['planning_observation']['status'])
-                        if mode == 'retained':
-                            runtime.observe(scene_at(10.1, hit=(20, 32)), source, now=10.1)
-                            if not inflight:
-                                self.assertIsNone(runtime.current)
-                            second = scene_at(10.2)
-                        elif mode == 'local_only':
+                        if mode == 'local_only':
                             second = scene_at(10.2, hit=(25, 32), map_dx=.5)
                         else:
                             second = scene_at(10.2, hit=(40, 40) if mode == 'off_path' else (20, 32))
                         if inflight:
                             runtime.worker.reply(envelope)
                         status = observe(second)
-                        if mode in ('local_only', 'mapped', 'no_map'):
-                            self.assertEqual(job['reference_obstacle_version'], runtime.obstacles.version)
-                        elif mode == 'retained':
-                            self.assertGreater(runtime.obstacles.version, job['reference_obstacle_version'])
-                        if mode in ('retained', 'local_only', 'mapped'):
+                        if mode != 'off_path':
                             self.assertIsNone(status['result'])
                             self.assertIsNone(status['planning_observation'])
                             self.assertEqual('reference_obstructed_by_new_observation', status['reason'])
@@ -287,11 +277,11 @@ class SharedReferenceTests(unittest.TestCase):
         config = environment_config()
         self.assertTrue(config['navigation_support']['enabled'])
         req = request('mapped', goal=[4.2, 2., 0.], goal_behavior='stop')
-        for case in ('occupied', 'unknown', 'remembered', 'static_free', 'beside', 'outside'):
+        for case in ('occupied', 'unknown', 'support_lost', 'remembered', 'static_free', 'pending_on_static_free', 'beside', 'outside'):
             for inflight in (False, True):
                 with self.subTest(case=case, inflight=inflight):
                     static = np.zeros((60, 60), np.int8)
-                    if case != 'static_free':
+                    if case not in ('static_free', 'pending_on_static_free'):
                         static[15:28, 29:36] = -1
                     source = prior_asset(static)
                     support = NavigationSupport(config)
@@ -311,11 +301,14 @@ class SharedReferenceTests(unittest.TestCase):
                     latest_cells = np.zeros_like(static)
                     if case == 'occupied':
                         latest_cells[19:22, 31:33] = 100
-                    elif case in ('unknown', 'remembered', 'static_free'):
+                    elif case in ('unknown', 'support_lost', 'remembered', 'static_free', 'pending_on_static_free'):
                         latest_cells[19:22, 31:33] = -1
                     elif case == 'beside':
                         latest_cells[26:28, 31:33] = 100
-                    second = scene_at(10.2, latest_cells, expires=case in ('unknown', 'static_free'),
+                    if case == 'support_lost':
+                        # No current free measurement or surviving free history supports this static unknown.
+                        memory.reset()
+                    second = scene_at(10.2, latest_cells, expires=case in ('unknown', 'pending_on_static_free'),
                                       origin=(3.7, 0.) if case == 'outside' else (0., 0.),
                                       position=4. if case == 'outside' else 2.)
                     with ReferenceRuntime(fixture.cfg, fixture.motion, fixture.geometry,
@@ -324,7 +317,6 @@ class SharedReferenceTests(unittest.TestCase):
 
                         def observe(scene):
                             stamp = scene.record['as_of']
-                            runtime.observe(scene, source, now=stamp)
                             self.assertTrue(runtime.update(req, scene, None, source, now=stamp, clock_rate=.001))
                             return runtime.tick(now=stamp, clock_domain='synthetic')
 
@@ -338,8 +330,7 @@ class SharedReferenceTests(unittest.TestCase):
                         else:
                             runtime.worker.reply(envelope)
                         status = observe(second)
-                        if case in ('occupied', 'unknown'):
-                            self.assertEqual(job['reference_obstacle_version'], runtime.obstacles.version)
+                        if case in ('occupied', 'unknown', 'support_lost', 'pending_on_static_free'):
                             self.assertIsNone(status['result'])
                             self.assertIsNone(status['planning_observation'])
                             reason = ('reference_obstructed_by_new_observation' if case == 'occupied'
@@ -388,7 +379,6 @@ class SharedReferenceTests(unittest.TestCase):
                                     verified_path_index=0, status='candidate', velocity=[.3, 0.])
                     runtime.note_control(dict(request=req, scene_binding=fixture.scene.record['input_fingerprint'],
                         clock_domain='synthetic', stamp_s=10., feedback=dict(status='valid'), proposal=proposal))
-                    runtime.observe(second, source, now=10.2)
                     runtime.update(req, second, None, source, now=10.2)
                     status = runtime.tick(now=10.2, clock_domain='synthetic')
                     if keeps_path:

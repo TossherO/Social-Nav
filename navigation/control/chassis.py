@@ -42,6 +42,7 @@ class DriveState:
         self.revision = -1
         self.heartbeat = self.phase = None
         self.decision = None
+        self.command_reason = self.command_authorization = None
         self.feedback = deque(maxlen=32)
         self.vehicle_limits = vehicle_limits
         self.last_written = None
@@ -202,12 +203,14 @@ class DriveState:
                 self.stop('observed_velocity_over_limit')
 
     def command(self, now):
+        self.command_reason = self.command_authorization = None
         if self.state == 'disarmed': return (0, 0, 3)
         if self.heartbeat is None or now-self.heartbeat > .2:
             self.stop('safety_watchdog'); return (0, 0, 3)
         fresh = [r for stamp, r in self.feedback if now-stamp <= .25]
         if not fresh:
             if now-self.phase > .25: self.stop('feedback_timeout')
+            else: self.command_reason = 'waiting_for_feedback'
             return (0, 0, 1 if self.state in ('arming', 'armed') else 3)
         if self.state in ('checking_stationary', 'arming'):
             mode = 3 if self.state == 'checking_stationary' else 1
@@ -215,6 +218,7 @@ class DriveState:
                 self.stop('not_stationary'); return (0, 0, 3)
             if now-self.phase > 2.:
                 self.stop('arm_confirmation_timeout'); return (0, 0, 3)
+            self.command_reason = 'arming_handshake'
             span=now-min(stamp for stamp,_ in self.feedback if now-stamp<=.25)
             if now-self.phase >= .5 and span>=.2 and len(fresh) >= 4 and all(r['mode_raw'] == mode for r in fresh):
                 self.state = 'arming' if mode == 3 else 'armed'
@@ -225,15 +229,28 @@ class DriveState:
             return (0, 0, 1 if self.state in ('arming', 'armed') else 3)
         command = self._authorized_command(now)
         if self.hold_deadline is not None and now >= self.hold_deadline:
-            self.stop('commissioning_hold_complete'); return (0, 0, 3)
+            self.stop('commissioning_hold_complete')
+            # The local deadline determines the written stop, even with a valid packet.
+            self.command_reason, self.command_authorization = self.reason, None
+            return (0, 0, 3)
         return command
 
     def _authorized_command(self, now):
+        # Retain the evaluated packet even if a target check clears the decision.
+        self.command_authorization = self.decision
         packet = self.decision or {}
         units, expiry = packet.get('units'), packet.get('expires_mono', -1.)
         if not packet.get('allowed') or not isinstance(expiry, (int, float)) or not now < expiry <= self.heartbeat+.2:
             if self.hold_deadline is not None:
                 self.stop('commissioning_hold_interrupted'); return (0, 0, 3)
+            if self.decision is None:
+                self.command_reason = 'authorization_missing'
+            elif not packet.get('allowed'):
+                self.command_reason = 'authorization_denied'
+            elif isinstance(expiry, (int, float)) and expiry <= now:
+                self.command_reason = 'authorization_expired'
+            else:
+                self.command_reason = 'authorization_invalid_expiry'
             return (0, 0, 1)
         if not isinstance(units, list) or len(units) != 2 or any(type(v) is not int for v in units):
             self.stop('invalid_wire_target'); return (0, 0, 3)
@@ -245,6 +262,7 @@ class DriveState:
             self.stop('commissioning_wire_target_over_limit'); return (0, 0, 3)
         if self.hold_deadline is not None and (v, w) != self.hold_target:
             self.stop('commissioning_hold_interrupted'); return (0, 0, 3)
+        self.command_reason = 'authorized_motion' if v or w else 'authorized_zero'
         return (v, w, 1)
 
     def written(self, command, now):
@@ -271,16 +289,24 @@ def _owner(channel_fd, port, output, motion, commissioning=None, vehicle_limits=
     next_write = 0.
     limit = state.controller['velocity_limit_field']
 
-    def write(command):
+    def write(command, checked_mono, *, cleanup_reason=None):
         frame = encode_command_units(*command[:2], mode=command[2], velocity_limit_mm_s=limit)
         started = time.monotonic()
         if os.write(fd, frame) != len(frame): raise RuntimeError('Partial serial write')
         written = time.monotonic()
         changed = command != state.last_written
         state.written(command, written)
+        authorization = state.command_authorization if cleanup_reason is None else None
+        diagnostics = (authorization or {}).get('diagnostics')
+        sequence = diagnostics.get('safety_sequence') if isinstance(diagnostics, dict) else None
+        safety_reason = diagnostics.get('reason') if isinstance(diagnostics, dict) else None
         segment = {} if state.commissioning_token is None else dict(commissioning_token=state.commissioning_token)
         recorder.emit('wire_target', mono=written, units=list(command), changed=changed,
-                      write_started_mono=started, velocity_mps_rps=[x/1000. for x in command[:2]], **segment)
+                      command_checked_mono=checked_mono, write_started_mono=started,
+                      command_reason=cleanup_reason or state.command_reason or state.reason,
+                      safety_sequence=sequence if type(sequence) is int else None,
+                      safety_reason=safety_reason if isinstance(safety_reason, str) else None,
+                      velocity_mps_rps=[x/1000. for x in command[:2]], **segment)
 
     def status():
         nonlocal last_status, status_at
@@ -342,7 +368,7 @@ def _owner(channel_fd, port, output, motion, commissioning=None, vehicle_limits=
             # Send stops immediately, even between periodic commands. A readable
             # serial fd or a burst of feedback must not accelerate normal writes.
             if _command_due(now, next_write, state.last_written, command):
-                write(command)
+                write(command, now)
                 next_write = time.monotonic()+COMMAND_PERIOD_S
             status()
             # No IPC, GPU operation or telemetry write grants additional validity.
@@ -353,9 +379,10 @@ def _owner(channel_fd, port, output, motion, commissioning=None, vehicle_limits=
     finally:
         state.stop('shutdown' if stopping[0] else state.reason)
         if fd is not None and original is not None:
+            cleanup_reason = 'shutdown' if stopping[0] else (state.reason or 'serial_owner_cleanup')
             end = time.monotonic()+1.
             while time.monotonic() < end:
-                try: write((0, 0, 3))
+                try: write((0, 0, 3), None, cleanup_reason=cleanup_reason)
                 except OSError: break
                 time.sleep(.05)
             termios.tcsetattr(fd, termios.TCSANOW, original)

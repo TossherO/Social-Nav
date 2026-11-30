@@ -38,6 +38,21 @@ class ConsumerTests(unittest.TestCase):
                         layers[name] = np.array(values, order=layout)
                 self.assertEqual(layer_binding(GridSnapshot(current.metadata, layers)), expected)
 
+    def test_immutable_layers_preserve_binding_and_detach_writable_source(self):
+        current = snapshot()
+        source = current.layers['occupancy']
+        expected = layer_binding(current)
+        immutable = current.with_immutable_layers()
+        self.assertEqual(layer_binding(immutable), expected)
+        self.assertIsNotNone(immutable._binding_cache)
+        with self.assertRaises(ValueError):
+            immutable.layers['occupancy'].flags.writeable = True
+        source[0, 0] = 100
+        self.assertNotEqual(layer_binding(current), expected)
+        self.assertEqual(layer_binding(immutable), expected)
+        immutable.metadata['stamp_s'] += 0.1
+        self.assertNotEqual(layer_binding(immutable), expected)
+
     def context(self, current, rgb_stamp_s=9.9):
         return prepare_environment_context(current,np.zeros((20,30,3),np.uint8),
             rgb_stamp_s=rgb_stamp_s,as_of=10.,observation_id='camera_observation',clock_domain='synthetic',

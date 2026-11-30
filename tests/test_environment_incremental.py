@@ -23,6 +23,15 @@ def _layers(cells, height):
 
 
 class IncrementalEnvironmentTests(unittest.TestCase):
+    def test_height_refined_candidate_requires_its_own_registered_scans(self):
+        from perception.environment.incremental import _candidate_lineage
+
+        with tempfile.TemporaryDirectory() as tmp:
+            candidate = Path(tmp)
+            (candidate/'manifest.yaml').write_text('ground_refinement_fingerprint: {size: 100}\n')
+            with self.assertRaisesRegex(ValueError, 'survey poses predate'):
+                _candidate_lineage(candidate, candidate.parent, {})
+
     def test_merge_retains_times_and_manual_edits_and_only_accepts_supported_changes(self):
         config = load_config()
         parent = _layers(

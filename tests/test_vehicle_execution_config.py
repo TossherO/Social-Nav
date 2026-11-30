@@ -209,7 +209,7 @@ class VehicleExecutionConfigTests(unittest.TestCase):
         self.assertFalse(geometry.assumed)
         self.assertFalse(selected['parameters_assumed'])
         self.assertEqual(selected['execution_max_longitudinal_speed_mps'],profile['execution_max_longitudinal_speed_mps'])
-        self.assertEqual(selected['execution_max_angular_rps'],profile['measured_limits']['max_angular_rps'])
+        self.assertEqual(selected['execution_max_angular_rps'],profile['execution_max_angular_rps'])
         self.assertEqual(selected['minimum_command_speeds'], dict(forward_mps=.1, reverse_mps=.1, angular_rps=.2))
 
     def test_invalid_minimum_command_speeds_are_rejected(self):
@@ -224,23 +224,27 @@ class VehicleExecutionConfigTests(unittest.TestCase):
             with self.subTest(profile=profile):
                 _,selected,_=load_vehicle_profile(path,motion,require_execution=True)
                 self.assertEqual((selected['max_forward_mps'],selected['max_reverse_mps'],
-                                  selected['max_angular_rps']),(1.,.3,.8))
+                                  selected['max_angular_rps']),(.8,.3,.8))
                 with self.assertRaisesRegex(ValueError,'Selected motion exceeds measured limit'):
-                    load_vehicle_profile(path,dict(motion,max_forward_mps=1.001),require_execution=True)
-                for units,accepted in (([1000,0],True),([1001,0],False),([-301,0],False)):
+                    load_vehicle_profile(path,dict(motion,max_forward_mps=.801),require_execution=True)
+                for units,accepted in (([800,0],True),([801,0],False),([-300,0],True),([-301,0],False),
+                                       ([0,800],True),([0,801],False),([0,-800],True),([0,-801],False)):
                     drive=DriveState(selected)
                     drive.state,drive.phase,drive.heartbeat='armed',10.,10.
                     drive.decision=dict(allowed=True,units=units,expires_mono=10.1)
                     drive.observe(decode_feedback(frame()),10.)
                     expected=(*units,1) if accepted else (0,0,3)
                     self.assertEqual(drive.command(10.),expected)
-                for written,reported,accepted in ((1000,1.,True),(1000,1.002,False),
-                        (1000,-.801,False),(-300,.8,True),(-300,.801,False),(0,.801,False)):
+                for written,linear,angular,accepted in (
+                        (800,1.,0.,True),(800,1.001,0.,False),
+                        (-300,-.4,0.,True),(-300,-.401,0.,False),
+                        (-300,.4,0.,True),(-300,.401,0.,False),(0,.401,0.,False),
+                        (800,0.,1.,True),(800,0.,1.001,False),(800,0.,-1.,True),(800,0.,-1.001,False)):
                     drive=DriveState(selected)
                     drive.state='armed'
                     drive.written((written,0,1),10.)
-                    drive.observe(decode_feedback(frame(velocity=reported)),10.01)
-                    self.assertEqual(drive.state,'armed' if accepted else 'disarmed',(written,reported))
+                    drive.observe(decode_feedback(frame(velocity=linear,angular=angular)),10.01)
+                    self.assertEqual(drive.state,'armed' if accepted else 'disarmed',(written,linear,angular))
 
     def test_legacy_speed_field_migrates_without_changing_its_value(self):
         p=self.profile();p['execution_max_planar_speed_mps']=p.pop('execution_max_longitudinal_speed_mps')
@@ -256,6 +260,9 @@ class VehicleExecutionConfigTests(unittest.TestCase):
         for value in (None,0.,float('nan'),True,.09):
             p=self.profile();p['execution_max_longitudinal_speed_mps']=value
             with self.subTest(value=value),self.assertRaises(ValueError):self.load(p)
+        for value in (None, 0., float('inf'), True, .199):
+            p=self.profile();p['execution_max_angular_rps']=value
+            with self.subTest(angular=value),self.assertRaisesRegex(ValueError,'angular-speed bound'):self.load(p)
         p=self.profile();p['measured_limits']['max_forward_mps']=.15
         with self.assertRaisesRegex(ValueError,'Invalid execution longitudinal-speed bound'):self.load(p)
         for key in ('max_forward_mps', 'max_angular_rps'):

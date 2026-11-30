@@ -25,14 +25,14 @@ class ReferenceDisplayMapTests(unittest.TestCase):
         conditional[45, 44:46] = True
         self.asset.snapshot.layers['conditional_obstacle'] = conditional
         local = np.zeros_like(cells)
-        local[45, 44] = 100
+        local[45, 44] = local[40, 40] = 100
         self.scene = bundle(local)
         self.req = request('mapped', goal=[3.65, 2., 0.], goal_behavior='stop', valid_until_s=12.)
 
     def test_query_captures_effective_occupancy_and_conditional_layer(self):
         query = ReferenceQuery(self.fixture.cfg, self.fixture.geometry)
         job = dict(job_id=3, epoch=0, request=self.req, now=10., sent_mono=time.monotonic(), clock_rate=.001,
-                   reference_obstacles=(40 * 60 + 40,), display_enabled=True)
+                   display_enabled=True)
         result = query.query(job, self.scene, self.asset)['result']
         self.assertEqual('path_found', result['status'])
         snapshot = query.display_map

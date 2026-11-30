@@ -52,7 +52,7 @@ def floor_candidate(plane,support,seeds,low,sensor,config,settings,coordinates):
 
 class GroundTracker:
     DEFAULTS=dict(support_cell_m=.25,max_cell_vertical_span_m=.30,
-                  max_extrapolation_error_m=.15,reacquire_observations=5)
+                  max_low_support_error_m=.03,max_extrapolation_error_m=.15,reacquire_observations=5)
 
     def __init__(self, settings):
         self.settings=dict(self.DEFAULTS,**settings)
@@ -106,7 +106,7 @@ class GroundTracker:
         # An uncertain low floor must withdraw support, not lose to a more
         # observable but higher wall-contaminated hypothesis.
         if (chosen['height_uncertainty_m']>settings['max_extrapolation_error_m'] or
-                chosen['loss']>tolerance/3):
+                chosen['loss']>settings['max_low_support_error_m']):
             self.pending.clear()
             if self.reference is None:self.heights.clear()
             return None,dict(info,reason='ground_fit_or_extrapolation_uncertain')

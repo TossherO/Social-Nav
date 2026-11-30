@@ -1,9 +1,19 @@
 """Convex footprint/grid intersection and bounded swept-pose checking."""
 import json
+from functools import lru_cache
 from pathlib import Path
 import numpy as np
 from perception.detection_tracking.inference.geometry import validate_transform
+from perception.mapping_localization.context import pose_matrix
 from .backend import ROOT
+
+
+@lru_cache(maxsize=128)
+def _measured_transform(position, quaternion):
+    """Cache only the validated coordinate conversion, never its time or health."""
+    transform = pose_matrix(position, quaternion)
+    transform.flags.writeable = False
+    return transform
 
 
 class VehicleGeometry:
@@ -36,7 +46,17 @@ class VehicleGeometry:
                    source=dict(path=str(path), image=x['source_image'], status=x['status']))
 
     def pose(self, world_from_lidar):
-        transform = validate_transform(world_from_lidar) @ self.lidar_from_base
+        return self._base_pose(validate_transform(world_from_lidar))
+
+    def measured_pose(self, row):
+        try:
+            transform = _measured_transform(tuple(row['position']), tuple(row['quaternion_xyzw']))
+        except TypeError as error:
+            raise ValueError('Invalid measured pose') from error
+        return self._base_pose(transform)
+
+    def _base_pose(self, world_from_lidar):
+        transform = world_from_lidar @ self.lidar_from_base
         return np.array([*transform[:2, 3], np.arctan2(transform[1, 0], transform[0, 0])])
 
     def polygon(self, pose):

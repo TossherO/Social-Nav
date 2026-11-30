@@ -78,8 +78,9 @@ class ObservedDirectionTests(unittest.TestCase):
         return [dict(row, position=[2. + offset, 2., 0.])
                 for row, offset in zip(self.fixture.rows, offsets)]
 
-    def observe(self, rows, now=10.):
-        return observed_feedback(rows, self.fixture.scene, self.fixture.geometry, self.fixture.motion, now=now)
+    def observe(self, rows, now=10., *, continuation_evidence=False):
+        return observed_feedback(rows, self.fixture.scene, self.fixture.geometry, self.fixture.motion, now=now,
+                                 continuation_evidence=continuation_evidence)
 
     def extended_rows(self, position):
         return [dict(self.fixture.rows[-1], stamp_s=10. - index / 10.,
@@ -178,6 +179,25 @@ class ObservedDirectionTests(unittest.TestCase):
         for offsets in [(0., .004, .002, 0.), (0., .005, .010, .007), (0., .0001, .0002, .0003)]:
             with self.subTest(offsets=offsets):
                 self.assertNotIn('recent_longitudinal_direction', self.observe(self.rows(offsets)))
+
+    def test_bounded_opposing_drift_requires_preceding_observed_travel(self):
+        for direction in (1, -1):
+            with self.subTest(direction=direction):
+                rows = self.extended_rows(lambda age: 0.)[-7:]
+                offsets = (0., .012, .023, .033, .039, .0374, .0356)
+                for row, offset in zip(rows, offsets):
+                    row['position'][0] += direction * offset
+                self.assertNotIn('progress_before_bounded_drift', self.observe(rows))
+                feedback = self.observe(rows, continuation_evidence=True)
+                self.assertLess(direction * feedback['velocity'][0], 0.)
+                evidence = feedback['progress_before_bounded_drift']
+                self.assertEqual(evidence['direction'], direction)
+                self.assertAlmostEqual(evidence['travel_m'], .039)
+                self.assertAlmostEqual(evidence['opposing_travel_m'], .0034)
+                self.assertNotEqual(evidence['source_binding'], feedback['source_binding'])
+                for invalid in (rows[-4:], rows[:3] + [dict(rows[3], health=1)] + rows[4:],
+                                rows[:-1] + [dict(rows[-1], position=[2. + direction * .027, 2., 0.])]):
+                    self.assertNotIn('progress_before_bounded_drift', self.observe(invalid, continuation_evidence=True))
 
     def test_weak_forward_travel_remains_distinct_from_confirmed_motion(self):
         mixed = self.observe(self.rows([0., -.00071, .00413, .00350]))

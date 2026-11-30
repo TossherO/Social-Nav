@@ -84,6 +84,23 @@ class GroundBatchTests(unittest.TestCase):
 
 
 class FloorTests(unittest.TestCase):
+    def test_low_support_error_uses_its_own_limit(self):
+        config = load_config()
+        x, y = np.meshgrid(np.linspace(-2.8, 2.8, 22), np.linspace(-2.8, 2.8, 22))
+        noise = np.random.default_rng(4).normal(size=x.size)
+        points = np.c_[x.ravel(), y.ravel(), -.85 + .06 * noise]
+        settings = dict(config['ground_tracking'], min_observations=1)
+        plane, accepted = GroundTracker(settings).fit(points, np.zeros(3), config)
+        self.assertIsNotNone(plane)
+        previous_limit = config['ground_tolerance_m'] / 3
+        self.assertGreater(accepted['low_support_error_m'], previous_limit)
+        self.assertLess(accepted['low_support_error_m'], settings['max_low_support_error_m'])
+        plane, rejected = GroundTracker(dict(settings, max_low_support_error_m=previous_limit)).fit(
+            points, np.zeros(3), config)
+        self.assertIsNone(plane)
+        self.assertEqual(rejected['reason'], 'ground_fit_or_extrapolation_uncertain')
+        self.assertEqual(accepted['height_uncertainty_m'], rejected['height_uncertainty_m'])
+
     def test_ground_history_reuses_stationary_window_and_keeps_sealed_layers(self):
         config=load_config()
         config['compute']['backend']='cpu'

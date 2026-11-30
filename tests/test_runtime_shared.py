@@ -3,7 +3,7 @@ import dataclasses
 import unittest
 import numpy as np
 from interfaces.shared import SharedArrayPool,BufferFull
-from perception.environment.shared_scene import ScenePool,read_scene
+from perception.environment.shared_scene import ScenePool,read_scene,read_safety_scene
 from tests.navigation_fixtures import bundle
 
 class BufferTests(unittest.TestCase):
@@ -85,6 +85,40 @@ class BufferTests(unittest.TestCase):
 
 
 class SharedSceneTests(unittest.TestCase):
+    def test_safety_rejects_changed_shared_bytes_and_keeps_verified_scene(self):
+        from perception.environment.scene import people_observation
+        from tests.test_navigation_prediction import tracked_scene,track
+
+        scene=tracked_scene([track()]);pool=ScenePool(1,1024*1024);reader=pool.pool.reader()
+        description=pool.publish(scene,'safety')
+        leased=description
+        try:
+            restored,people=read_safety_scene(reader,description)
+            self.assertEqual(people,people_observation(scene))
+            changed=dict(description,record=dict(description['record'],people={'status':'missing'}))
+            with self.assertRaisesRegex(ValueError,'Scene metadata changed'):
+                read_safety_scene(reader,changed)
+            layer=restored.geometry.layers['occupancy']
+            with self.assertRaises(ValueError):layer.setflags(write=True)
+            ref=description['frame']
+            occupancy=dict(ref.arrays)['geometry/occupancy']
+            offset=ref.slot*pool.pool.slot_bytes+occupancy.offset
+            pool.pool.mapping[offset]^=1
+            with self.assertRaisesRegex(ValueError,'Shared frame contents changed'):
+                read_safety_scene(reader,description)
+            pool.release(description,'safety');leased=None
+            leased=pool.publish(bundle(np.full(layer.shape,100,dtype=layer.dtype)),'safety')
+            self.assertEqual(leased['frame'].slot,ref.slot)
+            self.assertGreater(leased['frame'].epoch,ref.epoch)
+            with self.assertRaisesRegex(ValueError,'Stale, foreign or unsealed'):
+                read_safety_scene(reader,description)
+            # A consumer can retain the accepted scene after the same slot is reused.
+            restored.verify()
+            np.testing.assert_array_equal(layer,scene.geometry.layers['occupancy'])
+        finally:
+            if leased is not None:pool.release(leased,'safety')
+            reader.close();pool.close()
+
     def test_embedded_people_restore_bound_clock_and_health_without_losing_tracks(self):
         from perception.environment.scene import assemble_scene,people_observation
         from perception.environment.layers import load_config

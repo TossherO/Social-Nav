@@ -1,7 +1,7 @@
 """Synthetic checks for the optional vertical-only floor constraints."""
 import unittest
 import numpy as np
-from perception.mapping_localization.ground_refine import estimate_offsets
+from perception.mapping_localization.ground_refine import create, estimate_offsets
 
 
 class GroundRefineTests(unittest.TestCase):
@@ -22,6 +22,16 @@ class GroundRefineTests(unittest.TestCase):
             estimate_offsets(times, times[:10], np.zeros(10))
         with self.assertRaisesRegex(ValueError, 'outside'):
             estimate_offsets(times, np.arange(-1., 80.), np.zeros(81))
+
+    def test_increment_prior_requires_relative_floor_layers(self):
+        with self.assertRaisesRegex(ValueError, 'requires --floor-layers'):
+            create('unused-source', 'unused-output', increment_prior_sigma_m=.07)
+
+    def test_increment_prior_rejects_invalid_values_before_reading_inputs(self):
+        for invalid in (0., -.07, float('inf'), float('nan')):
+            with self.subTest(sigma=invalid), self.assertRaisesRegex(ValueError, 'positive and finite'):
+                create('unused-source', 'unused-output', floor_layers='unused-layers',
+                       increment_prior_sigma_m=invalid)
 
 
 if __name__ == '__main__': unittest.main()

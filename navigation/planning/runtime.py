@@ -72,7 +72,6 @@ class ReferenceQuery:
         result=self.planner.query(job['request'],scene=scene,asset=asset,
             now=query_time(job),clock_domain=scene.record['clock_domain'],
             people_detour=job.get('people_detour'),start_motion=job.get('start_motion'),
-            reference_obstacles=job.get('reference_obstacles',()),
             on_mapped_grid=capture if job.get('display_enabled') else None,**progress)
         envelope=reference_envelope(result,job['request'],scene,asset)
         if captured:

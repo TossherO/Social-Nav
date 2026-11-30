@@ -59,7 +59,7 @@ def load_config(path=None):
         for key,default in GroundTracker.DEFAULTS.items():ground.setdefault(key,default)
         if any(not np.isfinite(ground[k]) or ground[k]<=0 for k in
                ('min_span_m','max_height_mad_m','height_tolerance_m','search_band_m',
-                'support_cell_m','max_cell_vertical_span_m','max_extrapolation_error_m')):
+                'support_cell_m','max_cell_vertical_span_m','max_low_support_error_m','max_extrapolation_error_m')):
             raise ValueError('Invalid ground tracking distances')
         if any(type(ground[k]) is not int or ground[k]<1 for k in ('min_observations','min_inliers','reacquire_observations')):
             raise ValueError('Invalid ground tracking counts')
@@ -133,12 +133,20 @@ def load_config(path=None):
     return values
 
 
+def _immutable_layer(values):
+    return np.frombuffer(values.tobytes(order='C'), values.dtype).reshape(values.shape)
+
+
 @dataclass(frozen=True)
 class GridSnapshot:
     """Array container shared by maps and views; metadata identifies the role."""
     metadata: dict
     layers: dict
     _binding_cache: object = field(default=None, compare=False, repr=False)
+
+    def with_immutable_layers(self):
+        """Detach layer storage so repeated binding checks can reuse the hashes."""
+        return GridSnapshot(self.metadata, {name: _immutable_layer(values) for name, values in self.layers.items()})
 
     def save(self, path):
         path = Path(path)
@@ -158,17 +166,10 @@ class GridSnapshot:
         with np.load(path, allow_pickle=False) as data:
             metadata = json.loads(data['metadata'].item())
             # NpzFile materializes each array; closing it does not invalidate them.
-            layers = {}
-            for key in data.files:
-                if key == 'metadata':
-                    continue
-                value = data[key]
-                layers[key] = np.frombuffer(value.tobytes(order='C'), value.dtype).reshape(value.shape)
+            layers = {key: _immutable_layer(data[key]) for key in data.files if key != 'metadata'}
         shape = tuple(metadata['shape'])
         if not layers or any(array.shape != shape for array in layers.values()):
             raise ValueError('Map layer dimensions disagree with metadata')
-        for array in layers.values():
-            array.flags.writeable = False
         return cls(metadata, layers)
 
 

@@ -414,9 +414,9 @@ class NavigationGridSurface:
 
     def preview(self, raw, local, map_from_local, geometry):
         """Draw changed static cells and expired occupancy for the current observation."""
-        from navigation.planning.overlay import near_hits, reference_overlay_cells
+        from navigation.planning.overlay import project_expiry_unknown, reference_overlay_cells
         from navigation.planning.planner import se2
-        from perception.environment.geometry import square_overlaps
+        from perception.environment.obstacle_memory import EXPIRY_LAYER
 
         meta=self.static.metadata
         world=np.asarray(local.metadata['world_from_lidar'])
@@ -424,16 +424,14 @@ class NavigationGridSurface:
         y,x,local_xy,hit,free,_=reference_overlay_cells(
             self.static,local,raw.layers['occupancy'],local_from_map)
         prior=self.static.layers['occupancy'][y,x]
-        expired=np.zeros(len(y),bool)
-        expiry=raw.layers.get('obstacle_expiry_unknown')
-        if expiry is not None and expiry.any():
-            rotation=local_from_map[:2,:2]
-            rows=near_hits(local_xy,rotation,meta['resolution'],local.metadata,expiry)
-            rows=rows[~(hit[rows]|free[rows]) & (prior[rows]!=100)]
-            for indices,ly,lx,_,_ in square_overlaps(
-                    local_xy[rows],rotation.T,meta['resolution'],local,include_contacts=False):
-                expired[rows[indices]]|=expiry[ly,lx]
-        occupied=hit&(prior!=100)
+        conditional=self.static.layers.get('conditional_obstacle')
+        soft=prior!=100
+        if conditional is not None:
+            soft|=conditional[y,x]
+        expired=project_expiry_unknown(self.static,local,local_from_map,local_xy,raw.layers.get(EXPIRY_LAYER))
+        expired&=soft&~hit
+        free&=~expired
+        occupied=hit&soft
         draw=occupied|free|expired
         rgb=np.where(occupied[draw],LOCAL_OCCUPIED_COLOR,
                      np.where(free[draw],LOCAL_FREE_COLOR,LOCAL_UNKNOWN_COLOR))

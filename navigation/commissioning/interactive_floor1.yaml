@@ -1,6 +1,5 @@
-# 一楼交互预设。定位图包含局部补扫，静态图已完成人工修订。
-map: outputs/perception/floor1_current/mapping/map
-static_map: outputs/perception/floor1_current/static_manual
-# 一楼人工标注使用上述静态图的最终快照。
-catalog: outputs/decision/agent/floor1_current/floor1_catalog.json
-initial_pose_hint: outputs/decision/agent/floor1_current/floor1_height_hint.json
+# 一楼定位图保留两次补扫。语义标注对应人工修订后的静态图。
+map: outputs/perception/floor1_ground_overlap/mapping/map
+static_map: outputs/perception/floor1_ground_overlap/static_reviewed
+catalog: outputs/decision/agent/floor1_ground_overlap/floor1_catalog_reviewed.json
+initial_pose_hint: outputs/perception/floor1_ground_overlap/reviewed_height_hint.json

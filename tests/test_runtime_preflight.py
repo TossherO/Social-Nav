@@ -52,7 +52,7 @@ class RvizPluginTests(unittest.TestCase):
 class TrialConfigTests(unittest.TestCase):
     def test_vehicle_uses_daily_motion_for_all_supported_names(self):
         daily = load_motion_config()
-        self.assertEqual(tuple(daily[k] for k in MOTION_LIMIT_FIELDS), (1., .3, .8, .30, .40))
+        self.assertEqual(tuple(daily[k] for k in MOTION_LIMIT_FIELDS), (.8, .3, .8, .30, .40))
         self.assertEqual({k: daily[k] for k in DIRECTIONAL_RATE_AXES}, {
             'max_forward_deceleration_mps2': 1., 'max_reverse_acceleration_mps2': .15,
             'max_reverse_deceleration_mps2': .50, 'max_angular_deceleration_rps2': 1.,
@@ -184,7 +184,7 @@ class TrialConfigTests(unittest.TestCase):
         normal=load_motion_config()
         trial=load_motion_config(profile='trial')
         self.assertTrue(trial['parameters_assumed'])
-        self.assertEqual(trial['max_forward_mps'],1.)
+        self.assertEqual(trial['max_forward_mps'],.8)
         self.assertEqual(trial['max_reverse_mps'],.3)
         self.assertEqual(trial['max_angular_rps'],.8)
         self.assertEqual(trial['max_acceleration_mps2'],.30)
@@ -347,7 +347,7 @@ class PreflightTests(unittest.TestCase):
             self.assertIn('corner0.pcd',check['detail'])
             motion=next(row for row in report['checks'] if row['name']=='motion_config_valid')
             self.assertEqual(motion['status'],'ok')
-            self.assertEqual(motion['detail']['max_forward_mps'],1.)
+            self.assertEqual(motion['detail']['max_forward_mps'],.8)
 
     def test_probe_is_bounded_and_inherits_explicit_gpu_without_loading_weights(self):
         with patch('runtime.preflight.subprocess.run') as run:

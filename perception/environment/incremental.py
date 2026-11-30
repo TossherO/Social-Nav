@@ -262,6 +262,8 @@ def _candidate_lineage(candidate_map, old_map, item):
 
     lineage_path = candidate_map/'update_source.json'
     manifest = yaml.safe_load((candidate_map/'manifest.yaml').read_text())
+    if 'ground_refinement_fingerprint' in manifest:
+        raise ValueError('The survey poses predate this height correction; use scans registered to the corrected map')
     lineage_digest = content_hash(lineage_path)
     if lineage_digest != manifest.get('update_source_sha256'):
         raise ValueError('Candidate localization map lineage does not match its manifest')

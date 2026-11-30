@@ -266,9 +266,13 @@ class CommissioningHoldTests(unittest.TestCase):
         deadline = first_write + .125
         self.assertEqual(state.hold_deadline, deadline)
         self.assertEqual(self.authorize(state, deadline - .001), (0, -20, 1))
+        self.assertEqual(state.command_reason, 'authorized_motion')
+        self.assertIs(state.command_authorization, state.decision)
         self.assertEqual(state.command(deadline), (0, 0, 3))
         self.assertTrue(_command_due(deadline, deadline + .02, (0, -20, 1), (0, 0, 3)))
         self.assertEqual(state.reason, 'commissioning_hold_complete')
+        self.assertEqual(state.command_reason, 'commissioning_hold_complete')
+        self.assertIsNone(state.command_authorization)
         self.assertEqual(self.authorize(state, deadline + .01, arm=False, revision=2), (0, 0, 3))
         self.assertEqual(self.authorize(state, deadline + .02, revision=3), (0, 0, 3))
         state.stop('shutdown')

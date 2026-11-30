@@ -80,6 +80,91 @@ def _restart_distance(exit_speed, cruise_speed, acceleration, duration):
     return ramp * (deficit - .5 * acceleration * ramp)
 
 
+def _action_length(path, action):
+    if abs(action) == 2:
+        return float(np.sum(abs(wrap(np.diff(path[:, 2])))))
+    return float(np.linalg.norm(np.diff(path[:, :2], axis=0), axis=1).sum())
+
+
+def _turn_entry(arc, curvature, progress, speed, initial_yaw, motion, horizon, dt):
+    """Find the first finite bend and a speed that leaves room to build yaw rate."""
+    ahead = np.flatnonzero((arc[1:] > progress) & (abs(curvature) >= 1e-7))
+    if not len(ahead) or speed <= 0.:
+        return None
+    first = ahead[0]
+    entry = max(0., arc[first] - progress)
+    if entry >= 3. * horizon * speed:
+        return None
+    direction = np.sign(curvature[first])
+    change = np.flatnonzero(direction * curvature[first:] < 1e-7)
+    end = first + change[0] if len(change) else len(curvature)
+    span = arc[end] - max(progress, arc[first])
+    # Short bends can end before reaching their steady angular velocity.
+    # For long bends use the near part to assess the entry transition.
+    depth = min(span, speed * horizon) / 2.
+    curve_end = min(arc[end], max(progress, arc[first]) + 2. * depth)
+    lengths = np.maximum(0., np.minimum(arc[first + 1:end + 1], curve_end) -
+                         np.maximum(arc[first:end], progress))
+    turn = np.dot(curvature[first:end], lengths) / lengths.sum()
+    _, _, _, _, angular_accel, angular_brake = motion_rates(motion)
+    oriented_yaw = direction * initial_yaw
+    reversal_time = max(0., -oriented_yaw) / angular_brake
+    build_time = (abs(turn) * speed - max(0., oriented_yaw)) / angular_accel
+    if build_time <= 0. or speed * (dt + reversal_time + build_time) <= entry + depth:
+        return None
+    # Positive root of v * (delay + (|k|*v - aligned_yaw)/a) = entry + depth.
+    quadratic = abs(turn) / angular_accel
+    linear = dt + reversal_time - max(0., oriented_yaw) / angular_accel
+    distance = entry + depth
+    cap = (-linear + np.sqrt(linear * linear + 4. * quadratic * distance)) / (2. * quadratic)
+    return turn, float(cap), entry, span, reversal_time + build_time
+
+
+def _turn_entry_cost(start, initial, choices, motion, path, arc, curvature,
+                     progress, transition, cruise_speed, minimum_speed, settings):
+    """Price continued tracking through the bend after the command prediction."""
+    _, cap, entry, span, build_time = transition
+    horizon = settings['prediction_s']
+    count = max(2, int(np.ceil(horizon / settings['sample_s'])))
+    step = horizon / count
+    # Observe the buildup for at least one additional prediction horizon.
+    # Limit the preview to the time needed for the finite remaining bend.
+    speed = max(abs(initial[0]), np.max(abs(choices[:, 0])), 1e-9)
+    preview = np.clip(min(build_time, (entry + span) / speed), horizon, 2. * horizon)
+    steps = min(2 * count, int(np.ceil(preview / step)))
+    yaw = np.unwrap(path[:, 2])
+    distance = np.full(len(choices), progress)
+    pose = np.broadcast_to(start, (len(choices), 3)).copy()
+    rates = np.broadcast_to(initial, choices.shape)
+    target = choices
+    direction = np.sign(choices[:, 0])
+    curve_end = progress + entry + span
+    turn_speed = max(minimum_speed, cap)
+    costs = np.zeros(len(choices))
+    for i in range(count + steps):
+        if i >= count:
+            # Compare each command from the state it reaches, then use the
+            # same bend speed and recovery to cruise for all moving commands.
+            index = np.minimum(np.searchsorted(arc[1:], distance, side='right'), len(curvature) - 1)
+            error = wrap(np.interp(distance, arc, yaw) - pose[:, 2])
+            desired_yaw = curvature[index] * abs(rates[:, 0]) + error / horizon
+            speed = np.where(distance < curve_end, turn_speed, cruise_speed)
+            target = bound_target(np.c_[direction * speed,
+                np.where((direction != 0.) & (distance < arc[-1]), desired_yaw, 0.)], motion)
+        after = velocity_step(rates, target, motion, step)
+        average = (rates + after) / 2.
+        pose = advance(pose, average, step)
+        distance += abs(average[:, 0]) * step
+        rates = after
+        if i >= count:
+            px = np.interp(distance, arc, path[:, 0])
+            py = np.interp(distance, arc, path[:, 1])
+            ref_yaw = np.interp(distance, arc, yaw)
+            lateral = (pose[:, 1] - py) * np.cos(ref_yaw) - (pose[:, 0] - px) * np.sin(ref_yaw)
+            costs += settings['path_weight'] * abs(lateral) + settings['heading_weight'] * abs(wrap(pose[:, 2] - ref_yaw))
+    return costs / steps
+
+
 def _terminal_rollout(start, velocity, targets, motion, duration, sample, response=0.):
     """Predict command motion and the pose reached after a full stop."""
     count=max(2,int(np.ceil(duration/sample)))
@@ -130,8 +215,10 @@ class DwaController:
     def clear(self):
         self.previous=None;self.result=None;self._scene=None;self._scene_binding=None;self._people=None
         self._path_key=None;self._route=None;self._route_pose=None;self._progress=0.;self._section=0
+        self._section_prefix=0.
         self._linear_brake_key=None
         self._terminal_yaw=False
+        self._cusp_stalled=False
 
     def _adopt_route(self,reference):
         result=reference['result'];path,direction,cuts=reference_actions(result['path'])
@@ -141,7 +228,7 @@ class DwaController:
         if not self.motion['allow_reverse'] and np.any(direction==-1):raise ValueError('reference_requires_reverse')
         context=reference['context_binding'];continuity=result.get('reference_continuity') or {}
         source=result['result_binding'];origin=continuity.get('origin_result',source)
-        section=0;progress=0.;adoption='new_route'
+        section=0;progress=0.;prefix=0.;adoption='new_route'
         if self._route is not None:
             old_context,old_source,old_origin,old_as_of,old,old_directions,old_cuts=self._route
             if (context==old_context and old_as_of<=reference['as_of'] and
@@ -162,10 +249,13 @@ class DwaController:
                     old_arc=np.linalg.norm(np.diff(old[lo:anchor+1,:2],axis=0),axis=1).sum()
                     new_arc=np.linalg.norm(np.diff(path[start:anchor-old_start+new_start+1,:2],axis=0),axis=1).sum()
                     progress=max(0.,self._progress-old_arc+new_arc)
+                    # Keep the original action's progress threshold when a
+                    # refresh removes the translation already traversed.
+                    prefix=max(0.,self._section_prefix+old_arc-new_arc)
                 elif abs(action)==2:progress=self._progress
                 adoption='retained_route'
             elif context!=old_context:self.previous=None
-        self._section=section;self._progress=progress
+        self._section=section;self._progress=progress;self._section_prefix=prefix
         if adoption=='new_route':self._terminal_yaw=False
         self._route=(context,source,origin,reference['as_of'],path,direction,cuts)
         self._path_key=reference['binding']
@@ -409,35 +499,50 @@ class DwaController:
             adjusted=(reference['result'].get('follow_goal_adjustment') or {}).get('selected_goal') is not None
             terminal=path[-1,:2].copy() if adjusted else None
             lo,hi=cuts[self._section:self._section+2];action=direction[lo]
+            section_path=path[lo:hi+1]
             if adoption=='new_route' or self._route_pose is None:
                 traveled=max(0.,now-reference['as_of'])*self.motion['max_forward_mps']
             else:traveled=np.linalg.norm(start[:2]-self._route_pose)
             self._route_pose=start[:2].copy()
             window=min(self.settings['path_window_m'],.25+traveled)
-            projection=project_action(start,path[lo:hi+1],action,
+            projection=project_action(start,section_path,action,
                 lower=max(0.,self._progress-.2),upper=self._progress+window)
             pos_tol=self.goal_settings['goal_position_tolerance_m'];yaw_tol=self.goal_settings['goal_yaw_tolerance_rad']
             cusp=path[hi];projected=projection[3]
-            length=(np.sum(abs(wrap(np.diff(path[lo:hi+1,2])))) if abs(action)==2 else
-                    np.linalg.norm(np.diff(path[lo:hi+1,:2],axis=0),axis=1).sum())
+            action_length=_action_length(section_path,action)
             stop_tolerance=yaw_tol if abs(action)==2 else pos_tol
             reverse_evidence=feedback.get('reverse_motion_evidence') is True
             forward_evidence=feedback.get('forward_motion_evidence') is True
             recent_direction=feedback.get('recent_longitudinal_direction')
             observed_translation=reverse_evidence or forward_evidence
-            stopped=(max(abs(velocity[0]),abs(raw_velocity[0]),abs(initial[0]))<=self.goal_settings['stopped_linear_mps'] and
+            linear_stopped=max(abs(velocity[0]),abs(raw_velocity[0]),abs(initial[0]))<=self.goal_settings['stopped_linear_mps']
+            stopped=(linear_stopped and
                      max(abs(velocity[1]),abs(raw_velocity[1]),abs(initial[1]))<=self.goal_settings['stopped_angular_rps'])
+            at_cusp=(hi<len(direction) and projection[2]>=max((action_length-self._section_prefix)/2,action_length-stop_tolerance) and
+                     np.linalg.norm(start[:2]-cusp[:2])<=pos_tol)
+            cusp_turn=wrap(cusp[2]-start[2])
+            cusp_linear_ready=linear_stopped and not observed_translation and (pending is None or actual_pending[0]==0.)
+            cusp_yaw_ready=abs(cusp_turn)<=yaw_tol and (pending is None or actual_pending[1]==0.)
+            settled=(stopped and cusp_linear_ready and
+                (bool(feedback.get('stationary_evidence')) or not (np.any(velocity) or np.any(raw_velocity))))
+            align_cusp=(at_cusp and abs(action)==1 and cusp_linear_ready and abs(cusp_turn)>yaw_tol and
+                        self.motion.get('allow_in_place_rotation',False))
             left_reverse_section=False
-            if (hi<len(direction) and projection[2]>=max(length/2,length-stop_tolerance) and
-                    np.linalg.norm(start[:2]-cusp[:2])<=pos_tol and abs(wrap(start[2]-cusp[2]))<=yaw_tol and
-                    stopped and not observed_translation):
+            if at_cusp and cusp_linear_ready and cusp_yaw_ready and stopped:
                 left_reverse_section=action==-1
-                self._section+=1;self._progress=0.
+                self._section+=1;self._progress=0.;self._section_prefix=0.
                 self._linear_brake_key=None
                 lo,hi=cuts[self._section:self._section+2];action=direction[lo]
-                projection=project_action(start,path[lo:hi+1],action,upper=window)
+                section_path=path[lo:hi+1]
+                action_length=_action_length(section_path,action)
+                stop_tolerance=yaw_tol if abs(action)==2 else pos_tol
+                projection=project_action(start,section_path,action,upper=window)
                 projected=projection[3];changed=True
-            path=path[lo:hi+1];section_path=path;cusp_stop=hi<len(direction)
+            path=section_path;cusp_stop=hi<len(direction)
+            # Brake inside the middle of a genuinely short action. A trimmed
+            # action keeps the length it had before the verified prefix was cut.
+            cusp_tolerance=min(stop_tolerance,(action_length+self._section_prefix)/2)
+            short_cusp=cusp_stop and cusp_tolerance<stop_tolerance
 
             def ensure_budget():
                 nonlocal budget,certification_start
@@ -472,13 +577,18 @@ class DwaController:
             joined='on_reference';drive_action=action;terminal_join=False
             out.update(reference_adoption=adoption,reference_join_distance_m=float(separation),
                 reference_join_yaw_error_rad=float(heading))
+            if align_cusp:
+                pivot=np.vstack([start,[*start[:2],start[2]+cusp_turn]])
+                status=certify_join(pivot)
+                if status!='free':raise ValueError('reference_join_cusp_rotation_'+status)
+                path=pivot;drive_action=2 if cusp_turn>0 else -2;joined='recertified_cusp_rotation'
             if (abs(action)==1 and not cusp_stop and request.get('goal_behavior')=='stop' and
                     np.linalg.norm(np.diff(path[:,:2],axis=0),axis=1).sum()-projection[2]<=2*self.settings['lookahead_m']):
                 terminal_distance=np.linalg.norm(start[:2]-path[-1,:2])
                 turn=wrap(path[-1,2]-start[2])
                 terminal_yaw_tol=yaw_tol/2 if self._terminal_yaw else yaw_tol
                 if (len(request['goal'])==3 and terminal_distance<=pos_tol and abs(turn)>terminal_yaw_tol and
-                        max(abs(velocity[0]),abs(raw_velocity[0]),abs(initial[0]))<=self.goal_settings['stopped_linear_mps']):
+                        linear_stopped):
                     if not self.motion.get('allow_in_place_rotation',False):raise ValueError('reference_join_terminal_offset')
                     pivot=np.vstack([start,[*start[:2],start[2]+turn]])
                     status=certify_join(pivot)
@@ -519,12 +629,15 @@ class DwaController:
             prediction_target=None
             prediction_angles=None
             prediction_targets=[]
+            transition=None
+            turn_targets=[]
+            bounded_drift=None
             if rotation_mode:
                 self._linear_brake_key=None
                 progress=0.;arc=np.zeros(len(path));speed=0.
                 error=wrap(path[-1,2]-start[2])
-                tolerance=self.goal_settings['goal_yaw_tolerance_rad']
-                if joined=='recertified_terminal_rotation':tolerance/=2
+                tolerance=cusp_tolerance if cusp_stop and abs(action)==2 else yaw_tol
+                if joined in ('recertified_terminal_rotation','recertified_cusp_rotation'):tolerance/=2
                 remaining=max(0.,abs(error)-tolerance/2)
                 limit=min(self.motion['max_angular_rps'],remaining/self.settings['goal_approach_time_s'])
                 if minimum and abs(error)>tolerance:
@@ -570,7 +683,7 @@ class DwaController:
                 speed_limits=dict(pursuit=float(speed))
                 distance_left=max(arc[-1]-progress,np.linalg.norm(start[:2]-path[-1,:2]))
                 if stop or cusp_stop:
-                    tolerance=self.goal_settings['goal_position_tolerance_m']
+                    tolerance=cusp_tolerance if cusp_stop and abs(action)==1 else pos_tol
                     remaining=max(0.,distance_left-tolerance/2)
                     approach_limit=remaining/self.settings['goal_approach_time_s']
                     if minimum and distance_left>tolerance:
@@ -578,9 +691,6 @@ class DwaController:
                     # Match the stop across reference refreshes in its source frame.
                     endpoint=tuple(np.round(self._route[-3][hi],6))
                     brake_key=(reference['context_binding'],gear,cusp_stop,endpoint)
-                    settled=(stopped and not observed_translation and
-                        (pending is None or actual_pending[0]==0.) and
-                        (bool(feedback.get('stationary_evidence')) or not (np.any(velocity) or np.any(raw_velocity))))
                     # As speed falls the predicted stopping distance shrinks.
                     # Finish braking before allowing another minimum-speed start.
                     if settled:
@@ -593,7 +703,8 @@ class DwaController:
                     speed_limits['goal_approach']=float(speed)
                 else:
                     self._linear_brake_key=None
-                curve=abs(wrap(np.diff(path[:,2])))/np.maximum(np.linalg.norm(np.diff(path[:,:2],axis=0),axis=1),1e-9)
+                signed_curve=wrap(np.diff(path[:,2]))/np.maximum(np.linalg.norm(np.diff(path[:,:2],axis=0),axis=1),1e-9)
+                curve=abs(signed_curve)
                 forward_rate,forward_brake,reverse_rate,reverse_brake,_,_=motion_rates(self.motion)
                 accel_rate,brake_rate=(forward_rate,forward_brake) if gear>0 else (reverse_rate,reverse_brake)
                 curved_reference=False
@@ -631,13 +742,19 @@ class DwaController:
                     # alone cannot establish motion against the requested gear.
                     start_supported=(recent_direction==gear or
                         (feedback.get('forward_start_evidence') is True if gear>0 else stationary and velocity[0]==0.))
+                    drift=feedback.get('progress_before_bounded_drift') or {}
+                    continue_after_drift=(drift.get('direction')==gear and not changed and
+                        self.previous is not None and gear*self.previous[0]>0. and
+                        not ((stop or cusp_stop) and distance_left<=self.settings['lookahead_m']))
                     # Retain the signed initial velocity and evaluate only the
                     # minimum translation target when the speed sign is uncertain.
-                    if (minimum and measured_speed<0. and stopped and start_supported and
+                    if (minimum and measured_speed<0. and stopped and (start_supported or continue_after_drift) and
                             not (opposite_evidence or opposite_pending)):
                         stationary_start=stationary
                         if speed>=minimum_speed:
                             choices.append(np.array([gear*minimum_speed,0.]))
+                            if continue_after_drift and not start_supported:
+                                bounded_drift=drift
                             # A stationary estimate also supports the original
                             # minimum turn at the starting speed.
                             turn_sign=np.sign(gear*curvature)
@@ -669,12 +786,11 @@ class DwaController:
                 tangent_error=wrap(projected[2]-start[2])
                 # A tangent correction commands zero translation and can
                 # brake small opposing drift during the certified rollout.
-                tangent_ready=(not direction_blocked or stationary_start or
+                tangent_ready=bounded_drift is None and (not direction_blocked or stationary_start or
                     (gear<0 and not (opposite_evidence or opposite_pending)))
                 if (tangent_ready and minimum and
                         self.motion.get('allow_in_place_rotation',False) and not round_turn_to_zero and
-                        max(abs(initial[0]),abs(raw_velocity[0]),abs(velocity[0]))<=self.goal_settings['stopped_linear_mps'] and
-                        abs(tangent_error)>yaw_tol/2):
+                        linear_stopped and abs(tangent_error)>yaw_tol/2):
                     # Recover the tangent from rest when applying the smallest
                     # translation would move away from a turn's reference.
                     choices.append(np.array([0.,np.copysign(minimum['angular_rps'],tangent_error)]))
@@ -687,6 +803,17 @@ class DwaController:
                     minimum_w=minimum['angular_rps'] if minimum else 0.
                     reachable_speed=max(minimum_speed,gear*initial[0]-brake_rate*horizon)
                     steps=max(2,int(np.ceil(horizon/self.settings['sample_s'])))
+                    if len(curve)==len(length) and not ((stop or cusp_stop) and distance_left<=self.settings['lookahead_m']):
+                        transition=_turn_entry(arc,signed_curve,progress,far_speed,initial[1],self.motion,horizon,dt)
+                    if transition is not None:
+                        turn,entry_speed,*_=transition
+                        slower=max(minimum_speed,entry_speed)
+                        steady=max(slower,min(far_speed,gear*initial[0]))
+                        for target_speed in dict.fromkeys((slower,steady)):
+                            if target_speed<=0. or target_speed>speed:continue
+                            target=bound_target([gear*target_speed,np.copysign(max(minimum_w,abs(turn)*target_speed),turn)],self.motion)
+                            if abs(target[1])>=minimum_w-1e-9:
+                                turn_targets.append(np.round(target,12))
                     for target_speed in dict.fromkeys((far_speed,near_speed)):
                         if target_speed<=0. or target_speed<reachable_speed-1e-9:continue
                         target_v=gear*target_speed
@@ -725,7 +852,7 @@ class DwaController:
                 choices=choices[valid_v & valid_w]
             if round_turn_to_zero:choices=choices[np.abs(choices[:,1])<1e-9]
             choices=choices[np.asarray(turning_residual(choices,self.motion))>=-1e-9]
-            for target in prediction_targets:
+            for target in turn_targets+prediction_targets:
                 if len(choices)>=self.settings['max_candidates']:break
                 choices=np.unique(np.vstack([choices,target]),axis=0)
             at_goal=(stop and not cusp_stop and joined!='recertified_terminal_rotation' and
@@ -816,6 +943,11 @@ class DwaController:
                 stage=time.perf_counter()
                 if self.sweep.backend=='cuda':self.sweep.bind_device(grid,self.device_batch.navigation_occupancy,binding=binding)
             extra_cost=np.zeros(len(choices))
+            turn_cost=None
+            if transition is not None and not (at_goal or approach_brake) and len(choices)>1:
+                turn_cost=_turn_entry_cost(start,initial,choices,self.motion,path,arc,signed_curve,
+                    progress,transition,far_speed,minimum_speed,self.settings)
+                extra_cost+=turn_cost
             steering_cost = None
             if gear != 0 and self.previous is not None and gear * self.previous[0] > 0. and self.previous[1] != 0.:
                 steering_cost = _steering_continuity_cost(choices, self.previous, curvature, dt, self.settings)
@@ -876,6 +1008,7 @@ class DwaController:
             if self.diagnostics:
                 out['sampling']['scores']=[dict(index=int(j),cost=float(score),without_people=float(baseline.get(j,score)),
                     steering_continuity_cost=float(steering_cost[j]) if steering_cost is not None else 0.,
+                    turn_entry_cost=float(turn_cost[j]) if turn_cost is not None else 0.,
                     restart_progress_cost=float(restart_cost[j]) if restart_cost is not None else 0.)
                     for score,j,_ in results]
             rejected_indices=set()
@@ -919,6 +1052,12 @@ class DwaController:
                     not (at_goal or approach_brake or yielded or rejects) and not np.any(desired) and
                     self.previous is not None and not np.any(self.previous)):
                 raise ValueError('reference_join_stalled_at_rest')
+            cusp_needs_motion = (short_cusp and not at_cusp) or (at_cusp and abs(cusp_turn) > yaw_tol)
+            cusp_stalled = (cusp_needs_motion and settled and not (yielded or rejects) and
+                (pending is None or actual_pending[1]==0.) and not np.any(desired))
+            if cusp_stalled and self._cusp_stalled and not changed:
+                raise ValueError('reference_join_cusp_stalled_at_rest')
+            self._cusp_stalled=cusp_stalled
             self.previous=desired.copy()
             # Prediction starts now; input_binding separately retains both source times.
             points[:,0]+=age
@@ -933,6 +1072,9 @@ class DwaController:
                 **counts,
                 timing_ms=dict(timing),executable=False,task_completed=False)
             result['certification']=dict(certification,**budget.summary())
+            if bounded_drift is not None:
+                result['progress_before_bounded_drift']=bounded_drift
+                out['progress_before_bounded_drift']=bounded_drift
             if yielded:result['yielding_to_person']=True
             result['result_binding']=fingerprint(result)
             if not budget.check():raise ValueError(budget.reason)
@@ -944,6 +1086,7 @@ class DwaController:
             out['verified_path_index']=int(distinct_reference_indices(reference['result']['path'])[verified_index])
         except (ValueError,KeyError,TypeError,RuntimeError) as error:
             out.update(reason=str(error),velocity=[0.,0.],valid_candidates=0);self.previous=None
+            self._cusp_stalled=False
             if join_budget_failed or str(error).startswith('reference_join_'):
                 out.update(reference_replan_required=True,reference_binding=reference['binding'])
         if budget is not None:

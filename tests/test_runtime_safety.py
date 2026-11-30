@@ -42,6 +42,28 @@ def delayed_telemetry_run(*arguments):
     module._run(*arguments)
 
 
+def controlled_scene_reader_run(*arguments):
+    import os
+    from pathlib import Path
+    import runtime.safety as module
+
+    directory=Path(os.environ['SOCIAL_NAV_TEST_SCENE_IPC'])
+    read=module.read_safety_scene
+
+    def controlled_read(reader,description):
+        snapshot=description['grids']['geometry']['snapshot_id']
+        if snapshot=='hold-reader':
+            (directory/'entered').touch()
+            deadline=time.monotonic()+5.
+            while not (directory/'resume').exists() and time.monotonic()<deadline:time.sleep(.001)
+        if snapshot=='reject-record':
+            description=dict(description,record=dict(description['record'],people={'status':'missing'}))
+        return read(reader,description)
+
+    module.read_safety_scene=controlled_read
+    module._run(*arguments)
+
+
 class SafetyIsolationTests(unittest.TestCase):
     def test_pool_startup_failure_closes_the_acquired_chassis(self):
         from types import SimpleNamespace
@@ -52,6 +74,95 @@ class SafetyIsolationTests(unittest.TestCase):
                 SafetyProcess(None, {}, {'parameters_assumed': False}, SimpleNamespace(assumed=False),
                               clock_domain='runtime_live', chassis_port='synthetic', chassis_output='unused')
             chassis.return_value.close.assert_called_once_with()
+
+    def test_safety_reuses_slots_and_retires_maps_dropped_during_congestion(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        import numpy as np
+        from navigation.control.shadow import load_config as shadow_config
+        from perception.environment.context import fingerprint
+        from perception.environment.layers import GridSnapshot,load_config
+        from perception.environment.scene import assemble_scene
+        from tests.navigation_fixtures import bundle
+
+        fixture=shadow_packet_fixture()
+        settings=dict(shadow_config(),period_s=.02)
+
+        def snapshot(name):
+            grid=fixture.scene.geometry
+            return assemble_scene(GridSnapshot(dict(grid.metadata,snapshot_id=name),grid.layers),
+                                  clock_domain='synthetic',settings=load_config()['scene'])
+
+        def wait_for(check):
+            deadline=time.monotonic()+5.
+            reasons=set()
+            while time.monotonic()<deadline:
+                rows=safety.poll()
+                if check(rows):return
+                reasons.update(row['reason'] for row in rows)
+                time.sleep(.001)
+            self.fail(f'Safety IPC did not reach the expected state, decisions: {reasons}')
+
+        def send_proposal(sequence):
+            packet=dict(fixture.packet,sequence_id=sequence)
+            packet.pop('packet_binding')
+            packet['packet_binding']=fingerprint(packet)
+            safety.packet(packet)
+
+        with tempfile.TemporaryDirectory() as temp:
+            directory=Path(temp)
+            incoming,producer=socket.socketpair()
+            with incoming,producer,patch.dict(os.environ,SOCIAL_NAV_TEST_SCENE_IPC=temp), \
+                    patch('runtime.safety._run',controlled_scene_reader_run):
+                safety=SafetyProcess(incoming,fixture.config,fixture.motion,fixture.geometry,
+                                     clock_domain='synthetic',settings=settings,slots=1)
+                self.addCleanup(safety.close)
+                incoming.close()
+                wait_for(lambda _:safety.ready)
+                safety.command('goal',fixture.req)
+                now=time.monotonic()
+                sender=Connection(producer)
+                for row in fixture.rows:
+                    sender.send(dict(kind='state',state=row,clock_s=10.,clock_mono=now,clock_rate=.01))
+
+                self.assertTrue(safety.scene(fixture.scene))
+                original=next(iter(safety.pending))
+                send_proposal(1)
+                wait_for(lambda rows:not safety.pending and any(row['state']=='allowed' for row in rows))
+
+                self.assertTrue(safety.scene(snapshot('hold-reader')))
+                pending=next(iter(safety.pending))
+                self.assertEqual(pending[:2],original[:2])
+                self.assertGreater(pending[2],original[2])
+                wait_for(lambda _:(directory/'entered').exists())
+                stale=(original,(f'foreign-{pending[0]}',*pending[1:]))
+                with patch.object(safety.connection,'poll',side_effect=[True,True,False]), \
+                        patch.object(safety.connection,'recv',side_effect=[dict(released=ref) for ref in stale]):
+                    safety.poll()
+                self.assertEqual(set(safety.pending),{pending})
+
+                obstacle=np.zeros((60,60),np.int8);obstacle[20,24]=100
+                dropped=bundle(obstacle)
+                for _ in range(8):self.assertFalse(safety.scene(dropped))
+                self.assertEqual(safety.scenes_dropped,8)
+                wait_for(lambda rows:any(row['reason']=='safety_scene_backpressure' for row in rows))
+                self.assertEqual(set(safety.pending),{pending})
+
+                (directory/'resume').touch()
+                wait_for(lambda _:not safety.pending)
+                # The previously queued map must not clear the congestion stop.
+                send_proposal(2)
+                wait_for(lambda rows:any(row['reason']=='safety_scene_backpressure' for row in rows))
+
+                self.assertTrue(safety.scene(snapshot('reject-record')))
+                wait_for(lambda rows:not safety.pending and any(
+                    (row['reason'] or '').startswith('input_rejected:Scene metadata changed') for row in rows))
+                self.assertTrue(safety.scene(fixture.scene))
+                send_proposal(3)
+                wait_for(lambda rows:not safety.pending and any(row['state']=='allowed' and row['as_of']==10. for row in rows))
+                self.assertTrue(safety.process.is_alive())
 
     def test_fresh_live_pose_promptly_rechecks_without_extending_its_lifetime(self):
         import copy

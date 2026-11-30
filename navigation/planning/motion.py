@@ -6,7 +6,6 @@ import numpy as np
 import yaml
 from perception.environment.context import fingerprint
 from perception.environment.storage import content_hash
-from perception.mapping_localization.context import pose_matrix
 from navigation.kinematics import DIRECTIONAL_RATE_AXES, minimum_turning_radius, stopping_travel, validate_directional_rates
 from .backend import ROOT
 from .footprint import wrap
@@ -182,12 +181,8 @@ def reference_start_motion(state, scene, limits):
                 source_binding=source_binding, velocity_and_stopping_travel=velocity.tolist() + travel.tolist())
 
 
-def _earlier_longitudinal_motion(rows, boundary, selected, poses, steps, geometry, config):
-    """Extend direction evidence across continuous history without changing the velocity window."""
+def _continuous_history_before(rows, boundary, selected, max_gap, required_span):
     latest = selected[-1]['stamp_s']
-    reverse_tolerance = config['reverse_tolerance_mps']
-    noise_span = config['stationary_position_span_m']
-    required_span = max(config['state_window_s'], noise_span / reverse_tolerance)
     earlier = []
     next_stamp = selected[0]['stamp_s']
     key = tuple(selected[0][field] for field in ('session_id', 'generation', 'frame_id'))
@@ -195,17 +190,27 @@ def _earlier_longitudinal_motion(rows, boundary, selected, poses, steps, geometr
         row = rows[index]
         stamp = row['stamp_s']
         if (row['health'] != 0 or tuple(row[field] for field in ('session_id', 'generation', 'frame_id')) != key
-                or not 0. < next_stamp - stamp <= config['state_max_gap_s']):
+                or not 0. < next_stamp - stamp <= max_gap):
             break
         earlier.append(row)
         if latest - stamp >= required_span:
             break
         next_stamp = stamp
+    earlier.reverse()
+    return earlier
+
+
+def _earlier_longitudinal_motion(rows, boundary, selected, poses, steps, geometry, config):
+    """Extend direction evidence across continuous history without changing the velocity window."""
+    latest = selected[-1]['stamp_s']
+    reverse_tolerance = config['reverse_tolerance_mps']
+    noise_span = config['stationary_position_span_m']
+    required_span = max(config['state_window_s'], noise_span / reverse_tolerance)
+    earlier = _continuous_history_before(rows, boundary, selected, config['state_max_gap_s'], required_span)
     if not earlier:
         return {}, False, False
-    earlier.reverse()
     times = np.array([row['stamp_s'] for row in earlier] + [selected[0]['stamp_s']])
-    earlier_poses = [geometry.pose(pose_matrix(row['position'], row['quaternion_xyzw'])) for row in earlier]
+    earlier_poses = [geometry.measured_pose(row) for row in earlier]
     earlier_dt = np.diff(times)
     earlier_steps = twists([*earlier_poses, poses[0]], earlier_dt)[:, 0] * earlier_dt
     net_reverse = -np.cumsum(earlier_steps[::-1])[::-1] - steps.sum()
@@ -278,7 +283,50 @@ def _longitudinal_direction_evidence(rates, dt, config, *, stationary, rows, bou
     return dict(recent, forward_start_evidence=True)
 
 
-def estimate_motion(rows,scene,geometry,config):
+def _progress_before_bounded_drift(rows, boundary, selected, poses, rates, dt, velocity, geometry, config):
+    """Require sustained signed travel immediately before a small opposing excursion."""
+    v, _, w = velocity
+    if (v == 0. or abs(v) > config['stationary_max_linear_mps'] or
+            abs(w) > config['stationary_max_angular_rps'] or
+            dt.sum() < config['stationary_min_window_s'] - 1e-7):
+        return None
+    direction = -1 if v > 0. else 1
+    signed_rates = direction * rates[:, 0]
+    opposing = signed_rates < -1e-9
+    opposing_travel = float(-np.dot(signed_rates[opposing], dt[opposing]))
+    noise_span = config['stationary_position_span_m']
+    if (not 0. < opposing_travel <= noise_span or
+            np.any(signed_rates[opposing] < -config['stationary_max_linear_mps']) or
+            np.any(abs(rates[:, 1]) > config['max_initial_lateral_mps'])):
+        return None
+    first_opposite = int(np.flatnonzero(opposing)[0])
+    # The preceding progress can extend beyond the short window used for the
+    # median. Stop at a gap, identity change, or loss of same-direction travel.
+    earlier = _continuous_history_before(rows, boundary, selected, config['state_max_gap_s'],
+                                         2. * config['state_window_s'])
+    if earlier:
+        previous_poses = [geometry.measured_pose(row) for row in earlier]
+        earlier_dt = np.diff([row['stamp_s'] for row in [*earlier, selected[0]]])
+        preceding_rates = np.concatenate((twists([*previous_poses, poses[0]], earlier_dt), rates[:first_opposite]))
+        preceding_dt = np.r_[earlier_dt, dt[:first_opposite]]
+    else:
+        preceding_rates = rates[:first_opposite]
+        preceding_dt = dt[:first_opposite]
+    preceding_speed = direction * preceding_rates[:, 0]
+    breaks = np.flatnonzero((preceding_speed <= config['reverse_tolerance_mps']) |
+                           (abs(preceding_rates[:, 1]) > config['max_initial_lateral_mps']))
+    start = int(breaks[-1]) + 1 if len(breaks) else 0
+    duration = float(preceding_dt[start:].sum())
+    progress = float(np.dot(preceding_speed[start:], preceding_dt[start:]))
+    if duration < config['stationary_min_window_s'] - 1e-7 or progress <= noise_span:
+        return None
+    evidence = [*earlier, *selected][start:]
+    return dict(direction=direction, travel_m=progress, opposing_travel_m=opposing_travel,
+                window_s=[evidence[0]['stamp_s'], selected[-1]['stamp_s']],
+                source_binding=fingerprint(evidence))
+
+
+def estimate_motion(rows,scene,geometry,config,*,continuation_evidence=False):
     """Past-only median interval twists; an invalid boundary ends the usable history."""
     cutoff=scene.record['as_of'];key=identity(scene);selected=[];reason='insufficient_pose_history'
     boundary = len(rows)
@@ -295,7 +343,7 @@ def estimate_motion(rows,scene,geometry,config):
         if (dt<=0).any() or (dt>config['state_max_gap_s']).any():reason='pose_history_gap'
         elif cutoff-times[-1]>config['state_max_age_s']:reason='motion_state_stale'
         else:
-            poses=np.array([geometry.pose(pose_matrix(r['position'],r['quaternion_xyzw'])) for r in selected])
+            poses=np.array([geometry.measured_pose(r) for r in selected])
             rates=twists(poses,dt)
             velocity=np.median(rates,axis=0)
             result=dict(status='valid',source='causal_algorithm_pose_intervals',stamp_s=float(times[-1]),
@@ -311,6 +359,11 @@ def estimate_motion(rows,scene,geometry,config):
                     linear<=config['stationary_max_linear_mps'] and angular<=config['stationary_max_angular_rps'])
             result.update(_longitudinal_direction_evidence(rates, dt, config, stationary=stationary,
                 rows=rows, boundary=boundary, selected=selected, poses=poses, geometry=geometry))
+            if (continuation_evidence and not stationary and
+                    not (result.get('forward_motion_evidence') or result.get('reverse_motion_evidence'))):
+                progress = _progress_before_bounded_drift(rows, boundary, selected, poses, rates, dt, velocity, geometry, config)
+                if progress is not None:
+                    result['progress_before_bounded_drift'] = progress
             if stationary:
                 result.update(velocity_raw=velocity.tolist(),velocity=[0.,0.,0.],
                     stationary_evidence=dict(model='bounded_past_pose_noise',window_s=span,position_span_m=position_span,

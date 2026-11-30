@@ -189,7 +189,10 @@ def _select_vehicle_profile(geometry, profile, motion, *, require_execution, com
         if not _positive_limit(bound) or bound < minimum:
             raise ValueError('Invalid execution longitudinal-speed bound')
         selected['execution_max_longitudinal_speed_mps']=bound
-        selected['execution_max_angular_rps'] = limits['max_angular_rps']
+        angular = profile.get('execution_max_angular_rps', limits['max_angular_rps'])
+        if not _positive_limit(angular) or angular < limits['max_angular_rps']:
+            raise ValueError('Invalid execution angular-speed bound')
+        selected['execution_max_angular_rps'] = angular
     if trial:
         controller = controller_settings(dict(selected, **{name: limits[name] for name in _SPEED_FIELDS}))
         selected['commissioning_baseline'] = {

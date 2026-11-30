@@ -62,7 +62,7 @@ class MotionSafetyTests(unittest.TestCase):
             'configs/wheelchair_vehicle.yaml',self.motion,require_execution=True)
         cells=np.zeros((80,80),np.int8)
         settings=load_safety_config(navigation_execution=True)
-        for linear, angular in ((0.,0.),(.1,0.),(.79,0.),(.80,0.),(.81,0.),(1.,0.),
+        for linear, angular in ((0.,0.),(.1,0.),(.79,0.),(.80,0.),
                                 (-.30,0.),(0.,-.8),(.2,.6),(-.3,-.4)):
             with self.subTest(linear=linear,angular=angular):
                 self.feedback['velocity']=[linear,angular]
@@ -78,22 +78,25 @@ class MotionSafetyTests(unittest.TestCase):
                 else:
                     radius=linear/angular
                     np.testing.assert_allclose(end[1:3],[2.+radius*np.sin(end[3]),2.+radius*(1.-np.cos(end[3]))])
-        self.feedback['velocity']=[1.,0.]
-        cells[20,35]=100  # Beyond the command phase, within the braking sweep.
-        result=self.gate(bundle(cells),desired=1.)
+        speed=self.motion['max_forward_mps']
+        self.feedback['velocity']=[speed,0.]
+        cells[20,33]=100  # Beyond the command phase, within the braking sweep.
+        result=self.gate(bundle(cells),desired=speed)
         self.assertEqual(result['reason'],'motion_sweep_occupied',result)
-        cells[20,35],cells[20,37]=0,100   # Beyond the old sweep, within the response sweep.
-        result=self.gate(bundle(cells),desired=1.,pending=[1.,0.])
+        cells[20,33],cells[20,35]=0,100   # Beyond the nominal sweep, within the response sweep.
+        result=self.gate(bundle(cells),desired=speed,pending=[speed,0.])
         self.assertEqual(result['reason'],'motion_sweep_occupied',result)
         self.assertEqual(result['motion_sweep']['prediction_model'],'braking_response')
-        self.assertGreater(result['motion_sweep']['points'][-1][0],settings['prediction_s']+1.)
+        self.assertGreater(result['motion_sweep']['points'][-1][0],
+                           settings['prediction_s']+speed/self.motion['max_forward_deceleration_mps2'])
 
     def test_vehicle_localization_feedback_bounds(self):
         self.geometry,self.motion,_=load_vehicle_profile(
             'configs/wheelchair_vehicle.yaml',self.motion,require_execution=True)
-        for speed,allowed in ((1.10,True),(1.101,False),(-.40,True),(-.401,False)):
-            with self.subTest(speed=speed):
-                self.feedback['velocity']=[speed,0.]
+        for linear,angular,allowed in ((1.,0.,True),(1.001,0.,False),(-.40,0.,True),(-.401,0.,False),
+                                      (0.,1.,True),(0.,1.001,False),(0.,-1.,True),(0.,-1.001,False)):
+            with self.subTest(linear=linear, angular=angular):
+                self.feedback['velocity']=[linear,angular]
                 result=self.gate(bundle(),desired=0.)
                 self.assertEqual(result['state'],'allowed' if allowed else 'stop_request',result)
                 if not allowed:
@@ -101,6 +104,8 @@ class MotionSafetyTests(unittest.TestCase):
 
     def test_people_conflict_during_braking_rejects_the_command(self):
         from tests.test_navigation_prediction import track, tracked_scene
+        # The synthetic pedestrian crosses the braking trajectory from 1 m/s.
+        self.motion.update(max_forward_mps=1.,execution_max_longitudinal_speed_mps=1.)
         scene=tracked_scene([track(2.8,3.8,(0.,-1.4,0.))])
         self.feedback['velocity']=[1.,0.]
         result=self.gate(scene,desired=1.)

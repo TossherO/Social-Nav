@@ -93,7 +93,9 @@ class SharedArrayReader:
         self.fd,self.owner,self.slots,self.slot_bytes=fd,owner,slots,slot_bytes
         self.mapping=mmap.mmap(fd,slots*slot_bytes,access=mmap.ACCESS_READ)
 
-    def arrays(self,ref,*,verify=True):
+    def arrays(self,ref,*,verify=True,detached=False):
+        """Acquire leased views, or verify a private immutable copy of the frame."""
+        if detached and not verify:raise ValueError('Detached frames must be verified')
         if (ref.owner!=self.owner or not 0<=ref.slot<self.slots or
                 STATE.unpack_from(self.mapping,ref.slot*self.slot_bytes)!=(ref.epoch,1)):
             raise ValueError('Stale, foreign or unsealed shared frame')
@@ -105,6 +107,9 @@ class SharedArrayReader:
                     a.nbytes!=int(np.prod(a.shape))*dtype.itemsize or a.offset+a.nbytes>self.slot_bytes or name in result):
                 raise ValueError('Invalid shared array descriptor')
             value=np.ndarray(a.shape,dtype,buffer=self.mapping,offset=base+a.offset)
+            if detached:
+                # Hash the same immutable bytes the caller will consume.
+                value=np.frombuffer(value.tobytes(),dtype=dtype).reshape(a.shape)
             if verify:
                 digest.update(name.encode());digest.update(dtype.str.encode());digest.update(str(a.shape).encode());digest.update(value)
             result[name]=value

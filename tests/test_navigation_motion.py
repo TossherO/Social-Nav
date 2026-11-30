@@ -11,6 +11,25 @@ class MotionTests(unittest.TestCase):
         self.motion=load_motion_config()
         self.geometry=VehicleGeometry([[-.2,-.2],[.2,-.2],[.2,.2],[-.2,.2]],np.eye(4),source='synthetic')
 
+    def test_repeated_measured_pose_uses_current_values_and_vehicle_extrinsic(self):
+        from perception.mapping_localization.context import pose_matrix
+
+        extrinsic = np.eye(4)
+        extrinsic[:3, 3] = [.3, -.1, .5]
+        other = VehicleGeometry(self.geometry.footprint, extrinsic, source='synthetic')
+        row = dict(position=[1., 2., 3.], quaternion_xyzw=[.5, .5, .5, .5])
+        for geometry in (self.geometry, other):
+            expected = geometry.pose(pose_matrix(row['position'], row['quaternion_xyzw']))
+            pose = geometry.measured_pose(row)
+            np.testing.assert_array_equal(pose, expected)
+            pose[:] = -100.
+            np.testing.assert_array_equal(geometry.measured_pose(row), expected)
+        row['position'][0] += 2.
+        np.testing.assert_array_equal(other.measured_pose(row), expected + [2., 0., 0.])
+        row['quaternion_xyzw'] = [0., 0., 1.0004, 0.]
+        with self.assertRaises(ValueError):
+            other.measured_pose(row)
+
     def test_velocity_uses_past_valid_algorithm_poses_and_stops_at_failure(self):
         from navigation.planning.motion import reference_start_motion
         rows=[dict(stamp_s=t,health=0,session_id='test',generation=0,frame_id='odom',

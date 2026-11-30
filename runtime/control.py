@@ -401,7 +401,6 @@ class ControlLoop:
                         self.reference.invalidate('localization_invalid')
                     previous_environment_epoch=environment_epoch
                     now=self.clock['clock_s']+(mono-self.clock['clock_mono'])*self.clock['clock_rate']
-                    self.reference.observe(self.scene,self.asset,now=now)
                     if self.follow is not None and environment_fault is None:
                         self._update_follow(now)
                     self.metrics.add('feedback_age_at_control',max(0.,now-self.rows[-1]['stamp_s']))

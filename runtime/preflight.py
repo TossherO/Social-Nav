@@ -135,6 +135,8 @@ def inspect(config_path, *, motion_path=None, motion_profile=None, vehicle_profi
         return dict(vehicle_id=profile['vehicle_id'], geometry_assumed=geometry.assumed,
                     controller=controller_settings(selected),
                     execution_max_longitudinal_speed_mps=selected.get('execution_max_longitudinal_speed_mps'),
+                    execution_max_reverse_speed_mps=selected.get('execution_max_reverse_speed_mps',
+                                                                selected.get('execution_max_longitudinal_speed_mps')),
                     execution_max_angular_rps=selected.get('execution_max_angular_rps'),
                     scope='declared_measurements_checked_against_selected_limits_not_physical_verification')
     if vehicle_profile or execution:

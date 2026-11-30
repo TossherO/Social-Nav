@@ -7,15 +7,15 @@ import numpy as np
 import yaml
 from perception.environment.context import fingerprint
 from perception.environment.layers import GridSnapshot
+from perception.environment.obstacle_memory import EXPIRY_LAYER
 from .continuity import context_binding,check_reference,goal_binding,local_goal
 from .inputs import (
-    PLANNING_CONFIG_PATH, association_status, navigation_binding, navigation_grid, request_status, scene_status,
+    PLANNING_CONFIG_PATH, association_status, navigation_grid, request_status, scene_status,
 )
 from .footprint import compact_poses,footprint_status,swept_check
 from perception.environment.navigation import navigation_geometry
 from .overlay import (
-    ReferenceObstacles, add_unsupported_people_contact, mapped_people_background,
-    reference_overlay_cells, retain_obstacles,
+    add_unsupported_people_contact, mapped_people_background, project_expiry_unknown, reference_overlay_cells,
 )
 from .runtime import Worker
 
@@ -117,15 +117,11 @@ def planning_config(planning,settings=None):
 
 
 class ReferenceRuntime:
-    def __init__(self,planning,motion,geometry,settings=None,*,person_min_score=None,worker_factory=Worker):
+    def __init__(self,planning,motion,geometry,settings=None,*,worker_factory=Worker):
         self.motion=motion;self.geometry=geometry;self.settings=copy.deepcopy(settings) if settings is not None else load_config()
         if 'control_blockage_confirm_s' not in self.settings:
             self.settings['control_blockage_confirm_s']=load_config()['control_blockage_confirm_s']
         self.planning=planning_config(planning,self.settings)
-        self.obstacles=ReferenceObstacles(confirm_scans=self.settings.get('person_obstacle_confirm_scans',2),
-                                          confirm_window_s=self.settings.get('person_obstacle_confirm_window_s',.5),
-                                          person_margin_m=self.settings.get('person_obstacle_margin_m',.2),
-                                          person_min_score=person_min_score)
         self.worker=worker_factory(self.planning,geometry)
         self.events=deque(maxlen=512);self.sequence=0;self.epoch=0;self.context=None
         self.latest=None;self.current=None;self.reference=None;self.reason='waiting_for_observation'
@@ -170,8 +166,6 @@ class ReferenceRuntime:
         return None if snapshot is None else dict(snapshot)
 
     def invalidate(self,reason):
-        if reason in ('seek','localization_reset'):
-            self.obstacles.reset()
         if reason=='localization_reset' and self.latest is not None:
             req=self.latest['request'];self.cancelled[req['task_id']]=req['goal_revision']
         self.epoch+=1;self.latest=self.current=self.reference=None;self.context=None
@@ -191,73 +185,6 @@ class ReferenceRuntime:
         if self.worker.job is not None:self.worker.restart()
         self.start_evidence=None
         self._event('invalidated',reason=reason)
-
-    @staticmethod
-    def _obstacle_key(scene,asset):
-        r=scene.record;a=r['prior']
-        return (str(getattr(asset,'directory','')),asset.manifest['snapshot_id'],asset.manifest['layers_sha256'],
-                fingerprint(navigation_binding(asset)),r['clock_domain'],
-                r['session_id'],r['generation'],a.get('association_session'),a.get('association_generation'),
-                a.get('map_revision'))
-
-    def _retained_obstacles(self,scene,asset):
-        if asset is None or self.obstacles.key!=self._obstacle_key(scene,asset):
-            return ()
-        return self.obstacles.blocked
-
-    def observe(self,scene,asset,*,now):
-        """Accumulate reference evidence as observations arrive, even without a goal."""
-        if asset is None or scene is None:return
-        r=scene.record
-        a=r['prior']
-        key=self._obstacle_key(scene,asset)
-        if key==self.obstacles.key and r['as_of']<=self.obstacles.last:return
-        if (scene_status(scene,now,r['clock_domain'],self.planning,check_navigation=False) or
-                association_status(scene,asset,self.planning)):
-            return
-        matrix=np.asarray(a['map_from_local'])
-        if matrix[2,2]<np.cos(.15):return
-        try:
-            scene.verify()
-        except ValueError:
-            return
-        from .planner import se2
-        world=np.asarray(r['localization']['world_from_lidar'])
-        local_from_map=se2(self.geometry.pose(world))@np.linalg.inv(se2(self.geometry.pose(matrix@world)))
-        version=self.obstacles.version
-        added=self.obstacles.update(scene,navigation_grid(asset),local_from_map,key)
-        if self.obstacles.version!=version and (self.reference is None or
-                added and not self._avoids_obstacles(self.reference,scene,asset)):
-            self.need_replan=True
-            self.next_retry=-np.inf
-            self._display_failure_map=None
-            self.planning_observation=None
-            if self.reference is not None:
-                self._event('reference_withdrawn',reason='reference_obstructed_by_new_observation',
-                            as_of=r['as_of'],reference_binding=self.reference['binding'])
-                self.reference=self.current=None
-                self._display_reference_map=None
-                self.reason='reference_obstructed_by_new_observation'
-
-    def _avoids_obstacles(self,envelope,scene,asset):
-        blocked=self._retained_obstacles(scene,asset)
-        if not blocked:return True
-        result=envelope['result']
-        work_grid=navigation_grid(asset)
-        frame=work_grid.metadata['frame_id']
-        local_approach=result['request'].get('use_local_approach') is True
-        if result.get('reference_search_frame',result['frame_id'])!=frame and not local_approach:
-            return True
-        # Recheck just the new reference exclusions. The original result and the
-        # controller still perform their own complete geometry checks.
-        poses=self._remaining_path(envelope,scene,frame)
-        empty=GridSnapshot(work_grid.metadata,dict(occupancy=np.zeros(work_grid.metadata['shape'],np.int8)))
-        excluded=retain_obstacles(empty,blocked)
-        if local_approach:
-            return self._check_grid_evidence(poses,excluded)=='free'
-        check=swept_check(excluded,self.geometry,poses,self.planning['safety_margin_m'],
-                          self.planning['max_path_samples'],prefix=False)
-        return check['status']=='free'
 
     def _map_from_local(self,scene):
         from .planner import se2
@@ -289,32 +216,33 @@ class ReferenceRuntime:
 
     def _new_geometry_issue(self,envelope,scene,asset,now,*,grid=None):
         result=envelope['result']
-        if scene.record['as_of']<=envelope['as_of']:
+        if scene.record['input_fingerprint']==result['input_binding']['scene']:
             return None
-        local_approach=result['request'].get('use_local_approach') is True
-        if asset is None or association_status(scene,asset,self.planning):
-            return None
-        prior=navigation_grid(asset)
-        frame=prior.metadata['frame_id']
-        if result.get('reference_search_frame',result['frame_id'])!=frame and not local_approach:
-            return None
+        frame=result.get('reference_search_frame',result['frame_id'])
+        expiry=scene.geometry.layers.get(EXPIRY_LAYER)
         if grid is None:
             grid=navigation_geometry(scene,now=now,asset=asset,check_asset=True,include_confirmed_free=True)
-        if local_approach:
-            poses=self._remaining_path(envelope,scene,grid.metadata['frame_id'])
-            status=self._check_grid_evidence(poses,grid,include_unknown=True)
-        elif scene.record['prior']['map_from_local'][2][2]>=np.cos(.15):
-            poses=self._remaining_path(envelope,scene,frame)
-            status=self._mapped_evidence_status(result,scene,asset,prior,poses,grid)
+        mapped=frame!=scene.record['frame_id']
+        if mapped and (association_status(scene,asset,self.planning) or
+                       scene.record['prior']['map_from_local'][2][2]<np.cos(.15)):
+            return 'reference_unconfirmed_by_new_observation'
+        poses=self._remaining_path(envelope,scene,frame)
+        if not mapped:
+            local_approach=result['request'].get('use_local_approach') is True
+            if not local_approach:
+                from .people import PeopleModel
+                people=PeopleModel(scene,self.planning['people'])
+                grid,_,_=people.navigation_grid(scene,include_confirmed_free=True)
+            status=self._check_grid_evidence(poses,grid,include_unknown=local_approach,expiry=expiry)
         else:
-            return None
+            status=self._mapped_evidence_status(result,scene,asset,navigation_grid(asset),poses,grid,expiry)
         if status=='occupied':
             return 'reference_obstructed_by_new_observation'
         if status!='free':
             return 'reference_unconfirmed_by_new_observation'
         return None
 
-    def _mapped_evidence_status(self,result,scene,asset,prior,poses,contact):
+    def _mapped_evidence_status(self,result,scene,asset,prior,poses,contact,expiry):
         from perception.environment.free_memory import remembered_free
         from .people import PeopleModel
 
@@ -336,14 +264,13 @@ class ReferenceRuntime:
         y,x,points,hit,free,_=reference_overlay_cells(prior,local,raw,transform,bounds=bounds)
         if background is not None and len(x):
             add_unsupported_people_contact(prior,local,contact,raw,transform,y,x,points,hit,free)
-        metadata=local.metadata
-        origin=np.asarray(metadata['origin_xy'])
-        end=origin+np.asarray(metadata['shape'][::-1])*metadata['resolution']
+        origin=np.asarray(local.metadata['origin_xy'])
+        end=origin+np.asarray(local.metadata['shape'][::-1])*local.metadata['resolution']
         half=prior.metadata['resolution']/2*np.abs(transform[:2,:2]).sum(axis=1)
         covered=((points-half>=origin-1e-9)&(points+half<=end+1e-9)).all(axis=1)
-        # The unchanged static prior supports areas outside the observed
-        # window and static free cells obscured in the current scan.
-        unknown=(prior.layers['occupancy'][y,x]==-1)&covered&~free
+        # Static unknown cells inside the current window still need verified local support.
+        unknown=project_expiry_unknown(prior,local,transform,points,expiry)
+        unknown|=(prior.layers['occupancy'][y,x]==-1)&covered&~free
         affected=hit|unknown
         if not affected.any():
             return 'free'
@@ -369,7 +296,7 @@ class ReferenceRuntime:
         return path_within_work_extent(grid,self.geometry,poses,self.planning['safety_margin_m'],
                                        self.planning['max_path_samples'])
 
-    def _check_grid_evidence(self,poses,grid,*,include_unknown=False):
+    def _check_grid_evidence(self,poses,grid,*,include_unknown=False,expiry=None):
         cells=grid.layers['occupancy']
         margin=self.planning['safety_margin_m']
         bounds=self.geometry.radius+margin
@@ -380,9 +307,12 @@ class ReferenceRuntime:
         lo=np.maximum(lower,0)
         hi=np.minimum(upper,cells.shape[::-1])
         if (lo>=hi).any():return 'free'
-        selected=cells[lo[1]:hi[1],lo[0]:hi[0]]
+        region=np.s_[lo[1]:hi[1],lo[0]:hi[0]]
+        selected=cells[region]
         if not include_unknown:
             selected=np.maximum(selected,0)
+        if expiry is not None and expiry[region].any():
+            selected=np.where((selected!=100)&expiry[region],np.int8(-1),selected)
         if not selected.any():return 'free'
         # An exclusion-only recheck can ignore areas outside this evidence raster.
         shape=upper-lower
@@ -403,9 +333,18 @@ class ReferenceRuntime:
 
     def update(self,request,scene,state,asset=None,*,now,clock_rate=1.,follow_key=None,locked_follow_goal=False,
                motion_source=None,**unused):
-        self.start_evidence=None
-        self.start_status=None
         try:
+            if self.latest is not None:
+                previous=self.latest['scene'].record
+                same_lifecycle=all(scene.record[k]==previous[k] for k in ('session_id','generation','frame_id','clock_domain'))
+                if same_lifecycle and scene.record['as_of']<previous['as_of']:
+                    previous_request=self.latest['request']
+                    if (request['request_id']!=previous_request['request_id'] or
+                            goal_binding(request)!=goal_binding(previous_request)):
+                        self.invalidate('observation_out_of_order')
+                    return False
+            self.start_evidence=None
+            self.start_status=None
             if not np.isfinite(clock_rate) or clock_rate<=0:raise ValueError('Invalid planning source clock rate')
             if request.get('algorithm','hybrid_astar')!='hybrid_astar':raise ValueError('direct_control_requires_curvature_reference')
             if request['goal_revision']<=self.cancelled.get(request['task_id'],-1):raise ValueError('cancelled_goal_revision')
@@ -556,10 +495,9 @@ class ReferenceRuntime:
                     fields['follow_goal_adjustment']=result['follow_goal_adjustment']
                 if 'reference_search_frame' in result:
                     fields['reference_search_frame']=result['reference_search_frame']
-                    if 'reference_overlay' in result:
-                        fields['retained_occupied_cells']=result['reference_overlay']['retained_occupied_cells']
             try:
                 same_context=(self.latest is not None and job['epoch']==self.epoch and job['context']==self.context)
+                previous_observation=self.planning_observation
                 if same_context and job['request']['request_id']==self.latest['request']['request_id']:
                     self.planning_observation=None
                 if (self._display_failure_map is not None and same_context and
@@ -597,9 +535,6 @@ class ReferenceRuntime:
                     if superseded:
                         transient_input=True
                         raise ValueError('pending_follow_goal_changed')
-                    if job.get('reference_obstacle_version',self.obstacles.version)!=self.obstacles.version:
-                        transient_input=True
-                        raise ValueError('reference_observation_changed')
                     if result.get('reason') in ('navigation_prior_future_or_stale','geometry_future_or_stale'):
                         transient_input=True;self.failure=None;self.planning_observation=None
                         raise ValueError(result['reason'])
@@ -618,6 +553,12 @@ class ReferenceRuntime:
                     active=self.reference
                     if (result['status']=='no_path' or 'follow_last_evidence_binding' in requested) and (self.follow_key is None or active is None or
                             goal_binding(active['result']['request'])==goal_binding(requested)):
+                        if (active is not None and job['scene'].record['input_fingerprint']!=
+                                self.latest['scene'].record['input_fingerprint']):
+                            # The active path has already been checked against the newer scene.
+                            # Retry on the normal failure budget without replacing that evidence.
+                            self.planning_observation=previous_observation
+                            raise ValueError('negative_reference_from_older_observation')
                         self.reference=self.current=None
                         self._display_reference_map=None
                     self.failure=dict(request_binding=fingerprint(job['request']),reason=result['reason'],
@@ -632,10 +573,6 @@ class ReferenceRuntime:
                         self.planning_observation['blocked_position']=position
                     self._display_failure_map=snapshot
                     raise ValueError('reference_has_no_path')
-                if (job.get('reference_obstacle_version',self.obstacles.version)!=self.obstacles.version and
-                        not self._avoids_obstacles(envelope,self.latest['scene'],self.latest['asset'])):
-                    transient_input=True
-                    raise ValueError('reference_obstructed_by_new_observation')
                 issue=self._new_geometry_issue(envelope,self.latest['scene'],self.latest['asset'],now)
                 if issue is not None:
                     transient_input=True
@@ -704,9 +641,7 @@ class ReferenceRuntime:
                 and (self.retry_after_observation is None or r['as_of']>self.retry_after_observation)):
             self.sequence+=1
             job=dict(job_id=self.sequence,epoch=self.epoch,context=self.context,request=item['request'],scene=scene,
-                asset=item['asset'],sent_mono=mono,now=now,clock_rate=item['clock_rate'],
-                reference_obstacles=self._retained_obstacles(scene,item['asset']),
-                reference_obstacle_version=self.obstacles.version)
+                asset=item['asset'],sent_mono=mono,now=now,clock_rate=item['clock_rate'])
             from .motion import reference_start_motion
             state=item['motion_source'](scene) if item.get('motion_source') else item.get('state')
             motion=reference_start_motion(state,scene,self.motion)

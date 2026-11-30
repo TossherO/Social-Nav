@@ -626,13 +626,22 @@ class DriverTests(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as folder:
                 output=Path(folder)/'chassis';driver=ChassisProcess(port,output,self.motion)
-                began=time.monotonic()
-                while time.monotonic()-began<3.:
-                    now=time.monotonic()
-                    packet=self.packet(now);packet['units']=[-20,30]
-                    driver.channel.send(json.dumps(packet).encode());time.sleep(.025)
+
+                def send_for(duration, sequence, units, *, allowed=True, reason=None):
+                    deadline = time.monotonic() + duration
+                    while time.monotonic() < deadline:
+                        packet = self.packet(time.monotonic())
+                        packet.update(allowed=allowed, units=units,
+                                      diagnostics=dict(safety_sequence=sequence, reason=reason))
+                        driver.channel.send(json.dumps(packet).encode())
+                        time.sleep(.025)
+
+                send_for(3., 10, [-20, 30])
                 self.assertIn((-20,30,1),writes)
                 self.assertTrue(wire_limits);self.assertEqual(set(wire_limits),{1500})
+                send_for(.15, 11, [0, 0])
+                send_for(.15, 12, [], allowed=False, reason='observation_invalid_or_stale')
+                send_for(.15, 13, [-20, 30])
                 # No more parent traffic: independent watchdog must restore zero/mode3.
                 time.sleep(.4)
                 self.assertEqual(writes[-1],(0,0,3))
@@ -645,6 +654,24 @@ class DriverTests(unittest.TestCase):
                 self.assertTrue(any(row['kind']=='wire_target' and row['units']==[-20,30,1] for row in rows))
                 self.assertTrue(any(row['kind']=='state' and row['reason']=='safety_watchdog' for row in rows))
                 self.assertTrue(json.loads((output/'telemetry_summary.json').read_text())['complete'])
+                targets = [row for row in rows if row['kind'] == 'wire_target']
+                observed = {(row['command_reason'], row['safety_sequence'], row['safety_reason'],
+                             tuple(row['units'])) for row in targets}
+                self.assertIn(('authorized_motion', 10, None, (-20, 30, 1)), observed)
+                self.assertIn(('authorized_zero', 11, None, (0, 0, 1)), observed)
+                self.assertIn(('authorization_denied', 12, 'observation_invalid_or_stale', (0, 0, 1)), observed)
+                self.assertIn(('authorization_expired', 13, None, (0, 0, 1)), observed)
+                self.assertIn(('safety_watchdog', None, None, (0, 0, 3)), observed)
+                self.assertEqual(targets[-1]['command_reason'], 'shutdown')
+                self.assertIsNone(targets[-1]['command_checked_mono'])
+                self.assertEqual(targets[-1]['units'], [0, 0, 3])
+                expiry = next(row for row in targets if row['command_reason'] == 'authorization_expired'
+                              and row['safety_sequence'] == 13)
+                received = next(row for row in reversed(rows) if row['kind'] == 'authorization'
+                                and row['mono'] <= expiry['command_checked_mono'])
+                self.assertEqual(expiry['safety_sequence'], received['packet']['diagnostics']['safety_sequence'])
+                self.assertLessEqual(received['packet']['expires_mono'], expiry['command_checked_mono'])
+                self.assertLessEqual(expiry['command_checked_mono'], expiry['write_started_mono'])
         finally:
             if driver is not None:driver.close()
             stop.set();emulator.join(timeout=1);os.close(master)

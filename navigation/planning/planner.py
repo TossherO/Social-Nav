@@ -75,7 +75,7 @@ def mapped_endpoint_reason(grid, geometry, start, goal, margin):
     return None
 
 
-def limit_local_grid(local, mapped, map_from_local, blocked=()):
+def limit_local_grid(local, mapped, map_from_local):
     """Constrain a mapped approach in the local planning raster."""
     cells=local.layers['occupancy']
     metadata=local.metadata
@@ -90,28 +90,17 @@ def limit_local_grid(local, mapped, map_from_local, blocked=()):
     corners=corners@rotation.T+translation
     tolerance=1e-10
     contained=((corners>=lower-tolerance)&(corners<=upper+tolerance)).all()
-    if contained and not blocked:return local
+    if contained:return local
     excluded=np.zeros(cells.shape,bool)
-    if not contained:
-        x=(np.arange(cells.shape[1])+.5)*resolution+origin[0]
-        y=(np.arange(cells.shape[0])+.5)*resolution+origin[1]
-        for axis,(dx,dy) in enumerate(rotation):
-            centres=dx*x+dy*y[:,None]+translation[axis]
-            half_extent=resolution/2*(abs(dx)+abs(dy))
-            excluded|=(centres-half_extent<lower[axis]-tolerance)|(centres+half_extent>upper[axis]+tolerance)
-    if blocked:
-        from .overlay import near_hits, overlap_states, projection, retain_obstacles
-        empty=GridSnapshot(bounds,dict(occupancy=np.zeros(bounds['shape'],np.int8)))
-        retained=retain_obstacles(empty,blocked)
-        occupancy=retained.layers['occupancy']
-        y,x,points=projection(local,retained,map_from_local)
-        rows=near_hits(points,rotation,resolution,bounds,occupancy==100)
-        if len(rows):
-            _,hit=overlap_states(points[rows],rotation.T,resolution,retained,occupancy)
-            excluded[y[rows[hit]],x[rows[hit]]]=True
+    x=(np.arange(cells.shape[1])+.5)*resolution+origin[0]
+    y=(np.arange(cells.shape[0])+.5)*resolution+origin[1]
+    for axis,(dx,dy) in enumerate(rotation):
+        centres=dx*x+dy*y[:,None]+translation[axis]
+        half_extent=resolution/2*(abs(dx)+abs(dy))
+        excluded|=(centres-half_extent<lower[axis]-tolerance)|(centres+half_extent>upper[axis]+tolerance)
     clipped=cells.copy();clipped[excluded]=100;clipped.flags.writeable=False
     lineage=dict(source_snapshot_id=metadata['snapshot_id'],work_snapshot_id=bounds['snapshot_id'],
-                 map_from_local=map_from_local.tolist(),retained_obstacles=tuple(blocked))
+                 map_from_local=map_from_local.tolist())
     return GridSnapshot(dict(metadata,snapshot_id='work_limited_local:'+fingerprint(lineage),
                              work_extent=lineage),dict(local.layers,occupancy=clipped))
 
@@ -206,21 +195,17 @@ class Planner:
             scene_binding=record['input_fingerprint'],bounds=bounds,overlay_current=False,
             geometry_only=geometry_only,confirmed_free=confirmed_free)
 
-    def _mapped_reference(self, scene, asset, contact, local_from_map, blocked, follow_last_position, timing,
+    def _mapped_reference(self, scene, asset, contact, local_from_map, keepout_cells, follow_last_position, timing,
                           people_background=None):
         from perception.environment.free_memory import remembered_free
-        from .overlay import reference_overlay,retain_obstacles
+        from .overlay import apply_map_keepout,reference_overlay
         source=navigation_grid(asset)
         r=scene.record
-        # The worker sends a tuple of built-in integers. Unusual inputs still
-        # go through the original validation rather than comparing equal to a
-        # previously validated tuple (for example, 1.0 compares equal to 1).
-        cacheable=isinstance(blocked,(list,tuple)) and all(type(index) is int for index in blocked)
         key=(asset.manifest['snapshot_id'],asset.manifest['layers_sha256'],r['input_fingerprint'],
             source.metadata['frame_id'],source.metadata['resolution'],tuple(source.metadata['origin_xy']),
-            tuple(source.metadata['shape']),tuple(blocked),follow_last_position,people_background is not None) if cacheable else None
+            tuple(source.metadata['shape']),tuple(keepout_cells),follow_last_position,people_background is not None)
         cached=self._reference_work
-        if key is not None and cached is not None and cached[0] is source and cached[1]==key:
+        if cached is not None and cached[0] is source and cached[1]==key:
             return cached[2:],True
         self._reference_work=None
         if self._prior_revisions.last is not None and scene.geometry.metadata['stamp_s']<self._prior_revisions.last:
@@ -229,10 +214,8 @@ class Planner:
         revised=self._revise_prior(scene,source,remembered_free(scene,asset=asset))
         timing['reference_prior_revision']=(time.perf_counter()-began)*1000
         began=time.perf_counter()
-        retained=retain_obstacles(revised,blocked)
-        timing['reference_retained_obstacles']=(time.perf_counter()-began)*1000
-        began=time.perf_counter()
-        measured,overlay=reference_overlay(retained,contact if people_background is None else people_background,
+        revised=apply_map_keepout(revised,keepout_cells)
+        measured,overlay=reference_overlay(revised,contact if people_background is None else people_background,
             scene.geometry.layers['occupancy'],local_from_map,scene,
             people_contact=contact if people_background is not None else None)
         timing['reference_current_overlay']=(time.perf_counter()-began)*1000
@@ -241,11 +224,10 @@ class Planner:
         timing['reference_conditional_grid']=(time.perf_counter()-began)*1000
         # These snapshots contain only derived/static arrays, never a view into
         # the shared observation slot that the worker releases after each job.
-        if key is not None:
-            self._reference_work=(source,key,measured,search,overlay)
+        self._reference_work=(source,key,measured,search,overlay)
         return (measured,search,overlay),False
 
-    def query(self, request, *, scene=None, asset=None, now=None, clock_domain=None, reference_obstacles=(),
+    def query(self, request, *, scene=None, asset=None, now=None, clock_domain=None,
               on_mapped_grid=None, people_detour=None, verified_reference_cursor=None, start_motion=None):
         begin = time.perf_counter()
         request = copy.deepcopy(request)
@@ -269,7 +251,7 @@ class Planner:
             if asset is not None and (request.get('mode') in ('static','mapped') or
                                       request.get('completion_policy')=='continuous'):
                 binding['navigation_grid']=navigation_binding(asset)
-            self._query(request, scene, asset, now, clock_domain, result, reference_obstacles, on_mapped_grid,
+            self._query(request, scene, asset, now, clock_domain, result, on_mapped_grid,
                         people_detour, verified_reference_cursor)
         except (ValueError, KeyError, TypeError) as error:
             result.update(status='invalid_input', reason=str(error), path=[], current_path_valid=False)
@@ -290,7 +272,7 @@ class Planner:
                 verified_as_of=result['input_binding']['as_of'])
         return result
 
-    def _query(self, r, scene, asset, now, clock, out, reference_obstacles, on_mapped_grid, people_detour,
+    def _query(self, r, scene, asset, now, clock, out, on_mapped_grid, people_detour,
                verified_reference_cursor):
         prepare_begin=time.perf_counter()
         if scene is not None: scene.verify()
@@ -383,13 +365,13 @@ class Planner:
                            start=display_start.tolist(),goal=r['goal'])
                 return
         if local_approach and has_work_extent:
-            grid=limit_local_grid(grid,work_grid,map_from_local,reference_obstacles)
+            grid=limit_local_grid(grid,work_grid,map_from_local)
         # This obstacle is fixed in the selected map even when the lidar sees free
         # space under a tabletop. Insert it before search and swept-footprint checks.
-        retained_count = len(reference_obstacles)
+        keepout_cells = ()
         if circle is not None:
             from perception.environment.person_objects import circle_indices
-            from .overlay import retain_obstacles
+            from .overlay import apply_map_keepout
             centre = circle['center_xy_m']
             if mode=='local':
                 reason = association_status(scene,asset,self.config)
@@ -399,14 +381,10 @@ class Planner:
                 mapped_pose = self.geometry.pose(np.asarray(scene.record['prior']['map_from_local'])@world)
                 local_from_map = se2(local_pose) @ np.linalg.inv(se2(mapped_pose))
                 centre = (local_from_map @ [*centre,1.])[:2]
-            blocked = circle_indices(grid,centre,circle['radius_m']).tolist()
-            out['map_keepout_cells'] = len(blocked)
-            if mode=='mapped':
-                # The mapped pipeline preserves retained obstacles when applying
-                # new evidence and removes their conditional-free designation.
-                reference_obstacles = tuple(dict.fromkeys([*reference_obstacles,*blocked]))
-            else:
-                grid = retain_obstacles(grid,blocked)
+            keepout_cells = circle_indices(grid,centre,circle['radius_m']).tolist()
+            out['map_keepout_cells'] = len(keepout_cells)
+            if mode!='mapped':
+                grid = apply_map_keepout(grid,keepout_cells)
         validate_grid(grid)
         measured_grid=grid
         if mode=='mapped':
@@ -417,10 +395,9 @@ class Planner:
                 from .overlay import mapped_people_background
                 background=mapped_people_background(people,contact_grid,local_grid)
             (measured_grid,grid,overlay),reused=self._mapped_reference(
-                scene,asset,contact_grid,local_from_map,reference_obstacles,follow_last_position,timing,background)
+                scene,asset,contact_grid,local_from_map,keepout_cells,follow_last_position,timing,background)
             out['prior_revision']=copy.deepcopy(measured_grid.metadata['prior_revision'])
             out['reference_overlay']=copy.deepcopy(overlay)
-            out['reference_overlay']['retained_occupied_cells']=retained_count
             out['reference_work_reused']=reused
             out['reference_search_frame']=grid.metadata['frame_id']
             timing['reference_work']=(time.perf_counter()-reference_begin)*1000

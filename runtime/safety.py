@@ -10,8 +10,9 @@ import json
 import threading
 import signal
 from .transport import Connection
+from interfaces.runtime import FrameRef
 from interfaces.shared import SharedArrayReader
-from perception.environment.shared_scene import ScenePool,read_scene
+from perception.environment.shared_scene import ScenePool,read_safety_scene
 
 
 def _apply_command(engine, arm, chassis, kind, value, *, vehicle_limits=None):
@@ -56,13 +57,12 @@ def _apply_command(engine, arm, chassis, kind, value, *, vehicle_limits=None):
             arm.update(enabled=False,revision=arm['revision']+1)
 
 
-def _run(control,pose_fd,output_fd,buffer_fd,owner,slots,slot_bytes,planning,motion,geometry,clock_domain,
+def _run(control,pose_fd,output_fd,buffer_fd,owner,slots,slot_bytes,scene_overrun,planning,motion,geometry,clock_domain,
          asset_path,navigation_window,shadow_settings,chassis_fd=None,trace_timing=False,commissioning=None,vehicle_limits=None):
     signal.signal(signal.SIGINT,signal.SIG_IGN)
     os.environ['CUDA_VISIBLE_DEVICES']=''
     from navigation.safety.shadow import ShadowSafety,chassis_authorization
     from navigation.control.commissioning import state_matches_scene
-    from perception.environment.scene import people_observation
     from perception.environment.storage import StaticEnvironmentMap
     reader=SharedArrayReader(buffer_fd.detach(),owner,slots,slot_bytes)
     pose=Connection(socket.socket(fileno=pose_fd.detach()));output=socket.socket(fileno=output_fd.detach());output.setblocking(False)
@@ -73,7 +73,18 @@ def _run(control,pose_fd,output_fd,buffer_fd,owner,slots,slot_bytes,planning,mot
     arm=dict(enabled=False,revision=0)
     engine=ShadowSafety(planning,settings,geometry,clock_domain=clock_domain,asset=asset,settings=shadow_settings,
                         execution=chassis is not None,commissioning=commissioning)
-    leases={};clock={};stopping=threading.Event();cpu_start=time.process_time()
+    clock={};stopping=threading.Event();cpu_start=time.process_time()
+    handled_overrun=0
+
+    def invalidate_overrun():
+        # Called under the engine lock, before accepting a replacement or authorizing motion.
+        nonlocal handled_overrun
+        overrun=scene_overrun.value
+        if overrun>handled_overrun:
+            engine.invalidate_scene('safety_scene_backpressure')
+            handled_overrun=overrun
+        return overrun
+
     def receive():
         pose_alive=control_alive=True
         try:
@@ -97,15 +108,27 @@ def _run(control,pose_fd,output_fd,buffer_fd,owner,slots,slot_bytes,planning,mot
                         engine.command('override',dict(manual_override=False,emergency_stop=True))
                         continue
                     if message is None:stopping.set();engine.wake.set();return
+                    kind=None
                     try:
                         kind=message['kind']
                         if kind=='scene':
                             received=time.monotonic()
-                            description=message['shared_scene'];scene=read_scene(reader,description)
-                            people=people_observation(scene)
+                            description=message['shared_scene'];ref=description['frame']
+                            if (not isinstance(ref,FrameRef) or ref.owner!=owner or
+                                    type(ref.slot) is not int or not 0<=ref.slot<slots or
+                                    type(ref.epoch) is not int or ref.epoch<1):
+                                raise ValueError('Invalid safety scene lease')
+                            try:
+                                sequence=message['scene_sequence']
+                                if sequence<=scene_overrun.value:continue
+                                scene,people=read_safety_scene(reader,description)
+                            finally:
+                                # The verified scene owns immutable private arrays, including those
+                                # kept by the inbox and any check already in progress.
+                                control.send(dict(released=(ref.owner,ref.slot,ref.epoch)))
                         with engine.lock:
                             if kind=='scene':
-                                leases[description['frame']]=scene.geometry
+                                if sequence<=invalidate_overrun():continue
                                 engine.push_grid(scene.geometry,mono=received);engine.push_record(scene.record)
                                 if people is not None:engine.push_people(people)
                                 if engine.active_goal is not None:engine.wake.set()
@@ -120,19 +143,23 @@ def _run(control,pose_fd,output_fd,buffer_fd,owner,slots,slot_bytes,planning,mot
                             elif kind=='command':
                                 _apply_command(engine,arm,chassis,message['command'],message['value'],vehicle_limits=vehicle_limits)
                     except (ValueError,KeyError,TypeError) as error:
-                        with engine.lock:engine.barrier='input_rejected:'+str(error);engine.wake.set()
+                        with engine.lock:
+                            reason='input_rejected:'+str(error)
+                            if kind=='scene':engine.invalidate_scene(reason)
+                            else:engine.barrier=reason;engine.wake.set()
         except Exception as error:
             with engine.lock:
                 engine.command('override',dict(manual_override=False,emergency_stop=True))
                 engine.barrier='receiver_failed:'+str(error)
         finally:engine.wake.set()
-    receiver=threading.Thread(target=receive,name='safety-receive',daemon=True);receiver.start()
     dropped=0;next_tick=time.monotonic();control.send(dict(ready=True))
+    receiver=threading.Thread(target=receive,name='safety-receive',daemon=True);receiver.start()
     try:
         while not stopping.is_set():
             engine.wake.wait(max(0.,next_tick-time.monotonic()))
             with engine.lock:
                 if stopping.is_set():break
+                overrun_at_start=invalidate_overrun()
                 # Consume notifications for the input already visible to this check.
                 # Messages arriving during the check remain pending for the next one.
                 engine.wake.clear()
@@ -147,8 +174,11 @@ def _run(control,pose_fd,output_fd,buffer_fd,owner,slots,slot_bytes,planning,mot
                 result.update(scope='runtime_CPU_shadow',telemetry_dropped=dropped,process_cpu_s=time.process_time()-cpu_start,
                     decision_complete_mono=time.monotonic())
                 if chassis is not None:result['scope']='runtime_CPU_execution_check'
-            if chassis is not None:
-                with engine.lock:
+            with engine.lock, scene_overrun.get_lock():
+                if invalidate_overrun()>overrun_at_start and result is not None and result['state']=='allowed':
+                    if engine.guard is previous_guard:previous_guard.last_target=previous_target
+                    result.update(state='stop_request',velocity=[0.,0.],reason='safety_scene_backpressure')
+                if chassis is not None:
                     current=result if result is not None and result.get('scene_epoch')==engine.scene_epoch else None
                     if current is not None and current['state']=='allowed':
                         latest=engine.rows[-1] if engine.rows else None
@@ -200,22 +230,10 @@ def _run(control,pose_fd,output_fd,buffer_fd,owner,slots,slot_bytes,planning,mot
                 try:output.send(json.dumps(result,allow_nan=False,separators=(',',':')).encode())
                 except (BlockingIOError,BrokenPipeError,ConnectionResetError):dropped+=1
             next_tick=mono+engine.settings['period_s']
-            # Only release after a full check, never while its local variables
-            # still reference a snapshot removed by the receiver on a reset.
-            with engine.lock:
-                held={id(x) for x in engine.inbox.grids.values()}
-                for scene in (engine.inbox.cached,engine.inbox.current_scene):
-                    if scene is not None:held.add(id(scene.geometry))
-                if engine.guard._people_cache is not None:held.add(id(engine.guard._people_cache[0].geometry))
-                released=[ref for ref,grid in leases.items() if id(grid) not in held]
-                for ref in released:del leases[ref]
-            for ref in released:
-                try:control.send(dict(released=ref))
-                except (EOFError,BrokenPipeError):pass
     finally:
         stopping.set();receiver.join(timeout=1)
         if receiver.is_alive():raise RuntimeError('Safety receiver did not stop')
-        engine=None;scene=None;grid=None;leases.clear();reader.close();pose.close();output.close();control.close()
+        reader.close();pose.close();output.close();control.close()
         if chassis is not None:chassis.close()
 
 
@@ -243,11 +261,13 @@ class SafetyProcess:
             context=mp.get_context('spawn');self.connection,child=context.Pipe()
             startup.callback(self.connection.close)
             startup.callback(child.close)
+            self.scene_overrun=context.Value('Q',0)
             self.process=context.Process(target=_run,args=(child,DupFd(pose_socket.fileno()),DupFd(child_out.fileno()),DupFd(pool.fd),
-                pool.owner,pool.slots,pool.slot_bytes,planning,motion,geometry,clock_domain,None if asset is None else str(asset.directory),
+                pool.owner,pool.slots,pool.slot_bytes,self.scene_overrun,planning,motion,geometry,clock_domain,None if asset is None else str(asset.directory),
                 None if asset is None else asset.navigation_window,settings,
                 None if self.chassis is None else DupFd(self.chassis.channel.fileno()),trace_timing,commissioning,vehicle_limits),daemon=True)
             self.ready=False;self.pending={}
+            self.scene_sequence=0;self.scenes_dropped=0
             self.send_lock=threading.Lock()
             self.process.start()
             startup.pop_all()
@@ -264,7 +284,11 @@ class SafetyProcess:
             message=self.connection.recv()
             if message.get('ready'):self.ready=True
             if 'released' in message:
-                ref=message['released'];self.scenes.pool.release(ref,'safety');self.pending.pop(ref,None)
+                identity=message['released']
+                ref=self.pending.get(identity)
+                if ref is not None:
+                    self.scenes.pool.release(ref,'safety')
+                    del self.pending[identity]
     def poll(self):
         self._poll_control();return self.read_output()
 
@@ -280,8 +304,17 @@ class SafetyProcess:
         return rows
 
     def scene(self,scene):
-        self._poll_control();description=self.scenes.publish(scene,'safety');self.pending[description['frame']]=description
-        self._send(dict(kind='scene',shared_scene=description))
+        self._poll_control()
+        self.scene_sequence+=1
+        if len(self.pending)==self.scenes.pool.slots:
+            # The separate marker can reach safety even while scene messages are backed up.
+            self.scene_overrun.value=self.scene_sequence
+            self.scenes_dropped+=1
+            return False
+        description=self.scenes.publish(scene,'safety');ref=description['frame']
+        self.pending[ref.owner,ref.slot,ref.epoch]=ref
+        self._send(dict(kind='scene',shared_scene=description,scene_sequence=self.scene_sequence))
+        return True
     def invalidate_scene(self,reason):self._send(dict(kind='invalidate_scene',reason=reason))
     def packet(self,packet):self._send(dict(kind='packet',packet=packet))
     def command(self,kind,value):self._send(dict(kind='command',command=kind,value=value))
@@ -292,7 +325,7 @@ class SafetyProcess:
         self.process.join(timeout=2)
         if self.process.is_alive():self.process.terminate();self.process.join(timeout=1)
         if self.process.is_alive():self.process.kill();self.process.join(timeout=1)
-        for ref in self.pending:self.scenes.pool.release(ref,'safety')
+        for ref in self.pending.values():self.scenes.pool.release(ref,'safety')
         self.pending.clear();self.scenes.close();self.connection.close();self.out.close()
         if self.chassis is not None:self.chassis.close()
 

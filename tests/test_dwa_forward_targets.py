@@ -4,10 +4,11 @@ from unittest.mock import patch
 import numpy as np
 
 from navigation.control.dwa import DwaController
+from navigation.kinematics import advance
 from navigation.planning.continuity import reference_envelope
 from navigation.safety.guard import LocalSafety
 from perception.environment.context import fingerprint
-from tests.navigation_fixtures import dwa_fixture
+from tests.navigation_fixtures import bundle, dwa_fixture
 
 
 STATIONARY_NOISE = dict(position_span_m=.004, yaw_span_rad=.003, linear_bound_mps=.01, angular_bound_rps=.01)
@@ -29,11 +30,11 @@ class DwaForwardTargetTests(unittest.TestCase):
         self.assertEqual(result['status'], 'candidate', result)
         return result
 
-    def use_path(self, path):
+    def use_path(self, path, **result_fields):
         fixture = self.fixture
         fixture.req.update(goal=path[-1])
         result = dict(status='path_found', request=fixture.req, path=path, frame_id=fixture.req['frame_id'],
-                      input_binding=dict(as_of=10., clock_domain='synthetic'))
+                      input_binding=dict(as_of=10., clock_domain='synthetic'), **result_fields)
         result['result_binding'] = fingerprint(result)
         fixture.reference = reference_envelope(result, fixture.req, fixture.scene, None)
 
@@ -101,6 +102,34 @@ class DwaForwardTargetTests(unittest.TestCase):
         self.assertEqual(result['velocity'], [.21, 0.])
         self.assertIn([.10, .20], result['sampling']['choices'])
         self.assertNotIn([.21, .20], result['sampling']['choices'])
+
+    def test_bend_preview_builds_yaw_before_entry_in_both_gears(self):
+        motion = dict(self.controller.motion, allow_in_place_rotation=True,
+                      max_forward_mps=.80, max_reverse_mps=.30, max_reverse_acceleration_mps2=.15,
+                      max_angular_acceleration_rps2=.40, max_angular_deceleration_rps2=1.,
+                      max_forward_deceleration_mps2=1., max_reverse_deceleration_mps2=.50)
+        self.controller = DwaController(self.fixture.cfg, motion, self.fixture.geometry)
+        self.controller.diagnostics = True
+        self.fixture.req['goal_behavior'] = 'pass_through'
+        for gear, speed, near in ((1, .536, .52), (-1, .26, .15)):
+            evidence = {'forward_motion_evidence' if gear > 0 else 'reverse_motion_evidence': True}
+            for sign in (-1, 1):
+                for distance in (near, 1.2):
+                    with self.subTest(gear=gear, sign=sign, distance=distance):
+                        self.controller.clear()
+                        start = np.array([2., 2., 0.])
+                        path = [start, advance(start, [gear, 0.], distance)]
+                        for angle, length, count in ((sign * .873, .30, 7), (0., .60, 1), (sign * .873, .96, 16)):
+                            for _ in range(count):
+                                path.append(advance(path[-1], [gear, angle], length / count))
+                        self.use_path(np.asarray(path).tolist())
+                        result = self.command([gear * speed, -sign * .106], **evidence)
+                        v, w = result['velocity']
+                        self.assertGreater(gear * v, 0.)
+                        if distance == near:
+                            self.assertGreaterEqual(sign * w, motion['minimum_command_speeds']['angular_rps'] - 1e-9)
+                        else:
+                            self.assertEqual(w, 0.)
 
     def test_arc_only_radius_and_stop_limit_bound_forward_targets(self):
         fixture = self.fixture
@@ -241,6 +270,46 @@ class DwaForwardTargetTests(unittest.TestCase):
                 self.assertIn([.10 * gear, 0.], stationary['sampling']['choices'])
                 self.assertEqual(stationary['sampling']['initial'], [-.012 * gear, 0.])
 
+    def test_bounded_drift_only_continues_previous_same_direction_with_minimum_target(self):
+        for gear in (1, -1):
+            with self.subTest(gear=gear):
+                self.controller.clear()
+                self.use_path([[2., 2., 0.], [2. + 1.4 * gear, 2., 0.]])
+                evidence = dict(direction=gear, travel_m=.03, opposing_travel_m=.004,
+                                window_s=[9.4, 10.], source_binding='synthetic_history')
+                measured = [-.012 * gear, 0.]
+                blocked = self.command(measured, progress_before_bounded_drift=evidence)
+                self.assertEqual(blocked['sampling']['choices'], [[0., 0.]])
+
+                self.command([.07 * gear, 0.])
+                result = self.command(measured, progress_before_bounded_drift=evidence)
+                self.assertEqual(result['sampling']['initial'], measured)
+                self.assertCountEqual(result['sampling']['choices'], [[0., 0.], [.10 * gear, 0.]])
+                self.assertEqual(result['velocity'], [.10 * gear, 0.])
+                self.assertEqual(result['progress_before_bounded_drift'], evidence)
+
+                opposing = 'reverse_motion_evidence' if gear > 0 else 'forward_motion_evidence'
+                for blockers in ({opposing: True}, {'pending': [-.1 * gear, 0.]}):
+                    self.command([.07 * gear, 0.])
+                    result = self.command(measured, progress_before_bounded_drift=evidence, **blockers)
+                    self.assertEqual(result['sampling']['choices'], [[0., 0.]])
+
+                self.command([.07 * gear, 0.])
+                self.use_path([[2., 2., 0.], [2. - 1.4 * gear, 2., 0.]])
+                reversal = self.command([.012 * gear, 0.],
+                                        progress_before_bounded_drift=dict(evidence, direction=-gear), pending=[.1 * gear, 0.])
+                self.assertEqual(reversal['sampling']['choices'], [[0., 0.]])
+
+    def test_bounded_drift_cannot_resume_motion_in_goal_approach(self):
+        self.fixture.req['goal_behavior'] = 'stop'
+        self.use_path([[2., 2., 0.], [2.55, 2., 0.]])
+        self.assertGreater(self.command([.07, 0.])['velocity'][0], 0.)
+        evidence = dict(direction=1, travel_m=.03, opposing_travel_m=.004,
+                        window_s=[9.4, 10.], source_binding='synthetic_history')
+        result = self.command([-.012, 0.], progress_before_bounded_drift=evidence)
+        self.assertEqual(result['sampling']['choices'], [[0., 0.]])
+        self.assertNotIn('progress_before_bounded_drift', result)
+
     def test_restored_low_speed_target_still_requires_free_sweep(self):
         original = self.controller.sweep.check
 
@@ -286,6 +355,114 @@ class DwaForwardTargetTests(unittest.TestCase):
         self.assertEqual(switching['velocity'], [0., 0.])
         started = self.command([0., 0.])
         self.assertEqual(started['velocity'], [.10, 0.])
+
+    def test_trimmed_cusp_aligns_only_after_longitudinal_stop_in_both_gears(self):
+        self.fixture.req['goal_behavior'] = 'pass_through'
+        for gear in (-1, 1):
+            with self.subTest(gear=gear):
+                self.controller.clear()
+                cusp = [2. + .07 * gear, 2., 0.]
+                path = [[2. - .35 * gear, 2., 0.], [2., 2., 0.], cusp, [2. - 1.3 * gear, 2., 0.]]
+                self.use_path(path)
+                source = self.fixture.reference['result']['result_binding']
+                confirmed = {'forward_motion_evidence' if gear > 0 else 'reverse_motion_evidence': True}
+                self.fixture.feedback['pose'] = [2. - .16 * gear, 2., -.144 * gear]
+                self.command([.07 * gear, 0.], **confirmed)
+                self.fixture.feedback['pose'] = [2., 2., -.144 * gear]
+                braking = self.command([.04 * gear, 0.], **confirmed)
+                self.assertEqual(braking['velocity'], [0., 0.])
+
+                self.use_path(path[1:], reference_continuity=dict(source_result=source))
+                pending = self.command([0., 0.], pending=[.10 * gear, 0.])
+                self.assertEqual(pending['reference_adoption'], 'retained_route')
+                self.assertEqual(pending['reference_motion']['section'], 0)
+                self.assertEqual(pending['velocity'], [0., 0.])
+                while_moving = self.command([.003 * gear, 0.], **confirmed)
+                self.assertEqual(while_moving['reference_motion']['section'], 0)
+                self.assertEqual(while_moving['velocity'], [0., 0.])
+                aligning = self.command([0., 0.])
+                self.assertEqual(aligning['reference_join'], 'recertified_cusp_rotation')
+                self.assertEqual(aligning['reference_motion']['section'], 0)
+                self.assertEqual(aligning['velocity'], [0., .20 * gear])
+
+                self.fixture.feedback['pose'] = [2., 2., -.05 * gear]
+                for velocity, pending in (([0., .05 * gear], None), ([0., 0.], [0., .20 * gear])):
+                    stopping = self.command(velocity, pending=pending)
+                    self.assertEqual(stopping['reference_motion']['section'], 0)
+                    self.assertEqual(stopping['velocity'], [0., 0.])
+                switched = self.command([0., 0.], pending=[0., 0.])
+                self.assertEqual(switched['reference_motion']['section'], 1)
+                self.assertEqual(switched['reference_motion']['direction'], -gear)
+                self.assertEqual(self.command([0., 0.])['velocity'], [-.10 * gear, 0.])
+
+    def test_short_cusp_approaches_before_switching_in_both_gears(self):
+        for gear in (-1, 1):
+            with self.subTest(gear=gear):
+                self.controller.clear()
+                self.fixture.feedback['pose'] = [2., 2., 0.]
+                self.use_path([[2., 2., 0.], [2. + .07 * gear, 2., 0.], [2. - gear, 2., 0.]])
+                starting = self.command([0., 0.])
+                self.assertEqual(starting['reference_motion']['section'], 0)
+                self.assertEqual(starting['velocity'], [.10 * gear, 0.])
+                self.fixture.feedback['pose'] = [2. + .04 * gear, 2., 0.]
+                moving = 'reverse_motion_evidence' if gear < 0 else 'forward_motion_evidence'
+                braking = self.command([.04 * gear, 0.], **{moving: True})
+                self.assertEqual(braking['reference_motion']['section'], 0)
+                self.assertEqual(braking['velocity'], [0., 0.])
+                stopped = self.command([0., 0.])
+                self.assertEqual(stopped['reference_motion']['section'], 1)
+
+    def test_short_rotation_moves_or_requests_replan_at_rest(self):
+        for angle in (.09, .009):
+            with self.subTest(angle=angle):
+                self.controller.clear()
+                self.fixture.feedback['pose'] = [2., 2., 0.]
+                self.use_path([[2., 2., 0.], [2., 2., angle], [3., 2., angle]])
+                rotating = self.command([0., 0.])
+                self.assertEqual(rotating['reference_motion']['section'], 0)
+                if angle > .05:
+                    self.assertEqual(rotating['velocity'], [0., .20])
+                    self.fixture.feedback['pose'] = [2., 2., .06]
+                    self.assertEqual(self.command([0., 0.])['reference_motion']['section'], 1)
+                else:
+                    self.assertEqual(rotating['velocity'], [0., 0.])
+                    self.assertEqual(self.command([0., .02])['velocity'], [0., 0.])
+                    self.assertEqual(self.command([0., 0.])['velocity'], [0., 0.])
+                    fixture = self.fixture
+                    blocked = self.controller.command(fixture.req, fixture.scene, fixture.feedback, fixture.reference,
+                                                      now=10., clock_domain='synthetic')
+                    self.assertEqual(blocked['reason'], 'reference_join_cusp_stalled_at_rest')
+                    self.assertTrue(blocked['reference_replan_required'])
+
+    def test_cusp_that_requires_an_unavailable_pivot_requests_replan(self):
+        fixture = self.fixture
+        motion = dict(self.controller.motion, allow_in_place_rotation=False, min_turning_radius_m=1.)
+        self.controller = DwaController(fixture.cfg, motion, fixture.geometry)
+        fixture.feedback['pose'] = [2., 2., -.144]
+        self.use_path([[1.85, 2., 0.], [2.04, 2., 0.], [1., 2., 0.]])
+        self.assertEqual(self.command([0., 0.])['velocity'], [0., 0.])
+        blocked = self.controller.command(fixture.req, fixture.scene, fixture.feedback, fixture.reference,
+                                          now=10., clock_domain='synthetic')
+        self.assertEqual(blocked['reason'], 'reference_join_cusp_stalled_at_rest')
+        self.assertTrue(blocked['reference_replan_required'])
+
+    def test_cusp_alignment_requires_free_rotation_sweep(self):
+        fixture = self.fixture
+        fixture.feedback['pose'] = [2.02, 2.02, 0.]
+        anchor = [2.02, 2.02, .144]
+        self.use_path([advance(anchor, [-1., 0.], distance).tolist() for distance in (.18, -.04, .9)])
+        self.assertEqual(self.command([0., 0.])['velocity'], [0., .20])
+        clear_scene = fixture.scene
+        cells = np.zeros((60, 60), np.int8)
+        cells[17, 18] = 100
+        fixture.scene = bundle(cells)
+        blocked = self.controller.command(fixture.req, fixture.scene, fixture.feedback, fixture.reference,
+                                          now=10., clock_domain='synthetic')
+        self.assertEqual(blocked['reason'], 'reference_join_cusp_rotation_occupied')
+        self.assertEqual(blocked['velocity'], [0., 0.])
+        self.assertTrue(blocked['reference_replan_required'])
+        fixture.scene = clear_scene
+        self.assertEqual(self.command([0., 0.])['velocity'], [0., .20])
 
     def test_reverse_evidence_brakes_before_pivot(self):
         self.use_path([[2., 2., 0.], [2., 2., .5], [3., 2.5, .5]])
