@@ -156,6 +156,8 @@ class NavigationSkill:
         evidence=dict(copy.deepcopy(observation),handle=copy.deepcopy(r['handle']),
                       route_index=route_index,episode=self.blockage_episode,first_source_stamp_s=run['first_stamp_s'],
                       observation_count=run['count'],current=True)
+        if route_index is not None:
+            evidence['route_visits']=copy.deepcopy(feedback.get('route_visits') or [])
         r.update(status='blocked',reason=observation['reason'],blockage=evidence)
         if active is not None:
             return False

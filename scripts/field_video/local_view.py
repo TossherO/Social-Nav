@@ -408,7 +408,7 @@ class LocalView:
             text(left + 138, 948, '任务目标', 18, MUTED)
             left += 221
         if reference_name:
-            for offset in ((0, 28),) if reference_name == '现场参考路径' else ((0, 10), (17, 28)):
+            for offset in ((0, 28),) if reference_name.startswith('现场') else ((0, 10), (17, 28)):
                 draw.line((px(left + offset[0], 961), px(left + offset[1], 961)),
                           fill=REFERENCE, width=self._stroke(3))
             text(left + 36, 948, reference_name, 18, MUTED)
@@ -443,7 +443,10 @@ class LocalView:
                     and reference['t'] <= t < reference['until']):
                 archived = reference['source'] == 'archived'
                 self._polyline(pixels, _to_base(np.asarray(reference['points']), pose), REFERENCE, dashed=not archived)
-                reference_name = '现场参考路径' if archived else '静态图离线重算参考'
+                if archived:
+                    reference_name = '现场滚动参考片段' if reference.get('rolling') else '现场参考路径'
+                else:
+                    reference_name = '静态图离线重算参考'
             labels = self._goals(pixels, route, pose)
         self._vehicle(pixels)
         return self._hud(pixels, pose, plane, points is not None and len(points) > 0, source, labels, reference_name)

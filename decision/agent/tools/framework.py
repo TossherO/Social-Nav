@@ -182,7 +182,7 @@ TOOL_SPECS = {
                              'orientation_source': dict(type='string',enum=['user','semantic','autonomous'],
                                 description='仅提供 yaw 时填写，从 selected_goal.allowed_orientation_sources 选择。')},
                             ['goal_id', 'view_id'])),
-    'navigate_route': ('route、sequence 的多点导航，仅仿真和人工驾驶支持。每次提交一条有序路线，点间路径由导航器规划。阶段开始时选定一条路线。当前路段持续受阻并撤销停稳后，可从实际位置重新提交保留原终点和剩余地点要求的路线。某点被拒时查看 diagnostics.waypoints。',
+    'navigate_route': ('route、sequence 的多点导航，支持仿真、人工驾驶和已授权的自动执行。每次提交一条有序路线，点间路径由导航器规划。需要中途停稳或观察时，将停靠点登记为独立任务阶段。当前路段持续受阻并撤销停稳后，可从实际位置重新提交保留原终点和剩余地点要求的路线。某点被拒时查看 diagnostics.waypoints。',
                        parameters({'goal_id':dict(TEXT,description='当前next_goal_id。'),
                                    'view_id':dict(TEXT,description='当前地图view_id。'),
                                    'orientation_source':dict(type='string',enum=['user','semantic','autonomous'],description='从 selected_goal.allowed_orientation_sources 选终点朝向来源。'),

@@ -64,7 +64,7 @@ class SupportTests(unittest.TestCase):
         raw=self.raw() if raw is None else raw
         return self.support.apply(raw,self.prior,observation=points(raw,xyz,moving))
 
-    def test_expired_obstacle_cannot_inherit_static_free_or_old_hit(self):
+    def test_expired_obstacle_restores_static_free_but_cannot_inherit_old_hit(self):
         from perception.environment.obstacle_memory import EXPIRY_LAYER
         from perception.environment.free_memory import ConfirmedFreeMemory
 
@@ -77,8 +77,16 @@ class SupportTests(unittest.TestCase):
         result=ConfirmedFreeMemory().update(self.apply(raw),self.prior)
         current=scene(result)
         nav=navigation_geometry(current,asset=self.prior,check_asset=True,include_confirmed_free=True)
-        self.assertEqual(nav.layers['occupancy'][20,20],-1)
+        self.assertEqual(nav.layers['occupancy'][20,20],0)
         self.assertEqual(nav.layers['occupancy'][20,21],0)
+        self.assertTrue(result.layers[EXPIRY_LAYER][20,20])
+        self.assertEqual(result.layers['occupancy'][20,20],-1)
+
+        raw=self.raw(10.3)
+        raw.layers[EXPIRY_LAYER]=mask
+        current=self.apply(raw,[[2.05,2.05,-.3]],[0])
+        self.assertEqual(current.layers['navigation_occupancy'][20,20],100)
+        navigation_geometry(scene(current),asset=self.prior,check_asset=True)
 
     def test_actual_weak_rays_are_free_but_missing_height_is_unknown(self):
         floor=np.full((1,1),-.87);config=self.config
@@ -119,6 +127,41 @@ class SupportTests(unittest.TestCase):
         self.assertNotIn('navigation_occupancy',result.layers)
         self.assertTrue((result.layers['occupancy']==-1).all())
 
+    def check_manual_free_overlap(self, backend):
+        if backend=='cuda':
+            import torch
+            from perception.environment.device import DeviceGridSnapshot
+            if not torch.cuda.is_available():self.skipTest('CUDA unavailable')
+        layers=self.prior.snapshot.layers
+        cell=(20,21)
+        layers['manual_edit']=np.zeros_like(layers['occupancy'],bool)
+        layers['assumed_free']=np.zeros_like(layers['manual_edit'])
+        layers['manual_edit'][cell]=layers['assumed_free'][cell]=True
+        layers['last_observed'][cell]=np.nan
+        for expected,source,hit,conflict in ((0,4,False,False),(100,10,True,False),(0,4,False,True)):
+            with self.subTest(backend=backend,expected=expected):
+                raw=self.raw()
+                raw.metadata['association']['map_from_local'][0][3]=.025
+                if conflict:
+                    raw.layers['ground_conflict']=np.zeros_like(layers['manual_edit'])
+                    raw.layers['ground_conflict'][20,20]=True
+                evidence=points(raw,[[2.05,2.05,-.3]],[0]) if hit else points(raw)
+                if backend=='cuda':
+                    raw=DeviceGridSnapshot.seal(raw.metadata,
+                        {key:torch.from_numpy(value).to('cuda:0') for key,value in raw.layers.items()})
+                result=NavigationSupport(self.config).apply(raw,self.prior,observation=evidence)
+                if backend=='cuda':result=finalize(result.materialize(consumer='support_test'))
+                self.assertEqual(result.layers['navigation_source'][20,20],source)
+                if source==4:self.assertTrue(np.isnan(result.layers['navigation_source_stamp'][20,20]))
+                view=navigation_geometry(scene(result),asset=self.prior,check_asset=True)
+                self.assertEqual(view.layers['occupancy'][20,20],expected)
+
+    def test_manual_free_overlap_cpu(self):
+        self.check_manual_free_overlap('cpu')
+
+    def test_manual_free_overlap_cuda(self):
+        self.check_manual_free_overlap('cuda')
+
     def test_no_prior_unknown_prior_wrong_floor_and_boundary_remain_unknown(self):
         raw=self.raw();empty=self.support.apply(raw,None)
         self.assertNotIn('navigation_occupancy',empty.layers)
@@ -154,19 +197,46 @@ class SupportTests(unittest.TestCase):
     def test_current_measured_clear_preserves_only_fresh_hits(self):
         check_measured_clear_and_fresh_hits(self,'cpu')
 
+    def test_endpoint_overlay_prefers_measured_cell_height_to_low_plane(self):
+        cell=(20,20)
+        raw=self.raw()
+        raw.layers['occupancy'][cell]=0
+        raw.metadata['ground_tracking']['plane_world']=[0.,0.,-.98]
+        # The plane is 13 cm too low at the observed floor return.
+        scan=points(raw,[[2.05,2.05,-.85],[2.15,2.05,-.72],[2.25,2.05,-.72]],[0,0,0])
+        scan['ground_z']=raw.layers['ground_z'].copy()
+        scan['ground_z'][20,22]=np.nan
+        result=self.support.apply(raw,self.prior,observation=scan)
+        self.assertEqual(result.layers['navigation_occupancy'][cell],0)
+        self.assertEqual(result.layers['navigation_source'][cell],1)
+        self.assertEqual(self.support.hits[0][cell],-np.inf)
+        self.assertEqual(result.layers['navigation_occupancy'][20,21],100)
+        self.assertEqual(result.layers['navigation_occupancy'][20,22],100)
+        navigation_geometry(scene(result),asset=self.prior,check_asset=True)
+
+    def test_static_fallback_leaves_measured_ground_and_occupied_cells_intact(self):
+        raw=self.raw()
+        raw.layers['occupancy'][20,21]=100
+        raw.metadata['ground_tracking']=dict(status='unavailable')
+        scan=points(raw,[[2.05,2.05,-.70],[2.25,2.05,-.70]],[0,0])
+        scan['ground_z']=np.full(raw.layers['occupancy'].shape,np.nan)
+        scan['ground_z'][20,20]=-.70
+        result=self.support.apply(raw,self.prior,observation=scan)
+        np.testing.assert_array_equal(result.layers['navigation_source'][20,20:23],[3,2,10])
+
     def test_raw_occupied_always_wins_and_reset_drops_endpoint_history(self):
         raw=self.raw();raw.layers['occupancy'][20,20]=100
         result=self.apply(raw);self.assertEqual(result.layers['navigation_source'][20,20],2)
         self.apply(self.raw(10.2),[[2.05,2.05,-.3]],[0]);self.support.reset()
         self.assertEqual(self.apply(self.raw(10.3)).layers['navigation_occupancy'][20,20],0)
 
-    def test_local_ground_conflicts_veto_prior_and_survive_independent_capsule_verification(self):
+    def test_local_ground_conflicts_do_not_veto_prior_but_keep_diagnostics_bound(self):
         from perception.environment.navigation import safety_capsule
         raw=self.raw();raw.layers['ground_conflict']=np.zeros((60,60),bool)
         raw.layers['ground_conflict'][20,20]=True;raw.layers['occupancy'][20,21]=100
         raw.layers['ground_conflict'][20,21]=True
         result=self.apply(raw);nav=result.layers['navigation_occupancy']
-        self.assertEqual(nav[20,20],-1);self.assertEqual(nav[20,21],100)
+        self.assertEqual(nav[20,20],0);self.assertEqual(nav[20,21],100)
         self.assertEqual(nav[20,22],0)
         navigation_geometry(scene(safety_capsule(result)),asset=self.prior,check_asset=True,now=10.)
         lost=copy.deepcopy(result);lost.layers.pop('ground_conflict')
@@ -242,6 +312,7 @@ class SupportCudaTests(unittest.TestCase):
                 raw.layers[EXPIRY_LAYER][22,26]=True
                 xyz=[[2.05,2.05,-.3]] if j<2 else []
                 obs=points(raw,xyz,[j] if xyz else [])
+                obs['ground_z']=raw.layers['ground_z']
                 if j==2:
                     raw.layers['occupancy'][20,18]=0
                     obs['cleared_obstacle_cells']=np.zeros(raw.layers['occupancy'].shape,bool)
@@ -253,5 +324,6 @@ class SupportCudaTests(unittest.TestCase):
                 actual=finalize(result.materialize(consumer='support_test'))
                 for name in ('navigation_occupancy','navigation_source','navigation_source_stamp'):
                     np.testing.assert_equal(actual.layers[name],expected.layers[name],err_msg=name)
-                self.assertEqual(actual.layers['navigation_occupancy'][22,26],-1)
+                if angles==(0,0,0):
+                    self.assertEqual(actual.layers['navigation_occupancy'][22,26],0)
                 navigation_geometry(scene(actual),asset=prior,check_asset=True,now=raw.metadata['stamp_s'])

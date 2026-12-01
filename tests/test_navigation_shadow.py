@@ -210,6 +210,15 @@ class ObservedDirectionTests(unittest.TestCase):
         self.assertIn('stationary_evidence', stationary)
         self.assertNotIn('forward_motion_evidence', stationary)
 
+    def test_coherent_forward_recovery_releases_earlier_reverse_evidence(self):
+        recovery = self.observe(self.rows([0., -.013, .009, .024]))
+        self.assertEqual(recovery['recent_longitudinal_direction'], 1)
+        self.assertTrue(recovery['forward_start_evidence'])
+        self.assertNotIn('reverse_motion_evidence', recovery)
+        self.assertNotIn('forward_motion_evidence', recovery)
+        still_reversing = self.observe(self.rows([0., -.013, -.021, -.027]))
+        self.assertTrue(still_reversing['reverse_motion_evidence'])
+
     def test_future_stale_and_discontinuous_history_cannot_supply_direction(self):
         rows = self.rows([0., .006, .012, .018])
         reset = [dict(row, generation=1) if index < 2 else row for index, row in enumerate(rows)]

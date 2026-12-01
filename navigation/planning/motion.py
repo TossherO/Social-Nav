@@ -260,7 +260,12 @@ def _longitudinal_direction_evidence(rates, dt, config, *, stationary, rows, bou
         if same >= 2 * opposite and progress.max() - progress[-1] <= quiet_displacement:
             recent['recent_longitudinal_direction'] = direction
 
-    if backward_drawdown > noise_span:
+    # A coherent forward window whose most recent interval is forward has
+    # recovered from an earlier retreat. It supports restarting, not a
+    # higher forward target based on mixed-direction measurements.
+    forward_recovered=(recent.get('recent_longitudinal_direction')==1 and steps[-1]>0.
+        and displacement[-1]-displacement.min()>noise_span)
+    if backward_drawdown > noise_span and not forward_recovered:
         return dict(recent, reverse_motion_evidence=True)
     provenance = {}
     sufficient_history = False
@@ -268,7 +273,7 @@ def _longitudinal_direction_evidence(rates, dt, config, *, stationary, rows, bou
         provenance, sufficient_history, proven = _earlier_longitudinal_motion(
             rows, boundary, selected, poses, steps, geometry, config)
         recent.update(provenance)
-        if proven:
+        if proven and not forward_recovered:
             return dict(recent, reverse_motion_evidence=True)
     # A mixed-sign window needs forward recovery of at least half its backward
     # travel. A lone positive sign amidst sustained displacement is insufficient.
@@ -285,9 +290,8 @@ def _longitudinal_direction_evidence(rates, dt, config, *, stationary, rows, bou
 
 def _progress_before_bounded_drift(rows, boundary, selected, poses, rates, dt, velocity, geometry, config):
     """Require sustained signed travel immediately before a small opposing excursion."""
-    v, _, w = velocity
+    v = velocity[0]
     if (v == 0. or abs(v) > config['stationary_max_linear_mps'] or
-            abs(w) > config['stationary_max_angular_rps'] or
             dt.sum() < config['stationary_min_window_s'] - 1e-7):
         return None
     direction = -1 if v > 0. else 1
@@ -295,8 +299,10 @@ def _progress_before_bounded_drift(rows, boundary, selected, poses, rates, dt, v
     opposing = signed_rates < -1e-9
     opposing_travel = float(-np.dot(signed_rates[opposing], dt[opposing]))
     noise_span = config['stationary_position_span_m']
+    # SE(2) interval twists already separate yaw from longitudinal travel. Use
+    # accumulated opposing displacement: a short noisy scan interval may have
+    # a large derivative while moving only millimetres inside the measured band.
     if (not 0. < opposing_travel <= noise_span or
-            np.any(signed_rates[opposing] < -config['stationary_max_linear_mps']) or
             np.any(abs(rates[:, 1]) > config['max_initial_lateral_mps'])):
         return None
     first_opposite = int(np.flatnonzero(opposing)[0])
@@ -322,6 +328,7 @@ def _progress_before_bounded_drift(rows, boundary, selected, poses, rates, dt, v
         return None
     evidence = [*earlier, *selected][start:]
     return dict(direction=direction, travel_m=progress, opposing_travel_m=opposing_travel,
+                opposing_speed_error_mps=max(0., float(-signed_rates[opposing].min())-abs(v)),
                 window_s=[evidence[0]['stamp_s'], selected[-1]['stamp_s']],
                 source_binding=fingerprint(evidence))
 
@@ -373,9 +380,16 @@ def estimate_motion(rows,scene,geometry,config,*,continuation_evidence=False):
 
 
 def motion_uncertainty_margin(state,geometry,horizon_s):
-    """Conservative extra envelope for a supported zero nominal estimate only."""
+    """Cover measured stationary scatter or a bounded opposing excursion."""
     evidence=state.get('stationary_evidence')
-    if evidence is None:return 0.
+    if evidence is None:
+        drift=state.get('progress_before_bounded_drift')
+        if not drift:return 0.
+        travel=drift['opposing_travel_m']
+        error=drift.get('opposing_speed_error_mps',0.)
+        if not np.isfinite([travel,error,horizon_s]).all() or min(travel,error,horizon_s)<0.:
+            raise ValueError('Invalid longitudinal uncertainty envelope')
+        return float(travel+horizon_s*error)
     values=np.asarray([evidence[k] for k in ('position_span_m','yaw_span_rad','linear_bound_mps','angular_bound_rps')],float)
     if not np.isfinite(values).all() or (values<0).any() or not np.isfinite(horizon_s) or horizon_s<0:
         raise ValueError('Invalid stationary uncertainty envelope')

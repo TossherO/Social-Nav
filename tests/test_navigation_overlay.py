@@ -63,6 +63,17 @@ class ReferenceOverlayTests(unittest.TestCase):
         self.assertFalse(result.layers['occupancy'].flags.writeable)
         np.testing.assert_array_equal(self.prior.layers['occupancy'],original)
 
+    def test_pending_clears_only_with_a_verified_detailed_static_free_baseline(self):
+        from navigation.planning.overlay import unresolved_obstacles
+        from perception.environment.obstacle_memory import EXPIRY_LAYER
+        pending=np.ones((1,4),bool)
+        layers={EXPIRY_LAYER:pending,'navigation_source':np.array([[3,4,1,2]],np.uint8),
+                'navigation_occupancy':np.array([[0,0,0,100]],np.int8)}
+        detail=GridSnapshot(dict(navigation_fusion=dict(static_free_baseline=True)),layers)
+        self.assertEqual(unresolved_obstacles(detail).tolist(),[[False,False,True,True]])
+        flat=GridSnapshot(dict(navigation_fusion=dict(method='flat_static_map')),layers)
+        np.testing.assert_array_equal(unresolved_obstacles(flat),pending)
+
     def test_static_derived_free_cannot_recursively_supply_prior_unknowns(self):
         self.local.layers['occupancy'][20,20]=-1
         derived=GridSnapshot(self.local.metadata,dict(occupancy=np.zeros((60,60),np.int8)))

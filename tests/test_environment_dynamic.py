@@ -158,7 +158,7 @@ def check_obstacle_expiry_ray_evidence(test, backend, *, device=None):
         test.assertEqual(model.obstacles.history[3][cell],start+4.)
 
     seed()
-    test.assertEqual(sweep(14.,heights)['occupancy'][cell],100)
+    test.assertEqual(sweep(14.,heights[:-2])['occupancy'][cell],100)
     partial = sweep(14.1,heights[:-1])
     test.assertEqual(partial['occupancy'][cell],-1)
     test.assertTrue(partial[EXPIRY_LAYER][cell])
@@ -177,10 +177,16 @@ def check_obstacle_expiry_ray_evidence(test, backend, *, device=None):
     epoch = 1_792_725_600.
     seed(epoch+10.)
     cutoff = epoch+14.
-    test.assertEqual(sweep(cutoff,heights)['occupancy'][cell],100)
+    test.assertEqual(sweep(cutoff,heights[:-1])['occupancy'][cell],100)
     first = sweep(np.nextafter(cutoff,np.inf),heights)
     test.assertEqual(first['occupancy'][cell],0)
     test.assertFalse(first[EXPIRY_LAYER][cell])
+
+    model.reset()
+    seed()
+    cleared = sweep(12.1,heights)
+    test.assertEqual(cleared['occupancy'][cell],0)
+    test.assertFalse(np.isfinite(model.obstacles.history[3][cell]))
 
     for moved_before_expiry in (True,False):
         model.reset()

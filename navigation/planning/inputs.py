@@ -149,10 +149,41 @@ def scene_status(scene, now, clock_domain, config, *, check_navigation=True):
     return None
 
 
+def ordered_route_issue(request):
+    if 'route_waypoints' not in request:
+        return None
+    points=request['route_waypoints']
+    goal=request.get('goal')
+    if (request.get('mode')!='mapped' or request.get('completion_policy','goal')!='goal' or
+            request.get('use_local_approach') is True or not isinstance(points,list) or not 2<=len(points)<=32 or
+            any(not isinstance(point,list) or len(point)!=2 or
+                any(type(value) not in (int,float) or not np.isfinite(value) for value in point)
+                for point in points) or not isinstance(goal,(list,tuple)) or list(goal[:2])!=points[-1]):
+        return 'invalid_route_waypoints'
+    indices=request.get('route_checkpoint_indices',[])
+    if (not isinstance(indices,list) or any(type(index) is not int or not 0<=index<len(points) for index in indices) or
+            any(a>=b for a,b in zip(indices,indices[1:]))):
+        return 'invalid_route_checkpoint_indices'
+    return None
+
+
 def request_status(request,scene,now,clock):
     """Optional task-policy lifecycle and expiry; manual goals remain explicit."""
     r=scene.record
     if request.get('completion_policy','goal') not in ('goal','continuous'):return 'invalid_completion_policy'
+    issue=ordered_route_issue(request)
+    if issue:return issue
+    if 'route_waypoints' in request and 'route_context' in request:
+        context=request['route_context']
+        fields=('valid','map_id','map_frame','map_revision','association_session','association_generation')
+        expected=dict(clock_domain=r['clock_domain'],local_identity=[r[k] for k in ('session_id','generation','frame_id')],
+                      map_binding={key:r['prior'].get(key) for key in fields})
+        if context!=expected or not r['prior'].get('valid'):
+            return 'route_context_unavailable'
+    if 'route_waypoints' in request and 'route_after_stamp_s' in request:
+        stamp=request['route_after_stamp_s']
+        if type(stamp) not in (int,float) or not np.isfinite(stamp) or now<stamp:
+            return 'route_dispatch_future_or_invalid'
     if 'follow_last_evidence_binding' in request:
         last=request['follow_last_evidence_binding']
         if (not isinstance(last,str) or not last or request['mode']!='mapped' or

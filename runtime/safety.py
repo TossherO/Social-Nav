@@ -58,7 +58,8 @@ def _apply_command(engine, arm, chassis, kind, value, *, vehicle_limits=None):
 
 
 def _run(control,pose_fd,output_fd,buffer_fd,owner,slots,slot_bytes,scene_overrun,planning,motion,geometry,clock_domain,
-         asset_path,navigation_window,shadow_settings,chassis_fd=None,trace_timing=False,commissioning=None,vehicle_limits=None):
+         asset_path,navigation_window,shadow_settings,chassis_fd=None,trace_timing=False,commissioning=None,vehicle_limits=None,
+         flat_map=False):
     signal.signal(signal.SIGINT,signal.SIG_IGN)
     os.environ['CUDA_VISIBLE_DEVICES']=''
     from navigation.safety.shadow import ShadowSafety,chassis_authorization
@@ -68,6 +69,12 @@ def _run(control,pose_fd,output_fd,buffer_fd,owner,slots,slot_bytes,scene_overru
     pose=Connection(socket.socket(fileno=pose_fd.detach()));output=socket.socket(fileno=output_fd.detach());output.setblocking(False)
     settings=copy.deepcopy(motion);settings['collision_backend']='cpu';settings['collision_library']=None
     asset=None if asset_path is None else StaticEnvironmentMap(asset_path,navigation_window=navigation_window)
+    if asset is not None and flat_map:
+        from perception.environment.context import layer_binding
+        from perception.environment.flat_map import warm_projection
+        _ = asset.flat_prior
+        layer_binding(asset.snapshot)
+        warm_projection()
     chassis=None if chassis_fd is None else socket.socket(fileno=chassis_fd.detach())
     if chassis is not None:chassis.setblocking(False)
     arm=dict(enabled=False,revision=0)
@@ -238,7 +245,7 @@ def _run(control,pose_fd,output_fd,buffer_fd,owner,slots,slot_bytes,scene_overru
 
 
 class SafetyProcess:
-    def __init__(self,pose_socket,planning,motion,geometry,*,clock_domain,asset=None,slots=16,slot_bytes=256*1024,settings=None,chassis_port=None,chassis_output=None,trace_timing=False,commissioning=None,vehicle_limits=None):
+    def __init__(self,pose_socket,planning,motion,geometry,*,clock_domain,asset=None,slots=16,slot_bytes=256*1024,settings=None,chassis_port=None,chassis_output=None,trace_timing=False,commissioning=None,vehicle_limits=None,flat_map=False):
         from contextlib import ExitStack
         if commissioning is not None and chassis_port is None:raise ValueError('Commissioning requires the live chassis process')
         with ExitStack() as startup:
@@ -265,7 +272,8 @@ class SafetyProcess:
             self.process=context.Process(target=_run,args=(child,DupFd(pose_socket.fileno()),DupFd(child_out.fileno()),DupFd(pool.fd),
                 pool.owner,pool.slots,pool.slot_bytes,self.scene_overrun,planning,motion,geometry,clock_domain,None if asset is None else str(asset.directory),
                 None if asset is None else asset.navigation_window,settings,
-                None if self.chassis is None else DupFd(self.chassis.channel.fileno()),trace_timing,commissioning,vehicle_limits),daemon=True)
+                None if self.chassis is None else DupFd(self.chassis.channel.fileno()),trace_timing,commissioning,vehicle_limits,
+                flat_map),daemon=True)
             self.ready=False;self.pending={}
             self.scene_sequence=0;self.scenes_dropped=0
             self.send_lock=threading.Lock()

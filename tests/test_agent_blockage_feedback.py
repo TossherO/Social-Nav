@@ -7,7 +7,7 @@ import numpy as np
 
 from decision.agent import CONFIG_DIR
 from decision.agent.adapters.manual import ManualNavigation
-from decision.agent.tools.navigation import NavigationSkill
+from decision.agent.tools.navigation import NavigationSkill, spatial_context
 from decision.agent.tools.places import Catalog
 from decision.agent.workflows.manual_reference import reference_request
 from navigation.planning.continuity import goal_binding, reference_envelope
@@ -89,7 +89,8 @@ class BlockageFeedbackTests(unittest.TestCase):
     def sample(self, now, source_stamp, *, status='blocked', kind='destination_occupied', request_override=None,
                preview_reason=None):
         handle=self.nav.handle
-        expected=reference_request(handle,self.nav.request['pose'],self.nav.route,self.nav.route_index,self.catalog)
+        expected=reference_request(handle,self.nav.request['pose'],self.nav.route,self.nav.route_index,self.catalog,
+                                   route_context=spatial_context(self.nav.snapshot()))
         identity=request_override or expected
         observation=dict(source='reference',status=status,kind=kind,source_stamp_s=source_stamp,
             valid_until_s=source_stamp+5.,reason='goal_occupied' if status=='blocked' else None,
@@ -97,7 +98,7 @@ class BlockageFeedbackTests(unittest.TestCase):
             map_binding=self.binding,scene_binding=str(source_stamp), **{k:identity[k] for k in
             ('request_id','task_id','goal_revision')})
         self.control.update(stamp_s=now,manual_preview=dict(owner=handle['call_id'],request_id=identity['request_id'],
-            goal_revision=identity['goal_revision'],status='unavailable',reason=preview_reason,
+            goal_revision=identity['goal_revision'],route_index=identity.get('route_index'),status='unavailable',reason=preview_reason,
             planning_observation=observation if preview_reason is None else None))
         self.feedback['stamp_s']=self.state['observation']['stamp_s']=now
         return self.skill.tick()

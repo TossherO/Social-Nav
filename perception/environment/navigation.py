@@ -77,9 +77,15 @@ def association_reason(snapshot, asset, max_age, *, now=None):
     return None
 
 
+def manual_free_cells(prior):
+    layers = prior.layers
+    return (layers.get('manual_edit', False) & layers.get('assumed_free', False)
+            & (layers['occupancy'] == 0))
+
+
 def static_support(snapshot, prior, transform, plane, height_band, selected, ground_tolerance, *,
-                   floor=None, replay_fixed_map=False):
-    """Require observed static FREE for every positive-area cell overlap.
+                   floor=None, replay_fixed_map=False, allow_manual_free=False):
+    """Check static FREE support for every positive-area cell overlap.
 
     Ground is used only for coordinate projection. The XY projection of an
     inclined collision column is a zonotope; SAT includes all three generators,
@@ -88,7 +94,7 @@ def static_support(snapshot, prior, transform, plane, height_band, selected, gro
     """
     m, pm = snapshot.metadata, prior.metadata
     y, x = np.nonzero(selected); n = len(x)
-    free = np.ones(n, bool); seen = np.full(n, np.inf)
+    free = np.ones(n, bool); seen = np.full(n, np.inf); used_manual = np.zeros(n, bool)
     if not n:return free,seen
     res = float(m['resolution']); target = float(pm['resolution'])
     xy = np.c_[x+.5, y+.5]*res + m['origin_xy']
@@ -112,6 +118,7 @@ def static_support(snapshot, prior, transform, plane, height_band, selected, gro
     axes = np.asarray(axes).T
     radii = np.abs(generators.T@axes).sum(axis=0)+target/2*np.abs(axes).sum(axis=0)
     cells = prior.layers['occupancy']; times = prior.layers.get('last_observed')
+    manual = manual_free_cells(prior) if allow_manual_free else None
     ground = prior.layers.get('ground_z'); supported = prior.layers.get('ground_support')
     for dy in range(span[1]):
         for dx in range(span[0]):
@@ -134,15 +141,16 @@ def static_support(snapshot, prior, transform, plane, height_band, selected, gro
                 mapped_z = np.c_[local_xy, local_z]@transform[2, :3]+transform[2, 3]
                 free[rows] &= (supported[yy, xx]&np.isfinite(ground[yy, xx])&
                                (np.abs(ground[yy, xx]-mapped_z) <= ground_tolerance))
-            if times is None:
-                free[rows] = False
-            else:
-                observed = times[yy, xx]
-                free[rows] &= np.isfinite(observed)
-                if not replay_fixed_map:
-                    free[rows] &= observed <= m['stamp_s']
-                seen[rows] = np.minimum(seen[rows], observed)
-    free &= np.isfinite(seen)
+            declared = np.zeros(len(rows), bool) if manual is None else manual[yy, xx]
+            used_manual[rows] |= declared
+            observed = np.full(len(rows), np.nan) if times is None else times[yy, xx]
+            measured = np.isfinite(observed)
+            if not replay_fixed_map:
+                measured &= observed <= m['stamp_s']
+            free[rows] &= declared | measured
+            seen[rows] = np.minimum(seen[rows], np.where(declared, np.inf, observed))
+    free &= used_manual | np.isfinite(seen)
+    seen[used_manual] = np.nan
     return free,seen
 
 
@@ -212,7 +220,8 @@ def _background_geometry(scene, *, now=None, asset=None, check_asset=False, _lay
             if len(cache) >= 2:
                 cache.clear()
             source = raw.layers['navigation_source']
-            has_static_support = bool(((source == 3) | (source == 10)).any())
+            has_static_support = (proof.get('method') == 'flat_static_map' or
+                                  bool(((source == 3) | (source == 4) | (source == 10)).any()))
             cache[key] = has_static_support
             # Asset verification includes the source-only policy. A check at
             # or after the source time also proves the age limit at source.
@@ -243,6 +252,9 @@ def _navigation_geometry(scene, *, now=None, asset=None, check_asset=False):
         if any(k in raw.layers for k in NAVIGATION_DTYPES):
             raise ValueError('Navigation layers lack provenance')
         return raw
+    if proof.get('method') == 'flat_static_map':
+        from .flat_map import verify as verify_flat
+        return verify_flat(scene, now=now, asset=asset, check_asset=check_asset)
     from .support import METHOD, verify
     if proof.get('method') != METHOD:
         raise ValueError('Unsupported navigation derivation; rebuild from original observations')

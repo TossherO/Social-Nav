@@ -37,6 +37,47 @@ def agent_mapped_pose(scene, row, geometry, now, max_association_age_s, clock_do
                 map_binding=binding, association_stamp_s=measured, source='current_localization_and_scene_association')
 
 
+def route_context_matches(request, mapped):
+    context = request.get('route_context')
+    return mapped is not None and context is not None and all(mapped.get(k)==v for k,v in context.items())
+
+
+class RouteProgress:
+    """Record consecutive visits from the current mapped localization for one live intent."""
+    def __init__(self, request):
+        from perception.environment.context import fingerprint
+
+        self.request = request
+        self.request_binding = fingerprint(request)
+        self.route = dict(waypoints=request['route_waypoints'],
+                          checkpoint_waypoint_indices=request.get('route_checkpoint_indices',[]))
+        self.visits = []
+
+    @property
+    def index(self):
+        return min(len(self.visits),len(self.route['waypoints'])-1)
+
+    @property
+    def final_leg(self):
+        return self.index==len(self.route['waypoints'])-1
+
+    def observe(self, mapped, now, *, final_criteria=False):
+        from decision.agent.core.route import record_route_visit
+
+        if (not route_context_matches(self.request,mapped) or self.final_leg != final_criteria or
+                mapped['stamp_s']<=self.request['route_after_stamp_s']):
+            return
+        session_id,generation,frame_id = mapped['local_identity']
+        state = dict(origin_pose=mapped['pose'],origin_stamp_s=mapped['stamp_s'],stamp_s=now,
+            origin_frame_id=mapped['map_binding']['map_frame'],clock_domain=mapped['clock_domain'],
+            session_id=session_id,generation=generation,frame_id=frame_id,map_binding=mapped['map_binding'],
+            source='runtime_live_observer')
+        record_route_visit(self.route,self.visits,None,state,self.index,.2 if self.index==0 or self.final_leg else .5)
+
+    def snapshot(self):
+        return dict(request_binding=self.request_binding,visits=self.visits)
+
+
 def manual_preview_path(reference, request):
     """Expose a bounded, identity-matched reference for task-level checking."""
     if not isinstance(reference,dict) or not isinstance(request,dict):return None
@@ -254,6 +295,7 @@ class ControlLoop:
             frozen_display=False
             bag_shadow=None if self.session is None else self.session.bag_shadow
             active_shadow_goal=None
+            route_progress=None
             with torch.cuda.stream(stream):
                 while not self.done.is_set():
                     while True:
@@ -425,6 +467,12 @@ class ControlLoop:
                         self.batch.bind(self.device)
                     preview=self.commands.manual_preview_snapshot() if self.session is not None else None
                     preview_request=None if preview is None or self.request is not None else preview['request']
+                    mapped_pose=agent_mapped_pose(self.scene,self.rows[-1],self.controller.geometry,now,
+                        self.scene_settings['max_association_age_s'],self.clock_domain) if self.commands.agent_state.goal_evidence is not None else None
+                    if self.request is None or 'route_waypoints' not in self.request:
+                        route_progress=None
+                    elif route_progress is None or route_progress.request is not self.request:
+                        route_progress=RouteProgress(self.request)
                     shadow_request=None if bag_shadow is None or self.request is not None or preview_request is not None else bag_shadow.select(
                         self.scene if environment_fault is None else None,self.rows[-1],now=now,
                         clock_domain=self.clock_domain,planning=self.reference.planning)
@@ -434,6 +482,18 @@ class ControlLoop:
                         if old_shadow_goal != active_shadow_goal:
                             self.controller.controller.clear()
                     planning_request=self.request or preview_request or shadow_request
+                    route_index=0
+                    route_fault=None
+                    if planning_request is not None and 'route_waypoints' in planning_request:
+                        too_early=route_progress is not None and now<planning_request['route_after_stamp_s']
+                        if too_early or not route_context_matches(planning_request,mapped_pose):
+                            route_fault='route_context_unavailable'
+                            if self.reference.latest is not None:self.reference.invalidate(route_fault)
+                        elif route_progress is not None:
+                            route_progress.observe(mapped_pose,now)
+                            route_index=route_progress.index
+                        else:
+                            route_index=planning_request['route_index']
                     if self.session is not None:
                         self.session.publish_observation(self.scene,self.rows[-1],goal_intent=self.request or shadow_request,
                             token=token,commissioning_clock=(now,mono) if environment_fault is None else None)
@@ -452,15 +512,16 @@ class ControlLoop:
                     if tracing:query_mono=time.monotonic()
                     # A commissioning pulse has a fixed body velocity. Independent safety still
                     # certifies it against the current scene; no reference path is needed.
-                    if (planning_request is not None and self.scene is not None and
+                    if (planning_request is not None and self.scene is not None and route_fault is None and
                             getattr(self.controller,'commissioning',None) is None):
                         self.reference.update(planning_request,self.scene,None,self.asset,now=now,
                             clock_rate=self.clock['clock_rate'],follow_key=follow_key,motion_source=self._reference_motion,
-                            locked_follow_goal=getattr(self,'follow_held',False))
+                            locked_follow_goal=getattr(self,'follow_held',False),route_index=route_index)
                         with self.metrics.span('reference_tick'):status=self.reference.tick(now=now,clock_domain=self.clock_domain)
                         self.record('reference',dict(event='status',as_of=now,reason=status['reason'],blocked=self.reference.blocked,
                             waiting=status['waiting'],start_evidence=status['start_evidence'],
-                            request_id=planning_request['request_id'],source=planning_request.get('source')))
+                            request_id=planning_request['request_id'],source=planning_request.get('source'),
+                            route_index=route_index if 'route_waypoints' in planning_request else None))
                     ready_request=None if status is None else status.get('request')
                     available_reference=None if status is None else status.get('result',self.reference.current)
                     held=getattr(self,'follow_held',False)
@@ -501,8 +562,17 @@ class ControlLoop:
                     direct_goal=self.direct_goal_evidence is not None and self.commands.owns_direct_goal(control_request)
                     with self.metrics.span('dwa_control'):
                         packet=self.controller.step(control_request,self.scene,list(self.rows),control_reference,
-                            now=now,clock_domain=self.clock_domain,dt=dt,reason=environment_fault,
-                            goal_diagnostic=shadow_request is None,hold_goal=direct_goal)
+                            now=now,clock_domain=self.clock_domain,dt=dt,reason=environment_fault or route_fault,
+                            goal_diagnostic=shadow_request is None and (route_progress is None or route_progress.final_leg),
+                            hold_goal=direct_goal)
+                    route_evidence=None
+                    if route_progress is not None and route_fault is None:
+                        diagnostic=packet.get('recorded_goal_diagnostic') or {}
+                        feedback=packet.get('feedback') or {}
+                        if (diagnostic.get('criteria_met') is True and diagnostic.get('stopped') is True and
+                                feedback.get('stamp_s')==mapped_pose['stamp_s']):
+                            route_progress.observe(mapped_pose,now,final_criteria=True)
+                        route_evidence=route_progress.snapshot()
                     if shadow_request is not None:
                         bag_shadow.note_result(shadow_request,status['status'],status['reason'],
                             proposal=packet.get('proposal'),control_reason=packet.get('reason'))
@@ -534,6 +604,7 @@ class ControlLoop:
                         self.planning_recorder.submit(packet,self.scene,self.device,control_reference,
                             self.controller.controller.result,self.reference.worker.job,self.reference.last_reply,dt=dt,
                             capture_required=capture_required,
+                            preview_reference=available_reference if preview_request is not None else None,
                             timing=dict(control_started_mono=mono,scene_offered_mono=offered_mono,
                                 scene_age_s=None if r is None else now-r['as_of'],
                                 association_age_s=None if measured is None else now-measured,
@@ -562,12 +633,13 @@ class ControlLoop:
                             status=('blocked_by_observation_goal' if self.request is not None else
                                     'waiting_for_observation' if status is None else status['status']),
                             reason=('another_goal_active' if self.request is not None else
-                                    environment_fault or 'observation_unavailable' if status is None else status.get('reason')),
+                                    environment_fault or route_fault or 'observation_unavailable' if status is None else status.get('reason')),
                             reference_stamp_s=None if available_reference is None or self.request is not None
                                               else available_reference['as_of'],executable=False)
                         if self.request is None:
                             preview_status['goal']=preview['request']['goal']
                             preview_status['goal_revision']=preview['request']['goal_revision']
+                            preview_status['route_index']=preview['request'].get('route_index')
                             preview_status['planning_observation']=reference_observation
                             preview_status['reference_path']=manual_preview_path(available_reference,display_request)
                             preview_status['reference_frame']=preview['request']['frame_id']
@@ -575,13 +647,12 @@ class ControlLoop:
                                 preview_status['path_result_binding']=available_reference['result'].get('result_binding')
                     if self.request is None or environment_fault is not None:
                         control_observation=None
-                    mapped_pose=agent_mapped_pose(self.scene,self.rows[-1],self.controller.geometry,now,
-                        self.scene_settings['max_association_age_s'],self.clock_domain) if self.commands.agent_state.goal_evidence is not None else None
                     self.commands.agent_state.publish_control(packet,self.rows[-1],map_binding=binding,
                         cancelled_request=self.cancelled_request,idle_feedback=idle_feedback,manual_preview=preview_status,
                         reference_observation=reference_observation if self.request is not None else None,
                         control_observation=control_observation,
-                        agent_mapped_pose=mapped_pose,environment_epoch=environment_epoch,environment_fault=environment_fault)
+                        agent_mapped_pose=mapped_pose,environment_epoch=environment_epoch,environment_fault=environment_fault,
+                        route_progress=route_evidence)
                     if self.display is not None:
                         self.display.navigation(self.controller.controller.result,available_reference,
                             display_request,self.scene,self.rows[-1],packet,

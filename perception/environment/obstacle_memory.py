@@ -51,14 +51,14 @@ class ObstacleMemory:
 
     def clear_observed(self, tree, floor, support, origin, config, stamp, *, confirmation_window_s, metrics=None):
         latest,_,_,locked_until,cutoff = self.history
-        # Only recent, currently unhit ordinary columns can be cleared early.
-        # Established long-lived obstacles keep their separate expiry policy.
+        # Fresh complete rays can disprove both ordinary and locked occupancy.
+        # Already expired columns retain their separate diagnostic cutoff.
         age = stamp-latest
         candidates = (age>0)&(age<=max(config['obstacle_ttl_s'],confirmation_window_s))
-        candidates &= ~np.isfinite(locked_until)&~np.isfinite(cutoff)
+        candidates = (candidates|(np.isfinite(locked_until)&(age>0))) & ~np.isfinite(cutoff)
         cleared = tree.free_ray_columns(candidates,latest,floor,support,origin,config,
                                        metrics=metrics,clear_hits=True)
-        self.history[:3,cleared] = -np.inf
+        self.history[:,cleared] = -np.inf
         return cleared
 
     def observe(self, y, x, stamp, *, max_gap, min_span, hold):
@@ -129,3 +129,22 @@ def apply_obstacle_memory(layers, projection, free_ray_columns, *, device=None):
             fill(name,changed,float('nan'))
     layers[EXPIRY_LAYER] = unknown
     return fresh_free
+
+
+def apply_confirmed_ground_drops(layers, dates, *, device=None, metrics=None):
+    """Publish directly confirmed drop cells as hazards, without dilating them."""
+    if device is None:
+        drops = np.isfinite(dates)
+        layers['last_observed'][drops] = np.fmax(layers['last_observed'][drops], dates[drops])
+    else:
+        import torch
+        measured = torch.from_numpy(dates).pin_memory().to(device,non_blocking=True)
+        drops = measured.isfinite()
+        seen=layers['last_observed']
+        torch.where(drops,torch.fmax(seen,measured),seen,out=seen)
+        if metrics is not None:
+            metrics.transfer('h2d',dates.nbytes,'confirmed_ground_drop_dates')
+    for name,value in (('occupancy',100),('observed',True),('coverage',0),
+                       ('near_field_free',False),('person_background_free',False),(EXPIRY_LAYER,False)):
+        if name in layers:
+            layers[name][drops]=value

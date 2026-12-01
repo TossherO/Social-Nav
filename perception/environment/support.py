@@ -10,9 +10,9 @@ from .obstacle_memory import EXPIRY_LAYER
 
 from .context import fingerprint
 from .geometry import shift_array
-from .layers import GridSnapshot
+from .layers import GridSnapshot, obstacle_endpoints
 from .navigation import (STATIC_GROUND_TOLERANCE_M, static_floor_reference, association_reason,
-                         static_support, prior_floor, transform_plane, NAVIGATION_DTYPES)
+                         manual_free_cells, static_support, prior_floor, transform_plane, NAVIGATION_DTYPES)
 
 METHOD = 'static_background_support'
 
@@ -97,6 +97,8 @@ class NavigationSupport:
             obstacle_retention_s=self.config['obstacle_ttl_s'],person_retention_s=min(self.config['obstacle_ttl_s'],self.config['dynamic']['transient_ttl_s']),
             reason=reason,static_map=None if asset is None else {k:asset.manifest[k] for k in ('snapshot_id','layers_sha256')})
         if self.replay_fixed_map:proof['replay_fixed_map']=True
+        proof['allow_manual_free']=True
+        proof['static_free_baseline']=True
         if plane is not None and (observation is None or observation['stamp_s']!=m['stamp_s'] or
                 observation['identity']!=(m['session_id'],m['generation'],m['frame_id'])):
             raise ValueError('Static support needs endpoints from this same observation')
@@ -109,17 +111,23 @@ class NavigationSupport:
             cleared=observation.get('cleared_obstacle_cells')
             if cleared is not None and (cleared.dtype!=bool or cleared.shape!=tuple(m['shape'])):
                 raise ValueError('Measured free mask must match the local occupancy grid')
-        # Filter in the local frame before projection. Association Z error must
-        # not turn floor returns into obstacles or hide real obstacle heights.
+        # Classify against the same local ground heights as the base map.
+        # A plane is only a fallback where the rolling grid has no height.
         ground=m.get('ground_tracking',{});local_plane=ground.get('plane_world')
         reference=np.asarray(local_plane,float) if ground.get('status')=='tracked' and local_plane is not None else plane
-        points=observation['endpoints'];height=points[:,2]-(points[:,:2]@reference[:2]+reference[2])
-        keep=(height>=proof['height_band'][0])&(height<=proof['height_band'][1])
+        floor=observation.get('ground_z')
+        if floor is not None and (floor.shape!=tuple(m['shape']) or floor.dtype.kind!='f'):
+            raise ValueError('Measured ground heights must match the local occupancy grid')
+        points=observation['endpoints']
         owners=observation.get('person_owner')
-        if owners is not None:keep&=owners<0
+        eligible=np.ones(len(points),bool) if owners is None else owners<0
+        keep,_,_=obstacle_endpoints(points,eligible,floor,m['origin_xy'],self.config,fallback_plane=reference)
         observation=dict(observation,endpoints=np.ascontiguousarray(points[keep]),
                          transient_mask=np.ascontiguousarray(observation['transient_mask'][keep]))
-        proof['obstacle_height_source']='local_observed_plane' if reference is not plane else 'static_floor_fallback'
+        fallback_source='local_observed_plane' if reference is not plane else 'static_floor'
+        proof['obstacle_height_source']=(
+            'local_grid_with_'+fallback_source+'_fallback' if floor is not None else
+            'local_observed_plane' if reference is not plane else 'static_floor_fallback')
         if hasattr(snapshot,'consume'):
             result=self._device(snapshot,asset,plane,proof,observation,metrics)
             self.ready=result.ready
@@ -133,17 +141,17 @@ class NavigationSupport:
         nav=cells.copy();source=np.where(cells==0,1,np.where(cells==100,2,0)).astype(np.uint8)
         times=np.where(cells!=-1,l['last_observed'],np.nan)
         selected=region(m,proof['radius_m'])
-        if 'ground_conflict' in l:selected&=~l['ground_conflict']
-        if EXPIRY_LAYER in l:selected&=~l[EXPIRY_LAYER]
         transform=np.asarray(m['association']['map_from_local'])
         floor=prior_floor(snapshot,asset.snapshot,transform,self.reference['map_plane'],selected=selected)
         selected&=np.isfinite(floor)
         free,seen=static_support(snapshot,asset.snapshot,transform,np.zeros(3),
             proof['height_band'],selected,proof['ground_tolerance_m'],floor=floor,
-            replay_fixed_map=self.replay_fixed_map)
+            replay_fixed_map=self.replay_fixed_map,allow_manual_free=proof['allow_manual_free'])
         supported=np.zeros(shape,bool);supported[selected]=free
-        historical=supported&(cells==-1);nav[historical]=0;source[historical]=3
-        prior_times=np.full(shape,np.nan);prior_times[selected]=seen;times[historical]=prior_times[historical]
+        historical=supported&(cells==-1);nav[historical]=0
+        prior_times=np.full(shape,np.nan);prior_times[selected]=seen
+        source[historical]=np.where(np.isfinite(prior_times[historical]),3,4)
+        times[historical]=prior_times[historical]
         if self.hits is None:self.hits=np.full((2,*shape),-np.inf)
         else:
             delta=(self.origin-np.asarray(m['origin_xy']))/m['resolution']
@@ -153,6 +161,8 @@ class NavigationSupport:
         cleared=observation.get('cleared_obstacle_cells')
         if cleared is not None:
             self.hits[:,cleared&(cells==0)]=-np.inf
+        if EXPIRY_LAYER in l:
+            self.hits[:,l[EXPIRY_LAYER]]=-np.inf
         points=observation['endpoints'];ij=np.floor((points[:,:2]-m['origin_xy'])/m['resolution']).astype(int)
         inside=((ij>=0)&(ij<np.asarray(shape[::-1]))).all(axis=1)
         keep=inside
@@ -173,7 +183,8 @@ class NavigationSupport:
         from .support_cuda import project
         if self.cached_asset is None:
             names=('occupancy','ground_z','ground_support','last_observed')
-            values=np.stack([asset.snapshot.layers[k] for k in names]).astype(np.float64)
+            values=np.stack([*(asset.snapshot.layers[k] for k in names),
+                             manual_free_cells(asset.snapshot)]).astype(np.float64)
             self.cached_asset=torch.from_numpy(values).to(device)
             if metrics is not None:metrics.transfer('h2d',values.nbytes,'navigation_static_asset_once')
         nav,source,times,self.hits=project(snapshot,layers,asset,self.cached_asset,plane,proof,
@@ -207,30 +218,37 @@ def verify(scene, *, now=None, asset=None, check_asset=False):
             p['raw_occupancy_sha256']!=hashlib.sha256(cells.tobytes()).hexdigest()):
         raise ValueError('Navigation support source mismatch')
     nav,source,times=(l[k] for k in NAVIGATION_DTYPES)
+    baseline=p.get('static_free_baseline',False)
+    if type(baseline) is not bool:
+        raise ValueError('Invalid static free baseline policy')
     if EXPIRY_LAYER in l or 'obstacle_expiry_sha256' in p:
         pending=l.get(EXPIRY_LAYER)
         if (pending is None or pending.dtype!=bool or pending.shape!=cells.shape or
                 hashlib.sha256(pending.tobytes()).hexdigest()!=p.get('obstacle_expiry_sha256') or
-                np.any(pending&((cells!=-1)|(nav!=-1)))):
+                np.any(pending&(cells!=-1)) or (not baseline and np.any(pending&(nav!=-1))) or
+                (baseline and np.any(pending&(nav==100)&(times!=stamp)))):
             raise ValueError('Navigation support violates obstacle expiry')
     if 'ground_conflict_sha256' in p or (replay_fixed_map and 'ground_conflict' in l):
         conflicts=l.get('ground_conflict')
         if (conflicts is None or conflicts.dtype!=bool or conflicts.shape!=cells.shape or
                 hashlib.sha256(conflicts.tobytes()).hexdigest()!=p.get('ground_conflict_sha256') or
-                np.any(conflicts&(nav==0))):
+                (not baseline and np.any(conflicts&(nav==0)))):
             raise ValueError('Navigation support violates local ground conflicts')
-    extra=source==10;historical=source==3
+    extra=source==10;manual=source==4;historical=(source==3)|manual
+    allow_manual_free=p.get('allow_manual_free',False)
+    if type(allow_manual_free) is not bool or (not allow_manual_free and manual.any()):
+        raise ValueError('Navigation support manual free policy mismatch')
     future=(source!=0)&(times>stamp)
     if replay_fixed_map:
         future&=~historical
-    if (not ((source==0)|(source==1)|(source==2)|(source==3)|(source==10)).all() or
+    if (not ((source==0)|(source==1)|(source==2)|historical|extra).all() or
             not ((nav==-1)|(nav==0)|(nav==100)).all() or
             np.any((cells==100)&((nav!=100)|(source!=2))) or
             np.any((source==0)&((nav!=-1)|(cells!=-1))) or
             np.any((source==1)&((nav!=0)|(cells!=0))) or
             np.any((source==2)&((nav!=100)|(cells!=100))) or
             np.any(historical&((nav!=0)|(cells!=-1))) or np.any(extra&(nav!=100)) or
-            np.any((source!=0)&~np.isfinite(times)) or
+            np.any((source!=0)&~manual&~np.isfinite(times)) or np.any(manual&~np.isnan(times)) or
             future.any() or
             np.any(extra&(stamp-times>p['obstacle_retention_s']))):
         raise ValueError('Navigation support violates obstacle/source policy')
@@ -262,7 +280,8 @@ def verify(scene, *, now=None, asset=None, check_asset=False):
             floor=prior_floor(raw,asset.snapshot,transform,reference['map_plane'],selected=selected)
             if not np.isfinite(floor[selected]).all():raise ValueError('Navigation floor support absent')
             allowed,seen=static_support(raw,asset.snapshot,transform,np.zeros(3),p['height_band'],selected,
-                p['ground_tolerance_m'],floor=floor,replay_fixed_map=replay_fixed_map)
-            if not allowed.all() or not np.array_equal(times[historical],seen[historical[selected]]):
+                p['ground_tolerance_m'],floor=floor,replay_fixed_map=replay_fixed_map,
+                allow_manual_free=allow_manual_free)
+            if not allowed.all() or not np.array_equal(times[historical],seen[historical[selected]],equal_nan=True):
                 raise ValueError('Navigation support prior mismatch')
     return GridSnapshot(dict(m,navigation_view='historical_support_not_new_measurement',snapshot_id=m['snapshot_id']+':navigation'),dict(occupancy=nav))

@@ -12,6 +12,7 @@ from ..core.session import AgentSession
 from ..core.tasks import next_unfinished_goal
 from ..core.store import Store, shared_budget
 from ..tools.places import Catalog
+from ..tools.navigation import spatial_context
 from .common import emit, make_loop, model_options
 from .interaction import Console
 from .manual_reference import ManualReference,reference_request
@@ -258,16 +259,17 @@ def run(args):
                                           navigation.route_index,session.catalog,
                                           require_yaw=navigation.request['require_yaw'],
                                           use_local_approach=navigation.request.get('use_local_approach') is True,
-                                          map_keepout_circle=navigation.request.get('map_keepout_circle'))
+                                          map_keepout_circle=navigation.request.get('map_keepout_circle'),
+                                          route_context=spatial_context(navigation.snapshot()))
                 reference.set(handle['call_id'],request)
             else:reference.set(None,None)
             if active:
                 preview=(navigation.value.get('control') or {}).get('manual_preview') or {}
                 error=reference.status()
-                index=0 if navigation.route is None else navigation.route_index
-                expected=handle['call_id'] if following else handle['call_id']+':'+str(index)
+                expected=handle['call_id'] if following else handle['call_id']+':0'
                 if (preview.get('owner')!=handle['call_id'] or preview.get('request_id')!=expected or
-                        not following and (request is None or preview.get('goal_revision')!=request['goal_revision'])):
+                        not following and (request is None or preview.get('goal_revision')!=request['goal_revision'] or
+                                           preview.get('route_index')!=request.get('route_index'))):
                     preview={}
                 summary=dict(status='unavailable' if error else preview.get('status','waiting'),
                     reason=error or (preview.get('planning_observation') or {}).get('reason') or preview.get('reason'),

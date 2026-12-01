@@ -12,17 +12,22 @@ def request_preview(path, owner, request):
 
 
 def reference_request(handle, pose, route, route_index, catalog, *, require_yaw=False, use_local_approach=False,
-                      map_keepout_circle=None):
-    index=0 if route is None else route_index
-    if index is None:return None
-    target=(pose if require_yaw else pose[:2]) if route is None else route['waypoints'][index]
-    final=route is None or index==len(route['waypoints'])-1
-    if route is not None and final and require_yaw:target=[*target,route['final_yaw']]
-    request = dict(request_id=handle['call_id']+':'+str(index),
+                      map_keepout_circle=None, route_context=None):
+    if route is not None and route_index is None:return None
+    target=pose if require_yaw else pose[:2]
+    if route is not None:
+        target=route['waypoints'][-1]
+        if require_yaw:target=[*target,route['final_yaw']]
+    request = dict(request_id=handle['call_id']+':0',
         task_id='manual-preview:'+handle['task_id']+':'+handle['call_id'],
-        goal_revision=handle['goal_revision']*100+index,mode='mapped',
+        goal_revision=handle['goal_revision']*100,mode='mapped',
         frame_id=catalog.value['frame_id'],target_reference='base_link',goal=copy.deepcopy(target),
-        goal_behavior='stop' if final else 'pass_through',map_snapshot_id=catalog.value['map_snapshot_id'])
+        goal_behavior='stop',map_snapshot_id=catalog.value['map_snapshot_id'])
+    if route is not None:
+        request.update(route_waypoints=copy.deepcopy(route['waypoints']),route_index=route_index,
+                       route_checkpoint_indices=copy.deepcopy(route.get('checkpoint_waypoint_indices',[])))
+        if route_context is not None:
+            request['route_context']=copy.deepcopy(route_context)
     if use_local_approach:
         request['use_local_approach'] = True
     if map_keepout_circle is not None:

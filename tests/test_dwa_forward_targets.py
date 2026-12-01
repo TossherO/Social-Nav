@@ -210,13 +210,28 @@ class DwaForwardTargetTests(unittest.TestCase):
         uncertain = self.command([-.001, 0.], forward_start_evidence=True)
         self.assertEqual(uncertain['sampling']['choices'], [[0., 0.], [.10, 0.]])
 
+    def test_translational_evidence_can_continue_through_yaw_without_clipping_rates(self):
+        for gear in (1,-1):
+            self.controller.clear()
+            self.use_path([[2.,2.,0.],[2.+gear*2.,2.,0.]])
+            measured=[-.021*gear,.06]
+            self.command([.06*gear,0.])
+            result=self.command(measured,recent_longitudinal_direction=gear)
+            self.assertEqual(result['sampling']['initial'],measured)
+            self.assertIn([.10*gear,0.],result['sampling']['choices'])
+            self.assertFalse(result['minimum_command_blocked'])
+            opposing=self.command(measured,recent_longitudinal_direction=gear,pending=[-.10*gear,0.])
+            self.assertTrue(opposing['minimum_command_blocked'])
+
     def test_stationary_micro_negative_start_preserves_tangent_rotation(self):
         self.use_path([[2., 2., .22], [3., 2.2, .22], [4., 2.4, .22]])
         signed = dict(velocity_raw=[-.001, 0.], forward_start_evidence=True)
         stationary = self.command([0., 0.], stationary_evidence=STATIONARY_NOISE, **signed)
         self.assertIn([0., .20], stationary['sampling']['choices'])
         uncertain = self.command([-.001, 0.], forward_start_evidence=True)
-        self.assertEqual(uncertain['sampling']['choices'], [[0., 0.], [.10, 0.]])
+        self.assertTrue(any(v == 0. and w > .20 for v, w in uncertain['sampling']['choices']))
+        self.assertIn([.10, 0.], uncertain['sampling']['choices'])
+        self.assertEqual(uncertain['sampling']['initial'], [-.001, 0.])
         reversing = self.command([0., 0.], stationary_evidence=STATIONARY_NOISE, reverse_motion_evidence=True, **signed)
         self.assertEqual(reversing['sampling']['choices'], [[0., 0.]])
 
@@ -356,6 +371,68 @@ class DwaForwardTargetTests(unittest.TestCase):
         started = self.command([0., 0.])
         self.assertEqual(started['velocity'], [.10, 0.])
 
+    def test_cusp_keeps_feasible_moving_turn_candidate_in_both_gears(self):
+        for gear in (-1, 1):
+            with self.subTest(gear=gear):
+                self.controller.clear()
+                angle = np.linspace(0., .8, 20)
+                arc = np.c_[2. + gear*.8*np.sin(angle), 2. + gear*.8*(1.-np.cos(angle)), angle]
+                self.use_path(np.vstack(([2.+.24*gear, 2., 0.], arc)).tolist())
+                self.command([0., 0.], pending=[0., 0.])
+                target = [gear*.10, .24]
+                self.controller.previous = np.asarray(target)
+                result = self.command([0., 0.], pending=[0., 0.])
+                self.assertEqual(result['reference_motion']['direction'], gear)
+                self.assertIn(target, result['sampling']['choices'])
+                self.assertGreater(gear*result['velocity'][0], 0.)
+
+                self.controller.previous = np.asarray(target)
+                sweep = self.controller.sweep.check
+
+                def reject_motion(grid, geometry, poses, *args, **kwargs):
+                    if np.max(np.linalg.norm(poses[:, :2]-poses[0, :2], axis=1)) > .005:
+                        return dict(status='occupied')
+                    return sweep(grid, geometry, poses, *args, **kwargs)
+
+                with patch.object(self.controller.sweep, 'check', side_effect=reject_motion):
+                    blocked = self.command([0., 0.], pending=[0., 0.])
+                self.assertEqual(blocked['velocity'][0], 0.)
+                self.assertGreater(blocked['rejections'].get('sweep_occupied', 0), 0)
+
+    def test_cusp_braking_targets_inside_position_tolerance_in_both_gears(self):
+        for gear in (-1, 1):
+            with self.subTest(gear=gear):
+                self.controller.clear()
+                self.use_path([[2.-.4*gear,2.,0.],[2.,2.,0.],[2.-1.4*gear,2.,0.]])
+                confirmed={'forward_motion_evidence' if gear>0 else 'reverse_motion_evidence': True}
+                self.fixture.feedback['pose']=[2.-.10*gear,2.,0.]
+                approaching=self.command([.075*gear,0.],**confirmed)
+                self.assertFalse(approaching['approach_brake'],approaching)
+                self.assertGreater(gear*approaching['velocity'][0],0.)
+                self.fixture.feedback['pose']=[2.-.07*gear,2.,0.]
+                braking=self.command([.075*gear,0.],**confirmed)
+                self.assertTrue(braking['approach_brake'],braking)
+                self.assertEqual(braking['velocity'],[0.,0.])
+                self.assertEqual(braking['reference_motion']['section'],0)
+                stopped=self.command([0.,0.])
+                self.assertEqual(stopped['reference_motion']['section'],1)
+
+    def test_cusp_alignment_survives_small_drift_without_switching_gear(self):
+        self.use_path([[2.3,2.,0.],[2.,2.,0.],[3.5,2.,0.]])
+        self.fixture.feedback['pose']=[2.075,2.,.20]
+        aligning=self.command([0.,0.])
+        self.assertEqual(aligning['reference_join'],'recertified_cusp_rotation')
+        self.fixture.feedback['pose']=[2.085,2.,.18]
+        retained=self.command([-.005,-.01])
+        self.assertEqual(retained['reference_join'],'recertified_cusp_rotation')
+        self.assertEqual(retained['reference_motion']['section'],0)
+        self.assertEqual(retained['velocity'][0],0.)
+        self.assertLess(retained['velocity'][1],0.)
+        self.fixture.feedback['pose']=[2.085,2.,.10]
+        recorrecting=self.command([0.,0.])
+        self.assertNotEqual(recorrecting['reference_join'],'recertified_cusp_rotation')
+        self.assertEqual(recorrecting['reference_motion']['direction'],-1)
+
     def test_trimmed_cusp_aligns_only_after_longitudinal_stop_in_both_gears(self):
         self.fixture.req['goal_behavior'] = 'pass_through'
         for gear in (-1, 1):
@@ -473,7 +550,8 @@ class DwaForwardTargetTests(unittest.TestCase):
         self.assertIn([0., .20], ambiguous['sampling']['choices'])
         ready = self.command([0., 0.], velocity_raw=[-.002, 0.], stationary_evidence=STATIONARY_NOISE)
         self.assertTrue(ready['reference_motion']['rotation'])
-        self.assertEqual(ready['velocity'], [0., .20])
+        self.assertEqual(ready['velocity'][0], 0.)
+        self.assertGreater(ready['velocity'][1], .20)
 
     def test_confirmed_reverse_uses_prediction_window_and_directional_acceleration(self):
         self.use_path([[2., 2., 0.], [.5, 2., 0.]])

@@ -228,7 +228,8 @@ class PreflightTests(unittest.TestCase):
         symbols = ('sn_occupancy_new_cuda', 'sn_occupancy_suspend_free_history', 'sn_occupancy_local_ground_conflicts',
                    'sn_navigation_support_with_measured_clear', 'sn_occupancy_uncertain_person_hits',
                    'sn_occupancy_refresh_view_distances', 'sn_occupancy_free_ray_columns',
-                   'sn_occupancy_clear_observed_columns')
+                   'sn_occupancy_clear_observed_columns', 'sn_occupancy_manual_free_support',
+                   'sn_occupancy_lower_boundary_returns', 'sn_occupancy_static_free_baseline')
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             library = root/'libenvironment.so'

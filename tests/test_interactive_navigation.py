@@ -224,6 +224,14 @@ class PlaybackTests(unittest.TestCase):
             with self.subTest(source=source), self.assertRaisesRegex(ValueError, 'replay-fixed-map'):
                 _runtime_inputs(runtime_parser().parse_args(['--output', '/tmp/example', '--replay-fixed-map'] + source))
 
+    def test_live_scheduling_replay_rejects_execution_and_same_scan_consumers(self):
+        from runtime.__main__ import _runtime_inputs, parser
+        common=['--output','/tmp/example','--bag','bag','--mode','localization','--replay-live-scheduling']
+        for extra in (['--execute'],['--live'],['--rate','.5'],['--record-scans'],
+                      ['--agent-observations'],['--test-person-extraction']):
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError,'replay-live-scheduling'):
+                _runtime_inputs(parser().parse_args(common+extra))
+
     def test_session_and_child_use_same_static_annotation_catalog(self):
         from perception.environment.layers import GridSnapshot
         from perception.environment.storage import content_hash

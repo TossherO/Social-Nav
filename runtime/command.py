@@ -63,7 +63,7 @@ class AgentState:
                 self.goal_evidence.key=self.goal_evidence.since=self.goal_evidence.last=None
             if self.control is not None:
                 self.control.update(map_binding=None,scene_binding=None,agent_mapped_pose=None,
-                    goal_observation=None,idle_feedback=None,manual_preview=None,feedback={},
+                    goal_observation=None,idle_feedback=None,manual_preview=None,feedback={},route_progress=None,
                     reason=fault.reason,planning_status='unavailable',planning_reason=fault.reason,
                     reference_observation=None,control_observation=None,
                     reference_accepted=False,environment_epoch=epoch,environment_fault=fault.reason)
@@ -78,7 +78,7 @@ class AgentState:
 
     def publish_control(self, packet, localization=None, *, map_binding=None, cancelled_request=None, idle_feedback=None,
                         manual_preview=None, reference_observation=None, control_observation=None,
-                        agent_mapped_pose=None, environment_epoch=0, environment_fault=None):
+                        agent_mapped_pose=None, environment_epoch=0, environment_fault=None, route_progress=None):
         value = dict(request=copy.deepcopy(packet.get('request')), stamp_s=packet['stamp_s'], clock_domain=packet['clock_domain'],
             scene_binding=packet.get('scene_binding'), feedback=copy.deepcopy(packet.get('feedback') or {}),
             reason=packet.get('reason'), reference_accepted=packet.get('result_accepted', False),
@@ -91,6 +91,7 @@ class AgentState:
         value['reference_observation'] = copy.deepcopy(reference_observation)
         value['control_observation'] = copy.deepcopy(control_observation)
         value['agent_mapped_pose'] = copy.deepcopy(agent_mapped_pose)
+        value['route_progress'] = copy.deepcopy(route_progress)
         value.update(environment_epoch=environment_epoch,environment_fault=environment_fault)
         proposal=packet.get('proposal') or {}
         value['planning_status']=proposal.get('status')
@@ -110,7 +111,11 @@ class AgentState:
                 value.update(planning_status='unavailable',planning_reason=environment_fault,
                              reference_observation=None,control_observation=None)
             if self.goal_evidence is not None:
-                value['goal_observation'] = self.goal_evidence.update(packet,map_binding)
+                waypoints = (value['request'] or {}).get('route_waypoints')
+                arrival_packet = packet
+                if waypoints is not None and len((route_progress or {}).get('visits',[]))!=len(waypoints):
+                    arrival_packet = dict(packet,recorded_goal_diagnostic=None)
+                value['goal_observation'] = self.goal_evidence.update(arrival_packet,map_binding)
             self.control, self.updated_mono = value, time.monotonic()
 
     def publish_observation(self, record, image):
@@ -286,6 +291,31 @@ def validate(kind,value):
     return copy.deepcopy(value)
 
 
+def validate_agent_route(request, *, preview=False):
+    if 'route_waypoints' not in request:
+        return
+    from navigation.planning.inputs import ordered_route_issue
+
+    issue=ordered_route_issue(request)
+    if issue:raise ValueError(issue)
+    points=request['route_waypoints']
+    context=request.get('route_context')
+    if (not isinstance(context,dict) or set(context)!={'clock_domain','local_identity','map_binding'} or
+            context['clock_domain']!='runtime_live' or not isinstance(context['local_identity'],list) or
+            len(context['local_identity'])!=3 or not isinstance(context['map_binding'],dict) or
+            context['map_binding'].get('valid') is not True or context['map_binding'].get('map_frame')!=request['frame_id'] or
+            request.get('goal_behavior')!='stop'):
+        raise ValueError('invalid_route_context_or_endpoint')
+    if preview:
+        index=request.get('route_index')
+        if type(index) is not int or not 0<=index<len(points):
+            raise ValueError('invalid_route_index')
+    else:
+        stamp=request.get('route_after_stamp_s')
+        if type(stamp) not in (int,float) or not math.isfinite(stamp) or 'route_index' in request:
+            raise ValueError('invalid_route_dispatch_stamp')
+
+
 class CommandInbox:
     def __init__(self,path,safety,*,session=None,agent_execution=False,follow_enabled=False):
         self.agent_state=AgentState()
@@ -320,6 +350,8 @@ class CommandInbox:
 
     def offer(self,kind,value,*,direct_rviz=True):
         value=validate(kind,value)
+        if kind=='goal' and 'route_waypoints' in value:
+            raise ValueError('route_goal_requires_agent_owner')
         with self.lock:
             if len(self.pending)>=64:raise RuntimeError('Command inbox is full')
             if kind in ('goal', 'cancel') and getattr(self.session,'commissioning',None) is not None:
@@ -380,6 +412,7 @@ class CommandInbox:
         if request is not None:
             from navigation.planning.online import goal_request
             request=goal_request(request,allow_local_approach=True)
+            validate_agent_route(request,preview=True)
             if (request.get('mode')!='mapped' or request['request_id'].split(':',1)[0]!=owner):
                 raise ValueError('Manual preview must be a bound mapped goal')
         now=time.monotonic()
@@ -435,6 +468,12 @@ class CommandInbox:
                     raise ValueError('manual_arming_required')
                 if state.get('received_age_s') is None or state['received_age_s']>.5 or not (control.get('map_binding') or {}).get('valid'):
                     raise ValueError('live_navigation_state_unavailable')
+                if 'route_waypoints' in value:
+                    from .control import route_context_matches
+                    validate_agent_route(value)
+                    if (not route_context_matches(value,control.get('agent_mapped_pose')) or
+                            not 0<=control['stamp_s']-value['route_after_stamp_s']<=.5):
+                        raise ValueError('agent_route_dispatch_context_changed')
                 owner=self.agent_owner
                 if owner is None:
                     if active is not None:raise ValueError('another_goal_is_active')
@@ -486,6 +525,7 @@ class CommandInbox:
             active=control.get('request') or {};owner=self.agent_owner
             chassis=self.session.status().get('chassis') or {}
             if (len(self.pending)>=64 or not owner or owner.get('kind')=='follow' or owner.get('held') or
+                    'route_waypoints' in request or 'route_waypoints' in active or
                     type(previous) is not int or owner['goal_revision']!=previous or
                     active.get('request_id')!=owner['request_id'] or active.get('goal_revision')!=previous or
                     request['request_id']!=owner['request_id'] or request['task_id']!=owner['task_id'] or

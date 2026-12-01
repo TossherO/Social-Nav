@@ -157,6 +157,17 @@ class ReferenceJoinTests(unittest.TestCase):
         self.assertEqual(output['velocity'][0],0.)
         self.assertLess(output['velocity'][1],0.)
 
+    def test_terminal_yaw_retains_pivot_through_small_position_drift(self):
+        self.req=dict(self.req,goal=[2.2,2.,0.])
+        reference=self.reference([[2.,2.,0.],[2.2,2.,0.]])
+        self.assertEqual(self.step(reference,[2.125,2.,.35])['reference_join'],'recertified_terminal_rotation')
+        retained=self.step(self.reference(reference['result']['path'],prior=reference),[2.115,2.,.31],[-.004,-.03])
+        self.assertEqual(retained['reference_join'],'recertified_terminal_rotation',retained)
+        self.assertEqual(retained['velocity'][0],0.)
+        self.assertLess(retained['velocity'][1],0.)
+        correction=self.step(reference,[2.115,2.,.03])
+        self.assertNotEqual(correction['reference_join'],'recertified_terminal_rotation')
+
     def test_terminal_reverse_arc_keeps_reference_after_small_tracking_offset(self):
         radius=1.146
         angles=np.linspace(0.,.85,22)

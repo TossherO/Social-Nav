@@ -182,9 +182,14 @@ class RuntimeDisplay:
         connections=getattr(self,'_connections',{}).get(name)
         return 0 if connections is None else connections.epoch
 
-    def submit(self,points,row,people,*,rgb=None,rgb_frame=None,grid=None,clock=None,association=None):
+    def observe_localization(self,row,clock,association):
+        self.buffer.observe(row,clock,association)
+
+    def submit(self,points,row,people,*,rgb=None,rgb_frame=None,grid=None,clock=None,association=None,
+               observe_localization=True):
         began=time.monotonic();identity=tuple(row[k] for k in ('session_id','generation','frame_id','stamp_s'))
-        self.buffer.observe(row,(row['stamp_s'],began) if clock is None else clock,association)
+        if observe_localization:
+            self.observe_localization(row,(row['stamp_s'],began) if clock is None else clock,association)
         if self.subscribed('scan'):
             stride=max(1,int(np.ceil(len(points)/self.buffer.settings['max_scan_points'])))
             self.buffer.offer('scan',identity,lambda:(np.array(points[::stride,:3],copy=True),dict(row)),now=began)

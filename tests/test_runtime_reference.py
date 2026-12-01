@@ -122,6 +122,32 @@ class SearchSceneTests(unittest.TestCase):
 
 
 class SharedReferenceTests(unittest.TestCase):
+    def test_stale_reference_recheck_retries_on_next_fresh_scene(self):
+        from tests.navigation_fixtures import scene_at
+
+        fixture = reference_fixture()
+        source = asset()
+        req = request('mapped', goal=[4., 2., 0.], goal_behavior='stop')
+        with ReferenceRuntime(fixture.cfg, fixture.motion, fixture.geometry,
+                              worker_factory=FakeWorker) as runtime:
+            runtime.update(req, fixture.scene, None, source, now=10.)
+            runtime.tick(now=10., clock_domain='synthetic')
+            job = runtime.worker.job
+            envelope = ReferenceQuery(runtime.planning, fixture.geometry).query(job, fixture.scene, source)
+            self.assertEqual(envelope['result']['status'], 'path_found')
+            runtime.worker.reply(envelope)
+            latest = scene_at(10.1)
+            runtime.update(req, latest, None, source, now=10.1)
+            with unittest.mock.patch.object(runtime, '_new_geometry_issue',
+                    side_effect=ValueError('navigation_prior_future_or_stale')):
+                runtime.tick(now=10.1, clock_domain='synthetic')
+            self.assertIsNone(runtime.worker.job)
+            self.assertEqual(runtime.retry_after_observation, 10.1)
+            runtime.update(req, scene_at(10.2), None, source, now=10.2)
+            runtime.tick(now=10.2, clock_domain='synthetic')
+            self.assertIsNotNone(runtime.worker.job)
+            self.assertEqual(runtime.worker.job['scene'].record['as_of'], 10.2)
+
     def test_standalone_reference_runtime_uses_shared_worker(self):
         fixture=reference_fixture()
         runtime=ReferenceRuntime(fixture.cfg,fixture.motion,fixture.geometry)
@@ -330,7 +356,7 @@ class SharedReferenceTests(unittest.TestCase):
                         else:
                             runtime.worker.reply(envelope)
                         status = observe(second)
-                        if case in ('occupied', 'unknown', 'support_lost', 'pending_on_static_free'):
+                        if case in ('occupied', 'unknown', 'support_lost'):
                             self.assertIsNone(status['result'])
                             self.assertIsNone(status['planning_observation'])
                             reason = ('reference_obstructed_by_new_observation' if case == 'occupied'

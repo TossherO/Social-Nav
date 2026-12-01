@@ -13,6 +13,8 @@ shared_safety_slots: 16
 shared_safety_slot_bytes: 2097152
 # 控制周期，单位为秒。
 control_period_s: 0.1
+# 普通在线导航的检测跟踪目标频率，单位为赫兹。
+live_detector_hz: 7.5
 # 场景导出的目标频率，单位为赫兹。
 scene_export_hz: 1.0
 # 可视化发布设置。

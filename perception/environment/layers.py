@@ -14,7 +14,7 @@ from .occupancy import UNCONFIRMED_HIT, OccupancyTree
 from .dynamic import people_boxes, person_points
 from .ground import GroundTracker
 from .near_field import NearFieldFreeMemory
-from .obstacle_memory import OBSTACLE_TIMING_DEFAULTS, ObstacleMemory, apply_obstacle_memory
+from .obstacle_memory import OBSTACLE_TIMING_DEFAULTS, ObstacleMemory, apply_confirmed_ground_drops, apply_obstacle_memory
 
 
 STATIC_FILTER_MODES = ('geometric', 'none')
@@ -233,20 +233,24 @@ def project_evidence(voxels, floor, support, origin, config, stamp, *, endpoints
     return finish_evidence(occupancy, observed, seen, coverage, bottom, top, floor, support, resolution)
 
 
-def obstacle_endpoints(points, eligible, floor, origin, config, ground_tracking):
+def obstacle_endpoints(points, eligible, floor, origin, config, *, fallback_plane=None):
     """Locate the current scan's obstacle endpoints and their rolling grid cells."""
-    ix = np.floor((points[:, :2]-origin)/config['resolution']).astype(np.intp)
-    inside = np.flatnonzero(eligible & ((ix >= 0) & (ix < np.asarray(floor.shape[::-1]))).all(axis=1))
-    x, y = ix[inside].T
-    points = points[inside]
-    z = floor[y, x].astype(np.float64)
-    if ground_tracking.get('status') == 'tracked':
-        plane = np.asarray(ground_tracking['plane_world'])
+    ij = np.floor((points[:, :2]-origin)/config['resolution']).astype(np.intp)
+    if floor is None:
+        selected = np.flatnonzero(eligible)
+    else:
+        inside = ((ij >= 0) & (ij < np.asarray(floor.shape[::-1]))).all(axis=1)
+        selected = np.flatnonzero(eligible & inside)
+    x, y = ij[selected].T
+    points = points[selected]
+    z = np.full(len(points), np.nan) if floor is None else floor[y, x].astype(np.float64)
+    if fallback_plane is not None:
+        plane = np.asarray(fallback_plane)
         missing = ~np.isfinite(z)
         z[missing] = points[missing, :2] @ plane[:2] + plane[2]
     height = points[:, 2]-z
     obstacle = (height >= config['min_obstacle_height_m']) & (height <= config['max_height_m'])
-    return inside[obstacle], y[obstacle], x[obstacle]
+    return selected[obstacle], y[obstacle], x[obstacle]
 
 
 def view_distance_fields(occupancy, resolution):
@@ -328,6 +332,9 @@ class LocalEnvironmentMap:
             self.ground_trusted = np.zeros((size,size), dtype=bool)
             self.ground_conflicts=np.zeros((size,size),bool)
             self.ground_conflict_heights=np.full((size,size),np.nan,np.float32)
+            self.ground_drop_count=np.zeros((size,size),np.uint8)
+            self.ground_drop_stamp=np.full((size,size),-np.inf)
+            self.ground_drop_z=np.full((size,size),np.nan,np.float32)
         else:
             dx, dy = np.rint((self.origin-origin)/resolution).astype(int)
             if dx or dy:
@@ -336,6 +343,9 @@ class LocalEnvironmentMap:
                 self.ground_trusted = shift_array(self.ground_trusted,dx,dy,False)
                 self.ground_conflicts=shift_array(self.ground_conflicts,dx,dy,False)
                 self.ground_conflict_heights=shift_array(self.ground_conflict_heights,dx,dy,np.nan)
+                self.ground_drop_count=shift_array(self.ground_drop_count,dx,dy,0)
+                self.ground_drop_stamp=shift_array(self.ground_drop_stamp,dx,dy,-np.inf)
+                self.ground_drop_z=shift_array(self.ground_drop_z,dx,dy,np.nan)
         was_pending=self.ground_tracker.history_suspended
         plane,status = self.ground_tracker.fit(world,sensor,config)
         tracked=status['status']!='disabled'
@@ -351,6 +361,7 @@ class LocalEnvironmentMap:
             observations.append((ij,observed,verified))
             if verified:history_cells=ij
         comparison_cells=[ij for ij,_,_ in observations]
+        pending_window=max(.25,2./config['update_hz'])
         if plane is not None:
             # Plane-consistent returns outside the spatial fit remain eligible
             # for occupancy projection. Only fit inliers seed conflict history.
@@ -372,12 +383,17 @@ class LocalEnvironmentMap:
             cells=np.concatenate(comparison_cells,axis=0)
             x,y=cells.T
             old_heights,_=self._ground_support(trusted,cells=(y,x))
-            references=np.where(self.ground_conflicts[y,x],self.ground_conflict_heights[y,x],old_heights)
+            has_reference=self.ground_conflicts[y,x] | (stamp-self.ground_drop_stamp[y,x]<=pending_window)
+            references=np.where(has_reference,self.ground_conflict_heights[y,x],old_heights)
         compared=0;localized=False
         offset=0
+        low_ground=np.full((size,size),np.inf,np.float32)
+        unverified_low=np.zeros((size,size),bool)
+        agrees=np.zeros((size,size),bool)
         for ij,observed,verified in observations:
             x,y=ij.T
-            reference=references[offset:offset+len(ij)]
+            rows=slice(offset,offset+len(ij))
+            reference=references[rows]
             offset+=len(ij)
             known=np.isfinite(reference)
             if verified:
@@ -389,11 +405,30 @@ class LocalEnvironmentMap:
             # scan, timeout or rejected plane leaves the original mark intact.
             if verified and plane is not None:
                 same=np.abs(difference)<=config['ground_tolerance_m']
-                self.ground_conflicts[y[same],x[same]]=False
+                agrees[y[same],x[same]]=True
             lower=difference < -config['ground_tracking']['height_tolerance_m']
-            new=lower&~self.ground_conflicts[y,x]
+            if not verified:
+                # Low sampling candidates can veto this cell for this scan
+                # even when fitting failed. Only verified ground can vote.
+                unverified_low[y[lower],x[lower]]=True
+                continue
+            new=lower&~has_reference[rows][known]
             self.ground_conflict_heights[y[new],x[new]]=reference[new]
-            self.ground_conflicts[y[lower],x[lower]]=True
+            np.minimum.at(low_ground,(y[lower],x[lower]),observed[known,2][lower])
+        lower_now=np.isfinite(low_ground)
+        agrees &= ~(lower_now|unverified_low)
+        self.ground_conflicts[agrees]=False
+        self.ground_drop_count[agrees]=0
+        self.ground_drop_stamp[agrees]=-np.inf
+        y,x=np.nonzero(lower_now & ~self.ground_conflicts)
+        consistent=(stamp-self.ground_drop_stamp[y,x]<=pending_window)&(
+            abs(low_ground[y,x]-self.ground_drop_z[y,x])<=config['ground_tolerance_m'])
+        # Count distinct scans rather than repeated endpoints in the same cell.
+        self.ground_drop_count[y,x]=np.where(consistent,np.minimum(self.ground_drop_count[y,x],2)+1,1)
+        self.ground_drop_stamp[y,x]=stamp
+        self.ground_drop_z[y,x]=low_ground[y,x]
+        confirmed=self.ground_drop_count[y,x]>=3
+        self.ground_conflicts[y[confirmed],x[confirmed]]=True
         pending=bool(status.get('history_suspended'))
         if pending and not was_pending:self.ground_global_suspended=not localized
         elif not pending and plane is not None:self.ground_global_suspended=False
@@ -406,9 +441,14 @@ class LocalEnvironmentMap:
             if self.near_field:self.near_field.reset()
         if self.ground_global_suspended:
             blocked=np.ones((size,size),bool)
-        elif self.ground_conflicts.any():
-            blocked=cv2.dilate(self.ground_conflicts.astype(np.uint8),self.ground_conflict_kernel).astype(bool)
         else:blocked=np.zeros((size,size),bool)
+        if not self.ground_global_suspended:
+            pending_cells=stamp-self.ground_drop_stamp<=pending_window
+            seeds=self.ground_conflicts|pending_cells
+            if seeds.any():
+                blocked=cv2.dilate(seeds.astype(np.uint8),self.ground_conflict_kernel).astype(bool)
+                blocked[agrees]=False
+            blocked|=unverified_low
         if plane is not None:
             x,y=projection_cells.T
             if tracked:
@@ -424,6 +464,9 @@ class LocalEnvironmentMap:
                 # Evaluate the plane at each observed cell's center, giving
                 # all inliers in one cell the same stored height.
                 x,y=history_cells.T
+                kept=~blocked[y,x]
+                x,y=x[kept],y[kept]
+                history_cells=history_cells[kept]
                 centers=origin+(history_cells+.5)*resolution
                 self.ground_z[y,x]=centers @ plane[:2] + plane[2]
                 self.ground_seen[y,x]=stamp
@@ -534,7 +577,8 @@ class LocalEnvironmentMap:
                 transient = person_points(world, boxes, floor, origin, config)
             person_status.update(masked_points=int(transient.sum()), transient_ttl_s=config['dynamic']['transient_ttl_s'])
         hit_mask = transient.astype(np.uint8)
-        endpoints, y, x = obstacle_endpoints(world, ~transient, floor, origin, config, ground_status)
+        fallback_plane = ground_status.get('plane_world') if ground_status.get('status') == 'tracked' else None
+        endpoints, y, x = obstacle_endpoints(world, ~transient, floor, origin, config, fallback_plane=fallback_plane)
         cells, point_cells = np.unique(y*size+x,return_inverse=True)
         y,x = np.divmod(cells,size)
         timing = self.obstacle_timing
@@ -598,10 +642,16 @@ class LocalEnvironmentMap:
             hits[y,x] = True
             hits.flags.writeable = False
             self.support_observation['current_obstacle_hits'] = hits
+        if static_asset is not None:
+            # Same rolling lattice and ground heights as the current hit raster.
+            floor.flags.writeable = False
+            self.support_observation['ground_z'] = floor
+        drop_dates=(np.where(self.ground_conflicts,self.ground_drop_stamp,-np.inf)
+                    if self.ground_conflicts is not None and self.ground_conflicts.any() else None)
         layers = self.tree.project(floor,support,origin,config,stamp,endpoints=view_points,
             view_metadata=metadata,near_field=self.near_field if backend=='cuda' else None,
             transient_mask=view_mask,device=device,metrics=metrics,ground_conflict=self.ground_conflict_view,
-            obstacle_projection=projection if backend=='cuda' else None)
+            obstacle_projection=projection if backend=='cuda' else None,confirmed_drop_dates=drop_dates)
         if projection is not None and backend=='cuda':
             self.obstacles.clear(self.tree.obstacle_fresh_free)
         if self.near_field and backend=='cuda':
@@ -619,11 +669,14 @@ class LocalEnvironmentMap:
         if self.near_field and backend=='cpu':
             snapshot=self.near_field.update(snapshot,view_points,transient_mask=view_mask,
                 person_only=getattr(self.tree,'person_only',None))
-        if projection is not None and backend=='cpu':
+        if backend=='cpu' and (projection is not None or drop_dates is not None):
             updated = {key:value.copy() for key,value in snapshot.layers.items()}
-            free_ray_columns = self.tree.free_ray_columns(projection[2],projection[3],floor,ray_support,origin,config)
-            fresh_free = apply_obstacle_memory(updated,projection,free_ray_columns)
-            self.obstacles.clear(fresh_free)
+            if projection is not None:
+                free_ray_columns = self.tree.free_ray_columns(projection[2],projection[3],floor,ray_support,origin,config)
+                fresh_free = apply_obstacle_memory(updated,projection,free_ray_columns)
+                self.obstacles.clear(fresh_free)
+            if drop_dates is not None:
+                apply_confirmed_ground_drops(updated,drop_dates)
             updated.update(view_distance_fields(updated['occupancy'],resolution))
             snapshot = GridSnapshot(snapshot.metadata,updated)
         if 'person_background_free' in snapshot.layers:

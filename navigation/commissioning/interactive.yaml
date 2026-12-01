@@ -1,7 +1,7 @@
 # 二楼定位图、人工修订后的静态图及对应的语义标注。
-map: outputs/perception/floor_height_optimization_20261130/anchored/mapping/map
-static_map: outputs/perception/floor_height_optimization_20261130/anchored/static_reviewed
-catalog: outputs/decision/agent/floor2_ground_overlap/floor2_catalog_reviewed.json
+map: outputs/perception/floor2/mapping/map
+static_map: outputs/perception/floor2/static_map
+catalog: outputs/decision/agent/floor2/floor2_catalog_reviewed.json
 # 未指定 coverage 时，根据当前定位图自动生成全图关联范围。
 # 初始化时参考的高度和姿态提示文件。
-initial_pose_hint: outputs/perception/floor_height_optimization_20261130/anchored/reviewed_height_hint.json
+initial_pose_hint: outputs/perception/floor2/reviewed_height_hint.json

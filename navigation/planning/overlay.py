@@ -4,7 +4,35 @@ import numpy as np
 from perception.environment.context import fingerprint
 from perception.environment.geometry import square_overlaps
 from perception.environment.layers import GridSnapshot
-from perception.environment.obstacle_memory import EXPIRY_LAYER
+
+
+def flat_navigation(grid):
+    return (grid.metadata.get('navigation_fusion') or {}).get('method') == 'flat_static_map'
+
+
+def unresolved_obstacles(raw):
+    """Keep expiry evidence unless the detailed map verified its static free baseline."""
+    from perception.environment.obstacle_memory import EXPIRY_LAYER
+    pending=raw.layers.get(EXPIRY_LAYER)
+    proof=raw.metadata.get('navigation_fusion') or {}
+    if pending is None or not proof.get('static_free_baseline') or flat_navigation(raw):
+        return pending
+    source=raw.layers['navigation_source']
+    restored=(raw.layers['navigation_occupancy']==0)&((source==3)|(source==4))
+    return pending&~restored
+
+
+def current_contact(local, raw):
+    """Project live obstacles once. The destination already contains static walls."""
+    if not flat_navigation(raw):
+        return local
+    cells=local.layers['occupancy']
+    static_only=(cells==100)&(raw.layers['navigation_source']==5)&(raw.layers['occupancy']!=100)
+    if not static_only.any():
+        return local
+    live=cells.copy()
+    live[static_only]=-1
+    return GridSnapshot(local.metadata,dict(occupancy=live))
 
 
 def overlap_states(points, rotation, target_resolution, local, raw):
@@ -150,12 +178,13 @@ def reference_overlay(prior, local, raw, local_from_map, scene, *, people_contac
     report=dict(source_scene=scene.record['input_fingerprint'],source_as_of=scene.record['as_of'],
         source_layers=scene.record['geometry']['layer_binding'],source_prior=prior.metadata['snapshot_id'],
         local_from_map=transform.tolist(),projection='positive_area_SE2_overlap_at_current_base',
-        unknown_to_free=0,occupied_overlaps_rejected=0,current_occupied_added=0,obstacle_expiry_unknown_cells=0,
+        unknown_to_free=0,occupied_overlaps_rejected=0,current_occupied_added=0,
         persistent=False,hard_static_occupied_preserved=True,
         free_source='raw_local_free_and_verified_navigation_free')
     association=np.asarray(scene.record['prior']['map_from_local'])
     if np.arccos(np.clip(association[2,2],-1.,1.))>.15:
         return prior,dict(report,status='unavailable',reason='map_local_tilt_exceeds_planar_limit')
+    local=current_contact(local,scene.geometry)
     y,x,points,hit,free,rejected=reference_overlay_cells(prior,local,raw,transform)
     if people_contact is not None:
         # Only verified free background can support a route behind a tracked person.
@@ -164,21 +193,21 @@ def reference_overlay(prior, local, raw, local_from_map, scene, *, people_contac
             prior,local,people_contact,raw,transform,y,x,points,hit,free)
     if not len(x):return prior,dict(report,status='outside_prior')
     old=prior.layers['occupancy'][y,x]
-    changed_hit=hit&(old!=100)
-    expiry=project_expiry_unknown(prior,local,transform,points,scene.geometry.layers.get(EXPIRY_LAYER))
     conditional=prior.layers.get('conditional_obstacle')
-    conditional_cells=conditional[y,x] if conditional is not None else np.zeros(len(x),bool)
-    expiry&=~hit&((old!=100)|conditional_cells)
-    free&=~expiry
-    # Expiry blocks conditional search until local free space is observed again.
-    clear_conditional=conditional_cells&(hit|expiry)
+    soft=conditional[y,x] if conditional is not None and not flat_navigation(scene.geometry) else np.zeros(len(x),bool)
+    pending=project_expiry_unknown(prior,local,transform,points,unresolved_obstacles(scene.geometry))
+    pending&=((old!=100)|soft)&~hit
+    free&=~pending
+    report['pending_reobservation']=int(pending.sum())
+    changed_hit=hit&(old!=100)
+    clear_conditional=(hit|pending)&soft
     report.update(status='valid',unknown_to_free=int(free.sum()),current_occupied_added=int(changed_hit.sum()),
-                  occupied_overlaps_rejected=rejected,obstacle_expiry_unknown_cells=int(expiry.sum()))
-    if not (free|changed_hit|clear_conditional|(expiry&(old!=-1))).any():return prior,report
+                  occupied_overlaps_rejected=rejected)
+    if not (free|changed_hit|clear_conditional|pending).any():return prior,report
     cells=prior.layers['occupancy'].copy()
     cells[y[free],x[free]]=0
-    cells[y[expiry],x[expiry]]=-1
     cells[y[hit],x[hit]]=100
+    cells[y[pending],x[pending]]=-1
     cells.flags.writeable=False;layers=dict(occupancy=cells)
     if conditional is not None:
         conditional=conditional.copy();conditional[y[clear_conditional],x[clear_conditional]]=False

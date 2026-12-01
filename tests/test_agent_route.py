@@ -162,10 +162,10 @@ class AgentRouteTests(unittest.TestCase):
         self.assertEqual(self.session.revalidate_route(call,context)['status'],'accepted')
         self.assertIsNotNone(self.session.skill.record['handle'])
 
-    def test_route_remains_unsupported_in_live_scope(self):
+    def test_route_remains_unsupported_in_shadow_scope(self):
         self.session.call('record_task',goals=[dict(goal_id='loop',kind='route',target_id='lobby_area',description='绕一圈')])
         view=query_map(self.session);context=self.session.context()
-        self.nav.scope='live'
+        self.nav.scope='shadow'
         call=dict(tool='navigate_route',arguments=dict(goal_id='loop',view_id=view,orientation_source='autonomous',
                   waypoints=self.points(),final_yaw=0.,waypoint_reason='合成测试需要逐段验证'))
         self.assertEqual(self.session.revalidate_route(call,context)['reason'],'route_execution_not_supported_by_adapter')
@@ -293,6 +293,12 @@ class AgentRouteTests(unittest.TestCase):
         result=reference_request(handle,[2,2,1],route,1,catalog,require_yaw=False)
         self.assertEqual(result['goal'],[2,2])
         self.assertEqual(result['goal_behavior'],'stop')
+        first=reference_request(handle,[2,2,1],route,0,catalog,require_yaw=False)
+        self.assertEqual(first['goal'],result['goal'])
+        self.assertEqual(first['request_id'],result['request_id'])
+        self.assertEqual(first['goal_revision'],result['goal_revision'])
+        self.assertEqual(first['route_waypoints'],[[1,1],[2,2]])
+        self.assertEqual((first['route_index'],result['route_index']),(0,1))
 
     def test_route_rejects_changed_source_instead_of_using_old_view(self):
         self.session.call('record_task',goals=[dict(goal_id='loop',kind='route',target_id='lobby_area',

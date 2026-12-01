@@ -17,7 +17,7 @@ def runtime_settings(path):
         raise ValueError('observation_vehicle_profile must be a vehicle profile path or null')
     for pool in ('scan', 'safety'):
         validate_pool_capacity(settings[f'shared_{pool}_slots'], settings[f'shared_{pool}_slot_bytes'])
-    for key in ('control_period_s', 'scene_export_hz', 'sensor_input_timeout_s', 'startup_timeout_s', 'finalization_timeout_s'):
+    for key in ('control_period_s', 'live_detector_hz', 'scene_export_hz', 'sensor_input_timeout_s', 'startup_timeout_s', 'finalization_timeout_s'):
         value = settings[key]
         if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
             raise ValueError('Positive finite runtime setting required: ' + key)

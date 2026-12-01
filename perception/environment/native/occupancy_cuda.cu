@@ -30,7 +30,7 @@ template<class T> struct Buffer {
 };
 struct Voxel {
     double stamp, hit_stamp, ordinary_stamp=-INFINITY;
-    float odds;
+    float odds, highest_hit=-INFINITY;
     uint8_t valid;
     PointEvidence evidence;
     bool last_free_ray;
@@ -92,6 +92,22 @@ __global__ void prepare(Voxel* voxels,unsigned* flags,Grid now,Grid previous,boo
 __device__ void mark(unsigned* flags,Grid grid,int3 key,unsigned value) {
     if(grid.contains(key)) atomicOr(flags+grid.slot(key),value);
 }
+// Keep the ray/evidence flags in five bits and the highest endpoint's
+// fractional height within the voxel in the remaining bits.
+constexpr unsigned height_steps=(1u<<27)-2;
+__device__ void mark_hit(unsigned* flags,Grid grid,int3 key,unsigned evidence,float z) {
+    if(!grid.contains(key))return;
+    double fraction=fmax(0.,fmin(1.,double(z)/grid.resolution-key.z));
+    unsigned height=(1u+unsigned(fraction*height_steps+.5))<<5;
+    auto ptr=flags+grid.slot(key);
+    unsigned old=atomicOr(ptr,0u),previous;
+    do {
+        previous=old;
+        unsigned value=max(previous&~31u,height)|(previous&31u)|evidence;
+        if(value==previous)break;
+        old=atomicCAS(ptr,previous,value);
+    } while(old!=previous);
+}
 __global__ void trace(unsigned* flags,Grid grid,const float* xyz,int n,float3 origin,const float* origins,
                       int stride,double maxrange,const uint8_t* transient,bool omit) {
     int i=blockIdx.x*blockDim.x+threadIdx.x; if(i>=n) return;
@@ -103,8 +119,8 @@ __global__ void trace(unsigned* flags,Grid grid,const float* xyz,int n,float3 or
     int3 endpoint=grid.coordinate(p);
     if(length<=maxrange && grid.inside(p) && key_valid(endpoint)) {
         const int evidence=transient?transient[i]:OrdinaryHit;
-        if(evidence==UnconfirmedHit) mark(flags,grid,endpoint,8);
-        else if(evidence==OrdinaryHit || !omit) mark(flags,grid,endpoint,evidence==MovablePersonHit?2:4);
+        if(evidence==UnconfirmedHit) mark_hit(flags,grid,endpoint,8,p.z);
+        else if(evidence==OrdinaryHit || !omit) mark_hit(flags,grid,endpoint,evidence==MovablePersonHit?2:4,p.z);
         else mark(flags,grid,endpoint,16);
     }
     if(!stride || i%stride) return;
@@ -137,10 +153,10 @@ __global__ void trace(unsigned* flags,Grid grid,const float* xyz,int n,float3 or
         if(grid.inside(grid.center(current))) mark(flags,grid,current,1);
     }
 }
-__global__ void apply(Voxel* voxels,const unsigned* flags,int size,double stamp,int* count,bool invalidate_free) {
+__global__ void apply(Voxel* voxels,const unsigned* flags,Grid grid,double stamp,int* count,bool invalidate_free) {
     __shared__ int counts[256];
     int i=blockIdx.x*blockDim.x+threadIdx.x,valid=0;
-    if(i<size) {
+    if(i<grid.size()) {
         auto& v=voxels[i]; unsigned f=flags[i];
         if(f&15) {
             bool hit=f&14;
@@ -151,10 +167,17 @@ __global__ void apply(Voxel* voxels,const unsigned* flags,int size,double stamp,
             v.stamp=stamp; v.valid=1;
             v.last_free_ray=!hit;
             if(hit) {
+                // The flags are indexed by cyclic slot, so recover the
+                // world Z key for this slot independently of the XY origin.
+                int mod_z=i/(grid.dim.x*grid.dim.y);
+                int offset=(mod_z-grid.lo.z%grid.dim.z+grid.dim.z)%grid.dim.z;
+                float z=float((grid.lo.z+offset+double((f>>5)-1)/height_steps)*grid.resolution);
+                v.highest_hit=fmaxf(v.highest_hit,z);
                 v.evidence=(f&4)?OrdinaryHit:(f&8)?UnconfirmedHit:MovablePersonHit;
                 v.hit_stamp=stamp;
                 if(v.evidence==OrdinaryHit)v.ordinary_stamp=stamp;
             }
+            if(v.odds<=0.f)v.highest_hit=-INFINITY;
         }
         // A physical return still invalidates free proof when its occupancy is tracked separately.
         if(f&16)v.last_free_ray=false;
@@ -198,10 +221,14 @@ __global__ void project_voxels(const Voxel* voxels,Grid grid,const double* floor
     if(!isfinite(floor[i])) return;
     int first=ceil((floor[i]+p.minimum)/p.resolution-.5-1e-5);
     int last=::floor((floor[i]+p.maximum)/p.resolution-.5+1e-5);
-    if(k.z<first || k.z>last) return;
+    if(k.z<first-1 || k.z>last)return;
     float probability=1.f-1.f/(1.f+expf(v.odds));
-    if(probability>=float(p.occupied)) hit(output,size,i,h);
-    if(probability<=float(p.free)) {
+    if(probability>=float(p.occupied)) {
+        const double measured=lower_boundary_height(h,v.highest_hit,floor[i],p.resolution,p.minimum);
+        if(measured==h ? k.z>=first : measured>=p.minimum && measured<=p.maximum)
+            hit(output,size,i,measured);
+    }
+    if(probability<=float(p.free) && k.z>=first) {
         int bin=k.z-first;
         atomicExch(free+i*p.bins+bin,1);
     }
@@ -244,7 +271,7 @@ __global__ void free_ray_columns(Voxel* voxels, Grid grid, const int32_t* column
         const float free_odds=logf(free_probability/(1.f-free_probability))-1e-5f;
         for(int j=0;j<count;++j,++voxel.z) {
             auto& v=voxels[grid.slot(voxel)];
-            v.odds=fminf(v.odds,free_odds);v.ordinary_stamp=-INFINITY;
+            v.odds=fminf(v.odds,free_odds);v.ordinary_stamp=-INFINITY;v.highest_hit=-INFINITY;
         }
     }
     out[i]=clear;
@@ -273,8 +300,8 @@ __global__ void person_voxels(const Voxel* voxels,Grid grid,const double* ground
     int j=blockIdx.x*blockDim.x+threadIdx.x;if(j>=grid.size())return;
     const auto& v=voxels[grid.slot(grid.key(j))];if(!v.valid)return;
     float probability=1.f-1.f/(1.f+expf(v.odds));if(probability<float(p.occupied))return;
-    float3 xyz=grid.center(grid.key(j));int i=cell(xyz.x,xyz.y,p);if(i<0)return;
-    double h=double(xyz.z)-ground[i];
+    int3 key=grid.key(j);float3 xyz=grid.center(key);int i=cell(xyz.x,xyz.y,p);if(i<0)return;
+    double h=lower_boundary_height(double(xyz.z)-ground[i],v.highest_hit,ground[i],p.resolution,p.minimum);
     if(isfinite(h) && h>=p.minimum && h<=p.maximum)atomicOr(tags+i,v.evidence==MovablePersonHit && stamp-v.ordinary_stamp>ordinary_ttl?1u:2u);
 }
 __global__ void person_endpoints(const double* xyz,int n,const uint8_t* moving,const double* ground,Projection p,unsigned* tags) {
@@ -303,6 +330,9 @@ int navigation_support(const int8_t* raw,const double* seen,const double* prior,
 extern "C" {
 int sn_occupancy_uncertain_person_hits() { return 1; }
 int sn_occupancy_local_ground_conflicts() { return 1; }
+int sn_occupancy_manual_free_support() { return 1; }
+int sn_occupancy_static_free_baseline() { return 1; }
+int sn_occupancy_lower_boundary_returns() { return 1; }
 int sn_navigation_support_with_measured_clear(const int8_t* raw,const double* seen,const double* prior,
     const double* previous,double* hits,double* out,uint8_t* allowed,const double* points,
     const uint8_t* moving,const uint8_t* conflicts,const uint8_t* cleared,
@@ -357,7 +387,7 @@ int sn_occupancy_update_masked(void* ptr,const float* xyz,int n,const double* or
         if(n) trace<<<blocks(n),256>>>(t.flags.data,next,t.points.data,n,make_float3(origin[0],origin[1],origin[2]),
             origins?t.origins.data:nullptr,stride,maxrange,transient?t.transient.data:nullptr,omit);
         check(cudaMemset(t.count_device.data,0,sizeof(int)));
-        apply<<<blocks(size),256>>>(t.voxels.data,t.flags.data,size,stamp,t.count_device.data,t.hit_invalidates_free);
+        apply<<<blocks(size),256>>>(t.voxels.data,t.flags.data,next,stamp,t.count_device.data,t.hit_invalidates_free);
         check(cudaGetLastError()); check(cudaMemcpy(&t.count,t.count_device.data,sizeof(int),cudaMemcpyDeviceToHost));
         t.grid=next; t.initialized=true;
         if(t.count>maxvoxels) { t.initialized=false; t.count=0; throw std::runtime_error("Occupancy voxel budget exceeded; map was reset to unknown"); }

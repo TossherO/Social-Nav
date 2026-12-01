@@ -41,7 +41,35 @@ def height_column(backend, *, dtype=np.float32, ground=-.87, shift=0, missing=()
         tree.close()
 
 
+def check_retained_lower_boundary(test, backend):
+    config = load_config()
+    floor = np.array([[.018, -.04, .018, .018]])
+    support = np.ones_like(floor, dtype=bool)
+    ground_only = [.05, .05, .112]
+    low_obstacle = [.15, .05, .095]
+    mixed = [[.25, .05, .112], [.25, .05, .145]]
+    high = [.35, .05, 1.43]
+    tree = OccupancyTree(.1, backend=backend)
+    try:
+        for stamp in (1., 1.1):
+            tree.update([ground_only, low_obstacle, *mixed, high], [0, 0, .6],
+                        [-1, -1, -1, 1, 1, 2], stamp, config, rays=False, read=False)
+        # The next scan has no current obstacle endpoint. An actual low
+        # obstacle in the same voxel as a new ground hit stays occupied.
+        tree.update([ground_only, mixed[0]], [0, 0, .6], [-1, -1, -1, 1, 1, 2],
+                    1.2, config, rays=False, read=False)
+        result = tree.project(floor, support, [0, 0], config, 1.2, endpoints=np.empty((0, 3)))
+        np.testing.assert_array_equal(result['occupancy'][0], [-1, 100, 100, 100])
+        np.testing.assert_allclose(result['obstacle_min_z'][0, 1:3], [.135, .127], atol=1e-6)
+        test.assertTrue(np.isnan(result['obstacle_max_z'][0, 0]))
+    finally:
+        tree.close()
+
+
 class HeightCoverageTests(unittest.TestCase):
+    def test_retained_lower_boundary_uses_measured_returns(self):
+        check_retained_lower_boundary(self, 'cpu')
+
     def test_complete_free_column_is_stable_at_bin_edges_and_world_shifts(self):
         for dtype in (np.float32, np.float64):
             for ground in (-.87, -.8701, -.87000001, -.86999999):

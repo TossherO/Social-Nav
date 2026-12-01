@@ -52,6 +52,8 @@ def goal_binding(request):
     if 'map_keepout_circle' in request:value['map_keepout_circle']=request['map_keepout_circle']
     if 'follow_last_evidence_binding' in request:
         value['follow_last_evidence_binding']=request['follow_last_evidence_binding']
+    for field in ('route_waypoints','route_checkpoint_indices','route_context','route_after_stamp_s'):
+        if field in request:value[field]=request[field]
     return fingerprint(value)
 
 

@@ -3,7 +3,7 @@ import queue
 import threading
 import unittest
 
-from runtime.scan_inbox import LatestScanInbox
+from runtime.scan_inbox import LatestScanInbox,ScanCadence
 
 
 class Wire:
@@ -23,6 +23,35 @@ def scan(index,*,health=0,generation=0):
 
 
 class ScanInboxTests(unittest.TestCase):
+    def test_rate_accepts_small_stamp_jitter_once_per_slot_and_resets_on_new_identity(self):
+        rate=ScanCadence(10)
+        row=dict(session_id='test',generation=0,frame_id='odom')
+        for nanos,expected in [(0,True),(99_749_000,True),(100_050_000,False),(198_000_000,True),
+                               (199_999_900,False),(500_300_000,True),(500_500_000,False)]:
+            row['stamp_ns']=nanos
+            self.assertEqual(rate.due(row),expected)
+            if expected:rate.record(row)
+            self.assertEqual(row['stamp_ns'],nanos)
+        self.assertTrue(rate.due(dict(row,generation=1,stamp_ns=0)))
+
+    def test_phase_drift_and_fractional_rate_select_each_slot_once(self):
+        for rate_hz,expected in [(10,400),(7.5,300)]:
+            cadence=ScanCadence(rate_hz)
+            chosen=[]
+            for index in range(400):
+                row=dict(session_id='test',generation=0,frame_id='odom',
+                         stamp_ns=index*99_990_000+(index%3)*200_000)
+                if cadence.due(row):
+                    chosen.append(row['stamp_ns'])
+                    cadence.record(row)
+                self.assertFalse(cadence.due(row))
+            self.assertEqual(len(chosen),expected)
+        archive=ScanCadence(10,centered=False)
+        row=dict(session_id='test',generation=0,frame_id='odom',stamp_ns=0)
+        archive.record(row)
+        self.assertFalse(archive.due(dict(row,stamp_ns=98_000_000)))
+        self.assertTrue(archive.due(dict(row,stamp_ns=99_999_500)))
+
     def test_replacement_releases_only_pending_and_preserves_every_pose(self):
         wire=Wire();observed=[];complete=threading.Event()
         def observe(packet):

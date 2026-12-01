@@ -5,7 +5,7 @@ import ctypes as C
 import numpy as np
 
 from .near_field import HISTORY_DTYPES
-from .obstacle_memory import EXPIRY_LAYER, apply_obstacle_memory
+from .obstacle_memory import EXPIRY_LAYER, apply_confirmed_ground_drops, apply_obstacle_memory
 from .occupancy import UNCONFIRMED_HIT
 
 
@@ -82,7 +82,8 @@ def _decode_layers(out, *, policy, people, device):
 
 def native_view(tree, floor, support, origin, config, stamp, endpoints, *, required=None,
                 source_layers=None, metadata=None, policy=None, transient_mask=None,
-                device=None, metrics=None,ground_conflict=None,obstacle_projection=None):
+                device=None, metrics=None,ground_conflict=None,obstacle_projection=None,
+                confirmed_drop_dates=None):
     """Project evidence, decode layers and return the near-field description."""
     people = source_layers is None and policy is not None and transient_mask is not None
     if device is not None:
@@ -186,14 +187,18 @@ def native_view(tree, floor, support, origin, config, stamp, endpoints, *, requi
         else:
             metrics.transfer('d2d', out.numel() * out.element_size(), 'environment_owned_device_layers')
 
-    if obstacle_projection is not None:
+    if obstacle_projection is not None or confirmed_drop_dates is not None:
         columns = {name:out[index] for index,name in enumerate(VIEW_DTYPES) if index<11 or policy is not None}
         if people:
             columns['person_background_free'] = out[16]
-        ray_support = (support==1) & (not (metadata or {}).get('ground_tracking',{}).get('history_suspended'))
-        free_ray_columns = tree.free_ray_columns(obstacle_projection[2],obstacle_projection[3],
-                                                floor,ray_support,origin,config,metrics=metrics)
-        fresh_free = apply_obstacle_memory(columns,obstacle_projection,free_ray_columns,device=device)
+        fresh_free = None
+        if obstacle_projection is not None:
+            ray_support = (support==1) & (not (metadata or {}).get('ground_tracking',{}).get('history_suspended'))
+            free_ray_columns = tree.free_ray_columns(obstacle_projection[2],obstacle_projection[3],
+                                                    floor,ray_support,origin,config,metrics=metrics)
+            fresh_free = apply_obstacle_memory(columns,obstacle_projection,free_ray_columns,device=device)
+        if confirmed_drop_dates is not None:
+            apply_confirmed_ground_drops(columns,confirmed_drop_dates,device=device,metrics=metrics)
         if device is None:
             from .layers import view_distance_fields
             for name,value in view_distance_fields(columns['occupancy'],config['resolution']).items():
@@ -206,8 +211,9 @@ def native_view(tree, floor, support, origin, config, stamp, endpoints, *, requi
             refresh.argtypes = [C.c_void_p,C.c_void_p,C.c_int,C.c_int,C.c_double,C.c_void_p]
             if refresh(tree.ptr,out.data_ptr(),*floor.shape,config['resolution'],current.cuda_stream)<0:
                 raise RuntimeError(tree.lib.sn_occupancy_error().decode())
-            tree.obstacle_fresh_free = fresh_free.cpu().numpy() if obstacle_projection[2].any() else None
-            if metrics is not None:
+            tree.obstacle_fresh_free = (fresh_free.cpu().numpy()
+                                        if fresh_free is not None and obstacle_projection[2].any() else None)
+            if metrics is not None and obstacle_projection is not None:
                 metrics.transfer('h2d',sum(a.nbytes for a in (*obstacle_projection[:3],obstacle_projection[4],
                                   free_ray_columns)),'environment_obstacle_retention')
                 if tree.obstacle_fresh_free is not None:

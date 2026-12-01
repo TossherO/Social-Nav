@@ -14,9 +14,10 @@ class DeviceGridSnapshot:
     _layers: dict
     ready: object
     owner: str
+    host: object = None
 
     @classmethod
-    def seal(cls, metadata, layers):
+    def seal(cls, metadata, layers, *, host=None):
         import torch
 
         if not layers or any(
@@ -29,7 +30,10 @@ class DeviceGridSnapshot:
             raise ValueError('A device snapshot belongs to one GPU')
         ready = torch.cuda.Event()
         ready.record(torch.cuda.current_stream(next(iter(devices))))
-        return cls(copy.deepcopy(metadata), dict(layers), ready, uuid.uuid4().hex)
+        if host is not None and (host.metadata != metadata or
+                                 any(values.flags.writeable for values in host.layers.values())):
+            raise ValueError('Host fallback must share the sealed device observation')
+        return cls(copy.deepcopy(metadata), dict(layers), ready, uuid.uuid4().hex, host)
 
     def consume(self, stream=None):
         """Trusted same-process consumers only; no producer may mutate sealed tensors."""
@@ -46,10 +50,13 @@ class DeviceGridSnapshot:
         """Export only the named consumer's fields and return read-only CPU arrays."""
         if not consumer:
             raise ValueError('Host export needs a named consumer')
-        selected = tuple(self._layers if fields is None else fields)
+        available = self._layers if self.host is None else self.host.layers
+        selected = tuple(available if fields is None else fields)
         if (not selected or len(set(selected)) != len(selected) or
-                any(k not in self._layers for k in selected)):
+                any(k not in available for k in selected)):
             raise ValueError('Invalid device layer selection')
+        if self.host is not None:
+            return GridSnapshot(copy.deepcopy(self.metadata), {name:available[name] for name in selected})
         import torch
         layers = self.consume()
         values=[layers[name].detach().contiguous().view(torch.uint8).reshape(-1) for name in selected]

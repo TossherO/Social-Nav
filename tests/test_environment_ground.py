@@ -328,6 +328,52 @@ class FloorTests(unittest.TestCase):
         model.update(np.empty((0,3)),np.eye(4),2.2,('new',0),scan_duration=.1)
         self.assertFalse(model.ground_conflicts.any())
 
+    def test_isolated_low_scan_does_not_latch_but_repeated_drop_survives_occlusion(self):
+        config=load_config();config['compute']['backend']='cpu'
+        x,y=np.meshgrid(np.linspace(-3,3,40),np.linspace(-3,3,40))
+        floor=np.c_[x.ravel(),y.ravel(),np.full(x.size,-.85)]
+        drop=floor.copy();drop[drop[:,0]>1.5,2]-=.25
+        for votes in (1,3):
+            with self.subTest(votes=votes):
+                model=LocalEnvironmentMap(config);self.addCleanup(model.close)
+                for i in range(5):model.update(floor,np.eye(4),1+i*.1,('test',0))
+                for i in range(votes):view=model.update(drop,np.eye(4),1.5+i*.1,('test',0))
+                self.assertTrue(view.layers['ground_conflict'].any())
+                self.assertEqual(bool(view.metadata['ground_tracking']['ground_conflict_seeds']),votes==3)
+                missing=model.update(np.empty((0,3)),np.eye(4),2.2,('test',0))
+                self.assertEqual(bool(missing.layers['ground_conflict'].any()),votes==3)
+                if votes==3:
+                    confirmed=model.ground_conflicts
+                    self.assertTrue((missing.layers['occupancy'][confirmed]==100).all())
+                    self.assertTrue((missing.layers['last_observed'][confirmed]<=1.7+1e-6).all())
+                recovered=model.update(floor,np.eye(4),2.3,('test',0))
+                self.assertFalse(model.ground_conflicts.any())
+                self.assertFalse(recovered.layers['ground_conflict'].any())
+
+    def test_repeated_unverified_low_samples_never_latch_or_expand(self):
+        from unittest.mock import patch
+        config=load_config();config['compute']['backend']='cpu'
+        model=LocalEnvironmentMap(config);self.addCleanup(model.close)
+        x,y=np.meshgrid(np.linspace(-2,2,41),np.linspace(-2,2,41))
+        floor=np.c_[x.ravel(),y.ravel(),np.full(x.size,-.85)]
+        for i in range(5):model.update(floor,np.eye(4),1+i*.1,('test',0))
+        lower=np.array([[1.05,.05,-1.1]])
+
+        def rejected_fit(points,sensor,config):
+            model.ground_tracker.observed_ground=None
+            model.ground_tracker.floor_samples=points
+            return None,dict(status='unavailable',history_suspended=False)
+
+        with patch.object(model.ground_tracker,'fit',side_effect=rejected_fit):
+            for i in range(5):
+                view=model.update(lower,np.eye(4),1.5+i*.1,('test',0))
+                self.assertEqual(np.count_nonzero(view.layers['ground_conflict']),1)
+                self.assertFalse(model.ground_drop_count.any())
+                self.assertFalse(model.ground_conflicts.any())
+        # The very next scan lacks new low evidence. It must not inherit the veto.
+        clear=model.update(np.empty((0,3)),np.eye(4),2.,('test',0))
+        self.assertFalse(clear.layers['ground_conflict'].any())
+
     def test_unlocated_lower_hypothesis_retains_global_suspension_during_missing_scans(self):
         from unittest.mock import patch
         config=load_config();config['compute']['backend']='cpu'

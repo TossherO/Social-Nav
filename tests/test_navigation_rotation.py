@@ -69,7 +69,8 @@ class RotationTests(unittest.TestCase):
         result=controller.command(self.req,self.scene,feedback,self.reference(),now=10.,clock_domain='synthetic')
         self.assertEqual(result['status'],'candidate',result)
         self.assertIn([0.,.2],result['sampling']['choices'])
-        self.assertAlmostEqual(result['velocity'][1],.2)
+        self.assertGreater(result['velocity'][1],.2)
+        self.assertLessEqual(result['velocity'][1],.2 + .5 * motion['max_angular_acceleration_rps2'] + 1e-9)
         checked=LocalSafety(self.geometry,motion,.05,simulation=True).gate(
             result,self.req,self.scene,feedback,now=10.,clock_domain='synthetic',dt=.1)
         self.assertEqual(checked['state'],'allowed',checked)
@@ -77,7 +78,7 @@ class RotationTests(unittest.TestCase):
 
     def test_minimum_can_complete_angular_approach_from_rest(self):
         motion=dict(self.motion,minimum_command_speeds=dict(forward_mps=.1,reverse_mps=.1,angular_rps=.2))
-        self.req=dict(self.req,goal=[2.,2.,.3])
+        self.req=dict(self.req,goal=[2.,2.,.18])
         controller=DwaController(self.cfg,motion,self.geometry);controller.diagnostics=True
         feedback=dict(self.feedback,stationary_evidence=dict(position_span_m=0.,yaw_span_rad=0.,linear_bound_mps=0.,angular_bound_rps=0.))
         result=controller.command(self.req,self.scene,feedback,self.reference(),now=10.,clock_domain='synthetic')

@@ -10,9 +10,15 @@ from .obstacle_memory import EXPIRY_LAYER
 def library(path):
     lib=C.CDLL(str(path))
     capability=getattr(lib,'sn_occupancy_local_ground_conflicts',None)
+    manual=getattr(lib,'sn_occupancy_manual_free_support',None)
+    baseline=getattr(lib,'sn_occupancy_static_free_baseline',None)
     project=getattr(lib,'sn_navigation_support_with_measured_clear',None)
     if capability is None or capability()!=1 or project is None:
         raise RuntimeError('Rebuild environment CUDA library: measured obstacle clearing and local ground conflicts are required')
+    if manual is None or manual()!=1:
+        raise RuntimeError('Rebuild environment CUDA library for manual free support')
+    if baseline is None or baseline()!=1:
+        raise RuntimeError('Rebuild environment CUDA library for the static free baseline')
     project.argtypes=[C.c_void_p]*11+[C.c_int,C.c_void_p]+[C.c_int]*6+[C.c_void_p,C.c_int]
     fixed_map_project=getattr(lib,'sn_navigation_support_with_fixed_replay_map',None)
     if fixed_map_project is not None:
@@ -45,13 +51,10 @@ def project(snapshot,layers,asset,prior,plane,proof,observation,previous,origin,
     hits=torch.empty((2,*shape),dtype=torch.float64,device=device)
     output=torch.empty((3,*shape),dtype=torch.float64,device=device)
     allowed=torch.empty(shape,dtype=torch.uint8,device=device)
-    excluded=layers.get('ground_conflict')
-    if EXPIRY_LAYER in layers:
-        expiry=layers[EXPIRY_LAYER]
-        excluded=expiry if excluded is None else (excluded|expiry)
     recent_clear=observation.get('cleared_obstacle_cells')
     cleared=None if recent_clear is None else torch.from_numpy(np.array(recent_clear,order='C',copy=True)).to(device)
-    buffers=[layers['occupancy'],layers['last_observed'],prior,previous,hits,output,allowed,points,moving,excluded,cleared]
+    expiry=layers.get(EXPIRY_LAYER)
+    buffers=[layers['occupancy'],layers['last_observed'],prior,previous,hits,output,allowed,points,moving,expiry,cleared]
     stream=torch.cuda.current_stream(device)
     result=project_native(*[None if t is None else t.data_ptr() for t in buffers],len(points),params.ctypes.data,
         *shape,*pm['shape'],*np.rint(delta).astype(int),stream.cuda_stream,device.index)

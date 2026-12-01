@@ -107,7 +107,110 @@ class LiveIntentTests(unittest.TestCase):
         self.assertEqual(arm,dict(enabled=False,revision=5))
 
 
+    def test_route_goal_is_bound_to_dispatch_context_and_owner(self):
+        binding=dict(valid=True,map_id='map-id',map_frame='map',association_generation=1)
+        context=dict(clock_domain='runtime_live',local_identity=['s',0,'odom'],map_binding=binding)
+        self.control.update(map_binding=binding,stamp_s=10.,agent_mapped_pose=dict(context,pose=[0.,0.,0.],stamp_s=10.))
+        route=dict(self.goal,goal_behavior='stop',route_waypoints=[[0.,0.],[1.,2.]],
+                   route_checkpoint_indices=[0],route_context=context,route_after_stamp_s=10.)
+        wrong=dict(route,route_context=dict(context,local_identity=['s',1,'odom']))
+        with self.assertRaisesRegex(ValueError,'agent_route_dispatch_context_changed'):
+            self.inbox.agent_live('goal',wrong)
+        self.assertEqual(self.sent,[])
+        self.assertTrue(self.inbox.agent_live('goal',route)['accepted'])
+        self.assertEqual(self.sent,[('goal',route)])
+        self.assertEqual(self.inbox.drain(),[('goal',route)])
+        self.control['request']=route
+        with self.assertRaisesRegex(ValueError,'agent_retarget_ownership_or_state_invalid'):
+            self.inbox.agent_live_retarget(dict(previous_revision=1,goal=dict(route,goal_revision=2)))
+        self.inbox.agent_live('cancel',dict(task_id='task',goal_revision=1))
+        self.assertIsNone(self.inbox.agent_owner)
+
+
+class LiveRouteProgressTests(unittest.TestCase):
+    def test_waypoints_require_ordered_fresh_pose_and_final_stop_criteria(self):
+        from runtime.control import RouteProgress
+
+        context=dict(clock_domain='runtime_live',local_identity=['s',0,'odom'],
+                     map_binding=dict(valid=True,map_frame='map',association_generation=1))
+        request=dict(route_waypoints=[[0.,0.],[1.,0.],[0.,0.]],route_checkpoint_indices=[1],
+                     route_context=context,route_after_stamp_s=10.)
+        progress=RouteProgress(request)
+
+        def observe(stamp, x, *, mapped_context=context, final=False):
+            progress.observe(dict(mapped_context,pose=[x,0.,0.],stamp_s=stamp),stamp,final_criteria=final)
+
+        observe(10.,0.)
+        self.assertEqual(progress.visits,[])
+        observe(10.1,1.)
+        self.assertEqual(progress.index,0)
+        observe(10.2,0.)
+        observe(10.2,1.)
+        observe(10.3,.7)
+        observe(10.4,1.,mapped_context=dict(context,local_identity=['s',1,'odom']))
+        observe(10.5,1.,mapped_context=dict(context,map_binding=dict(context['map_binding'],association_generation=2)))
+        self.assertEqual(progress.index,1)
+        observe(10.6,1.)
+        self.assertTrue(progress.final_leg)
+        observe(10.7,0.)
+        self.assertEqual(len(progress.visits),2)
+        observe(10.8,0.,final=True)
+        self.assertEqual([visit['stamp_s'] for visit in progress.visits],[10.2,10.6,10.8])
+        replacement=RouteProgress(dict(request,route_after_stamp_s=10.8))
+        self.assertNotEqual(replacement.request_binding,progress.request_binding)
+        self.assertFalse(replacement.final_leg)
+
+
 class LiveCompletionTests(unittest.TestCase):
+    def test_live_route_arrival_requires_bound_visits_and_final_dwell(self):
+        from decision.agent import CONFIG_DIR
+        from decision.agent.adapters.shadow import RuntimeLiveNavigation
+        from decision.agent.tools.places import Catalog
+        from runtime.control import RouteProgress
+
+        catalog=copy.deepcopy(Catalog.load(CONFIG_DIR/'simulation.json').value)
+        catalog.update(scope='development_prior',map_snapshot_id='static',localization_map_id='map-id')
+        binding=dict(valid=True,map_id='map-id',map_frame='sim_odom',association_generation=1)
+        context=dict(clock_domain='runtime_live',local_identity=['s',0,'odom'],map_binding=binding)
+        loc=dict(session_id='s',generation=0,frame_id='odom',health=0)
+        mapped=dict(context,pose=[4.,4.,0.],stamp_s=10.)
+        control=dict(clock_domain='runtime_live',stamp_s=10.,request=None,feedback={},
+                     localization=loc,map_binding=binding,agent_mapped_pose=mapped)
+        state=dict(control=control,received_age_s=.01,agent_owner=None,
+                   chassis=dict(state='armed',status_fresh=True,arm_revision=3))
+        calls=[]
+        def exchange(kind,value):
+            calls.append(kind)
+            control['request']=copy.deepcopy(value)
+            state['agent_owner']=dict(request_id=value['request_id'],arm_revision=3)
+            return dict(accepted=True)
+
+        nav=RuntimeLiveNavigation(Catalog(catalog),SimpleNamespace(snapshot=lambda **_:state,exchange=exchange))
+        route=dict(waypoints=[[4.,4.],[6.,4.],[4.,4.]],yaw_required=False)
+        handle=dict(call_id='route',task_id='full-task',goal_revision=1)
+        nav.start_route(dict(route=route,pose=[4.,4.,0.]),handle)
+        self.assertEqual(calls,['goal'])
+        self.assertEqual(control['request']['goal'],[4.,4.])
+        self.assertEqual(control['request']['route_waypoints'],route['waypoints'])
+        progress=RouteProgress(control['request'])
+        stopped=dict(status='valid',source='causal_algorithm_poses_not_chassis_feedback',
+                     local_identity=['s',0,'odom'],pose=[4.,4.,0.],velocity=[0.,0.],stamp_s=12.)
+        evidence=dict(status='criteria_held',task_id='full-task',goal_revision=1,source=stopped['source'],
+                      request_binding=progress.request_binding)
+        control.update(stamp_s=12.,goal_observation=evidence,feedback=stopped,
+                       agent_mapped_pose=dict(mapped,stamp_s=12.),route_progress=progress.snapshot())
+        self.assertFalse(nav.snapshot()['arrival_observation'])
+        progress.observe(dict(mapped,stamp_s=10.1),10.1)
+        progress.observe(dict(mapped,pose=[6.,4.,0.],stamp_s=11.),11.)
+        progress.observe(dict(mapped,stamp_s=12.),12.,final_criteria=True)
+        control['goal_observation']=dict(evidence,status='holding')
+        self.assertFalse(nav.snapshot()['arrival_observation'])
+        control['goal_observation']=evidence
+        self.assertTrue(nav.snapshot()['arrival_observation'])
+        self.assertEqual([visit['handle'] for visit in nav.snapshot()['route_visits']],[handle]*3)
+        control['route_progress']=dict(progress.snapshot(),request_binding='retired')
+        self.assertFalse(nav.snapshot()['arrival_observation'])
+
     def test_live_adapter_uses_current_map_pose_without_stale_rgb(self):
         from decision.agent import CONFIG_DIR
         from decision.agent.tools.places import Catalog

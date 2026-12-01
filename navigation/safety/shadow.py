@@ -54,7 +54,8 @@ def _association_remaining(scene, now, *, required=False):
         return None
     if not required:
         source=scene.geometry.layers['navigation_source']
-        if not ((source==3)|(source==10)).any():return None
+        if proof.get('method') != 'flat_static_map' and not ((source==3)|(source==4)|(source==10)).any():
+            return None
     measured=scene.record['prior'].get('measurement_stamp_s')
     limit=proof['max_association_age_s']
     if measured is None or not np.isfinite(measured) or not np.isfinite(limit):
@@ -421,7 +422,8 @@ class ShadowSafety:
                             out['wire_velocity_units'],out['commissioning_expiry_mono']=self._commissioning_wire(proposal,request,scene)
                     proposal['velocity']=[x/1000. for x in out['wire_velocity_units']]
                 proposal['gate_input_scene_binding']=proposal['scene_binding'];proposal['scene_binding']=scene.record['input_fingerprint']
-                t=time.perf_counter();feedback=observed_feedback(rows,scene,self.geometry,self.motion,now=check_now)
+                t=time.perf_counter();feedback=observed_feedback(rows,scene,self.geometry,self.motion,now=check_now,
+                    continuation_evidence=self.guard.commissioning is None)
                 out['timing_ms']['feedback']=out['timing_ms'].get('feedback',0.)+(time.perf_counter()-t)*1000
                 out['scene_received_mono']=grid_received
                 if rows and feedback['stamp_s']==rows[-1]['stamp_s']:

@@ -408,6 +408,31 @@ class RuntimeDisplayTests(unittest.TestCase):
         display._show_basemap(mono=.24)  # source association expires before the local grid
         self.assertEqual([c.width for c in received['navigation_basemap']],[1,0,1,0])
 
+    def test_map_updates_on_scan_skipped_by_detector(self):
+        from tests.test_environment_navigation import observation,prior_asset
+        display,received=self.basemap_display(prior_asset())
+        display.navigation_lock=threading.Lock()
+        display.navigation_result=True
+        display.submit_ms=deque()
+        grid=observation(np.array([[100,-1],[-1,-1]],dtype=np.int8))
+        association=dict(grid.metadata['association'],map_revision=0)
+        grid.metadata['association']=association
+        row=dict(session_id='test',generation=0,frame_id='odom',stamp_s=10.,health=0,
+                 has_map_pose=True,map_frame='map',map_revision=0)
+        previous=dict(row,stamp_s=9.9)
+        older_association=dict(association,stamp_s=9.9,measurement_stamp_s=9.9)
+        display.observe_localization(previous,(9.9,0.),older_association)
+        # Receive the next scan before publishing its map. A detector result
+        # from the earlier scan can arrive after the newer pose.
+        display.observe_localization(row,(10.,.1),association)
+        display.submit(None,previous,{},clock=(9.9,0.),association=older_association,observe_localization=False)
+        self.assertEqual(display.buffer.observation()[0],row)
+        with patch('perception.visualization.runtime.time.monotonic',return_value=.15):
+            display._publish('map',grid)
+        self.assertTrue(json.loads(received['basemap_source'][-1].data)['local_available'])
+        display._show_basemap(mono=.7)
+        self.assertFalse(json.loads(received['basemap_source'][-1].data)['local_available'])
+
     def test_local_map_keeps_measured_cells_separate_from_fused_navigation_map(self):
         from perception.visualization.surface import LOCAL_FREE_COLOR,LOCAL_UNKNOWN_COLOR
         from tests.test_navigation_display import navigation_display_fixture
@@ -438,20 +463,38 @@ class RuntimeDisplayTests(unittest.TestCase):
         display,received=self.basemap_display(asset)
         display.replay=True
         dtype=[('x','<f4'),('y','<f4'),('z','<f4'),('rgb','<u4')]
-        for stamp,cells,expected in (
-            (10.,[100,0,0,100],[LOCAL_OCCUPIED_COLOR,LOCAL_FREE_COLOR,LOCAL_OCCUPIED_COLOR]),
-            (10.1,[-1,0,-1,-1],[LOCAL_UNKNOWN_COLOR,LOCAL_FREE_COLOR,LOCAL_UNKNOWN_COLOR])):
+        for stamp,cells,expected_x,expected in (
+            (10.,[100,0,0,100],[.05,.15,.35],[LOCAL_OCCUPIED_COLOR,LOCAL_FREE_COLOR,LOCAL_OCCUPIED_COLOR]),
+            # This raw, unfused snapshot supplies no verified static-free
+            # support. Display the same pending cells as the planning overlay,
+            # while the hard static wall at x=.25 stays in the basemap.
+            (10.1,[-1,0,-1,-1],[.05,.15,.35],[LOCAL_UNKNOWN_COLOR,LOCAL_FREE_COLOR,LOCAL_UNKNOWN_COLOR])):
             grid=observation(np.array([cells],np.int8),stamp=stamp)
             grid.layers['obstacle_expiry_unknown']=np.array([[stamp>10.,False,stamp>10.,stamp>10.]])
             display._publish_basemap_layers(grid,np.eye(4),None,'map',raw_available=True)
             cloud=received['navigation_basemap'][-1]
             self.assertAlmostEqual(cloud.header.stamp.to_sec(),stamp)
             pixels=np.frombuffer(cloud.data,dtype=dtype)
-            np.testing.assert_allclose(pixels['x'],[.05,.15,.35])
+            np.testing.assert_allclose(pixels['x'],expected_x)
             np.testing.assert_array_equal(pixels['rgb'],expected)
         self.assertFalse(received['reference_search_map'])
         self.assertTrue(json.loads(received['basemap_source'][-1].data)['replay_static_baseline'])
         np.testing.assert_array_equal(prior[0,:4],[0,-1,100,100])
+
+    def test_navigation_preview_shows_conflict_only_where_static_is_unknown(self):
+        from perception.visualization.surface import LOCAL_OCCUPIED_COLOR,LOCAL_UNKNOWN_COLOR
+        from tests.test_environment_navigation import observation,prior_asset
+
+        asset=prior_asset()
+        asset.snapshot.layers['occupancy'][0,2:4]=[100,-1]
+        display,received=self.basemap_display(asset)
+        grid=observation(np.array([[-1,100,-1,-1]],np.int8))
+        grid.layers['ground_conflict']=np.ones((1,4),bool)
+        display._publish_basemap_layers(grid,np.eye(4),None,'map',raw_available=True)
+        dtype=[('x','<f4'),('y','<f4'),('z','<f4'),('rgb','<u4')]
+        pixels=np.frombuffer(received['navigation_basemap'][-1].data,dtype=dtype)
+        np.testing.assert_allclose(pixels['x'],[.15,.35])
+        np.testing.assert_array_equal(pixels['rgb'],[LOCAL_OCCUPIED_COLOR,LOCAL_UNKNOWN_COLOR])
 
     def test_search_publication_is_independent_of_local_overlay_and_pause(self):
         from tests.test_environment_navigation import observation,prior_asset

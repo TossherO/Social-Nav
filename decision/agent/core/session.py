@@ -278,7 +278,8 @@ class AgentSession:
             if tool != expected:
                 return dict(status='refused',reason='wrong_navigation_tool',expected_tool=expected,
                             goal_kind=goal['kind'])
-            if tool == 'navigate_route' and self.navigation.scope not in ('manual','simulation'):
+            if tool == 'navigate_route' and (self.navigation.scope not in ('live','manual','simulation') or
+                    not callable(getattr(self.navigation,'start_route',None))):
                 return dict(status='refused',reason='route_execution_not_supported_by_adapter')
         old = self.spatial_view
         if old is None or args['view_id'] != old.record['view_id']:
@@ -1083,12 +1084,13 @@ class AgentSession:
         stage_type=requirement.get('stage_type', 'navigation')
         if stage_type != 'navigation':
             return dict(status='refused', reason='stage_skill_not_available', stage_type=stage_type)
-        if self.navigation.scope not in ('manual','simulation') or not callable(getattr(self.navigation,'start_route',None)):
+        if self.navigation.scope not in ('live','manual','simulation') or not callable(getattr(self.navigation,'start_route',None)):
             return dict(status='refused',reason='route_execution_not_supported_by_adapter')
         gate=self.navigation_replacement_gate(current)
         if gate is not None:
             return gate
-        if self.skill.record['handle'] is not None:
+        if self.skill.record['handle'] is not None and not (
+                self.navigation.scope=='live' and self.skill.record['status']=='held'):
             return dict(status='refused', reason='cancel_and_confirm_existing_call_first')
         import numpy as np
         from .route import repeated_route_segment, visited_checkpoints, waypoint_occupancy_diagnostics
@@ -1105,7 +1107,7 @@ class AgentSession:
         if spatial_source_binding(inputs)!=self.spatial_view.record['input_source_binding']:
             return dict(status='refused',reason='spatial_source_changed')
         points=np.asarray(waypoints,dtype=float)
-        if (points.ndim!=2 or points.shape[1]!=2 or not np.isfinite(points).all() or
+        if (points.ndim!=2 or points.shape[1]!=2 or not 2<=len(points)<=32 or not np.isfinite(points).all() or
                 final_yaw is not None and not math.isfinite(final_yaw)):
             return dict(status='refused',reason='route_waypoints_must_be_finite')
         if np.any(np.linalg.norm(np.diff(points,axis=0),axis=1)<1e-6):

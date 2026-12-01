@@ -12,21 +12,23 @@ from .continuity import context_binding,check_reference,goal_binding,local_goal
 from .inputs import (
     PLANNING_CONFIG_PATH, association_status, navigation_grid, request_status, scene_status,
 )
-from .footprint import compact_poses,footprint_status,swept_check
+from .footprint import compact_poses,footprint_status,swept_check,wrap
 from perception.environment.navigation import navigation_geometry
 from .overlay import (
-    add_unsupported_people_contact, mapped_people_background, project_expiry_unknown, reference_overlay_cells,
+    add_unsupported_people_contact, mapped_people_background, reference_overlay_cells,
 )
+from .rolling import eligible, next_target, overlap_index, splice_matches
+from navigation.safety.config import load_safety_config
 from .runtime import Worker
 
 
-def planning_observation(request, record, *, source, status, reason, max_age_s, **details):
+def planning_observation(request, record, *, source, status, reason, max_age_s, final_endpoint=None, **details):
     """A compact outcome tied to the source geometry and exact planning request."""
     prior=record['prior']
     return dict(source=source,status=status,reason=reason,request_id=request['request_id'],
         task_id=request['task_id'],goal_revision=request['goal_revision'],goal_binding=goal_binding(request),
         target=copy.deepcopy(request['goal']),frame_id=request['frame_id'],
-        final_endpoint=request.get('goal_behavior','pass_through')=='stop',
+        final_endpoint=request.get('goal_behavior','pass_through')=='stop' if final_endpoint is None else final_endpoint,
         segment_id=request.get('route_segment_id'),source_stamp_s=record['as_of'],
         source_stamp_ns=record.get('stamp_ns'),valid_until_s=record['as_of']+max_age_s,
         scene_binding=record['input_fingerprint'],observation_id=record['observation_id'],
@@ -105,7 +107,14 @@ def load_config(path=None, *, planning_path=None):
     if not isinstance(settings, dict) or any(
             type(v) not in (int,float) or not np.isfinite(v) or v<=0 for v in settings.values()):
         raise ValueError('Invalid reference budgets')
+    if path or planning_path:
+        defaults=yaml.safe_load(PLANNING_CONFIG_PATH.read_text())['reference']
+        settings={**{key:value for key,value in defaults.items() if key.startswith('rolling_')},**settings}
     if settings['revalidate_s']>=settings['max_age_s']:raise ValueError('Reference refresh must precede expiry')
+    if ('rolling_horizon_m' in settings and
+            (settings['rolling_horizon_m']<=2*settings['rolling_overlap_m'] or
+             settings['rolling_search_s']>=settings['timeout_s'])):
+        raise ValueError('Invalid rolling reference distance or search budget')
     return settings
 
 
@@ -113,6 +122,7 @@ def planning_config(planning,settings=None):
     value=copy.deepcopy(planning);settings=load_config() if settings is None else settings
     value['algorithm']='hybrid_astar';value['local_replanning']['enabled']=False
     value['pose_search']['goal_approach_straight_m']=settings['terminal_straight_m']
+    value['reference']=copy.deepcopy(settings)
     return value
 
 
@@ -143,6 +153,9 @@ class ReferenceRuntime:
         self.path_cursor=None
         self.follow_key=None
         self.follow_revision=-1
+        self.pending_motion=None
+        self.rolling_attempt=0
+        self.safety_settings=load_safety_config(navigation_execution=True)
 
     def __enter__(self):return self
     def __exit__(self,*args):self.close()
@@ -182,6 +195,8 @@ class ReferenceRuntime:
         self.last_blockage_stamp=None
         self.force_new_route_after=None
         self.path_cursor=None
+        self.pending_motion=None
+        self.rolling_attempt=0
         if self.worker.job is not None:self.worker.restart()
         self.start_evidence=None
         self._event('invalidated',reason=reason)
@@ -214,9 +229,9 @@ class ReferenceRuntime:
             return poses[index:] if tail is None else tail
         return poses
 
-    def _new_geometry_issue(self,envelope,scene,asset,now,*,grid=None):
+    def _new_geometry_issue(self,envelope,scene,asset,now,*,grid=None,poses=None,prefix=False):
         result=envelope['result']
-        if scene.record['input_fingerprint']==result['input_binding']['scene']:
+        if not prefix and scene.record['input_fingerprint']==result['input_binding']['scene']:
             return None
         frame=result.get('reference_search_frame',result['frame_id'])
         expiry=scene.geometry.layers.get(EXPIRY_LAYER)
@@ -226,7 +241,7 @@ class ReferenceRuntime:
         if mapped and (association_status(scene,asset,self.planning) or
                        scene.record['prior']['map_from_local'][2][2]<np.cos(.15)):
             return 'reference_unconfirmed_by_new_observation'
-        poses=self._remaining_path(envelope,scene,frame)
+        poses=self._remaining_path(envelope,scene,frame) if poses is None else poses
         if not mapped:
             local_approach=result['request'].get('use_local_approach') is True
             if not local_approach:
@@ -235,14 +250,16 @@ class ReferenceRuntime:
                 grid,_,_=people.navigation_grid(scene,include_confirmed_free=True)
             status=self._check_grid_evidence(poses,grid,include_unknown=local_approach,expiry=expiry)
         else:
-            status=self._mapped_evidence_status(result,scene,asset,navigation_grid(asset),poses,grid,expiry)
+            status=self._mapped_evidence_status(result,scene,asset,navigation_grid(asset),poses,grid,prefix=prefix)
+        if prefix:
+            return status
         if status=='occupied':
             return 'reference_obstructed_by_new_observation'
         if status!='free':
             return 'reference_unconfirmed_by_new_observation'
         return None
 
-    def _mapped_evidence_status(self,result,scene,asset,prior,poses,contact,expiry):
+    def _mapped_evidence_status(self,result,scene,asset,prior,poses,contact,*,prefix=False):
         from perception.environment.free_memory import remembered_free
         from .people import PeopleModel
 
@@ -260,7 +277,8 @@ class ReferenceRuntime:
             if people.delegated:
                 local,_,_=people.navigation_grid(scene,include_confirmed_free=True)
                 background=mapped_people_background(people,contact,local)
-        local=contact if background is None else background
+        from .overlay import current_contact,flat_navigation,project_expiry_unknown,unresolved_obstacles
+        local=current_contact(contact if background is None else background,scene.geometry)
         y,x,points,hit,free,_=reference_overlay_cells(prior,local,raw,transform,bounds=bounds)
         if background is not None and len(x):
             add_unsupported_people_contact(prior,local,contact,raw,transform,y,x,points,hit,free)
@@ -269,11 +287,13 @@ class ReferenceRuntime:
         half=prior.metadata['resolution']/2*np.abs(transform[:2,:2]).sum(axis=1)
         covered=((points-half>=origin-1e-9)&(points+half<=end+1e-9)).all(axis=1)
         # Static unknown cells inside the current window still need verified local support.
-        unknown=project_expiry_unknown(prior,local,transform,points,expiry)
-        unknown|=(prior.layers['occupancy'][y,x]==-1)&covered&~free
+        unknown=(prior.layers['occupancy'][y,x]==-1)&covered&~free
+        if flat_navigation(scene.geometry):
+            hit|=prior.layers['occupancy'][y,x]==100
+        unknown|=project_expiry_unknown(prior,local,transform,points,unresolved_obstacles(scene.geometry))
         affected=hit|unknown
         if not affected.any():
-            return 'free'
+            return dict(status='free') if prefix else 'free'
         x,y=x[affected],y[affected]
         lower=np.array([x.min(),y.min()])
         upper=np.array([x.max(),y.max()])
@@ -282,7 +302,7 @@ class ReferenceRuntime:
         m=prior.metadata
         evidence=GridSnapshot(dict(m,shape=list(cells.shape),
             origin_xy=(np.asarray(m['origin_xy'])+lower*m['resolution']).tolist()),dict(occupancy=cells))
-        return self._check_grid_evidence(poses,evidence,include_unknown=True)
+        return self._check_grid_evidence(poses,evidence,include_unknown=True,prefix=prefix)
 
     def _reference_inside_work_extent(self,envelope,scene,asset):
         result=envelope['result']
@@ -296,7 +316,7 @@ class ReferenceRuntime:
         return path_within_work_extent(grid,self.geometry,poses,self.planning['safety_margin_m'],
                                        self.planning['max_path_samples'])
 
-    def _check_grid_evidence(self,poses,grid,*,include_unknown=False,expiry=None):
+    def _check_grid_evidence(self,poses,grid,*,include_unknown=False,expiry=None,prefix=False):
         cells=grid.layers['occupancy']
         margin=self.planning['safety_margin_m']
         bounds=self.geometry.radius+margin
@@ -306,33 +326,121 @@ class ReferenceRuntime:
         upper=np.floor((poses[:,:2].max(axis=0)+bounds-origin)/resolution).astype(int)+2
         lo=np.maximum(lower,0)
         hi=np.minimum(upper,cells.shape[::-1])
-        if (lo>=hi).any():return 'free'
+        if (lo>=hi).any():return dict(status='free') if prefix else 'free'
         region=np.s_[lo[1]:hi[1],lo[0]:hi[0]]
         selected=cells[region]
         if not include_unknown:
             selected=np.maximum(selected,0)
         if expiry is not None and expiry[region].any():
-            selected=np.where((selected!=100)&expiry[region],np.int8(-1),selected)
-        if not selected.any():return 'free'
+            selected=np.where((cells[region]==-1)&expiry[region],np.int8(-1),selected)
+        if not selected.any():return dict(status='free') if prefix else 'free'
         # An exclusion-only recheck can ignore areas outside this evidence raster.
         shape=upper-lower
-        if np.prod(shape,dtype=np.float64)>self.planning['max_cells']:return 'budget_exceeded'
+        if np.prod(shape,dtype=np.float64)>self.planning['max_cells']:
+            return dict(status='budget_exceeded') if prefix else 'budget_exceeded'
         exclusions=np.zeros(shape[::-1],np.int8)
         x,y=lo-lower
         exclusions[y:y+selected.shape[0],x:x+selected.shape[1]]=selected
         snapshot=GridSnapshot(dict(grid.metadata,shape=list(exclusions.shape),
             origin_xy=(origin+lower*resolution).tolist()),dict(occupancy=exclusions))
-        check=swept_check(snapshot,self.geometry,compact_poses(poses),margin,
-                          self.planning['max_path_samples'],prefix=False)
-        return check['status']
+        check=swept_check(snapshot,self.geometry,poses if prefix else compact_poses(poses),margin,
+                          self.planning['max_path_samples'],prefix=prefix)
+        return check if prefix else check['status']
 
     def cancel(self,request=None):
         req=request or (None if self.latest is None else self.latest['request'])
         if req is not None:self.cancelled[req['task_id']]=req['goal_revision']
         self.invalidate('cancel')
 
+    def _cursor(self,envelope):
+        return self.path_cursor[1] if self.path_cursor and self.path_cursor[0]==envelope['binding'] else 0
+
+    def _revise_rolling_envelope(self,envelope,**changes):
+        """Change the checked horizon or leg without refreshing its source time."""
+        result=dict(envelope['result'],**changes)
+        result.pop('result_binding')
+        result['result_binding']=fingerprint(result)
+        updated=dict(envelope,result=result)
+        updated.pop('binding')
+        updated['binding']=fingerprint(updated)
+        self.path_cursor=updated['binding'],self._cursor(envelope)
+        return updated
+
+    def _trim_rolling(self,envelope,scene,asset,now,grid):
+        """Retain the portion strictly preceding new collision or unknown evidence."""
+        from navigation.safety.guard import predicted_trajectory, _symmetric_motion
+        from .motion import interpolate_se2, motion_uncertainty_margin, reference_start_motion
+        from .planner import transform_poses
+
+        result=envelope['result']
+        if 'rolling_route_index' not in result:
+            return None
+        frame=result['frame_id']
+        remaining=self._remaining_path(envelope,scene,frame)
+        check=self._new_geometry_issue(envelope,scene,asset,now,grid=grid,poses=remaining,prefix=True)
+        if not isinstance(check,dict) or check.get('last_valid_pose') is None:
+            return None
+        cursor=self._cursor(envelope)
+        source=np.asarray(result['path'])
+        end=cursor+check.get('failed_segment',0)
+        if end<=cursor or end>=len(source):
+            return None
+        pose=self.geometry.pose(scene.record['localization']['world_from_lidar'])
+        item=self.latest
+        state=item['motion_source'](scene) if item['motion_source'] else item['state']
+        measured=reference_start_motion(state,scene,self.motion)
+        if measured is None:
+            return None
+        age=now-measured['stamp_s']
+        settings=self.safety_settings
+        if not 0<=age<=settings['feedback_max_age_s']:
+            return None
+        nominal=np.asarray(measured['velocity_and_stopping_travel'][:2])
+        raw=np.asarray(state.get('velocity_raw',nominal),float)
+        if raw.shape==(3,):raw=raw[[0,2]]
+        pending=self.pending_motion if self.pending_motion is not None else nominal
+        velocities=np.unique([nominal,raw],axis=0)
+        targets=np.unique([nominal,pending],axis=0)
+        def body_travel(poses):
+            delta=np.diff(poses,axis=0)
+            return float((np.linalg.norm(delta[:,:2],axis=1)+self.geometry.radius*abs(wrap(delta[:,2]))).sum())
+        distance=body_travel(remaining[:end-cursor+1])
+        response=settings['braking_response_s']+settings['prediction_s']
+        symmetric=_symmetric_motion(self.motion,(settings['reference_linear_rate_mps2'],
+                                                 settings['reference_angular_rate_rps2']))
+        for model in (self.motion,symmetric):
+            for velocity in velocities:
+                for target in targets:
+                    # Use the response-inclusive signed twist, including any
+                    # pending reversal, and independently check the full body.
+                    feedback=dict(pose=pose,velocity=velocity)
+                    path=predicted_trajectory(feedback,[0.,0.],model,settings,pending=target,
+                        observation_age_s=age,braking_motion=model,response_s=response)
+                    points,error=interpolate_se2(path[:,1:],grid.metadata['resolution'],settings['max_sweep_samples'])
+                    travel=body_travel(points)
+                    margin=self.planning['safety_margin_m']+error+motion_uncertainty_margin(state,self.geometry,path[-1,0])
+                    if travel+grid.metadata['resolution']>=distance or swept_check(
+                            grid,self.geometry,points,margin,self.planning['max_path_samples'],prefix=False)['status']!='free':
+                        return None
+                    map_points=transform_poses(points,self._map_from_local(scene))
+                    if self._mapped_evidence_status(result,scene,asset,navigation_grid(asset),map_points,grid)!='free':
+                        return None
+        path=source[:end+1].tolist()
+        return self._revise_rolling_envelope(envelope,
+            path=path,rolling_final=False,rolling_final_pending=False,rolling_reaches_waypoint=False,
+            rolling_plan_index=result['rolling_route_index'],
+            rolling_endpoint=source[end].tolist(),rolling_stage='stopping_prefix',
+            footprint_check=dict(status='free',scope='retained_prefix_with_current_exclusion_and_braking_sweeps'),
+            current_local_path=dict(poses=transform_poses(source[:end+1],np.linalg.inv(self._map_from_local(scene))).tolist(),
+                                    frame_id=scene.record['frame_id'],valid=False,complete=False,executable=False,
+                                    source='rolling_stopping_prefix'),
+            path_length_m=float(np.linalg.norm(np.diff(source[:end+1,:2],axis=0),axis=1).sum()),
+            rolling_splice=dict(source_result=result['result_binding'],source_path_start_index=0,shared_pose_count=len(path)),
+            rolling_conflict=dict(source_observation=scene.record['input_fingerprint'],
+                                  source_as_of=scene.record['as_of'],check=check))
+
     def update(self,request,scene,state,asset=None,*,now,clock_rate=1.,follow_key=None,locked_follow_goal=False,
-               motion_source=None,**unused):
+               motion_source=None,route_index=0,**unused):
         try:
             if self.latest is not None:
                 previous=self.latest['scene'].record
@@ -360,6 +468,8 @@ class ReferenceRuntime:
                 self.reason=reason
                 return False
             if reason:raise ValueError(reason)
+            rolling=follow_key is None and eligible(request,self.settings)
+            if rolling:next_target(request,route_index)
             scene.verify()
             if (request['mode']=='mapped' or request.get('completion_policy')=='continuous') and (
                     not association_status(scene,asset,self.planning)):
@@ -382,9 +492,26 @@ class ReferenceRuntime:
                 self._event('follow_goal_pending',goal_revision=request['goal_revision'],
                             goal=request['goal'],as_of=scene.record['as_of'])
             new_scene=self.latest is None or self.latest['scene'] is not scene
+            if rolling and self.latest is not None and route_index!=self.latest['route_index']:
+                if route_index<self.latest['route_index']:raise ValueError('route_progress_regressed')
+                self.planning_observation=None
+                self.failure=None
+                self.rolling_attempt=0
+                self.need_replan=True
+                self.next_retry=-np.inf
+                self.retry_after_observation=None
+                if (self.reference is not None and route_index==self.latest['route_index']+1 and
+                        self.reference['result'].get('rolling_plan_index')==route_index):
+                    current=self.reference
+                    previous=current['result']
+                    self.reference=self.current=self._revise_rolling_envelope(current,rolling_route_index=route_index,
+                        rolling_final=previous['rolling_final_pending'],rolling_final_pending=False,
+                        rolling_splice=dict(source_result=previous['result_binding'],source_path_start_index=0,
+                                            shared_pose_count=len(previous['path'])))
+                    self.need_replan=False
             self.latest=dict(request=copy.deepcopy(request),scene=scene,asset=asset,context=context,
                 state=state,motion_source=motion_source,received_mono=time.monotonic(),
-                clock_rate=clock_rate,locked_follow_goal=locked_follow_goal)
+                clock_rate=clock_rate,locked_follow_goal=locked_follow_goal,route_index=route_index,rolling=rolling)
             pose=self.geometry.pose(scene.record['localization']['world_from_lidar'])
             grid=navigation_geometry(scene,now=now,asset=asset,check_asset=True,include_confirmed_free=True)
             start_status=footprint_status(grid,self.geometry,pose,self.planning['safety_margin_m'])
@@ -413,9 +540,12 @@ class ReferenceRuntime:
                 if issue is None and not self._reference_inside_work_extent(self.reference,scene,asset):
                     issue='reference_outside_work_extent'
                 if issue is not None:
-                    self._event('reference_withdrawn',reason=issue,as_of=scene.record['as_of'],
+                    kept=None if self.blocked or not rolling else self._trim_rolling(self.reference,scene,asset,now,grid)
+                    self._event('reference_withdrawn' if kept is None else 'rolling_prefix_retained',
+                                reason=issue,as_of=scene.record['as_of'],
                                 reference_binding=self.reference['binding'])
-                    self.reference=self.current=self.planning_observation=None
+                    self.reference=self.current=kept
+                    self.planning_observation=None
                     self._display_reference_map=None
                     self.reason=issue
                     self.need_replan=True
@@ -438,6 +568,9 @@ class ReferenceRuntime:
         if observed['goal_binding']!=goal_binding(expected) or observed['request_id']!=expected['request_id']:
             return None
         proposal=packet['proposal']
+        pending=np.asarray(proposal.get('velocity'),float)
+        if pending.shape==(2,) and np.isfinite(pending).all():
+            self.pending_motion=pending
         reference_binding=proposal.get('reference_binding')
         if reference_binding and (self.reference is None or self.reference['binding']!=reference_binding):
             return None
@@ -495,9 +628,16 @@ class ReferenceRuntime:
                     fields['follow_goal_adjustment']=result['follow_goal_adjustment']
                 if 'reference_search_frame' in result:
                     fields['reference_search_frame']=result['reference_search_frame']
+                if 'rolling_stage' in result:
+                    fields['rolling_stage']=result['rolling_stage']
+                    fields['rolling_plan_index']=result['rolling_plan_index']
             try:
                 same_context=(self.latest is not None and job['epoch']==self.epoch and job['context']==self.context)
                 previous_observation=self.planning_observation
+                rolling=job.get('rolling')
+                if same_context and rolling is not None and rolling['route_index']!=self.latest['route_index']:
+                    transient_input=True
+                    raise ValueError('superseded_route_progress')
                 if same_context and job['request']['request_id']==self.latest['request']['request_id']:
                     self.planning_observation=None
                 if (self._display_failure_map is not None and same_context and
@@ -517,6 +657,9 @@ class ReferenceRuntime:
                     raise ValueError('reference_predates_occupied_start')
                 requested=self.latest['request'] if self.follow_key is None else job['request']
                 check_reference(envelope,requested,self.latest['scene'],self.latest['asset'],self.settings['max_age_s'],require_path=False)
+                if rolling is not None and now-envelope['as_of']>self.settings['max_age_s']:
+                    transient_input=True
+                    raise ValueError('reference_future_or_stale')
                 requested_goal=goal_binding(requested)
                 superseded=requested_goal!=goal_binding(self.latest['request'])
                 if (job['request']['request_id']!=requested['request_id'] or
@@ -525,6 +668,42 @@ class ReferenceRuntime:
                         result['input_binding']['scene']!=job['scene'].record['input_fingerprint'] or
                         envelope['as_of']!=job['scene'].record['as_of']):
                     raise ValueError('reference_source_mismatch')
+                splice=None
+                if rolling is not None and 'prefix' in rolling:
+                    active=self.reference
+                    if active is None or active['result']['result_binding']!=rolling['source_result']:
+                        transient_input=True
+                        raise ValueError('rolling_source_reference_changed')
+                    current_index=self._cursor(active)
+                    shared_end=rolling['prefix_start']+len(rolling['prefix'])-1
+                    if not rolling['prefix_start']<=current_index<shared_end:
+                        transient_input=True
+                        raise ValueError('rolling_overlap_passed')
+                    current_pose=self.geometry.pose(self.latest['scene'].record['localization']['world_from_lidar'])
+                    from .planner import transform_poses
+                    measured=transform_poses([current_pose],self._map_from_local(self.latest['scene']))[0]
+                    old=np.asarray(active['result']['path'])
+                    # Do not infer ordering from a nearest point on a looping
+                    # route. The measured pose must still be near the verified
+                    # edge or its immediate continuation, before the splice.
+                    from .rollout import verified_translation_tail
+                    verify=verified_translation_tail(old,current_index,measured)
+                    if verify is None and (np.linalg.norm(measured[:2]-old[current_index,:2])>.25 or
+                            abs((measured[2]-old[current_index,2]+np.pi)%(2*np.pi)-np.pi)>.4):
+                        transient_input=True
+                        raise ValueError('rolling_overlap_progress_unconfirmed')
+                    if result.get('status')=='path_found':
+                        splice=result.get('rolling_splice')
+                        poses=np.asarray(result['path'])
+                        if (splice is None or splice['source_result']!=rolling['source_result'] or
+                                splice['source_path_start_index']!=rolling['prefix_start'] or
+                                splice['shared_pose_count']!=len(rolling['prefix']) or
+                                not np.array_equal(poses[:len(rolling['prefix'])],rolling['prefix']) or
+                                not splice_matches(poses[:len(rolling['prefix'])],poses[len(rolling['prefix'])-1:],
+                                                   waypoint='target_index' in rolling)):
+                            transient_input=True
+                            raise ValueError('rolling_overlap_mismatch')
+                        splice_cursor=current_index-rolling['prefix_start']
                 snapshot=reply.get('display_map') if self.display_enabled and job.get('display_enabled') else None
                 if snapshot is not None and (not isinstance(snapshot,dict) or
                         snapshot.get('job_id')!=job['job_id'] or snapshot.get('reference_binding')!=envelope['binding'] or
@@ -547,11 +726,19 @@ class ReferenceRuntime:
                             source='reference',status='unknown',reason='waiting_for_person',
                             max_age_s=self.settings['max_age_s'],kind='waiting_for_person')
                         raise ValueError('waiting_for_person')
+                    retained=rolling is not None and self.reference is not None
+                    current_goal_occupied=(rolling is not None and 'target_index' not in rolling and
+                        result['reason'] in ('goal_occupied','goal_footprint_occupied'))
+                    if retained and not current_goal_occupied:
+                        self.planning_observation=previous_observation
+                        self.rolling_attempt+=1
+                        self.need_replan=True
+                        raise ValueError(result['reason'])
                     # A negative result withdraws the path for that goal. A
                     # compatible active path may still work up to its endpoint
                     # while a different pending follow goal is unreachable.
                     active=self.reference
-                    if (result['status']=='no_path' or 'follow_last_evidence_binding' in requested) and (self.follow_key is None or active is None or
+                    if not retained and (result['status']=='no_path' or 'follow_last_evidence_binding' in requested) and (self.follow_key is None or active is None or
                             goal_binding(active['result']['request'])==goal_binding(requested)):
                         if (active is not None and job['scene'].record['input_fingerprint']!=
                                 self.latest['scene'].record['input_fingerprint']):
@@ -561,19 +748,32 @@ class ReferenceRuntime:
                             raise ValueError('negative_reference_from_older_observation')
                         self.reference=self.current=None
                         self._display_reference_map=None
-                    self.failure=dict(request_binding=fingerprint(job['request']),reason=result['reason'],
-                        goal_binding=goal_binding(job['request']),
-                        as_of=job['scene'].record['as_of'],job_id=job['job_id'])
+                    if retained:
+                        self.need_replan=True
+                    else:
+                        self.failure=dict(request_binding=fingerprint(job['request']),reason=result['reason'],
+                            goal_binding=goal_binding(job['request']),
+                            as_of=job['scene'].record['as_of'],job_id=job['job_id'])
                     kind=blockage_kind(result,requested)
+                    details={}
+                    if rolling is not None:
+                        target,terminal=next_target(requested,rolling['route_index'])
+                        details.update(route_index=rolling['route_index'],final_endpoint=bool(
+                            terminal and requested.get('goal_behavior')=='stop'))
+                        if kind=='destination_occupied' and not terminal:kind='route_blocked'
+                    if rolling is not None:self.rolling_attempt+=1
                     self.planning_observation=planning_observation(requested,job['scene'].record,
                         source='reference',status='blocked' if kind else 'unknown',reason=result['reason'],
-                        max_age_s=self.settings['max_age_s'],kind=kind,result_binding=result['result_binding'])
+                        max_age_s=self.settings['max_age_s'],kind=kind,result_binding=result['result_binding'],**details)
                     position=blocked_position(result,requested) if kind else None
+                    if rolling is not None and kind and result['reason'] in ('goal_occupied','goal_footprint_occupied'):
+                        position=target[:2].tolist()
                     if position is not None:
                         self.planning_observation['blocked_position']=position
                     self._display_failure_map=snapshot
                     raise ValueError('reference_has_no_path')
-                issue=self._new_geometry_issue(envelope,self.latest['scene'],self.latest['asset'],now)
+                issue=self._new_geometry_issue(envelope,self.latest['scene'],self.latest['asset'],now,
+                    poses=None if splice is None else poses[splice_cursor:])
                 if issue is not None:
                     transient_input=True
                     raise ValueError(issue)
@@ -586,16 +786,33 @@ class ReferenceRuntime:
                         raise ValueError('pending_follow_goal_changed')
                     self.follow_revision=requested['goal_revision']
                 self.reference=self.current=reply['result'];self.need_replan=False;self.failure=None;self.retry_after_observation=None
+                if splice is not None:self.path_cursor=envelope['binding'],splice_cursor
+                if rolling is not None:self.rolling_attempt=0
                 self.force_new_route_after=None
                 self._display_reference_map=snapshot;self._display_failure_map=None
+                details={} if rolling is None else dict(route_index=rolling['route_index'],
+                    final_endpoint=bool(result.get('rolling_final') and requested.get('goal_behavior')=='stop'))
                 self.planning_observation=planning_observation(requested,job['scene'].record,
                     source='reference',status='clear',reason=None,max_age_s=self.settings['max_age_s'],
-                    result_binding=result['result_binding'])
+                    result_binding=result['result_binding'],**details)
                 self._event('reference_ready',**fields)
             except (ValueError,KeyError,TypeError) as error:
                 self.reason=str(error)
-                self.retry_after_observation=job['scene'].record['as_of'] if transient_input else None
-                self.next_retry=mono if transient_input else mono+self.settings['failure_retry_s']
+                freshness_failure=(same_context and self.reason in
+                    ('navigation_prior_future_or_stale','geometry_future_or_stale'))
+                if freshness_failure:
+                    transient_input=True
+                    # The input used to recheck a successful path can be old
+                    # too. Wait for a newer scene and skip the failure backoff.
+                    self.last_sent=-np.inf
+                    retry_stamp=self.latest['scene'].record['as_of']
+                else:
+                    retry_stamp=job['scene'].record['as_of']
+                self.retry_after_observation=retry_stamp if transient_input and self.reason!='superseded_route_progress' else None
+                delay=self.settings['failure_retry_s']
+                if job.get('rolling') is not None:
+                    delay=self.settings['rolling_retry_s'] if self.reference is not None or self.rolling_attempt<=2 else delay
+                self.next_retry=mono if transient_input else mono+delay
                 self._event('discarded',reason=str(error),transient_input=transient_input,
                     retry_after_s=max(0.,max(self.next_retry,self.last_sent+self._retry_period())-mono),**fields)
         if self.worker.job is not None and mono-self.worker.job['sent_mono']>self.settings['timeout_s']:
@@ -630,18 +847,48 @@ class ReferenceRuntime:
                     self._display_reference_map=None
                     raise ValueError('reference_follow_goal_changed')
                 check_reference(self.reference,accepted,scene,item['asset'],self.settings['max_age_s'])
+                if item['rolling'] and now-self.reference['as_of']>self.settings['max_age_s']:
+                    raise ValueError('reference_future_or_stale')
                 self.current=self.reference
             except (ValueError,KeyError,TypeError) as error:
                 self.current=None;self.reason=str(error)
         expired=self.current is None or r['as_of']-self.current['as_of']>=self.settings['revalidate_s']
         new_follow_goal=(self.follow_key is not None and self.current is not None and
                          goal_binding(self.current['result']['request'])!=goal_binding(item['request']))
-        if (not self.blocked and self.worker.ready and self.worker.job is None and (expired or self.need_replan or new_follow_goal)
+        rolling=None
+        rolling_due=False
+        if item['rolling']:
+            rolling=dict(route_index=item['route_index'],expand=self.rolling_attempt%3>0,
+                         detour=self.rolling_attempt%3==2)
+            if self.current is not None:
+                active=self.current['result']
+                if (active.get('rolling_route_index')==item['route_index'] and
+                        active.get('rolling_plan_index')==item['route_index'] and not active.get('rolling_final')):
+                    poses=np.asarray(active['path'])
+                    cursor=self._cursor(self.current)
+                    remaining=self._remaining_path(self.current,scene,active['frame_id'])
+                    length=np.linalg.norm(np.diff(remaining[:,:2],axis=0),axis=1).sum()
+                    reaches=active.get('rolling_reaches_waypoint',True)
+                    _,semantic_final=next_target(item['request'],item['route_index'])
+                    prepare_waypoint=reaches and not semantic_final and self.rolling_attempt%3!=1
+                    rolling_due=(not reaches or prepare_waypoint) and length<=self.settings['rolling_horizon_m']+.1
+                    # Preserve a checked overlap ahead, retrying from the
+                    # measured start when the interface is already too close.
+                    anchor=(len(poses)-1 if prepare_waypoint and cursor<len(poses)-1 else
+                            overlap_index(poses,cursor,self.settings['rolling_overlap_m'],self.settings['rolling_overlap_m'])
+                            if not reaches else None)
+                    if anchor is not None and self.rolling_attempt%3!=1 and not expired:
+                        start=max(0,cursor-1)
+                        rolling.update(prefix=poses[start:anchor+1].tolist(),prefix_start=start,
+                                       verified_path_index=cursor,source_result=active['result_binding'])
+                        if prepare_waypoint:rolling['target_index']=item['route_index']+1
+        if (not self.blocked and self.worker.ready and self.worker.job is None and (expired or self.need_replan or new_follow_goal or rolling_due)
                 and mono-self.last_sent>=self._retry_period() and mono>=self.next_retry
                 and (self.retry_after_observation is None or r['as_of']>self.retry_after_observation)):
             self.sequence+=1
             job=dict(job_id=self.sequence,epoch=self.epoch,context=self.context,request=item['request'],scene=scene,
                 asset=item['asset'],sent_mono=mono,now=now,clock_rate=item['clock_rate'])
+            if rolling is not None:job['rolling']=rolling
             from .motion import reference_start_motion
             state=item['motion_source'](scene) if item.get('motion_source') else item.get('state')
             motion=reference_start_motion(state,scene,self.motion)
@@ -665,10 +912,13 @@ class ReferenceRuntime:
                 job['display_enabled']=True
             self.worker.send(job);self.last_sent=mono;self.retry_after_observation=None
             self._event('submitted',role='reference',job_id=self.sequence,as_of=r['as_of'],
-                        goal_revision=item['request']['goal_revision'])
+                        goal_revision=item['request']['goal_revision'],
+                        rolling_stage=None if rolling is None else 'continuation' if 'prefix' in rolling else 'near')
         return self.status(now=now,clock_domain=clock_domain)
 
     def _retry_period(self):
+        if self.latest is not None and self.latest.get('rolling'):
+            return self.settings['rolling_retry_s']
         if (self.follow_key is not None or self.force_new_route_after is not None or
                 self.reason in ('reference_obstructed_by_new_observation','reference_unconfirmed_by_new_observation')):
             return min(self.settings['retry_s'],self.settings['follow_retry_s'])

@@ -168,6 +168,9 @@ def inspect(config_path, *, motion_path=None, motion_profile=None, vehicle_profi
                                                              'sn_occupancy_local_ground_conflicts', 'sn_occupancy_uncertain_person_hits',
                                                              'sn_occupancy_refresh_view_distances', 'sn_occupancy_free_ray_columns',
                                                              'sn_occupancy_clear_observed_columns',
+                                                             'sn_occupancy_manual_free_support',
+                                                             'sn_occupancy_static_free_baseline',
+                                                             'sn_occupancy_lower_boundary_returns',
                                                              'sn_navigation_support_with_measured_clear']),
             'dwa': (settings['dwa_library'], [DWA_PREDICTION_SYMBOL]),
             'collision': (settings['collision_library'], ['sn_collision_batch_stream']),
@@ -177,6 +180,13 @@ def inspect(config_path, *, motion_path=None, motion_profile=None, vehicle_profi
         }
         if motion is not None and motion['allow_in_place_rotation']:
             specs['reference'][1].append('social_nav_pose_supports_differential_arcs')
+        if config and config.get('static_map'):
+            check('flat_map_kernels', lambda: probe(sys.executable,
+                'from perception.environment.flat_map import FlatMapEnvironment; print("CPU flat map imports available")'))
+            from navigation.planning.inputs import PLANNING_CONFIG_PATH
+            planner = check('mapped_guide_configuration', lambda: yaml_file(PLANNING_CONFIG_PATH))
+            if planner:
+                specs['mapped_guide'] = (planner['native_library'], ['social_nav_plan'])
         for name, (path, symbols) in specs.items():
             found = check(name+'_library', lambda name=name, path=path: asset(name+'_library', path, 'build_on_target'))
             if found:

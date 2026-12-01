@@ -185,11 +185,11 @@ class OccupancyTree:
 
     def project(self, floor, support, origin, config, stamp, *, endpoints, view_metadata=None,
                 near_field=None, transient_mask=None, device=None, metrics=None,ground_conflict=None,
-                obstacle_projection=None):
+                obstacle_projection=None, confirmed_drop_dates=None):
         """Project resident evidence without exporting the entire 3D voxel map."""
         from .layers import finish_evidence
-        if not hasattr(self.lib,'sn_occupancy_project'):
-            raise RuntimeError('Rebuild the environment library for resident evidence projection')
+        if not hasattr(self.lib,'sn_occupancy_lower_boundary_returns'):
+            raise RuntimeError('Rebuild the environment library for measured lower height boundary projection')
         fp64, u8, i32 = C.POINTER(C.c_double),C.POINTER(C.c_uint8),C.POINTER(C.c_int32)
         method = self.lib.sn_occupancy_project
         method.argtypes = [C.c_void_p,fp64,u8,i32,C.c_int,C.c_int,fp64,fp64,C.c_double,fp64,C.c_int,fp64]
@@ -205,7 +205,8 @@ class OccupancyTree:
             from .cuda_view import native_view
             layers,self.view_metadata=native_view(self,original,support,origin,config,stamp,endpoints,
                 required=required,metadata=view_metadata,policy=near_field,transient_mask=transient_mask,
-                device=device,metrics=metrics,ground_conflict=ground_conflict,obstacle_projection=obstacle_projection)
+                device=device,metrics=metrics,ground_conflict=ground_conflict,obstacle_projection=obstacle_projection,
+                confirmed_drop_dates=confirmed_drop_dates)
             return layers
         if device is not None:raise ValueError('Device layers require CUDA evidence')
         floor = np.ascontiguousarray(original,np.float64)

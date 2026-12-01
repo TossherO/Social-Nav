@@ -49,7 +49,7 @@ pose_search:
   # 局部搜索状态的空间分辨率，单位为米。
   local_state_resolution_m: 0.1
   # 倒车路径代价系数。
-  reverse_penalty: 1.1
+  reverse_penalty: 1.4
   # 转弯代价权重。
   turn_weight: 0.3
 # 行人预测及社交代价设置。
@@ -108,6 +108,11 @@ native_library: outputs/navigation/build/libsocial_nav_global_planner.so
 geometry_reference: docs/archive/wheelchair_geometry_reference.json
 # 单个异步工作进程的参考路径调度与障碍确认设置。
 reference:
+  rolling_horizon_m: 5.0
+  rolling_overlap_m: 1.0
+  rolling_search_s: 0.12
+  rolling_retry_s: 0.12
+  rolling_crop_padding_m: 1.0
   # 多帧持续受阻达到该时长后，才提前比较改道，单位为秒。
   control_blockage_confirm_s: 1.0
   # 参考路径请求的最短重试间隔，单位为秒。

@@ -108,7 +108,7 @@ class NavigationConsumerTests(unittest.TestCase):
         navigation_geometry(current, asset=self.prior, check_asset=True)
         self.assertEqual(result.layers['navigation_occupancy'][19, 19], 100)
         self.assertEqual(result.layers['navigation_occupancy'][19, 20], -1)
-        np.testing.assert_array_equal(result.layers['navigation_occupancy'][20, 18:23], [-1, -1, 0, 100, -1])
+        np.testing.assert_array_equal(result.layers['navigation_occupancy'][20, 18:23], [0, 0, 0, 100, -1])
         self.assertEqual(result.layers['navigation_source'][20, 21], 10)
         self.assertEqual(result.layers['navigation_source_stamp'][20, 21], 10.)
 

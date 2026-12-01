@@ -22,11 +22,12 @@ class PlanningRecorder:
         try:self.queue.put_nowait(('safety_scene',scene))
         except queue.Full:self.safety_dropped+=1
 
-    def submit(self,packet,scene,device,reference,trajectory,job,reply,*,dt,timing,capture_required=False):
+    def submit(self,packet,scene,device,reference,trajectory,job,reply,*,dt,timing,capture_required=False,
+               preview_reference=None):
         if self.error:return False
         periodic=scene is not None and packet['stamp_s']>=self.next_capture
         capture=scene is not None and (periodic or capture_required)
-        item=(packet,scene,device if capture else None,reference,trajectory,job,reply,dt,dict(timing),capture)
+        item=(packet,scene,device if capture else None,reference,trajectory,job,reply,dt,dict(timing),capture,preview_reference)
         try:self.queue.put_nowait(item)
         except queue.Full:self.dropped+=1;return False
         if periodic:self.next_capture=packet['stamp_s']+.5
@@ -57,14 +58,17 @@ class PlanningRecorder:
                             grid_layer_binding=geometry['layer_binding'],grid_snapshot_id=geometry['snapshot_id']))+'\n')
                         grids.flush()
                         continue
-                    packet,scene,device,reference,trajectory,job,reply,dt,timing,capture=item
+                    packet,scene,device,reference,trajectory,job,reply,dt,timing,capture,preview_reference=item
                     row=dict(sequence_id=packet['sequence_id'],stamp_s=packet['stamp_s'],dt=dt,
                         packet_binding=packet['packet_binding'],scene_binding=packet.get('scene_binding'),
                         reference_binding=None if reference is None else reference['binding'],
                         trajectory=trajectory,timing=timing,saved_scene=None)
-                    if reference is not None and reference['binding'] not in self.references:
-                        self._json(self.directory/'references'/(reference['binding']+'.json'),reference)
-                        self.references.add(reference['binding'])
+                    if preview_reference is not None:
+                        row['manual_preview_reference_binding']=preview_reference['binding']
+                    for envelope in (reference,preview_reference):
+                        if envelope is not None and envelope['binding'] not in self.references:
+                            self._json(self.directory/'references'/(envelope['binding']+'.json'),envelope)
+                            self.references.add(envelope['binding'])
                     if capture:
                         name=self._save_scene(scene);row['saved_scene']=name
                         if device is not None:

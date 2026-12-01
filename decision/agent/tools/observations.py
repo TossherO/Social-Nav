@@ -175,7 +175,7 @@ class Observation:
 def local_grid_record(scene):
     """Capture a bounded, immutable occupancy-only projection of a sealed scene."""
     grid = scene.geometry
-    if 'confirmed_free_memory' in grid.metadata:
+    if 'navigation_fusion' in grid.metadata or 'confirmed_free_memory' in grid.metadata:
         from perception.environment.navigation import navigation_geometry
         grid = navigation_geometry(scene,include_confirmed_free=True)
     cells = np.asarray(grid.layers['occupancy'])
@@ -183,7 +183,7 @@ def local_grid_record(scene):
         raise ValueError('Invalid Agent local occupancy source')
     metadata = {k:copy.deepcopy(grid.metadata[k]) for k in ('frame_id','shape','resolution','origin_xy','snapshot_id')}
     proof = grid.metadata.get('navigation_fusion') or {}
-    if proof.get('replay_fixed_map') and 'confirmed_free_memory' in scene.geometry.metadata:
+    if proof.get('replay_fixed_map'):
         metadata.update(replay_fixed_map=True, static_map=copy.deepcopy(proof['static_map']))
     if list(cells.shape) != metadata['shape']:
         raise ValueError('Agent local occupancy shape mismatch')

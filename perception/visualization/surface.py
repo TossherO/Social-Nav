@@ -38,6 +38,9 @@ class DisplayGrids:
         if source is None:return None
         if not hasattr(source,'materialize'):
             return navigation_grid(source,self.asset,ground=ground) if navigation else source
+        host = getattr(source, 'host', None)
+        if host is not None:
+            return navigation_grid(host,self.asset,ground=ground) if navigation else host
         from perception.environment.layers import GridSnapshot
         key=getattr(source,'owner',source.metadata['snapshot_id'])
         raw,views=self.cache.get(key,(None,{}))
@@ -77,6 +80,14 @@ def navigation_grid(raw,asset=None,*,ground=True):
         if not objects:return raw
         cells=circle_view(raw,objects).layers['occupancy']
         return GridSnapshot(dict(m,display_only=True,display_occupancy='navigation'),dict(l,occupancy=cells))
+    if proof.get('method') == 'flat_static_map':
+        layers=dict(l,occupancy=l['navigation_occupancy'])
+        if ground and 'ground_z' in l:
+            source=np.where(np.isfinite(l['ground_z']),4,0).astype(np.uint8)
+            source.flags.writeable=False
+            layers['display_ground_source']=source
+        return GridSnapshot(dict(m,display_only=True,display_occupancy='navigation'),
+                            layers)
     if proof.get('method')!=METHOD:raise ValueError('Unsupported display navigation derivation')
     cells=l['navigation_occupancy'];layers=dict(l,occupancy=cells)
     if not ground:
@@ -85,7 +96,7 @@ def navigation_grid(raw,asset=None,*,ground=True):
     ground=l.get('ground_z',np.full(cells.shape,np.nan))
     supported=l.get('ground_support',np.zeros(cells.shape,bool))&np.isfinite(ground)
     sources=supported.astype(np.uint8)
-    missing=~supported&np.isin(l['navigation_source'],[3,10])
+    missing=~supported&np.isin(l['navigation_source'],[3,4,10])
     if (missing.any() and asset is not None and
             proof['static_map']=={k:asset.manifest[k] for k in ('snapshot_id','layers_sha256')} and
             association_reason(raw,asset,proof['max_association_age_s']) is None):
@@ -413,26 +424,31 @@ class NavigationGridSurface:
         return points
 
     def preview(self, raw, local, map_from_local, geometry):
-        """Draw changed static cells and expired occupancy for the current observation."""
-        from navigation.planning.overlay import project_expiry_unknown, reference_overlay_cells
+        """Draw changed static cells and local unknown cells awaiting evidence."""
+        from navigation.planning.overlay import (current_contact,flat_navigation,project_expiry_unknown,
+                                                 reference_overlay_cells,unresolved_obstacles)
         from navigation.planning.planner import se2
-        from perception.environment.obstacle_memory import EXPIRY_LAYER
 
         meta=self.static.metadata
         world=np.asarray(local.metadata['world_from_lidar'])
         local_from_map=se2(geometry.pose(world))@np.linalg.inv(se2(geometry.pose(map_from_local@world)))
         y,x,local_xy,hit,free,_=reference_overlay_cells(
-            self.static,local,raw.layers['occupancy'],local_from_map)
+            self.static,current_contact(local,raw),raw.layers['occupancy'],local_from_map)
         prior=self.static.layers['occupancy'][y,x]
         conditional=self.static.layers.get('conditional_obstacle')
         soft=prior!=100
-        if conditional is not None:
+        if conditional is not None and not flat_navigation(raw):
             soft|=conditional[y,x]
-        expired=project_expiry_unknown(self.static,local,local_from_map,local_xy,raw.layers.get(EXPIRY_LAYER))
-        expired&=soft&~hit
-        free&=~expired
+        pending=unresolved_obstacles(raw)
+        unknown=project_expiry_unknown(self.static,local,local_from_map,local_xy,pending)&soft
+        conflict=raw.layers.get('ground_conflict')
+        if conflict is not None and conflict.any():
+            conflict=conflict&(local.layers['occupancy']==-1)
+            unknown|=project_expiry_unknown(self.static,local,local_from_map,local_xy,conflict)&(prior==-1)
+        unknown&=~hit
+        free&=~unknown
         occupied=hit&soft
-        draw=occupied|free|expired
+        draw=occupied|free|unknown
         rgb=np.where(occupied[draw],LOCAL_OCCUPIED_COLOR,
                      np.where(free[draw],LOCAL_FREE_COLOR,LOCAL_UNKNOWN_COLOR))
         xy=(np.c_[x[draw],y[draw]]+.5)*meta['resolution']+meta['origin_xy']

@@ -99,7 +99,16 @@ class GroundTracker:
             self.pending.clear()
             if self.reference is None:self.heights.clear()
             return None,dict(info,reason='no_ground_with_bounded_extrapolation')
-        chosen=min(candidates,key=lambda c:c['loss']);height=chosen['height'];plane=chosen['plane']
+        chosen=min(candidates,key=lambda c:c['loss'])
+        # Prefer better spatial support only among comparable low-ground fits.
+        # Preserve the rejection of an unsupported low-floor hypothesis.
+        if (chosen['loss']<=settings['max_low_support_error_m'] and
+                chosen['height_uncertainty_m']<=settings['max_extrapolation_error_m']):
+            alternatives=[c for c in candidates
+                if c['loss']<=min(chosen['loss']+tolerance/10,settings['max_low_support_error_m'])
+                and abs(c['height']-chosen['height'])<=tolerance]
+            chosen=min(alternatives,key=lambda c:(c['height_uncertainty_m'], -c['support_cells']))
+        height=chosen['height'];plane=chosen['plane']
         info.update(measured_height_m=height,inlier_points=chosen['inlier_points'],
             support_cells=chosen['support_cells'],height_uncertainty_m=chosen['height_uncertainty_m'],
             low_support_error_m=chosen['loss'],fit_source=chosen['name'])
@@ -112,14 +121,14 @@ class GroundTracker:
             return None,dict(info,reason='ground_fit_or_extrapolation_uncertain')
         # Actual inlier locations, rather than the plane extrapolated under the
         # sensor, let the map compare this hypothesis with its local history.
-        self.observed_ground=support[np.abs(coordinates[0]@plane-support[:,2])<=tolerance]
         changed=False
-        if self.reference is not None and abs(height-self.reference)>settings['height_tolerance_m']:
+        height_changed=self.reference is not None and abs(height-self.reference)>settings['height_tolerance_m']
+        if height_changed and height<self.reference:
             # A table above a known floor cannot become ground by waiting.
-            # Large upward changes require connected terrain or explicit reset.
-            if height<self.reference:
-                self.pending.clear()
-                return None,dict(info,reason='raised_surface_without_ground_connection')
+            self.pending.clear()
+            return None,dict(info,reason='raised_surface_without_ground_connection')
+        self.observed_ground=support[np.abs(coordinates[0]@plane-support[:,2])<=tolerance]
+        if height_changed:
             self.pending.append(height)
             # Withdraw use immediately, but commit destructive changes only after
             # confirmation. Missing/uncertain scans cannot release this suspension.

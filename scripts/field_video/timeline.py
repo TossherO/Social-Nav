@@ -186,7 +186,7 @@ def load_demo(demo_dir: Path, *, planning_python=None) -> dict:
         elif (kind == "navigation_ack" and data["status"] == "running"
               and submission and submission[0] == data["handle"]):
             active_handle, points, labels, selected_pose = submission
-            active = dict(t=stamp, floor=floor, points=points, labels=labels, goal_id=data["goal_id"],
+            active = dict(t=stamp, issued_t=stamp, floor=floor, points=points, labels=labels, goal_id=data["goal_id"],
                           handle=active_handle, waypoint_index=0, selected_pose=selected_pose)
             routes.append(active)
             event(stamp, "accepted", "导航接受途经点和停车目标" if len(points) > 1 else "导航接受停车目标")

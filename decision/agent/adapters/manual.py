@@ -4,6 +4,7 @@ import math
 import time
 from .shadow import RuntimeShadowNavigation, apply_runtime_mapped_pose, bound_planning_observation
 from ..core.route import record_route_visit,reference_crosses_blockage,validate_route_progress
+from ..tools.navigation import spatial_context
 from ..core.tasks import angle_error,goal_requires_heading
 
 
@@ -68,6 +69,7 @@ class ManualNavigation(RuntimeShadowNavigation):
     def start_route(self,place,handle):
         ack=self.start(place,handle)
         self.route=copy.deepcopy(place['route'])
+        self.request['require_yaw']=self.request['require_yaw'] or self.route.get('yaw_required') is True
         self.route_index=0
         return ack
 
@@ -128,8 +130,6 @@ class ManualNavigation(RuntimeShadowNavigation):
                 not state.get('input_stale') and state.get('localization_status')=='valid' and
                 state.get('origin_frame_id')==self.catalog.value['frame_id'] and
                 state.get('origin_pose') is not None):
-            point=self.route['waypoints'][self.route_index]
-            pose=state['origin_pose']
             tolerance=(self.settings['goal_position_tolerance_m'] if self.route_index==0
                        else self.route_progress_tolerance_m)
             if record_route_visit(self.route,self.route_visits,self.handle,state,self.route_index,tolerance):
@@ -275,9 +275,10 @@ class ManualNavigation(RuntimeShadowNavigation):
             request=reference_request(self.handle,self.request['pose'],self.route,self.route_index,
                                       self.catalog,require_yaw=self.request['require_yaw'],
                                       use_local_approach=self.request.get('use_local_approach') is True,
-                                      map_keepout_circle=self.request.get('map_keepout_circle'))
+                                      map_keepout_circle=self.request.get('map_keepout_circle'),
+                                      route_context=spatial_context(state))
             preview=control.get('manual_preview') or {}
-            if preview.get('owner')==self.handle['call_id']:
+            if preview.get('owner')==self.handle['call_id'] and preview.get('route_index')==request.get('route_index'):
                 observation=bound_planning_observation(preview.get('planning_observation'),request,state)
                 if self.route and self.detour_check and observation and observation['status']=='clear':
                     self._check_detour_preview(preview,observation)

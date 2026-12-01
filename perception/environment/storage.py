@@ -140,6 +140,13 @@ class StaticEnvironmentMap:
                         snapshot_id='fixed_navigation_view:'+fingerprint(binding))
         return GridSnapshot(metadata, {name: layer[y0:y1, x0:x1] for name, layer in self.snapshot.layers.items()})
 
+    @cached_property
+    def flat_prior(self):
+        """Prepare static collision and expected floor evidence once per loaded asset."""
+        from .flat_map import FlatPrior
+
+        return FlatPrior.prepare(self.navigation_snapshot)
+
     def close(self):
         pass
 

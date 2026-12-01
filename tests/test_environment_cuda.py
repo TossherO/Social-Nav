@@ -22,6 +22,10 @@ class CudaEnvironmentTests(unittest.TestCase):
         for engine in engines:self.addCleanup(engine.close)
         return engines
 
+    def test_retained_lower_boundary_uses_measured_returns(self):
+        from tests.test_environment_projection import check_retained_lower_boundary
+        check_retained_lower_boundary(self, 'cuda')
+
     def test_uncertain_person_hit_blocks_then_expires_without_shortening_ordinary_hit(self):
         from tests.test_environment_near_field import check_uncertain_person_hit
         check_uncertain_person_hit(self, 'cuda')
@@ -105,6 +109,22 @@ class CudaEnvironmentTests(unittest.TestCase):
                 self.assertTrue(views[1].metadata['ground_tracking']['reference_pending'])
         self.assertTrue(views[1].layers['ground_support'].any())
         self.assertAlmostEqual(maps[1].ground_tracker.reference,.85,places=2)
+
+    def test_confirmed_ground_drop_is_occupied_in_resident_cuda_view(self):
+        import torch
+        from perception.environment.layers import LocalEnvironmentMap
+        config=load_config()
+        model=LocalEnvironmentMap(config);self.addCleanup(model.close)
+        x,y=np.meshgrid(np.linspace(-3,3,40),np.linspace(-3,3,40))
+        floor=np.c_[x.ravel(),y.ravel(),np.full(x.size,-.85)]
+        drop=floor.copy();drop[drop[:,0]>1.5,2]-=.25
+        for i in range(8):
+            view=model.update(floor if i<5 else drop,np.eye(4),1+i*.1,('test',0),device=torch.device('cuda:0'))
+        cells=view.materialize(consumer='confirmed_drop_test').layers
+        confirmed=model.ground_conflicts
+        self.assertTrue(confirmed.any())
+        self.assertTrue((cells['occupancy'][confirmed]==100).all())
+        self.assertTrue((cells['last_observed'][confirmed]<=1.7+1e-6).all())
 
     def test_cuda_hit_invalidation_requires_post_hit_free(self):
         from tests.test_environment_near_field import column_sequence

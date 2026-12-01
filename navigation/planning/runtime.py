@@ -72,6 +72,7 @@ class ReferenceQuery:
         result=self.planner.query(job['request'],scene=scene,asset=asset,
             now=query_time(job),clock_domain=scene.record['clock_domain'],
             people_detour=job.get('people_detour'),start_motion=job.get('start_motion'),
+            rolling=job.get('rolling'),
             on_mapped_grid=capture if job.get('display_enabled') else None,**progress)
         envelope=reference_envelope(result,job['request'],scene,asset)
         if captured:
@@ -85,27 +86,50 @@ class ReferenceQuery:
         self.display_map=None
 
 
-def _worker(connection,handle,owner,slots,slot_bytes,planning,geometry):
-    signal.signal(signal.SIGINT,signal.SIG_IGN)
+def _asset_packet(asset):
+    return None if asset is None else dict(directory=str(asset.directory),manifest=asset.manifest,
+                                            navigation_window=asset.navigation_window)
+
+
+def _load_asset(packet,asset=None):
     from perception.environment.storage import StaticEnvironmentMap
+    if packet is None:return None
+    if (asset is None or str(asset.directory)!=packet['directory'] or
+            asset.manifest!=packet['manifest'] or asset.navigation_window!=packet['navigation_window']):
+        asset=StaticEnvironmentMap(packet['directory'],navigation_window=packet['navigation_window'])
+    if asset.manifest!=packet['manifest']:raise ValueError('Static asset metadata changed')
+    return asset
+
+
+def _worker(connection,handle,owner,slots,slot_bytes,planning,geometry,initial_asset):
+    signal.signal(signal.SIGINT,signal.SIG_IGN)
     reader=SharedArrayReader(handle.detach(),owner,slots,slot_bytes)
     query=ReferenceQuery(planning,geometry);asset=None;scene=None
-    connection.send(dict(ready=True))
     try:
+        try:
+            # Import lazily used CPU geometry routines at startup, when the
+            # worker is not holding a live observation or a job deadline.
+            from scipy.spatial import ConvexHull
+            from .costmap import build_costmap
+            asset=_load_asset(initial_asset)
+            if asset is not None:
+                from perception.environment.flat_map import warm_projection
+                _=asset.navigation_snapshot
+                _=asset.flat_prior
+                warm_projection()
+        except (ValueError,KeyError,ImportError,OSError,RuntimeError) as error:
+            connection.send(dict(startup_error=type(error).__name__+': '+str(error)))
+            return
+        connection.send(dict(ready=True))
         while True:
             job=connection.recv()
             if job is None:break
             began=time.monotonic();cpu_start=time.process_time();scene=None
             try:
                 scene=read_scene(reader,job.pop('shared_scene'))
-                packet=job['asset']
-                if packet is not None:
-                    if (asset is None or str(asset.directory)!=packet['directory'] or
-                            asset.manifest!=packet['manifest'] or asset.navigation_window!=packet['navigation_window']):
-                        asset=StaticEnvironmentMap(packet['directory'],navigation_window=packet['navigation_window'])
-                    if asset.manifest!=packet['manifest']:raise ValueError('Static asset metadata changed')
-                else:asset=None
-                result=query.query(job,scene,asset)
+                job_asset=_load_asset(job['asset'],asset)
+                if job_asset is not None:asset=job_asset
+                result=query.query(job,scene,job_asset)
                 response=dict(job_id=job['job_id'],result=result,error=None,compute_s=time.monotonic()-began)
                 if query.display_map is not None:response['display_map']=query.display_map
             except Exception as error:
@@ -120,24 +144,24 @@ def _worker(connection,handle,owner,slots,slot_bytes,planning,geometry):
 
 
 class Worker:
-    def __init__(self,planning,geometry,*,scene_factory=None,metrics=None):
+    def __init__(self,planning,geometry,*,scene_factory=None,metrics=None,initial_asset=None):
         self.planning,self.geometry=planning,geometry;self.job=None;self.description=None
         self.scene_factory=scene_factory;self.metrics=metrics
+        self.initial_asset=_asset_packet(initial_asset)
         self.launch()
 
     def launch(self):
         self.scenes=ScenePool();pool=self.scenes.pool
         context=mp.get_context('spawn');self.connection,child=context.Pipe()
-        self.process=context.Process(target=_worker,args=(child,DupFd(pool.fd),pool.owner,pool.slots,pool.slot_bytes,self.planning,self.geometry),daemon=True)
+        self.process=context.Process(target=_worker,args=(child,DupFd(pool.fd),pool.owner,pool.slots,pool.slot_bytes,
+            self.planning,self.geometry,self.initial_asset),daemon=True)
         self.process.start();child.close();self.ready=False;self.started=time.monotonic()
 
     def send(self,job):
         if not self.ready or self.job is not None:raise RuntimeError('Reference worker is not idle')
         if self.scene_factory is not None:job=dict(job,scene=self.scene_factory(job['scene']))
-        wire={k:v for k,v in job.items() if k!='scene'};asset=job['asset']
-        if asset is not None:
-            wire['asset']=dict(directory=str(asset.directory),manifest=asset.manifest,
-                               navigation_window=asset.navigation_window)
+        wire={k:v for k,v in job.items() if k!='scene'}
+        wire['asset']=_asset_packet(job['asset'])
         self.description=self.scenes.publish(job['scene'],'reference');wire['shared_scene']=self.description
         try:self.connection.send(wire)
         except Exception:
@@ -148,6 +172,7 @@ class Worker:
         if not self.connection.poll():return None
         result=self.connection.recv()
         if result.get('ready'):self.ready=True;return None
+        if result.get('startup_error'):raise RuntimeError('Reference worker startup: '+result['startup_error'])
         job=self.job;self.job=None
         if job is None or result['job_id']!=job['job_id']:raise RuntimeError('Worker result identity mismatch')
         self.scenes.release(self.description,'reference');self.description=None

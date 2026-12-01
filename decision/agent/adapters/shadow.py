@@ -391,6 +391,15 @@ class RuntimeShadowNavigation:
         if 'search_bounds' in place:
             request['search_bounds']=copy.deepcopy(place['search_bounds'])
             request['valid_until_s']=place['valid_until_s']
+        if 'route' in place:
+            from ..tools.navigation import spatial_context
+            state=self.snapshot()
+            route=place['route']
+            if not route['yaw_required']:
+                request['goal']=request['goal'][:2]
+            request.update(route_waypoints=copy.deepcopy(route['waypoints']),
+                route_checkpoint_indices=copy.deepcopy(route.get('checkpoint_waypoint_indices',[])),
+                route_context=spatial_context(state),route_after_stamp_s=state['stamp_s'])
         self.handle, self.request, self.cancel_requested = copy.deepcopy(handle), request, False
         self.follow_active=False
         ack = self.client.exchange('goal', request)
@@ -445,6 +454,9 @@ class RuntimeLiveNavigation(RuntimeShadowNavigation):
             self.handle,self.request,self.cancel_requested,self.follow_active=previous
             raise
 
+    def start_route(self, place, handle):
+        return self.start(place,handle)
+
     def hold(self, handle):
         if self.handle != handle:
             raise ValueError('Wrong live navigation call')
@@ -456,7 +468,7 @@ class RuntimeLiveNavigation(RuntimeShadowNavigation):
             raise ValueError('Runtime hold was not accepted')
 
     def retarget(self,place,old_handle,new_handle):
-        if self.handle!=old_handle or self.cancel_requested or self.follow_active:
+        if self.handle!=old_handle or self.cancel_requested or self.follow_active or 'route_waypoints' in self.request:
             raise ValueError('Live target no longer active')
         request=copy.deepcopy(self.request)
         request.update(goal_revision=new_handle['goal_revision'],goal=copy.deepcopy(place['pose']))
@@ -483,6 +495,29 @@ class RuntimeLiveNavigation(RuntimeShadowNavigation):
                    evidence.get('source') == 'causal_algorithm_poses_not_chassis_feedback' and
                    result.get('origin_pose') is not None and not result['input_stale'] and
                    result['localization_status'] == 'valid')
+        route_status = {}
+        if self.request is not None and 'route_waypoints' in self.request:
+            from perception.environment.context import fingerprint
+            from ..core.route import validate_route_progress
+            from ..tools.navigation import spatial_context
+            route = control.get('route_progress') or {}
+            request_binding = fingerprint(self.request)
+            context = spatial_context(result)
+            current = (match and not result['input_stale'] and not result.get('environment_fault') and
+                route.get('request_binding')==request_binding and self.request['route_context']==context)
+            visits = copy.deepcopy(route.get('visits') or []) if current else []
+            for visit in visits:
+                visit['handle'] = copy.deepcopy(self.handle)
+            count = len(self.request['route_waypoints'])
+            route_status = dict(route_index=min(len(visits),count-1),route_count=count,
+                                route_visits=visits,route_start_stamp_s=visits[0]['stamp_s'] if visits else None)
+            arrival = arrival and evidence.get('request_binding')==request_binding
+            if arrival:
+                definition = dict(waypoints=self.request['route_waypoints'],
+                                  checkpoint_waypoint_indices=self.request['route_checkpoint_indices'])
+                proof = dict(route_visits=visits, handle=self.handle, stamp_s=result['stamp_s'],
+                    frame_id=result.get('origin_frame_id'), source='runtime_live_observer', context=context)
+                arrival = validate_route_progress(definition,proof)['status']=='met'
         failed_follow=bool(self.follow_active and follow.get('status')=='failed')
         cancellation=control.get('cancelled_request') or {}
         cancelled = bool(result.get('proposal_cancelled') or failed_follow and not active and
@@ -515,6 +550,8 @@ class RuntimeLiveNavigation(RuntimeShadowNavigation):
         if match and enabled and not self.cancel_requested and not self.follow_active:
             reference=bound_planning_observation(control.get('reference_observation'),self.request,result)
             local=bound_planning_observation(control.get('control_observation'),self.request,result)
+            if route_status and reference and reference.get('route_index',route_status['route_index'])!=route_status['route_index']:
+                reference=None
             # A complete negative reference result can explain why DWA could
             # not issue a proposal. A cached reference cannot clear a DWA stall.
             planning=reference if reference and reference['status']=='blocked' else local
@@ -528,5 +565,6 @@ class RuntimeLiveNavigation(RuntimeShadowNavigation):
                       chassis_state=chassis.get('state'),chassis_status_fresh=chassis.get('status_fresh') is True,
                       planning_status=control.get('planning_status'),planning_reason=control.get('planning_reason'),
                       planning_observation=planning,
-                      goal=dict(task_id=evidence.get('task_id'),goal_revision=evidence.get('goal_revision')) if arrival else None)
+                      goal=dict(task_id=evidence.get('task_id'),goal_revision=evidence.get('goal_revision')) if arrival else None,
+                      **route_status)
         return result

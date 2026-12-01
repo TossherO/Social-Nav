@@ -4,6 +4,31 @@ import socket
 import threading
 
 
+class ScanCadence:
+    """Use at most one received scan per source-time slot without changing its timestamp."""
+
+    def __init__(self, hz, *, centered=True):
+        self.period_ns = max(1, round(1e9 / hz))
+        # A centered slot assigns measurements either side of its nominal
+        # tick to the same slot. Detailed archives retain their old left edge.
+        self.lead_ns = self.period_ns // 2 if centered else min(1000, self.period_ns - 1)
+        self.identity = None
+        self.next_ns = 0
+
+    def due(self, row):
+        identity = (row['session_id'], row['generation'], row['frame_id'])
+        return self.identity != identity or row['stamp_ns'] + self.lead_ns >= self.next_ns
+
+    def record(self, row):
+        identity = (row['session_id'], row['generation'], row['frame_id'])
+        stamp = row['stamp_ns']
+        if self.identity != identity:
+            self.identity = identity
+            self.next_ns = stamp
+        slots = (stamp + self.lead_ns - self.next_ns) // self.period_ns + 1
+        self.next_ns += slots * self.period_ns
+
+
 class LatestScanInbox:
     def __init__(self,wire,observe,invalidate,drain_timeout):
         self.wire,self.observe,self.invalidate=wire,observe,invalidate

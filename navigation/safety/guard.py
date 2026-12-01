@@ -224,9 +224,11 @@ class LocalSafety:
                     return dict(result,reason='follow_last_position_map_invalid',state='stop_request')
             if check_map_first:
                 contact_grid=navigation_geometry(scene,now=now,asset=self.asset,check_asset=True)
-        except (ValueError,KeyError,TypeError):
+        except (ValueError,KeyError,TypeError) as error:
             self.last_target=np.zeros(2)
-            return dict(result,reason='scene_binding_invalid',state='stop_request')
+            reason=str(error)
+            if reason!='navigation_prior_future_or_stale':reason='scene_binding_invalid'
+            return dict(result,reason=reason,state='stop_request')
         # Account for feedback age before predicting the selected target.
         # A shadow recommendation was never sent to an actuator; propagate
         # feedback age using observed velocity instead of an imagined command.

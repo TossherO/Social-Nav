@@ -47,11 +47,13 @@ class ManualReferenceTests(unittest.TestCase):
         catalog=SimpleNamespace(value=dict(frame_id='map',map_snapshot_id='map-id'))
         handle=dict(call_id='call',task_id='task',goal_revision=2)
         route=dict(waypoints=[[1.,2.],[3.,4.]],final_yaw=.4)
-        first=reference_request(handle,[3.,4.,.4],route,0,catalog)
+        first=reference_request(handle,[3.,4.,.4],route,0,catalog,require_yaw=True)
         final=reference_request(handle,[3.,4.,.4],route,1,catalog,require_yaw=True)
-        self.assertEqual(first['goal'],[1.,2.]);self.assertEqual(first['goal_behavior'],'pass_through')
+        self.assertEqual(first['goal'],[3.,4.,.4]);self.assertEqual(first['goal_behavior'],'stop')
         self.assertEqual(final['goal'],[3.,4.,.4]);self.assertEqual(final['goal_behavior'],'stop')
-        self.assertNotEqual(first['request_id'],final['request_id'])
+        self.assertEqual(first['request_id'],final['request_id'])
+        self.assertEqual(first['route_waypoints'],[[1.,2.],[3.,4.]])
+        self.assertEqual((first['route_index'],final['route_index']),(0,1))
         self.assertEqual(reference_request(handle,[3.,4.,.4],route,1,catalog)['goal'],[3.,4.])
         self.assertEqual(reference_request(handle,[3.,4.,.4],None,None,catalog)['goal'],[3.,4.])
 
@@ -119,8 +121,9 @@ class ManualReferenceTests(unittest.TestCase):
         loop.scene=None;loop.pending=(scene,object());loop.lock=threading.Lock();loop.offered_mono=None
         loop.environment_epoch=int(recovered);loop.environment_fault=None
         loop.session=SimpleNamespace(epoch=0,pause_requested=False,paused=False,source_ended=False,bag_shadow=None,lock=threading.RLock(),
-            command_generation=0,publish_observation=lambda *a,**k:None)
+            command_generation=0,record_goal_enabled=False,publish_observation=lambda *a,**k:None)
         loop.session_epoch=0;loop.follow=None;loop.route_replay=None;loop.request=None;loop.manual_preview_key=None
+        loop.direct_goal_evidence=None
         loop.scene_settings={'max_association_age_s':.5}
         loop.settings=dict(control_period_s=.1);loop.metrics=SimpleNamespace(trace_path=None,add=lambda *a:None,span=lambda *_:nullcontext())
         loop.reference=SimpleNamespace(observe=MagicMock(),invalidate=MagicMock(),update=MagicMock(),tick=MagicMock(return_value=dict(
@@ -128,7 +131,8 @@ class ManualReferenceTests(unittest.TestCase):
             reference=object(),display_map=None,reason=None,blocked=False,note_control=MagicMock(),drain_events=lambda:[])
         packet=dict(request=None,stamp_s=10.,clock_domain='runtime_live',feedback={},sequence_id=1,reason='no_active_goal')
         controller=SimpleNamespace(result=None,clear=lambda:None)
-        loop.controller=SimpleNamespace(controller=controller,geometry=object(),motion={'state_max_age_s':.1},step=MagicMock(return_value=packet))
+        loop.controller=SimpleNamespace(controller=controller,clear=controller.clear,geometry=object(),
+                                      motion={'state_max_age_s':.1},step=MagicMock(return_value=packet))
         preview=dict(owner='call',request=goal(),expires_mono=time.monotonic()+3.)
         if recovered:loop.manual_preview_key=(preview['owner'],preview['request']['request_id'],0)
         order=MagicMock()
