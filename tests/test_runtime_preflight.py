@@ -125,8 +125,9 @@ class TrialConfigTests(unittest.TestCase):
     def test_fixed_radius_only_applies_to_arc_only_motion(self):
         from navigation.planning.motion import planning_motion_constraints
         motion = load_motion_config()
+        speeds = {key: motion[key] for key in ('max_forward_mps', 'max_reverse_mps', 'max_angular_rps')}
         self.assertEqual(planning_motion_constraints(motion),
-                         dict(allow_reverse=True, allow_in_place_rotation=True))
+                         dict(allow_reverse=True, allow_in_place_rotation=True, **speeds))
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder)/'motion.yaml'
             path.write_text(yaml.safe_dump(dict(motion, min_turning_radius_m=1.05)))
@@ -137,7 +138,7 @@ class TrialConfigTests(unittest.TestCase):
                 load_motion_config(path)
             path.write_text(yaml.safe_dump(dict(motion, min_turning_radius_m=.9)))
             self.assertEqual(planning_motion_constraints(load_motion_config(path)),
-                             dict(allow_reverse=True, allow_in_place_rotation=False, min_turning_radius_m=.9))
+                             dict(allow_reverse=True, allow_in_place_rotation=False, min_turning_radius_m=.9, **speeds))
 
     def test_collision_defaults_and_explicit_custom_settings(self):
         from navigation.planning.collision import DEFAULT_LIBRARY, SweepChecker
@@ -224,17 +225,12 @@ class PreflightTests(unittest.TestCase):
                         if status == 'error':
                             self.assertIn('sn_dwa_predict_people_risk', check['detail'])
 
-    def test_preflight_rejects_missing_environment_kernel_before_use(self):
-        symbols = ('sn_occupancy_new_cuda', 'sn_occupancy_suspend_free_history', 'sn_occupancy_local_ground_conflicts',
-                   'sn_navigation_support_with_measured_clear', 'sn_occupancy_uncertain_person_hits',
-                   'sn_occupancy_refresh_view_distances', 'sn_occupancy_free_ray_columns',
-                   'sn_occupancy_clear_observed_columns', 'sn_occupancy_manual_free_support',
-                   'sn_occupancy_lower_boundary_returns', 'sn_occupancy_static_free_baseline')
+    def test_preflight_rejects_missing_collision_kernel_before_use(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            library = root/'libenvironment.so'
+            library = root/'libcollision.so'
             config = root/'runtime.yaml'
-            config.write_text(yaml.safe_dump({'environment_library': str(library)}))
+            config.write_text(yaml.safe_dump({'collision_library': str(library)}))
             real_probe = preflight.probe
 
             def probe(python, code, payload=None, **kwargs):
@@ -243,15 +239,16 @@ class PreflightTests(unittest.TestCase):
                 return 'outside this test'
 
             with patch.object(preflight, 'probe', side_effect=probe), patch.object(preflight.shutil, 'which', return_value=None):
-                for missing in (*symbols[-3:],symbols[3]):
-                    with self.subTest(missing=missing):
-                        source = '\n'.join('void '+name+'(void) {}' for name in symbols if name != missing)
+                for symbol, status in (('sn_collision_batch','error'),('sn_collision_batch_stream','ok')):
+                    with self.subTest(symbol=symbol):
+                        source = 'void '+symbol+'(void) {}'
                         subprocess.run(['gcc', '-x', 'c', '-', '-shared', '-fPIC', '-o', str(library)],
                                        input=source, text=True, check=True)
                         report = preflight.inspect(root/'absent.yaml', runtime_path=config)
                         check = next(c for c in report['checks'] if c['name'] == 'library_abi:'+library.name)
-                        self.assertEqual(check['status'], 'error')
-                        self.assertIn(missing, check['detail'])
+                        self.assertEqual(check['status'], status)
+                        if status == 'error':
+                            self.assertIn('sn_collision_batch_stream', check['detail'])
 
     def test_ros_schema_check_identifies_missing_generated_fields(self):
         try:

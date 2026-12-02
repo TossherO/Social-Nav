@@ -17,7 +17,7 @@ def limit_voxels_per_sample(unq_coords, unq_inv, scale_xyz, max_voxels):
     ``unq_inv`` maps every point to one entry in ``unq_coords``.  Returning a
     point mask as ``None`` keeps the uncapped fast path allocation-free.
     """
-    if max_voxels is None or int(max_voxels) <= 0 or unq_coords.numel() == 0:
+    if max_voxels is None or int(max_voxels) <= 0 or unq_coords.numel() <= int(max_voxels):
         return unq_coords, unq_inv, None
 
     max_voxels = int(max_voxels)
@@ -102,11 +102,11 @@ class PFNLayerV2(nn.Module):
 
         self.relu = nn.ReLU()
 
-    def forward(self, inputs, unq_inv):
+    def forward(self, inputs, unq_inv, voxel_count):
         x = self.linear(inputs)
         x = self.norm(x) if self.use_norm else x
         x = self.relu(x)
-        x_max = torch_scatter.scatter_max(x, unq_inv, dim=0)[0]
+        x_max = torch_scatter.scatter_max(x, unq_inv, dim=0, dim_size=voxel_count)[0]
 
         if self.last_vfe:
             return x_max
@@ -216,11 +216,11 @@ class DynamicVoxelVFE(nn.Module):
     def forward(self, batch_dict, **kwargs):
         points = batch_dict['points']  # (batch_idx, x, y, z, i, e)
 
-        points_coords = torch.floor((points[:, [1, 2, 3]] - self.point_cloud_range[[0, 1, 2]]) / self.voxel_size[[0, 1, 2]]).int()
-        mask = ((points_coords >= 0) & (points_coords < self.grid_size[[0, 1, 2]])).all(dim=1)
-        points = points[mask]
-        points_coords = points_coords[mask]
-        points_xyz = points[:, [1, 2, 3]].contiguous()
+        points_coords = torch.floor((points[:, 1:4] - self.point_cloud_range[:3]) / self.voxel_size[:3]).int()
+        inside = ((points_coords >= 0) & (points_coords < self.grid_size[:3])).all(dim=1)
+        indices = torch.nonzero(inside, as_tuple=True)[0]
+        points = points.index_select(0, indices)
+        points_coords = points_coords.index_select(0, indices)
 
         merge_coords = points[:, 0].int() * self.scale_xyz + \
                        points_coords[:, 0] * self.scale_yz + \
@@ -228,7 +228,7 @@ class DynamicVoxelVFE(nn.Module):
                        points_coords[:, 2]
 
         unq_coords, unq_inv = torch.unique(
-            merge_coords, return_inverse=True, dim=0
+            merge_coords, sorted=True, return_inverse=True
         )
         num_voxels_before_limit = unq_coords.numel()
         unq_coords, unq_inv, point_keep = limit_voxels_per_sample(
@@ -238,9 +238,9 @@ class DynamicVoxelVFE(nn.Module):
             max_voxels=self._get_max_num_voxels(),
         )
         if point_keep is not None:
-            points = points[point_keep]
-            points_coords = points_coords[point_keep]
-            points_xyz = points_xyz[point_keep]
+            indices = torch.nonzero(point_keep, as_tuple=True)[0]
+            points = points.index_select(0, indices)
+            points_coords = points_coords.index_select(0, indices)
 
         batch_dict['vfe_num_voxels_before_limit'] = num_voxels_before_limit
         batch_dict['vfe_num_voxels'] = unq_coords.numel()
@@ -253,27 +253,25 @@ class DynamicVoxelVFE(nn.Module):
             sorted_idx = torch.argsort(unq_inv)
             sorted_inv = unq_inv[sorted_idx]
             # 标记每个体素组的起始位置
-            boundary = torch.cat([
-                torch.tensor([True], device=points.device),
-                sorted_inv[1:] != sorted_inv[:-1]
-            ])
-            # 计算每个点在排序后序列中的组内位置
-            group_ids_sorted = torch.cumsum(boundary, dim=0) - 1
+            boundary = torch.ones_like(sorted_inv, dtype=torch.bool)
+            boundary[1:] = sorted_inv[1:] != sorted_inv[:-1]
+            # Prefix maximum broadcasts each run's start without a variable-size gather.
             all_pos = torch.arange(num_points, device=points.device)
-            group_starts = all_pos[boundary]
-            expanded_starts = group_starts[group_ids_sorted]
-            pos_in_group = all_pos - expanded_starts
+            starts = torch.where(boundary, all_pos, 0).cummax(dim=0).values
+            pos_in_group = all_pos - starts
             # 每个体素保留前 max_points_per_voxel 个点
             keep_sorted = pos_in_group < self.max_points_per_voxel
             keep = torch.zeros(num_points, dtype=torch.bool, device=points.device)
             keep[sorted_idx] = keep_sorted
             # 应用过滤
-            points = points[keep]
-            points_coords = points_coords[keep]
-            points_xyz = points_xyz[keep]
-            unq_inv = unq_inv[keep]
+            indices = torch.nonzero(keep, as_tuple=True)[0]
+            points = points.index_select(0, indices)
+            points_coords = points_coords.index_select(0, indices)
+            unq_inv = unq_inv.index_select(0, indices)
 
-        points_mean = torch_scatter.scatter_mean(points_xyz, unq_inv, dim=0)
+        points_xyz = points[:, 1:4].contiguous()
+        voxel_count = unq_coords.numel()
+        points_mean = torch_scatter.scatter_mean(points_xyz, unq_inv, dim=0, dim_size=voxel_count)
         f_cluster = points_xyz - points_mean[unq_inv, :]
 
         f_center = torch.zeros_like(points_xyz)
@@ -292,7 +290,7 @@ class DynamicVoxelVFE(nn.Module):
         features = torch.cat(features, dim=-1)
 
         for pfn in self.pfn_layers:
-            features = pfn(features, unq_inv)
+            features = pfn(features, unq_inv, voxel_count)
 
         # generate voxel coordinates
         unq_coords = unq_coords.int()

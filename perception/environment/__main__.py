@@ -15,17 +15,6 @@ def bundle_main(argv):
     from .layers import load_config, STATIC_FILTER_MODES
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
-    rebuild = commands.add_parser('rebuild-scenes',help='Causally rebuild local geometry from raw scans and saved poses')
-    rebuild.add_argument('--run',required=True);rebuild.add_argument('--scenes',nargs='+',required=True)
-    rebuild.add_argument('--out',required=True);rebuild.add_argument('--config')
-    rebuild.add_argument('--environment-backend',choices=['cpu','cuda'])
-    window=commands.add_parser('replay-window',help='Single-pass causal geometry replay at saved scene cutoffs')
-    window.add_argument('--run',required=True);window.add_argument('--out',required=True)
-    window.add_argument('--start-s',type=float,required=True);window.add_argument('--end-s',type=float,required=True)
-    window.add_argument('--warmup-s',type=float)
-    window.add_argument('--sampling',choices=['all','recorded'],default='all')
-    window.add_argument('--config')
-    window.add_argument('--environment-backend',choices=['cpu','cuda'])
     people = commands.add_parser('prepare-people', help='Infer source-bound people for a recorded mapping/localization run')
     people.add_argument('--run', required=True)
     people.add_argument('--out', required=True)
@@ -71,18 +60,6 @@ def bundle_main(argv):
     view.add_argument('--out', help='New overview image')
     view.add_argument('--show', action='store_true')
     args = parser.parse_args(argv)
-    if args.command in ('replay-window','rebuild-scenes'):
-        replay_config=load_config(args.config)
-        if args.environment_backend:
-            replay_config['compute']['backend']=args.environment_backend
-    if args.command=='replay-window':
-        from .replay import replay_window
-        result=replay_window(args.run,args.out,start_s=args.start_s,end_s=args.end_s,config=replay_config,
-                             warmup_s=args.warmup_s,sampling=args.sampling)
-        print(json.dumps(dict(out=args.out,frames=len(result['frames']))));return
-    if args.command == 'rebuild-scenes':
-        from .replay import rebuild_scenes
-        rebuild_scenes(args.run,args.scenes,args.out,config=replay_config);return
     if args.command == 'prepare-people':
         from .people import prepare_people
         result = prepare_people(args.run, args.out, detector_python=args.detector_python,
@@ -178,10 +155,10 @@ def bundle_main(argv):
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    if argv and argv[0] in ('export', 'query', 'view', 'prepare-people','rebuild-scenes','replay-window'):
+    if argv and argv[0] in ('export', 'query', 'view', 'prepare-people'):
         return bundle_main(argv)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.epilog = 'Package commands: export, query, view, prepare-people, rebuild-scenes, replay-window (COMMAND --help).'
+    parser.epilog = 'Package commands: export, query, view, prepare-people (COMMAND --help).'
     parser.add_argument('--snapshot',required=True,help='Geometry grid snapshot: local map, static map or derived view; inspect metadata for its role')
     parser.add_argument('--query',type=float,nargs=2,metavar=('X','Y'))
     parser.add_argument('--image',help='New overview image; no overwrite')

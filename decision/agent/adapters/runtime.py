@@ -6,11 +6,27 @@ from pathlib import Path
 import queue
 import threading
 import time
+from urllib.parse import urlsplit
 import numpy as np
 from runtime.export import drain_worker
 from runtime.transport import exchange_request
 from interfaces.runtime import rgb_age_s
 from ..tools.observations import Observation
+
+
+def navigation_ros_master(navigation):
+    """Read the live sensor connection from the selected navigation session."""
+    uri = getattr(navigation, 'ros_master_uri', None)
+    if isinstance(uri, str) and not any(c.isspace() for c in uri):
+        try:
+            master = urlsplit(uri)
+            if (master.scheme == 'http' and master.hostname and master.username is None and
+                    master.password is None and master.path in ('', '/') and not master.query and
+                    not master.fragment and master.port != 0):
+                return uri
+        except ValueError:
+            pass
+    raise ValueError('导航会话未提供有效的 ROS master 地址，请检查来源导航会话')
 
 
 def follow_observation(scene,pixels,association,geometry,camera_info,*,image_metadata=None,
@@ -100,12 +116,15 @@ class ObservationWorker:
         self.error = None
         self.closed = False
         self.seating=seating
+        self.observation_lock=threading.Lock()
+        self.observation_epoch=0
         self.thread = threading.Thread(target=self._work, name='agent-observation', daemon=True)
         self.thread.start()
 
     def submit(self, scene, pixels, rgb_stamp, rgb_frame, camera_info=None, rgb_stamp_ns=None, *, points=None,clock=None):
         identity = [scene.record[k] for k in ('session_id', 'generation', 'frame_id')]
         stamp = scene.record['as_of']
+        epoch = self.observation_epoch
         if self.error or self.closed or self.queue.full() or identity == self.identity and stamp < self.next_stamp:
             return False
         if (pixels is None or rgb_stamp is None or
@@ -118,9 +137,17 @@ class ObservationWorker:
             self.metrics.transfer('host_copy', image.nbytes, 'agent_rgb_observation')
         scan=np.array(points[:,:3],copy=True) if self.seating is not None and points is not None else None
         if scan is not None and self.metrics:self.metrics.transfer('host_copy',scan.nbytes,'seating_observation')
-        self.queue.put_nowait((scene, image, rgb_stamp, rgb_frame, copy.deepcopy(camera_info), rgb_stamp_ns,scan,clock))
-        self.next_stamp, self.identity = stamp+1., identity
+        with self.observation_lock:
+            if epoch != self.observation_epoch:return False
+            self.queue.put_nowait((scene, image, rgb_stamp, rgb_frame, copy.deepcopy(camera_info), rgb_stamp_ns,scan,clock,epoch))
+            self.next_stamp, self.identity = stamp+1., identity
         return True
+
+    def invalidate_observations(self, reason):
+        with self.observation_lock:
+            self.observation_epoch+=1
+            self.next_stamp=-float('inf')
+            if self.seating is not None:self.seating.invalidate_observations(reason)
 
     def _work(self):
         try:
@@ -128,15 +155,17 @@ class ObservationWorker:
                 item = self.queue.get()
                 if item is None:
                     return
-                scene, image, stamp, frame, camera_info, stamp_ns,scan,clock = item
+                scene, image, stamp, frame, camera_info, stamp_ns,scan,clock,epoch = item
                 from ..tools.sensors import sensor_context
                 sensors = sensor_context(self.geometry,camera_info,rgb_shape=image.shape,rgb_frame=frame,rgb_stamp=stamp,rgb_stamp_ns=stamp_ns)
                 observation = Observation.from_scene(scene, geometry=self.geometry, rgb=dict(pixels=image, stamp_s=stamp, stamp_ns=stamp_ns, frame_id=frame,
                     source=dict(kind='runtime_shared_host_rgb_copy', observation_id=scene.record['observation_id'])), sensors=sensors,
                     include_local_grid=True)
-                if self.seating is not None:
-                    self.seating.observe(scene,observation,image,scan,camera_info,clock)
-                self.publish(observation.record, observation.image)
+                with self.observation_lock:
+                    if epoch!=self.observation_epoch:continue
+                    if self.seating is not None:
+                        self.seating.observe(scene,observation,image,scan,camera_info,clock)
+                    self.publish(observation.record, observation.image)
         except Exception as error:
             self.error = type(error).__name__
 
@@ -191,6 +220,16 @@ class RuntimeClient:
 class LiveRuntimeClient(RuntimeClient):
     """Explicit live intent channel; it cannot arm or manage safety."""
     state_scope = 'live_observation'
+
+    def session_status(self):
+        return exchange_request(self.path,'session_status',{},timeout=.5)
+
+    def release_idle_execution(self, *, arm_revision, map_binding):
+        """The local floor handoff may disarm an idle runtime before retiring it."""
+        result=exchange_request(self.path,'agent_live_release_idle',
+                                dict(arm_revision=arm_revision,map_binding=map_binding),timeout=.5)
+        if result.get('accepted') is not True or result.get('execution_feedback') is not False:
+            raise ValueError(result.get('error','Idle execution release was not accepted'))
 
     def exchange(self, kind, value):
         if kind not in ('agent_state','agent_seating_select','agent_seating_cancel', 'goal', 'cancel', 'hold','retarget','cancel_owned','follow_start','follow_finish','follow_cancel','follow_lost'):

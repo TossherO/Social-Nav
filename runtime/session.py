@@ -72,10 +72,12 @@ class CommissioningStartCheck:
 
 class InteractiveSession:
     def __init__(self, *, live, safety, output, execute=False, bag_shadow=None, commissioning=None,
-                 commissioning_vehicle_limits=None, planning_recorder=None):
+                 commissioning_vehicle_limits=None, planning_recorder=None, handoff_arm_token=None):
         self.live, self.safety, self.output, self.execute = live, safety, output, execute
         self.bag_shadow = bag_shadow
         self.lock = threading.RLock()
+        self.handoff_arm_token = handoff_arm_token
+        self.handoff_arm_inhibited = handoff_arm_token is not None
         self.parent = self.child = None
         if not live:
             self.parent, self.child = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
@@ -156,6 +158,18 @@ class InteractiveSession:
                 self.command_generation += 1
                 self.parent.send(json.dumps(value).encode())
             return dict(accepted=True, state='pausing' if value['paused'] else 'resuming', executable=False)
+        if kind == 'release_handoff_arm_inhibit':
+            with self.lock:
+                if self.handoff_arm_token is None or value != {'token':self.handoff_arm_token}:
+                    raise ValueError('Invalid destination floor handoff token')
+                if self.handoff_arm_inhibited:
+                    chassis = self._chassis_status() or {}
+                    if chassis.get('status_fresh') is not True:
+                        return dict(accepted=False, error='destination_chassis_status_unavailable', execution_feedback=False)
+                    if chassis.get('state') != 'disarmed':
+                        return dict(accepted=False, error='destination_disarm_required', execution_feedback=False)
+                    self.handoff_arm_inhibited = False
+            return dict(accepted=True, execution_feedback=False)
         if kind == 'arm':
             if not self.live or not self.execute:
                 raise ValueError('This session has no enabled hardware output')
@@ -163,7 +177,10 @@ class InteractiveSession:
                 return self._arm_commissioning(value)
             if set(value) != {'enabled'} or type(value['enabled']) is not bool:
                 raise ValueError('Arming requires a Boolean enabled value')
-            self.safety.command('arm', value)
+            with self.lock:
+                if value['enabled'] and self.handoff_arm_inhibited:
+                    raise ValueError('Destination floor handoff pending. Keep the chassis disarmed until the Agent allows manual arming.')
+                self.safety.command('arm', value)
             return dict(accepted=True, execution_feedback=False)
         raise ValueError('Unknown interactive session command')
 
@@ -465,6 +482,8 @@ class InteractiveSession:
                         executable=False, execution_feedback=False)
             if self.live and self.commissioning is None:
                 result['direct_goal_completion'] = copy.deepcopy(self.direct_goal_completion)
+            if self.handoff_arm_token is not None:
+                result['handoff_arm_inhibited'] = self.handoff_arm_inhibited
             if self.commissioning is not None:
                 result['commissioning_segment'] = self._commissioning_segment_status(chassis)
                 reason = self._commissioning_start_gate(chassis, allow_armed=self.commissioning_arm_sent)

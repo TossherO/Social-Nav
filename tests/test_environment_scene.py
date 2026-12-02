@@ -9,13 +9,25 @@ import numpy as np
 
 from decision.vlm.environment_inputs import prepare_scene_context, render_environment_context
 from perception.environment.layers import GridSnapshot, load_config
-from perception.environment.scene import SceneInputs, assemble_scene, latest_past, live_scene_status
+from perception.environment.scene import SceneInputs, assemble_scene, latest_past
 from perception.environment.context import query_scene
 from perception.mapping_localization.coverage import PriorCoverage
 from perception.mapping_localization.context import LocalizationContext
 from perception.mapping_localization.experiment import compare_events
 from tests.test_environment import pose, match
 from tests.test_environment_consumers import snapshot
+
+
+def wire_grid_layers(message, layers):
+    """Both regular genpy and numpy_msg accept these optional empty array values."""
+    from perception.environment.navigation import NAVIGATION_DTYPES
+    from perception.environment.scene import HISTORY_DTYPES, DYNAMIC_DTYPES, GROUND_DTYPES, GRID_EVIDENCE_DTYPES
+    for name,dtype in dict(HISTORY_DTYPES,**DYNAMIC_DTYPES,**GROUND_DTYPES,**NAVIGATION_DTYPES,
+                           **GRID_EVIDENCE_DTYPES).items():
+        if hasattr(message,name):setattr(message,name,b'' if dtype in (bool,np.uint8) else np.empty(0,dtype))
+    for name,values in layers.items():
+        if not hasattr(message,name):raise ValueError('Grid message cannot preserve layer '+name)
+        setattr(message,name,values.tobytes() if values.dtype in (bool,np.uint8) else values.ravel())
 
 
 def person(stamp=9.9):
@@ -55,14 +67,6 @@ class SceneTests(unittest.TestCase):
         self.assertFalse(scene['navigation_reachability_verified'])
         self.assertEqual(self.assemble(rgb=rgb()).record['people']['status'],'missing')
 
-    def test_late_complete_scene_cannot_override_new_invalid_reset_or_expired_live_state(self):
-        bundle=self.assemble(rgb=rgb(),people=person())
-        current=dict(session_id='local',generation=0,frame_id='odom',health=0)
-        self.assertTrue(live_scene_status(bundle,current,10.1,.5)['ready'])
-        self.assertFalse(live_scene_status(bundle,dict(current,health=2),10.1,.5)['ready'])
-        self.assertFalse(live_scene_status(bundle,dict(current,generation=1),10.1,.5)['ready'])
-        self.assertFalse(live_scene_status(bundle,current,11.,.5)['ready'])
-
     def test_actual_ros_wire_uint8_arrays_roundtrip_to_bound_layers(self):
         import io
         try:
@@ -96,14 +100,23 @@ class SceneTests(unittest.TestCase):
             from social_nav_environment.msg import EnvironmentGrid
         except ImportError:
             self.skipTest('Generated ROS messages unavailable; source ros1_env.sh')
-        from perception.environment.near_field import NearFieldFreeMemory
         from perception.environment.scene import snapshot_from_message
         from perception.environment.context import layer_binding
-        from tests.test_environment_near_field import sample
-        cfg=dict(load_config(),hit_invalidates_free=True)
-        memory=NearFieldFreeMemory(cfg,dict(remember_outside_ring=True,temporary_obstacle_overlay=True))
-        memory.update(sample(1,state=0),np.empty((0,3)))
-        current=memory.update(sample(10),np.empty((0,3)))
+        recorded = snapshot()
+        shape = tuple(recorded.metadata['shape'])
+        current = GridSnapshot(
+            dict(recorded.metadata, near_field_memory=dict(settings=dict(temporary_obstacle_overlay=True))),
+            dict(recorded.layers, near_field_free=np.zeros(shape, bool),
+                 near_field_free_classified_at=np.full(shape, np.nan),
+                 near_field_obstacle=np.zeros(shape, bool), near_field_obstacle_stamp=np.full(shape, np.nan),
+                 near_field_obstacle_expires_at=np.full(shape, np.nan), ground_z=np.zeros(shape, np.float32),
+                 observed=recorded.layers['occupancy'] != -1, ground_support=np.ones(shape, bool),
+                 coverage=np.ones(shape, np.float32), frontier=np.zeros(shape, bool),
+                 obstacle_min_z=np.full(shape, np.nan, np.float32), obstacle_max_z=np.full(shape, np.nan, np.float32),
+                 clearance=np.zeros(shape, np.float32), unknown_distance=np.zeros(shape, np.float32)))
+        current.layers['near_field_free'][1,1]=True
+        current.layers['near_field_free_classified_at'][1,1]=1.
+        current.layers['last_observed'][1,1]=1.
         current.layers['person_background_free']=np.zeros(current.layers['occupancy'].shape,bool)
         current.layers['ground_conflict']=np.zeros(current.layers['occupancy'].shape,bool)
         current.layers['ground_conflict'][0,0]=True
@@ -122,7 +135,7 @@ class SceneTests(unittest.TestCase):
         for message_type in (EnvironmentGrid,numpy_msg(EnvironmentGrid)):
             received=message_type().deserialize(stream.getvalue());restored=snapshot_from_message(received)
             self.assertEqual(layer_binding(restored),layer_binding(current))
-            self.assertEqual(restored.layers['last_observed'][40,45],1.)
+            self.assertEqual(restored.layers['last_observed'][1,1],1.)
             self.assertIn('person_background_free',restored.layers)
             self.assertTrue(all(not a.flags.writeable for a in restored.layers.values()))
             encoded=io.BytesIO();received.serialize(encoded)

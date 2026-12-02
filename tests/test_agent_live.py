@@ -20,6 +20,9 @@ class LiveIntentTests(unittest.TestCase):
         self.inbox.agent_owner=None
         self.inbox.direct_goal_owner=None
         self.inbox.direct_goal_revisions={}
+        self.inbox.live_goal_revisions={}
+        self.inbox.operator_rearm_required=False
+        self.inbox.operator_cancel_arm_revision=None
         self.inbox.lock=threading.Lock()
         self.inbox.pending=deque()
         self.inbox.route_preempted=False
@@ -200,16 +203,20 @@ class LiveCompletionTests(unittest.TestCase):
         control.update(stamp_s=12.,goal_observation=evidence,feedback=stopped,
                        agent_mapped_pose=dict(mapped,stamp_s=12.),route_progress=progress.snapshot())
         self.assertFalse(nav.snapshot()['arrival_observation'])
+        self.assertEqual(nav.snapshot()['route_visited_count'],0)
         progress.observe(dict(mapped,stamp_s=10.1),10.1)
+        self.assertEqual(nav.snapshot()['route_visited_count'],1)
         progress.observe(dict(mapped,pose=[6.,4.,0.],stamp_s=11.),11.)
         progress.observe(dict(mapped,stamp_s=12.),12.,final_criteria=True)
         control['goal_observation']=dict(evidence,status='holding')
         self.assertFalse(nav.snapshot()['arrival_observation'])
         control['goal_observation']=evidence
         self.assertTrue(nav.snapshot()['arrival_observation'])
+        self.assertEqual(nav.snapshot()['route_visited_count'],3)
         self.assertEqual([visit['handle'] for visit in nav.snapshot()['route_visits']],[handle]*3)
         control['route_progress']=dict(progress.snapshot(),request_binding='retired')
         self.assertFalse(nav.snapshot()['arrival_observation'])
+        self.assertIsNone(nav.snapshot()['route_visited_count'])
 
     def test_live_adapter_uses_current_map_pose_without_stale_rgb(self):
         from decision.agent import CONFIG_DIR

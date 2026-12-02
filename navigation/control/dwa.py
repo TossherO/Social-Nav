@@ -86,18 +86,27 @@ def _action_length(path, action):
     return float(np.linalg.norm(np.diff(path[:, :2], axis=0), axis=1).sum())
 
 
-def _turn_entry(arc, curvature, progress, speed, initial_yaw, motion, horizon, dt):
+def _turn_entry(arc, curvature, progress, speed, initial_yaw, motion, horizon, dt, yaw_tolerance):
     """Find the first finite bend and a speed that leaves room to build yaw rate."""
-    ahead = np.flatnonzero((arc[1:] > progress) & (abs(curvature) >= 1e-7))
-    if not len(ahead) or speed <= 0.:
+    start = np.searchsorted(arc[1:], progress, side='right')
+    if speed <= 0. or start == len(curvature):
         return None
-    first = ahead[0]
+    upcoming = curvature[start:]
+    directions = np.where(abs(upcoming) >= 1e-7, np.sign(upcoming), 0.)
+    edges = np.r_[start, start + np.flatnonzero(np.diff(directions)) + 1, len(curvature)]
+    # A short arc with negligible total heading change needs no buildup to
+    # its steady angular speed. Ordinary path tracking still scores it.
+    for first, end in zip(edges[:-1], edges[1:]):
+        direction = directions[first - start]
+        if not direction:
+            continue
+        lengths = np.diff(arc[first:end + 1])
+        lengths[0] -= max(0., progress - arc[first])
+        if abs(np.dot(curvature[first:end], lengths)) > yaw_tolerance:
+            break
+    else:
+        return None
     entry = max(0., arc[first] - progress)
-    if entry >= 3. * horizon * speed:
-        return None
-    direction = np.sign(curvature[first])
-    change = np.flatnonzero(direction * curvature[first:] < 1e-7)
-    end = first + change[0] if len(change) else len(curvature)
     span = arc[end] - max(progress, arc[first])
     # Short bends can end before reaching their steady angular velocity.
     # For long bends use the near part to assess the entry transition.
@@ -120,49 +129,52 @@ def _turn_entry(arc, curvature, progress, speed, initial_yaw, motion, horizon, d
     return turn, float(cap), entry, span, reversal_time + build_time
 
 
-def _turn_entry_cost(start, initial, choices, motion, path, arc, curvature,
-                     progress, transition, cruise_speed, minimum_speed, settings):
+def _turn_entry_cost(start, initial, choices, motion, path, prepared, curvature,
+                     progress, transition, cruise_speed, minimum_speed, gear, settings):
     """Price continued tracking through the bend after the command prediction."""
     _, cap, entry, span, build_time = transition
+    origins, deltas, lengths, arc = prepared
     horizon = settings['prediction_s']
     count = max(2, int(np.ceil(horizon / settings['sample_s'])))
     step = horizon / count
     # Observe the buildup for at least one additional prediction horizon.
     # Limit the preview to the time needed for the finite remaining bend.
-    speed = max(abs(initial[0]), np.max(abs(choices[:, 0])), 1e-9)
+    speed = max(abs(initial[0]), np.max(abs(choices[:, 0])), cruise_speed)
     preview = np.clip(min(build_time, (entry + span) / speed), horizon, 2. * horizon)
     steps = min(2 * count, int(np.ceil(preview / step)))
+    # Keep projection on the part of this action reachable during the preview.
+    first = max(0, np.searchsorted(arc, progress - settings['lookahead_m'], side='right') - 1)
+    last = min(len(lengths), np.searchsorted(arc, progress + speed * (count + steps) * step + settings['lookahead_m']))
+    local_segments = (origins[first:last], deltas[first:last], lengths[first:last], arc[first:last + 1])
     yaw = np.unwrap(path[:, 2])
-    distance = np.full(len(choices), progress)
     pose = np.broadcast_to(start, (len(choices), 3)).copy()
     rates = np.broadcast_to(initial, choices.shape)
     target = choices
-    direction = np.sign(choices[:, 0])
     curve_end = progress + entry + span
-    turn_speed = max(minimum_speed, cap)
+    turn_speed = min(cruise_speed, max(minimum_speed, cap))
     costs = np.zeros(len(choices))
     for i in range(count + steps):
         if i >= count:
-            # Compare each command from the state it reaches, then use the
-            # same bend speed and recovery to cruise for all moving commands.
+            # Compare a brake and a moving command over the same time. Both
+            # resume tracking this action after the initial command horizon.
             index = np.minimum(np.searchsorted(arc[1:], distance, side='right'), len(curvature) - 1)
             error = wrap(np.interp(distance, arc, yaw) - pose[:, 2])
             desired_yaw = curvature[index] * abs(rates[:, 0]) + error / horizon
             speed = np.where(distance < curve_end, turn_speed, cruise_speed)
-            target = bound_target(np.c_[direction * speed,
-                np.where((direction != 0.) & (distance < arc[-1]), desired_yaw, 0.)], motion)
+            target = bound_target(np.c_[gear * speed, np.where(distance < arc[-1], desired_yaw, 0.)], motion)
         after = velocity_step(rates, target, motion, step)
         average = (rates + after) / 2.
         pose = advance(pose, average, step)
-        distance += abs(average[:, 0]) * step
         rates = after
+        if i < count - 1:
+            continue
+        distance, offset, _ = project_progress(pose[:, :2], path, local_segments)
+        if i == count - 1:
+            preview_start = distance.copy()
         if i >= count:
-            px = np.interp(distance, arc, path[:, 0])
-            py = np.interp(distance, arc, path[:, 1])
             ref_yaw = np.interp(distance, arc, yaw)
-            lateral = (pose[:, 1] - py) * np.cos(ref_yaw) - (pose[:, 0] - px) * np.sin(ref_yaw)
-            costs += settings['path_weight'] * abs(lateral) + settings['heading_weight'] * abs(wrap(pose[:, 2] - ref_yaw))
-    return costs / steps
+            costs += settings['path_weight'] * offset + settings['heading_weight'] * abs(wrap(pose[:, 2] - ref_yaw))
+    return costs / steps - settings['progress_weight'] * (distance - preview_start)
 
 
 def _terminal_rollout(start, velocity, targets, motion, duration, sample, response=0.):
@@ -327,7 +339,7 @@ class DwaController:
         if adoption=='new_route':self._cusp_yaw=False
         self._route=(context,source,origin,reference['as_of'],path,direction,cuts)
         self._route_indices=distinct_reference_indices(result['path'])
-        self._path_key=reference['binding']
+        self._path_key=(context,source)
         return adoption
 
     def _reference_join(self,start,initial,raw_velocity,path,action,projection,certify,check_pose,*,terminal=False):
@@ -559,7 +571,7 @@ class DwaController:
             actual_pending=measured if pending is None else np.asarray(pending,float)
             aged,initial=ramp_path(feedback['pose'],measured,actual_pending,self.motion,age,self.settings['sample_s'],timed=True)
             start=aged[-1,1:]
-            changed=reference['binding']!=self._path_key
+            changed=(reference['context_binding'],reference['result']['result_binding'])!=self._path_key
             adoption=self._adopt_route(reference) if changed else 'same_reference'
             path,direction,cuts=self._route[-3:]
             if request['mode']=='mapped':
@@ -909,13 +921,18 @@ class DwaController:
                     minimum_w=minimum['angular_rps'] if minimum else 0.
                     reachable_speed=max(minimum_speed,gear*initial[0]-brake_rate*horizon)
                     steps=max(2,int(np.ceil(horizon/self.settings['sample_s'])))
-                    if len(curve)==len(length) and not ((stop or cusp_stop) and distance_left<=self.settings['lookahead_m']):
-                        transition=_turn_entry(arc,signed_curve,progress,far_speed,initial[1],self.motion,horizon,dt)
+                    preview_distance=max(self.settings['lookahead_m'],
+                        3.*horizon*max(abs(initial[0]),far_speed)+pos_tol)
+                    if len(curve)==len(length) and not ((stop or cusp_stop) and distance_left<=preview_distance):
+                        transition=_turn_entry(arc,signed_curve,progress,far_speed,initial[1],self.motion,
+                            horizon,dt,yaw_tol/2.)
                     if transition is not None:
                         turn,entry_speed,*_=transition
                         slower=max(minimum_speed,entry_speed)
                         steady=max(slower,min(far_speed,gear*initial[0]))
-                        for target_speed in dict.fromkeys((slower,steady)):
+                        # Compare braking for the requested turn with keeping
+                        # speed while the actuators start building yaw rate.
+                        for target_speed in dict.fromkeys((slower,(slower+steady)/2.,steady)):
                             if target_speed<=0. or target_speed>speed:continue
                             target=bound_target([gear*target_speed,np.copysign(max(minimum_w,abs(turn)*target_speed),turn)],self.motion)
                             if abs(target[1])>=minimum_w-1e-9:
@@ -1054,8 +1071,8 @@ class DwaController:
                 extra_cost+=_rotation_continuation_cost(choices,error,tolerance,initial,self.motion,self.settings)
             turn_cost=None
             if transition is not None and not (at_goal or approach_brake) and len(choices)>1:
-                turn_cost=_turn_entry_cost(start,initial,choices,self.motion,path,arc,signed_curve,
-                    progress,transition,far_speed,minimum_speed,self.settings)
+                turn_cost=_turn_entry_cost(start,initial,choices,self.motion,path,prepared,signed_curve,
+                    progress,transition,far_speed,minimum_speed,gear,self.settings)
                 extra_cost+=turn_cost
             steering_cost = None
             if gear != 0 and self.previous is not None and gear * self.previous[0] > 0. and self.previous[1] != 0.:

@@ -155,7 +155,7 @@ class ControlLoop:
             self.scene,self.device=self.pending
             epoch,fault,offered=self.environment_epoch,self.environment_fault,self.offered_mono
         if epoch!=previous_epoch:
-            self.reference.invalidate('environment_voxel_budget_exceeded')
+            self.reference.invalidate(fault or 'environment_changed')
             self.controller.clear()
             self.preview_token=None
             if self.direct_goal_evidence is not None:self.direct_goal_evidence.reset()
@@ -364,7 +364,7 @@ class ControlLoop:
                                 self.follow_decision.begin(value['handle'],value['intent']['target_description'],
                                     reference=value['intent']['reference'],crop=value['reference_crop'])
                             self.commands.agent_state.publish_follow(dict(status='starting',handle=value['handle'],reason=None))
-                        elif kind=='follow_stop':
+                        elif kind=='follow_stop' or kind=='operator_cancel' and value['follow_call'] is not None:
                             self.follow_target=None
                             self.follow_issued=None;self.follow_held=False
                             evidence=None if self.follow is None else copy.deepcopy(self.follow.last_evidence)
@@ -374,13 +374,22 @@ class ControlLoop:
                             self.follow_pending=None
                             self.follow_search_anchor=self.follow_search_choice=None
                             self.follow_search_intent=None
-                            if self.request is not None and self.request['task_id']==value['target']['task_id']:
+                            operator_cancel=kind=='operator_cancel'
+                            if operator_cancel:
+                                target=self.request if self.request is not None else value['target']
+                                self._cancel_request({key:target[key] for key in ('task_id','goal_revision')})
+                            elif self.request is not None and self.request['task_id']==value['target']['task_id']:
                                 self.reference.cancel(self.request);self.request=None;self.controller.controller.clear()
-                            self.cancelled_request=value['target']
+                            if not operator_cancel:self.cancelled_request=value['target']
                             old=self.commands.agent_state.snapshot().get('follow') or {}
-                            self.commands.agent_state.publish_follow(dict(status='failed' if value.get('lost') else 'stopped',
-                                handle=old.get('handle'),reason=value['reason'],cancelled_request=value['target'],
+                            self.commands.agent_state.publish_follow(dict(status=('preempted' if operator_cancel else
+                                'failed' if value.get('lost') else 'stopped'),handle=old.get('handle'),
+                                reason='operator_cancel' if operator_cancel else value['reason'],cancelled_request=value['target'],
                                 last_evidence=evidence,recovery_available=bool(value.get('lost') and value.get('retained'))))
+                        elif kind=='operator_cancel':
+                            target=self.request if self.request is not None else value['target']
+                            if target is not None:
+                                self._cancel_request({key:target[key] for key in ('task_id','goal_revision')})
                         elif kind=='goal':
                             if self.follow is not None and (self.follow.handle is not None or self.follow_pending is not None):
                                 old=self.commands.agent_state.snapshot().get('follow') or {}
@@ -659,7 +668,8 @@ class ControlLoop:
                             self.reference.reason if status is None else status['reason'],now=now,clock_domain=self.clock_domain,
                             clock_rate=self.clock['clock_rate'],clock_mono=mono,grid=None if self.scene is None else self.device,
                             search_map=self.reference.display_map if status is not None else None,
-                            goal_hint=planning_request if follow_key is not None else None)
+                            goal_hint=planning_request if follow_key is not None else None,
+                            route_visited_count=None if route_evidence is None else len(route_evidence['visits']))
                     for event in self.reference.drain_events():self.record('reference',event)
         except Exception as error:self.error=type(error).__name__+': '+str(error)
 

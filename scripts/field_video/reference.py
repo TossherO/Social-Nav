@@ -100,7 +100,7 @@ def _rolling_leg_points(result, route, points, *, promoted):
 
 
 def _archived_points(row, envelope, route, map_info, pose, max_age, binding):
-    from navigation.planning.continuity import content_valid
+    from navigation.planning.continuity import content_valid, reference_validation_stamp
     from perception.environment.context import fingerprint
 
     if (envelope.get("binding") != binding
@@ -109,9 +109,11 @@ def _archived_points(row, envelope, route, map_info, pose, max_age, binding):
     result = envelope["result"]
     source = result["input_binding"]
     stamp = envelope["as_of"]
+    checked = reference_validation_stamp(envelope)
     if (not content_valid(result) or result["status"] != "path_found" or not result["current_path_valid"]
             or envelope["clock_domain"] != "runtime_live" or source["clock_domain"] != "runtime_live"
-            or source["as_of"] != stamp or not 0 <= row["stamp_s"] - stamp <= max_age):
+            or source["as_of"] != stamp or not stamp <= checked
+            or not 0 <= row["stamp_s"] - checked <= max_age):
         return None
     handle, index = route["handle"], route["waypoint_index"]
     request = result["request"]
@@ -212,6 +214,8 @@ class StaticReference:
 
 
 def _compute_references(demo_dir, timeline, end):
+    from navigation.planning.continuity import reference_validation_stamp
+
     poses = timeline["poses"]
     stamps = [pose["t"] for pose in poses]
     cycles = sorted(_archived_cycles(demo_dir), key=lambda item: item[0]["stamp_s"])
@@ -245,7 +249,7 @@ def _compute_references(demo_dir, timeline, end):
                 except (KeyError, TypeError, ValueError):
                     continue
                 if points:
-                    expires = min(expires, envelope["as_of"] + max_age, until)
+                    expires = min(expires, reference_validation_stamp(envelope) + max_age, until)
                     if tick < expires:
                         reference = dict(t=tick, until=expires, floor=floor, points=points, source="archived")
                         if "rolling_route_index" in envelope["result"]:

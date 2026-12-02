@@ -205,6 +205,8 @@ def _background_geometry(scene, *, now=None, asset=None, check_asset=False, _lay
     proof = raw.metadata.get('navigation_fusion')
     if proof is None:
         return _navigation_geometry(scene, now=now, asset=asset, check_asset=check_asset)
+    if proof.get('method') == 'flat_local_scan' and asset is not None:
+        raise ValueError('Local flat navigation cannot be used with a static asset')
     from .context import layer_binding
     binding = layer_binding(raw) if _layer_binding is None else _layer_binding
     asset_binding = None
@@ -234,7 +236,8 @@ def _background_geometry(scene, *, now=None, asset=None, check_asset=False, _lay
         measured = scene.record['prior'].get('measurement_stamp_s')
         if measured is None or not np.isfinite(measured) or not 0 <= (stamp if now is None else now)-measured <= proof['max_association_age_s']:
             raise ValueError('navigation_prior_future_or_stale')
-    return GridSnapshot(dict(raw.metadata, navigation_view='historical_support_not_new_measurement',
+    view = 'flat_scan_only' if proof.get('method') == 'flat_local_scan' else 'historical_support_not_new_measurement'
+    return GridSnapshot(dict(raw.metadata, navigation_view=view,
         snapshot_id=raw.metadata['snapshot_id']+':navigation'), dict(occupancy=raw.layers['navigation_occupancy']))
 
 
@@ -255,6 +258,9 @@ def _navigation_geometry(scene, *, now=None, asset=None, check_asset=False):
     if proof.get('method') == 'flat_static_map':
         from .flat_map import verify as verify_flat
         return verify_flat(scene, now=now, asset=asset, check_asset=check_asset)
+    if proof.get('method') == 'flat_local_scan':
+        from .local_flat import verify as verify_local
+        return verify_local(scene, asset=asset)
     from .support import METHOD, verify
     if proof.get('method') != METHOD:
         raise ValueError('Unsupported navigation derivation; rebuild from original observations')

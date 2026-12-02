@@ -170,7 +170,11 @@ class PeopleModel:
         grid=navigation_geometry(scene,include_people=False,include_confirmed_free=include_confirmed_free)
         binding=scene.record['geometry']['layer_binding'] if grid is raw else layer_binding(grid)
         if grid is not raw:
-            report.update(status='static_prior_fusion',prior_fusion=raw.metadata['navigation_fusion'])
+            proof=raw.metadata['navigation_fusion']
+            if proof['method']=='flat_local_scan':
+                report.update(status='local_scan_fusion',navigation_fusion=proof)
+            else:
+                report.update(status='static_prior_fusion',prior_fusion=proof)
         if self.observed_objects:
             from perception.environment.person_objects import circle_view
             fallback=[obj for obj in self.observed_objects if tuple(obj['identity']) not in self.delegated]

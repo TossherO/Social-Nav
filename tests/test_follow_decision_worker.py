@@ -68,6 +68,31 @@ class FollowDecisionWorkerTests(unittest.TestCase):
             self.assertEqual(second['prepared']['reference_id'],first['prepared']['reference_id'])
         finally:worker.close()
 
+    def test_stale_localization_result_cannot_update_active_follow(self):
+        started=threading.Event();resume=threading.Event()
+
+        def inference(request):
+            started.set()
+            if not resume.wait(3):raise TimeoutError('Test did not release T2 request')
+            return request.infer(client_factory=follow_client('P0'))
+
+        worker=FollowDecisionWorker(follow_search,buffer=DecisionBuffer(max_frames=16,slot_bytes=32768),
+                                    inference=inference)
+        try:
+            self.begin(worker);self.feed(worker)
+            self.assertTrue(started.wait(3))
+            worker.invalidate_observations()
+            resume.set()
+            deadline=time.monotonic()+3
+            while worker.snapshot()['inflight'] and time.monotonic()<deadline:time.sleep(.01)
+            self.assertFalse(worker.snapshot()['inflight'])
+            self.assertIsNone(worker.poll())
+            self.assertTrue(worker.snapshot()['active'])
+            self.assertTrue(worker.snapshot()['reference_fixed'])
+        finally:
+            resume.set()
+            worker.close()
+
     def test_idle_candidate_preview_does_not_start_model_request(self):
         published=[]
         worker=FollowDecisionWorker(follow_search,buffer=DecisionBuffer(max_frames=16,slot_bytes=32768),

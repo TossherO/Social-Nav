@@ -32,7 +32,7 @@ GOAL = parameters({
     'stage_type': dict(type='string',enum=['navigation','follow','observation','seating','elevator'],
         description='独立技能类型。省略时执行导航。'),
     'position': dict(XY,description='仅匿名点需要用户明确给出的地图[x,y]米；命名点可省略，区域不得填写。'),
-    'floor_id': dict(TEXT,description='跨楼层人工测试时该阶段所在楼层；只使用当前任务提供的楼层身份。'),
+    'floor_id': dict(TEXT,description='跨楼层任务中该阶段所在楼层；只使用当前任务提供的楼层身份。'),
     'to_floor': dict(TEXT,description='仅乘梯阶段填写目标楼层身份；由用户的跨楼层任务确定。'),
     'table_id': dict(TEXT,description='已标注圆桌停靠使用本楼层圆桌的正式 place_id。'),
     'initial_yaw': dict(type='number',description='仅点目标使用。用户明确指定的首次停靠地图 yaw，单位为弧度。'),

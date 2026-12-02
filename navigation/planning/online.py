@@ -55,7 +55,7 @@ class PlanningBridge:
         self.runtime=runtime;self.geometry=geometry;self.motion=motion;self.scene_settings=scene_settings
         self.asset=asset;self.clock_domain=clock_domain;self.lock=threading.Lock()
         self.rows=deque(maxlen=256);self.commands=deque();self.barrier=None
-        self.pending=deque(maxlen=scene_settings['queue_size'])
+        self.pending=deque(maxlen=4)
         self.request=None;self.scene=None;self.last_submission=None;self.last_clock=None
         self.reason='waiting_for_goal';self.command_error=None
         self.people=deque(maxlen=64);self.people_changed=False;self.snapshot=None

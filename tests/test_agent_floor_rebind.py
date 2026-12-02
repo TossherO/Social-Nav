@@ -37,7 +37,7 @@ class FloorRebindTests(unittest.TestCase):
                 session=AgentSession('乘电梯到一楼',source,nav,store,floor_catalogs={'floor2':source,'floor1':target})
                 result=Model(private,budget,store,transport=httpx.MockTransport(handle)).decide(session.prompt())
                 self.assertEqual(result.action['arguments']['floor_id'],'floor1')
-                self.assertIn('人工驾驶跨楼层任务',requests[0]['messages'][0]['content'])
+                self.assertIn('跨楼层任务按顺序登记',requests[0]['messages'][0]['content'])
                 self.assertNotIn('只支持当前楼层的地图',requests[0]['messages'][0]['content'])
                 self.assertIn('floor1',json.dumps(requests[0]['messages'],ensure_ascii=False))
             finally:budget.close();store.close()

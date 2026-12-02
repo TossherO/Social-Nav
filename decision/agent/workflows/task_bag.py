@@ -7,6 +7,7 @@ import subprocess
 import time
 
 from .. import ROOT
+from ..adapters.runtime import navigation_ros_master
 
 
 class TaskBagRecorder:
@@ -17,6 +18,7 @@ class TaskBagRecorder:
         self.log_file=None;self.started_at=None;self.ready=False;self.stopping=False
         self.failed=False;self.last_event=None;self.error=None
         self.link=None;self.link_socket=None
+        self.master_uri=None
 
     def _unlink_session(self):
         if self.link is not None:self.link.close()
@@ -30,9 +32,11 @@ class TaskBagRecorder:
         self._unlink_session()
         if socket is None:return
         try:
-            self.link=publish_task_bag(socket,navigation.ros_master_uri,self.status_file,self.revision)
+            if navigation.ros_master_uri!=self.master_uri:
+                raise ValueError('新导航会话使用了不同的 ROS master，录包仍收集原 ROS master 的话题')
+            self.link=publish_task_bag(socket,self.master_uri,self.status_file,self.revision)
             self.link_socket=socket
-        except (OSError,ValueError) as error:
+        except (OSError,EOFError,ValueError) as error:
             self.link_socket=socket
             self.emit(dict(event='agent_bag_link_unavailable',error=str(error)))
 
@@ -64,9 +68,8 @@ class TaskBagRecorder:
         self.log_file=self.output/('bag_recording_%s.log'%self.revision)
         if self.status_file.exists() or self.log_file.exists():
             raise ValueError('Task bag status or log already exists')
-        master=getattr(self.session.navigation,'ros_master_uri',None)
-        if not isinstance(master,str) or not master.startswith('http://'):
-            raise ValueError('观察会话未提供 ROS master 地址，请重启观察程序')
+        master=navigation_ros_master(self.session.navigation)
+        self.master_uri=master
         command=['bash',str(ROOT/'perception/capture/record_navigation.sh'),
                  '--output-root',self.output_root,'--status-file',str(self.status_file),
                  '--parent-pid',str(os.getpid()),'--note','Agent session: '+str(self.output)]
@@ -120,7 +123,7 @@ class TaskBagRecorder:
             self.revision=None;self.failed=False;self.error=None
         if self.process is None and not self.failed:
             try:self.start()
-            except (OSError,ValueError) as error:
+            except (OSError,EOFError,ValueError) as error:
                 self.failed=True;self.error=str(error)[:300]
                 try:self._write_failure(self.error)
                 except OSError:pass

@@ -1,6 +1,8 @@
 """Offline checks for manual GUI data and identity-bound commands."""
 import base64
+import importlib.util
 import json
+import os
 import sqlite3
 from pathlib import Path
 import tempfile
@@ -15,6 +17,14 @@ from decision.agent.workflows.interaction import dispatch_structured
 
 
 class ManualUiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if importlib.util.find_spec('PyQt5') is not None:
+            os.environ.setdefault('QT_QPA_PLATFORM','offscreen')
+            from PyQt5.QtWidgets import QApplication
+            # Qt processes deferred widget cleanup across consecutive GUI tests.
+            cls.application = QApplication.instance() or QApplication([])
+
     def test_elevator_completion_region_is_identified_on_destination_floor(self):
         from decision.agent.ui_data import goal_requirements
         goal=dict(requirement=dict(kind='skill',stage_type='elevator',floor_id='floor2',to_floor='floor1',
@@ -154,6 +164,48 @@ class ManualUiTests(unittest.TestCase):
         self.assertEqual(dispatch_structured(self.command(),self.actor,used)['reason'],'unavailable_in_shadow')
         result=dispatch_structured(self.command(command_id='cancel',name='cancel'),self.actor,used)
         self.assertTrue(result['accepted'])
+        self.assertEqual(self.calls,[('cancel',None)])
+
+    def test_live_window_uses_session_catalog_and_starts_execute_with_selected_model(self):
+        from PyQt5 import QtWidgets
+        from decision.agent.manual_ui import ManualWindow
+        app=QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        with tempfile.TemporaryDirectory() as root:
+            directory=Path(root)
+            socket=directory/'run'/'commands.sock'
+            socket.parent.mkdir()
+            socket.touch()
+            catalog=directory/'floor1.json'
+            catalog.write_text('{}')
+            (directory/'session.json').write_text(json.dumps(dict(source='live',execute_requested=True,
+                agent_observations=True,config=dict(catalog=str(catalog)))))
+            window=ManualWindow(execute=True)
+            try:
+                with patch.object(QtWidgets.QFileDialog,'getExistingDirectory',return_value=root), \
+                        patch.object(Path,'is_socket',return_value=True):
+                    window.choose_observation()
+                self.assertEqual(window.catalog.text(),str(catalog))
+                self.assertTrue(window.buttons['arrived'].isHidden())
+                window.model.setCurrentIndex(window.model.findData('gpt-6.1-terra'))
+                window.instruction.setText('到停靠点')
+                window.record_bag.setChecked(True)
+                with patch.object(window,'set_reader',return_value=True), patch.object(window.process,'start') as start:
+                    window.start_task()
+                args=start.call_args.args[1]
+                self.assertEqual(args[3],'execute')
+                self.assertIn('--record-bag',args)
+                self.assertEqual(args[args.index('--runtime-socket')+1],str(socket))
+                self.assertEqual(args[args.index('--model')+1],'gpt-6.1-terra')
+                self.assertEqual(args[args.index('--instruction')+1],'到停靠点')
+            finally:
+                window.close();app.processEvents()
+
+    def test_live_gui_cancel_is_bound_to_the_current_goal(self):
+        self.session.navigation.scope='live'
+        used=set()
+        stale=self.command(command_id='stale',name='cancel',call_id='old')
+        self.assertFalse(dispatch_structured(stale,self.actor,used)['accepted'])
+        self.assertTrue(dispatch_structured(self.command(name='cancel'),self.actor,used)['accepted'])
         self.assertEqual(self.calls,[('cancel',None)])
 
     def test_replay_guard_requires_bag_and_no_hardware(self):

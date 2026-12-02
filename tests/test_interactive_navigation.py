@@ -28,6 +28,55 @@ from tests.navigation_fixtures import shadow_inputs
 
 
 class PlaybackTests(unittest.TestCase):
+    def test_destination_handoff_releases_only_the_manual_arm_control(self):
+        from runtime.command import SESSION_COMMANDS
+        from runtime.interactive import panel_controls, session_notice
+
+        with tempfile.TemporaryDirectory() as folder:
+            folder=Path(folder)
+            safety=Mock()
+            session=InteractiveSession(live=True,safety=safety,output=folder,execute=True,handoff_arm_token='destination')
+            release='release_handoff_arm_inhibit'
+            self.assertIn(release,SESSION_COMMANDS)
+            chassis=dict(state='armed',status_fresh=True)
+            def panel():
+                status=session.status()
+                status['observation']=dict(localization=dict(health=0,has_map_pose=True),prior=dict(valid=True))
+                controls=panel_controls(status,live=True,execute=True,preview_selected=False,preview_ready=False,
+                                        runtime_ready=True)
+                return controls,session_notice(status,selected=True)[0]
+            try:
+                with patch.object(session,'_chassis_status',return_value=chassis):
+                    controls,notice=panel()
+                    self.assertFalse(controls['arm'])
+                    self.assertTrue(controls['cancel'])
+                    self.assertEqual(notice,'handoff_disarm_required')
+                    self.assertEqual(session.handle(release,dict(token='destination'))['error'],
+                                     'destination_disarm_required')
+                    with self.assertRaisesRegex(ValueError,'Keep the chassis disarmed'):
+                        session.handle('arm',dict(enabled=True))
+                    safety.command.assert_not_called()
+
+                    self.assertTrue(session.handle('arm',dict(enabled=False))['accepted'])
+                    safety.command.assert_called_once_with('arm',dict(enabled=False))
+                    safety.command.reset_mock()
+                    chassis.update(state='disarmed',status_fresh=False)
+                    self.assertEqual(session.handle(release,dict(token='destination'))['error'],
+                                     'destination_chassis_status_unavailable')
+                    self.assertFalse(panel()[0]['arm'])
+                    chassis['status_fresh']=True
+                    with self.assertRaisesRegex(ValueError,'Invalid destination floor handoff token'):
+                        session.handle(release,dict(token='other'))
+                    self.assertTrue(session.handle(release,dict(token='destination'))['accepted'])
+                    self.assertTrue(panel()[0]['arm'])
+                    chassis['state']='armed'
+                    self.assertTrue(session.handle(release,dict(token='destination'))['accepted'])
+                    safety.command.assert_not_called()
+                    self.assertTrue(session.handle('arm',dict(enabled=True))['accepted'])
+                    safety.command.assert_called_once_with('arm',dict(enabled=True))
+            finally:
+                session.close()
+
     def test_panel_controls_follow_candidate_playback_and_execution_state(self):
         from runtime.interactive import panel_controls
 
@@ -224,11 +273,11 @@ class PlaybackTests(unittest.TestCase):
             with self.subTest(source=source), self.assertRaisesRegex(ValueError, 'replay-fixed-map'):
                 _runtime_inputs(runtime_parser().parse_args(['--output', '/tmp/example', '--replay-fixed-map'] + source))
 
-    def test_live_scheduling_replay_rejects_execution_and_same_scan_consumers(self):
+    def test_live_scheduling_replay_rejects_execution_and_archives(self):
         from runtime.__main__ import _runtime_inputs, parser
         common=['--output','/tmp/example','--bag','bag','--mode','localization','--replay-live-scheduling']
         for extra in (['--execute'],['--live'],['--rate','.5'],['--record-scans'],
-                      ['--agent-observations'],['--test-person-extraction']):
+                      ['--record-views'],['--record-decision-inputs']):
             with self.subTest(extra=extra), self.assertRaisesRegex(ValueError,'replay-live-scheduling'):
                 _runtime_inputs(parser().parse_args(common+extra))
 

@@ -83,6 +83,11 @@ def reference_envelope(result,request,scene,asset):
     return out
 
 
+def reference_validation_stamp(envelope):
+    validation=envelope.get('revalidation')
+    return envelope['as_of'] if validation is None else validation['as_of']
+
+
 def check_reference(envelope,request,scene,asset,max_age,*,require_path=True):
     if envelope.get('binding')!=fingerprint({k:v for k,v in envelope.items() if k!='binding'}):
         raise ValueError('reference_envelope_binding_mismatch')
@@ -94,8 +99,14 @@ def check_reference(envelope,request,scene,asset,max_age,*,require_path=True):
         raise ValueError('reference_navigation_grid_mismatch')
     if goal_binding(result['request'])!=goal_binding(request) or result.get('frame_id')!=request['frame_id']:
         raise ValueError('reference_goal_mismatch')
+    validated=reference_validation_stamp(envelope)
+    review=envelope.get('revalidation')
+    if review is not None and ('rolling_route_index' not in result or
+            (validated==r['as_of'] and review['scene']!=r['input_fingerprint'])):
+        raise ValueError('reference_revalidation_mismatch')
     if (envelope['clock_domain']!=r['clock_domain'] or source['clock_domain']!=r['clock_domain'] or
-            source['as_of']!=envelope['as_of'] or not 0<=r['as_of']-envelope['as_of']<=max_age):
+            source['as_of']!=envelope['as_of'] or not envelope['as_of']<=validated or
+            not 0<=r['as_of']-validated<=max_age):
         raise ValueError('reference_future_or_stale')
     if require_path and (result['status']!='path_found' or len(result.get('path',[]))<2):
         raise ValueError('reference_has_no_path')

@@ -35,18 +35,6 @@ def stop(process, first_signal=signal.SIGINT):
         raise RuntimeError('ROS process did not exit cleanly')
 
 
-def wait_for_display_recording(path, timeout=10):
-    """rosbag's launcher may exit before its recorder child closes/renames the bag."""
-    path = Path(path)
-    active = Path(str(path)+'.active')
-    deadline = time.monotonic()+timeout
-    while active.exists() or not path.is_file():
-        if time.monotonic() >= deadline:
-            raise RuntimeError('Display recording was not finalized')
-        time.sleep(.05)
-    return file_fingerprint(path)
-
-
 def show_final_map(map_path):
     """Keep the saved map and optimized keyframes visible after computation stops."""
     print('建图已完成并保存。正在显示最终地图和优化后的关键帧轨迹；'
@@ -100,7 +88,7 @@ def finalize_artifacts(output, settings, keep_details=False):
             merge_timings(output)
         disposable = ['master.log', 'playback.log']
         if not keep_details:
-            disposable += ['algorithm.log', 'frontend.log', 'people.log', 'image_association.log', 'rviz.log', 'display.log', 'display_recording.log',
+            disposable += ['algorithm.log', 'frontend.log', 'people.log', 'image_association.log', 'rviz.log', 'display.log',
                            'trajectory.tum', 'timings.csv']
         for name in disposable:
             path = output / name
@@ -252,18 +240,7 @@ def arguments(argv=None):
     parser.add_argument('--decision-project',help='Bag only: create this NEW annotation project and reuse the saved joint perception results')
     parser.add_argument('--camera-calibration','--decision-calibration',dest='decision_calibration',help='Camera/LiDAR calibration shared by runtime YOLO and decision preparation')
     parser.add_argument('--decision-root-group',help='Common original recording group for subsequent annotation splits')
-    parser.add_argument('--environment', action='store_true', help='Enable observed local geometry and shared scene queries')
-    parser.add_argument('--environment-config', help='Explicit environment geometry YAML')
-    parser.add_argument('--environment-backend',choices=('cpu','cuda'),help='Explicit environment computation override')
-    parser.add_argument('--record-environment-scans', action='store_true',
-                        help='Mapping + environment: retain bounded deskewed scans for final ray fusion')
-    parser.add_argument('--record-display', action='store_true',
-                        help='Environment: save processed scans, geometry grids, states and TF in display.bag for playback without recomputing SLAM')
-    parser.add_argument('--scene', action='store_true',
-                        help='Environment: join causal geometry/RGB/people/prior into one scene input')
-    parser.add_argument('--association-coverage', help='Trusted-region polygon configuration bound to the localization map; mixed localization only')
-    parser.add_argument('--static-map','--prior-map',dest='prior_map',
-                        help='Static environment map asset used to build optional scene prior views')
+    parser.add_argument('--association-coverage', help='Trusted-region polygon configuration bound to the ROLL localization map')
     parser.add_argument('--allow-local-only', action='store_true',
                         help='Explicit mixed route: retain valid frontend pose when prior association is unavailable')
     parser.add_argument('--keep-details', action='store_true',
@@ -287,24 +264,11 @@ def arguments(argv=None):
     if args.pose_file and (args.mode != 'localization' or args.source != 'bag' or args.backend != 'roll_fast_lio'):
         parser.error('--pose-file applies only to ROLL bag localization')
     pin = args.backend == 'pin_slam'
-    if args.environment and pin:
-        parser.error('Environment observation integration currently supports FAST-LIO/ROLL')
-    if args.record_environment_scans and (not args.environment or args.mode != 'mapping'):
-        parser.error('--record-environment-scans requires --environment and mapping')
-    if args.record_display and not args.environment:
-        parser.error('--record-display requires --environment')
-    if args.scene and not args.environment:
-        parser.error('--scene requires --environment')
-    if args.prior_map and (not args.scene or args.mode != 'localization'):
-        parser.error('--static-map requires --scene and fixed-map localization')
-    if args.allow_local_only and (not args.environment or args.mode != 'localization'):
-        parser.error('--allow-local-only requires --environment and fixed-map localization')
-    if args.association_coverage and (not args.allow_local_only or not project_path(args.association_coverage).is_file()):
-        parser.error('--association-coverage requires --allow-local-only and an existing map-bound YAML')
-    if args.environment_config and (not args.environment or not project_path(args.environment_config).is_file()):
-        parser.error('--environment-config requires --environment and an existing YAML')
-    if args.environment_backend and not args.environment:
-        parser.error('--environment-backend requires --environment')
+    if args.allow_local_only and (pin or args.mode != 'localization'):
+        parser.error('--allow-local-only requires ROLL fixed-map localization')
+    if args.association_coverage and (pin or args.mode != 'localization' or
+                                      not project_path(args.association_coverage).is_file()):
+        parser.error('--association-coverage requires ROLL fixed-map localization and an existing YAML')
     if not pin:
         args.lidar_imu_calibration = args.lidar_imu_calibration or 'perception/sensors/calibration/lidar_imu.yaml'
     if args.lidar_imu_calibration:
@@ -440,23 +404,14 @@ def algorithm_command(args, output, map_path, use_sim_time, *, coverage_path=Non
             command += ['loop_closure:=' + str(args.loop_closure == 'on').lower()]
         if calibration_path is not None:
             command += ['lidar_imu_parameters:=' + str(calibration_path)]
-        if args.environment:
-            command += ['environment:=true','allow_local_only:='+str(args.allow_local_only).lower()]
-            if args.environment_config:
-                command += ['environment_config:='+str(project_path(args.environment_config))]
-            if args.environment_backend:
-                command += ['environment_backend:='+args.environment_backend]
-            command += ['record_environment_scans:='+str(args.record_environment_scans).lower(),
-                        'scene:='+str(args.scene).lower(),
-                        'scene_people:='+str(bool(args.people_python)).lower()]
-            if args.prior_map:
-                command += ['static_map:='+str(project_path(args.prior_map))]
+        if args.allow_local_only:
+            command.append('allow_local_only:=true')
         if coverage_path or args.association_coverage:
             command += ['association_coverage:='+str(coverage_path or project_path(args.association_coverage))]
     return command
 
 
-def replay_topics(args, parameters, people_transport=None, environment_config=None):
+def replay_topics(args, parameters, people_transport=None):
     """Replay actual configured inputs, including RGB only for joint perception."""
     common = parameters.get('common', {})
     raw = (parameters['stationary_imu']['raw_topic'] if args.assume_stationary else
@@ -469,8 +424,6 @@ def replay_topics(args, parameters, people_transport=None, environment_config=No
     if getattr(args,'image_association',False):
         from perception.detection_tracking.inference.config import load_config
         topics.append((people_transport or {}).get('camera_info_topic') or load_config()['ros']['camera_info_topic'])
-    if getattr(args,'scene',False):
-        topics.append(environment_config['scene']['rgb_topic'])
     return list(dict.fromkeys(topics))
 
 
@@ -487,12 +440,6 @@ def main():
         artifact=project_path(policy['engine'] if policy['backend']=='tensorrt' else policy['weights'])
         if not artifact.is_file() or policy['backend']=='tensorrt' and not artifact.with_suffix('.engine.json').is_file():
             raise ValueError('The requested image branch requires prepared YOLO weights/engine; omit it for 3D perception')
-    environment_config = None
-    if args.environment:
-        from perception.environment.layers import load_config as load_environment_config
-        environment_config = load_environment_config(project_path(args.environment_config) if args.environment_config else None)
-        if args.environment_backend:
-            environment_config.setdefault('compute',{})['backend']=args.environment_backend
     people_topic = display_transport['output_topic']
     bag_topics = None
     if bag is not None:
@@ -503,8 +450,6 @@ def main():
                 raise ValueError('Bag offset is outside this recording')
             if args.assume_stationary and any(v.msg_type == 'sensor_msgs/Imu' for v in bag_topics.values()):
                 raise ValueError('Bag already contains IMU; do not silently replace recorded inertial measurements')
-            if args.scene and environment_config['scene']['rgb_topic'] not in bag_topics:
-                raise ValueError('Scene assembly requires the configured RGB topic in the bag')
             if (args.decision_project or args.image_association) and any(topic not in bag_topics for topic in
                     (display_transport['rgb_topic'],display_transport['camera_info_topic'])):
                 raise ValueError('Decision preparation requires RGB and CameraInfo in the original bag')
@@ -513,8 +458,6 @@ def main():
     settings = dict(vars(args), bag=str(bag) if bag else None, map=str(map_path) if map_path else None,
                     out=str(output), scope='online_topics' if live else 'offline_replay',
                     geometry_accuracy_verified=False, success=False)
-    if environment_config is not None:
-        settings['environment_configuration'] = environment_config
     expected_source = localization_source(args.backend, args.assume_stationary)
     settings['localization_source'] = expected_source
     settings['map_type'] = 'localization_map' if map_path is not None else None
@@ -525,11 +468,6 @@ def main():
                             'map_fingerprint': None}
     if args.mode == 'localization':
         settings['playback']['map_fingerprint'] = map_fingerprint(map_path)
-    if args.prior_map:
-        from perception.environment.prior import StaticPriorView
-        prior = StaticPriorView(project_path(args.prior_map),expected_map=settings['playback']['map_fingerprint'])
-        settings['prior_package'] = dict(entity_type='map',map_type='static_environment_map',snapshot_id=prior.manifest['snapshot_id'],
-            layers_sha256=prior.manifest['layers_sha256'],asset_fingerprint=prior.asset)
     if args.mode == 'localization' and not pin:
         from perception.mapping_localization.coverage import PriorCoverage, asset_digest, full_map_coverage
         coverage = (PriorCoverage.load(project_path(args.association_coverage),asset_fingerprint=asset_digest(map_path))
@@ -585,7 +523,6 @@ def main():
             return subprocess.Popen(command, env=env, stdout=stream, stderr=subprocess.STDOUT,
                                     start_new_session=True)
 
-        display_recording = None
         try:
             if bag:
                 settings['playback']['bag_fingerprint'] = file_fingerprint(bag)
@@ -609,17 +546,6 @@ def main():
                 # rospy decides whether to subscribe to /clock during init_node.
                 ServerProxy(env['ROS_MASTER_URI']).setParam('/social_nav_session', '/use_sim_time', True)
             rospy.init_node('social_nav_session', anonymous=True, disable_signals=True)
-            if args.record_display:
-                prefix = environment_config['output_topic']
-                display_topics = [prefix+'/scan', prefix+'/occupancy', prefix+'/grid',prefix+'/state',
-                                  prefix+'/historical_free',prefix+'/recent_obstacles',
-                                  '/localization/state', '/localization/map_association', '/tf', '/tf_static']
-                if args.scene:
-                    scene_prefix = environment_config['scene']['output_topic']
-                    display_topics += [scene_prefix, scene_prefix+'/prior/occupancy']
-                display_recording = launch(['rosbag','record','--lz4','--buffsize','128',
-                    '-O',str(output/'display.bag')]+display_topics, 'display_recording.log')
-                settings['display_recording_topics'] = display_topics
             use_sim_time = bool(rospy.get_param('/use_sim_time', False)) if live else True
             settings['use_sim_time'] = use_sim_time
             if not pin:
@@ -724,15 +650,10 @@ def main():
                 settings['display_transport'] = display_transport
                 rviz_transport=dict(display_transport)
                 if args.image_association:rviz_transport['people_image_topic']=people_topic+'/rgb_associations/image'
-                local_view = args.mode == 'odometry' or (args.environment and args.initialization != 'rviz')
+                local_view = args.mode == 'odometry' or (args.allow_local_only and args.initialization != 'rviz')
                 view_config = 'odometry.rviz' if local_view else 'roll.rviz'
                 view_path = ROOT / 'perception/visualization/configs' / view_config
                 configuration = configure_rviz(yaml.safe_load(view_path.read_text()), rviz_transport)
-                if args.environment:
-                    from perception.visualization.environment import add_environment_display
-                    add_environment_display(configuration,environment_config['output_topic'],
-                        prior_topic=environment_config['scene']['output_topic']+'/prior/occupancy' if args.prior_map else None,
-                        target_frame=environment_config['sensor_frame'])
                 if args.initialization == 'rviz':
                     import numpy as np
                     positions = np.loadtxt(map_path / 'keyframes/poses.txt', ndmin=2)[:, 1:4]
@@ -771,16 +692,6 @@ def main():
                     if frontend.poll() is not None or time.monotonic() >= deadline:
                         raise RuntimeError('Localization frontend did not become ready after selection')
                     time.sleep(.1)
-                if args.environment:
-                    # Initial picking uses the prior map view. Once accepted, the
-                    # running scene stays in continuous odom through unmapped roads.
-                    stop(view,first_signal=signal.SIGTERM)
-                    configuration = configure_rviz(yaml.safe_load((ROOT/'perception/visualization/configs/odometry.rviz').read_text()),rviz_transport)
-                    add_environment_display(configuration,environment_config['output_topic'],
-                        prior_topic=environment_config['scene']['output_topic']+'/prior/occupancy' if args.prior_map else None,
-                        target_frame=environment_config['sensor_frame'])
-                    view_path.write_text(yaml.safe_dump(configuration))
-                    view = launch(['rosrun','rviz','rviz','-d',str(view_path),'__name:=localization_rviz'],'rviz.log')
             if pin:
                 from std_srvs.srv import Trigger
                 pin_status = rospy.ServiceProxy('/pin_slam/status', Trigger)
@@ -812,13 +723,6 @@ def main():
                     keys.append('stationary_imu')
                 settings['algorithm_parameters'] = {key: rospy.get_param('/'+key) for key in keys
                                                      if rospy.has_param('/'+key)}
-            if args.environment:
-                from std_srvs.srv import Trigger
-                rospy.wait_for_service(environment_config['output_topic']+'/status',timeout=30)
-                environment_status = rospy.ServiceProxy(environment_config['output_topic']+'/status',Trigger)
-            if args.scene:
-                rospy.wait_for_service(environment_config['scene']['output_topic']+'/status',timeout=30)
-                scene_status = rospy.ServiceProxy(environment_config['scene']['output_topic']+'/status',Trigger)
             if args.assume_stationary:
                 from std_srvs.srv import Trigger
                 rospy.wait_for_service('/stationary_imu/status', timeout=15)
@@ -916,7 +820,7 @@ def main():
                 if args.duration is not None:
                     command += ['--duration', str(args.duration)]
                 topics = replay_topics(args, settings.get('algorithm_parameters', {}),
-                                       settings.get('people_transport'), environment_config)
+                                       settings.get('people_transport'))
                 settings['replayed_topics'] = topics
                 required = [t for t in topics if t != '/tf_static' and
                             t != settings.get('people_transport', {}).get('rgb_topic')]
@@ -1016,34 +920,6 @@ def main():
             if args.image_association and not live:
                 wait_for_image_drain(condition,lambda:image_status[0],last_people,lambda:counts['rgb_records'],
                                      lambda:image_node.poll() is None and people.poll() is None)
-            if args.environment:
-                deadline = time.monotonic()+15
-                while True:
-                    response = environment_status()
-                    settings['environment'] = json.loads(response.message)
-                    if not response.success:
-                        raise RuntimeError('Environment geometry failed: '+response.message)
-                    if not settings['environment']['busy'] and not settings['environment']['pending']:
-                        break
-                    if time.monotonic() >= deadline:
-                        raise RuntimeError('Environment observation queue did not drain')
-                    time.sleep(.1)
-                if not settings['environment']['counts']['processed']:
-                    raise RuntimeError('No observation-bound environment geometry was generated')
-            if args.scene:
-                deadline = time.monotonic()+15
-                while True:
-                    response = scene_status()
-                    settings['scene_statistics'] = json.loads(response.message)
-                    if not response.success:
-                        raise RuntimeError('Scene assembly failed: '+response.message)
-                    if not settings['scene_statistics']['busy'] and not settings['scene_statistics']['pending']:
-                        break
-                    if time.monotonic() >= deadline:
-                        raise RuntimeError('Scene queue did not drain')
-                    time.sleep(.1)
-                if not settings['scene_statistics']['counts']['published']:
-                    raise RuntimeError('No observation-bound scene was assembled')
             if args.mode == 'mapping' and not (map_path / 'COMPLETE').is_file():
                 if pin:
                     response = rospy.ServiceProxy('/pin_slam/save_map', Trigger)()
@@ -1079,12 +955,6 @@ def main():
             for process in (image_node,frontend,algorithm):
                 try:stop(process)
                 except Exception as error:cleanup_errors.append(str(error))
-            try:
-                stop(display_recording)
-                if args.record_display:
-                    settings['display_recording_fingerprint'] = wait_for_display_recording(output/'display.bag')
-            except Exception as error:
-                cleanup_errors.append(str(error))
             if 'rospy' in locals():
                 rospy.signal_shutdown('Replay finished')
             try:
@@ -1118,21 +988,6 @@ def main():
                 except (OSError, ValueError) as error:
                     settings['success'] = False
                     settings['error'] = 'Cannot bind playback map: ' + str(error)
-            if args.record_environment_scans and settings.get('success'):
-                try:
-                    from perception.environment.scans import sealed_scan_summary
-                    scans = output/'environment/scans.sqlite'
-                    archive=sealed_scan_summary(scans)
-                    final_environment=json.loads((output/'environment/summary.json').read_text())
-                    recording=final_environment['scan_recording']
-                    if recording.get('state','sealed')!='sealed' or recording.get('error'):
-                        raise ValueError('Environment reported an incomplete or failed archive')
-                    if archive['records']!=final_environment['counts']['processed']:
-                        raise ValueError('Sealed scan journal does not cover all processed environment observations')
-                    settings['environment']={key:value for key,value in final_environment.items() if key!='config'}
-                    settings['environment_scans_fingerprint'] = file_fingerprint(scans)
-                except (OSError, ValueError) as error:
-                    settings.update(success=False, error='Invalid scan journal: '+str(error))
             finalize_artifacts(output, settings, keep_details=args.keep_details)
     summary = {'success': settings['success'], 'counts': counts, 'out': str(output)}
     if settings['success'] and args.decision_project:

@@ -1,4 +1,5 @@
 """Mapped velocity tests use sealed navigation scenes and independent localization."""
+import copy
 import json
 from pathlib import Path
 import struct
@@ -16,17 +17,14 @@ from navigation.control.shadow import DwaShadowController
 from navigation.control.vehicle import load_vehicle_profile
 from navigation.planning.motion import load_motion_config
 from navigation.safety.shadow import ShadowSafety, _association_remaining, chassis_authorization
-from perception.environment.layers import load_config
+from perception.environment.layers import GridSnapshot, load_config
 from perception.environment.scene import assemble_scene
-from perception.environment.support import NavigationSupport
 from runtime.__main__ import _runtime_inputs, parser
 from runtime.command import CommandInbox, send_request
 from runtime.control import ControlLoop
 from runtime.session import CommissioningStartCheck, InteractiveSession
 from tests.chassis_fixtures import frame
-from tests.navigation_fixtures import request, shadow_inputs
-from tests.test_environment_navigation import observation, prior_asset
-from tests.test_environment_support import points
+from tests.navigation_fixtures import mapped_scan, request, shadow_inputs, surveyed_asset
 
 
 class MappedCommissioningTests(unittest.TestCase):
@@ -37,7 +35,7 @@ class MappedCommissioningTests(unittest.TestCase):
                               execution_max_longitudinal_speed_mps=fixture.motion['max_forward_mps'],
                               execution_max_angular_rps=fixture.motion['max_angular_rps'])
         self.settings = load_config()
-        self.asset = prior_asset()
+        self.asset = surveyed_asset()
         self.rows = [dict(row, source='roll_fast_lio', status='PRIOR_ASSOCIATED',
                           has_map_pose=True, map_frame='map', map_revision=0) for row in fixture.rows]
         self.folder = tempfile.TemporaryDirectory()
@@ -56,12 +54,12 @@ class MappedCommissioningTests(unittest.TestCase):
             cells[20, 20] = 100
         if obstacle is not None:
             cells[obstacle] = 100
-        raw = observation(cells, changes=dict(map_revision=0, measurement_stamp_s=measured,
-                                              association_generation=association_generation))
-        raw.metadata['resolution'] = resolution
-        raw.metadata['localization_source'] = 'roll_fast_lio'
-        if fuse:
-            raw = NavigationSupport(self.settings).apply(raw, self.asset, observation=points(raw))
+        config = dict(self.settings, resolution=resolution, window_m=8. if resolution == .2 else 4.)
+        raw = mapped_scan(self.asset, config=config, cells=cells, measured=measured,
+                          association=dict(association_generation=association_generation))
+        if not fuse:
+            meta = {key: value for key, value in raw.metadata.items() if key != 'navigation_fusion'}
+            raw = GridSnapshot(meta, dict(occupancy=raw.layers['occupancy']))
         return assemble_scene(raw, clock_domain='runtime_live', settings=self.settings['scene'])
 
     def test_session_reports_live_fused_contact_and_reuses_the_verified_grid(self):
@@ -89,7 +87,7 @@ class MappedCommissioningTests(unittest.TestCase):
         replay_grid.metadata['navigation_fusion']['replay_fixed_map'] = True
         self.assertEqual(grid_map_status(replay_grid, self.asset, 10.), 'commissioning_fusion_unavailable')
         bad_floor = self.scene(contribution=False)
-        bad_floor.geometry.metadata['navigation_fusion']['floor_reference']['source'] = 'unknown'
+        bad_floor.geometry.metadata['navigation_fusion']['projected_floor_z'] += .15
         for grid, state, source, reason in (
             (self.scene(fuse=False), row, 10., 'commissioning_fusion_unavailable'),
             (bad_floor, row, 10., 'commissioning_fusion_unavailable'),
@@ -103,6 +101,49 @@ class MappedCommissioningTests(unittest.TestCase):
                 session.publish_observation(grid, state, commissioning_clock=(source, time.monotonic()))
                 start = session.handle('session_status', {})['commissioning_start']
                 self.assertEqual((start['ready'], start['reason']), (False, reason))
+
+    def test_commissioning_grid_checks_asset_and_projection_before_authorization(self):
+        from navigation.control.commissioning import grid_map_status
+
+        source = self.scene().geometry
+        self.assertIsNone(grid_map_status(source, self.asset, 10.))
+        future_survey = surveyed_asset(survey_stamp=11.)
+        self.assertEqual(grid_map_status(source, future_survey, 10.), 'commissioning_fusion_unavailable')
+        future_floor = copy.deepcopy(source)
+        future_floor.metadata['navigation_fusion']['static_map'] = future_survey.manifest
+        self.assertEqual(grid_map_status(future_floor, future_survey, 10.), 'commissioning_fusion_unavailable')
+        incorrect = copy.deepcopy(source)
+        incorrect.layers['navigation_source_stamp'][20,20] = 9.
+        self.assertEqual(grid_map_status(incorrect, self.asset, 10.), 'commissioning_fusion_unavailable')
+        wrong_pose = copy.deepcopy(source)
+        wrong_pose.metadata['world_from_lidar'][2][2] = 0.
+        self.assertEqual(grid_map_status(wrong_pose, self.asset, 10.), 'commissioning_fusion_unavailable')
+        self.assertEqual(grid_map_status(source, self.asset, 9.99), 'commissioning_map_association_unavailable')
+
+    def test_commissioning_requires_surveyed_floor_at_or_before_the_scan(self):
+        from navigation.control.commissioning import grid_map_status, map_status
+
+        config = dict(self.settings,window_m=4.)
+        heights = np.full((60,60),-.85,np.float32)
+        heights[:,27:] = -.83
+        for case, survey_time, reason in (('manual_only',np.nan,'commissioning_fusion_unavailable'),
+                                          ('future_survey',10.01,'commissioning_fusion_unavailable'),
+                                          ('mixed_floor',10.,None)):
+            with self.subTest(case=case):
+                manual = np.zeros(heights.shape,bool)
+                manual[12:29,12:29 if case == 'manual_only' else 27] = True
+                dates = np.ones(heights.shape)
+                dates[12:29,27:29] = survey_time
+                dates[manual] = np.nan
+                asset = surveyed_asset(ground_z=heights,survey_stamp=dates,manual_free=manual)
+                raw = mapped_scan(asset,config=config)
+                current = assemble_scene(raw,clock_domain='runtime_live',settings=config['scene'])
+                # The regular navigation reference can use the approved manual
+                # floor and its projected median differs from the surveyed strip.
+                self.assertAlmostEqual(raw.metadata['navigation_fusion']['projected_floor_z'],-.85)
+                current.verify_navigation(asset=asset,check_asset=True)
+                self.assertEqual(grid_map_status(raw,asset,10.02),reason)
+                self.assertEqual(map_status(current,asset,10.02),reason)
 
     def test_independent_safety_latches_loss_after_a_valid_gate(self):
         fixture = self.fixture
@@ -126,7 +167,8 @@ class MappedCommissioningTests(unittest.TestCase):
         self.assertEqual(valid['state'], 'allowed', valid)
         self.assertTrue(valid['completion_freshness_checked'])
         self.assertAlmostEqual(valid['remaining_association_validity_s'], .39)
-        self.assertIsNone(_association_remaining(scene, 10.41))
+        with self.assertRaisesRegex(ValueError, 'association_expired'):
+            _association_remaining(scene, 10.41)
         with self.assertRaisesRegex(ValueError, 'association_expired'):
             _association_remaining(scene, 10.41, required=True)
 
@@ -147,7 +189,7 @@ class MappedCommissioningTests(unittest.TestCase):
         planning = self.fixture.config
         clock = 'runtime_live'
         resolution = .2
-        self.asset.snapshot.metadata['resolution'] = resolution
+        self.asset = surveyed_asset(resolution=resolution)
         for token, (linear, angular) in zip('123', ((1.2, 0.), (-.4, 0.), (0., 1.))):
             with self.subTest(target=(linear, angular)):
                 folder = self.output / token

@@ -73,3 +73,12 @@ class ElevatorCameraTests(unittest.TestCase):
         camera=self.read([self.record()])
         camera.process.poll=lambda:1
         self.assertEqual(camera.snapshot()['reason'],'elevator_sensor_bridge_exited')
+
+    def test_bridge_uses_source_master_after_ros_setup(self):
+        camera=ElevatorCamera()
+        with patch('decision.agent.adapters.elevator_camera.subprocess.Popen') as launch, \
+             patch('decision.agent.adapters.elevator_camera.threading.Thread'):
+            camera.start(np.eye(4),ros_master_uri='http://source-master:11312')
+        command=launch.call_args.args[0]
+        self.assertIn('exec env "$@"',command[2])
+        self.assertEqual(command[4:6],['ROS_MASTER_URI=http://source-master:11312','/usr/bin/python3'])

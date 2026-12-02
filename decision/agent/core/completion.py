@@ -3,7 +3,38 @@ import copy
 import math
 
 from .tasks import angle_error, inside
+from .elevator_links import LIVE_ELEVATOR_DEPARTURES
 from ..tools.navigation import spatial_context
+
+
+def elevator_departure_evidence(session, requirement, state):
+    source, destination = requirement.get('floor_id'), requirement.get('to_floor')
+    region_id = LIVE_ELEVATOR_DEPARTURES.get((source, destination))
+    catalog = session.catalog
+    region = catalog.regions.get(region_id)
+    result = dict(status='unavailable', floor_id=source, region_id=region_id, stopped=False)
+    context = spatial_context(state)
+    binding = state.get('map_binding') or {}
+    frame = catalog.value['frame_id']
+    pose, stamp, now = (state.get(key) for key in ('origin_pose', 'origin_stamp_s', 'stamp_s'))
+    if (source != catalog.value.get('floor_id') or region is None or context != session.skill.context or
+            state.get('input_stale') or state.get('environment_fault') or state.get('localization_status') != 'valid' or
+            binding.get('valid') is not True or not binding.get('map_id') or
+            binding.get('map_id') != catalog.value.get('localization_map_id') or
+            binding.get('map_frame') != frame or state.get('origin_frame_id') != frame or
+            not isinstance(pose, (list, tuple)) or len(pose) != 3 or
+            not all(type(v) in (int, float) and math.isfinite(v) for v in (*pose, stamp, now)) or
+            not 0 <= now-stamp <= .5):
+        return result
+    handle = session.skill.record['handle']
+    stop_stamp = state.get('stop_measurement_stamp_s')
+    stopped = (state.get('stopped') is True and state.get('chassis_state') == 'armed' and
+               state.get('chassis_status_fresh') is True and type(stop_stamp) in (int, float) and
+               0 <= now-stop_stamp <= .5 and (session._confirmed_live_hold(state) if handle is not None else
+                                             state.get('idle_stop_observation') is True))
+    return dict(result, status='inside' if inside(pose[:2], region['polygon']) else 'outside',
+                stopped=stopped, measured_pose=copy.deepcopy(pose), measurement_stamp_s=stamp,
+                stop_stamp_s=stop_stamp, context=context)
 
 
 def navigation_facts(session, goal, state, selected, proofs, *, require_final_yaw=False):
@@ -172,7 +203,7 @@ def stage_evidence(session, goal):
                 [state.get(k) for k in ('session_id','generation','frame_id')]):
             missing.append('destination_map_association')
             completion_catalog = None
-        if not session._confirmed_manual_idle(state):
+        if not session.observation_stop(state):
             missing.append('destination_stop')
     elif stage=='observation':
         if not session.observation_stop(state):

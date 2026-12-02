@@ -77,20 +77,13 @@ case "$SOCIAL_NAV_LAUNCH_KIND" in
       --start|--dry-run) ;;
       *) echo '观察入口只支持 --help 或 --dry-run。' >&2; exit 2;;
     esac
-    if [[ -n "$SOCIAL_NAV_AGENT_FLOOR" && "$SOCIAL_NAV_AGENT_OBSERVATIONS" != 1 ]]; then
-      echo '--floor 需要 --agent-observations。' >&2; exit 2
-    fi
-    if [[ "$SOCIAL_NAV_AGENT_FLOOR" == floor1 ]]; then
-      SOCIAL_NAV_LAUNCH_CONFIG=navigation/commissioning/interactive_floor1.yaml
-    fi
     SOCIAL_NAV_LAUNCH_OUTPUT=live_observation
     ;;
   execute)
-    if [[ -n "$SOCIAL_NAV_AGENT_FLOOR" ]]; then echo '--floor 仅用于人工驾驶观察入口。' >&2; exit 2; fi
     SOCIAL_NAV_LAUNCH_MODE="${SOCIAL_NAV_MODE_ARG:---dry-run}"
     case "$SOCIAL_NAV_LAUNCH_MODE" in
       --help)
-        printf '%s\n' '用法：bash scripts/interactive.sh execute [--dry-run|--check|--execute] [--agent-observations] [--agent-follow-candidates] [--t2-backend dspark|hosted|reid] [--t2-reid-weights 路径] [--t2-image-format jpeg|png] [--t2-jpeg-quality 1..95] [--agent-seating] [--agent-execution] [--trace-timing] [--initial-z 米]' \
+        printf '%s\n' '用法：bash scripts/interactive.sh execute [--dry-run|--check|--execute] [--floor floor1|floor2] [--agent-observations] [--agent-follow-candidates] [--t2-backend dspark|hosted|reid] [--t2-reid-weights 路径] [--t2-image-format jpeg|png] [--t2-jpeg-quality 1..95] [--agent-seating] [--agent-execution] [--trace-timing] [--initial-z 米]' \
           '默认只打印命令；--check 只检查车辆档案；--execute 启动实机会话，仍需单独人工使能。' \
           '档案检查只验证字段和数值一致性，不验证实际制动或失联停车。'
         exit 0;;
@@ -110,6 +103,10 @@ case "$SOCIAL_NAV_LAUNCH_KIND" in
     ;;
   *) echo '请通过观察、执行或部署检查入口启动。' >&2; exit 2;;
 esac
+
+if [[ "$SOCIAL_NAV_AGENT_FLOOR" == floor1 ]]; then
+  SOCIAL_NAV_LAUNCH_CONFIG=navigation/commissioning/interactive_floor1.yaml
+fi
 
 # Keep the wheelchair's existing local activation when present. An explicitly
 # selected Python works on other machines without creating an artificial file.

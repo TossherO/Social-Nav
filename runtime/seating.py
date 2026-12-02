@@ -67,6 +67,13 @@ class SeatingWorker:
         with self.lock:
             self.latest_geometry=None if scene is None else (scene,clock)
 
+    def invalidate_observations(self, reason):
+        with self.lock:
+            self.frames.clear();self.latest_geometry=None
+            if self.result is not None:
+                self.result=dict(status='unavailable',selection_id=self.result['selection_id'],reason=reason)
+            self.epoch+=1;self.active=None
+
     def _source_now(self, clock):
         source_s, source_mono = clock
         return source_s + (time.monotonic() - source_mono) * self.clock_rate
@@ -196,11 +203,13 @@ class SeatingWorker:
     def _route(self, planner, request, scene, now, *, manual_table=None):
         from navigation.planning.footprint import footprint_status
         from navigation.planning.inputs import navigation_grid
+        from navigation.planning.overlay import flat_navigation
         from perception.environment.navigation import navigation_geometry
         margin = self.planning['safety_margin_m']
         grid = navigation_geometry(scene, now=now, asset=self.asset, check_asset=True,
                                    include_confirmed_free=manual_table is not None)
-        status = footprint_status(grid if manual_table else scene.geometry,self.geometry,request['goal'],margin)
+        contact = grid if manual_table or flat_navigation(scene.geometry) else scene.geometry
+        status = footprint_status(contact,self.geometry,request['goal'],margin)
         if status!='free':
             return ('seating_local_footprint_'+status if manual_table else 'seating_local_footprint_not_free'), False
         mapped = manual_table is not None and self.asset is not None
@@ -228,8 +237,10 @@ class SeatingWorker:
         return se2(self.geometry.pose(matrix @ lidar)) @ np.linalg.inv(se2(self.geometry.pose(lidar)))
 
     def _mapped_view_route(self, planner, request, scene, now, pose, *, table=None):
-        """Check a display-only view approach against the mapped reference and current hits."""
-        from navigation.planning.footprint import swept_check
+        """Audit the view route's background and the observation pose's current contact."""
+        from navigation.planning.footprint import footprint_status, swept_check
+        from navigation.planning.overlay import flat_navigation, mapped_people_background
+        from navigation.planning.people import PeopleModel
         from perception.environment.layers import GridSnapshot
         from perception.environment.navigation import navigation_geometry
 
@@ -250,11 +261,19 @@ class SeatingWorker:
         # Audit the whole reference: a nearer unknown must not hide a farther hit.
         raw = scene.geometry
         current = navigation_geometry(scene, now=now, asset=self.asset, check_asset=True, include_confirmed_free=True)
+        local_path = transform_poses(result['path'],np.linalg.inv(self._map_from_local(scene)))
+        if flat_navigation(raw) and raw.metadata.get('person_objects'):
+            if footprint_status(current,self.geometry,local_path[-1],self.planning['safety_margin_m']) == 'occupied':
+                return 'seating_view_current_path_occupied'
+            people = PeopleModel(scene,self.planning['people'])
+            background,_,_ = people.navigation_grid(scene,include_confirmed_free=True)
+            routed = mapped_people_background(people,current,background)
+            if routed is not None:
+                current = routed
         blocked = (current.layers['occupancy']==100)|(raw.layers['occupancy']==100)
         if 'ground_conflict' in raw.layers:
             blocked |= raw.layers['ground_conflict']
         obstacle_grid = GridSnapshot(raw.metadata,dict(occupancy=np.where(blocked,100,0).astype(np.int8)))
-        local_path = transform_poses(result['path'],np.linalg.inv(self._map_from_local(scene)))
         audit = swept_check(obstacle_grid,self.geometry,local_path,self.planning['safety_margin_m'],
                             self.planning['max_path_samples'],prefix=False)
         if audit['status']!='free':
@@ -354,9 +373,11 @@ class SeatingWorker:
                 local_from_map = np.linalg.inv(map_from_local)
                 local_table = dict(table, center_xy_m=_transform_pose([*table['center_xy_m'],0.],local_from_map)[:2])
                 poses = round_candidates(table, self.geometry.footprint, clearance, count=candidate_count)
+                from navigation.planning.overlay import flat_navigation
                 from perception.environment.navigation import navigation_geometry
                 grid = (navigation_geometry(scene,asset=self.asset,check_asset=self.asset is not None,
-                                            include_confirmed_free=True) if manual_table else scene.geometry)
+                                            include_confirmed_free=bool(manual_table))
+                        if manual_table or flat_navigation(scene.geometry) else scene.geometry)
                 parking = {}
                 for candidate in poses:
                     candidate_id = candidate['id']

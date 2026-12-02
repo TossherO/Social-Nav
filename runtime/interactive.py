@@ -186,6 +186,13 @@ def session_notice(status, *, selected=False, candidate=False, commissioning=Fal
     if status.get('live'):
         if commissioning:
             return ('ready', 'VELOCITY TEST | Map localization ready.\nStart the segment in the velocity test panel.\nCancel or Exit stops this session.', False)
+        chassis = status.get('chassis') or {}
+        if status.get('handoff_arm_inhibited'):
+            if chassis.get('state') in ('checking_stationary','arming','armed'):
+                return ('handoff_disarm_required', 'Destination localization ready. Press Cancel (s) to disarm for the floor handoff.', True)
+            return ('handoff_pending', 'Destination localization ready. Keep the chassis disarmed while the Agent switches floors.', False)
+        if status.get('handoff_arm_inhibited') is False and chassis.get('state') == 'disarmed':
+            return ('ready', 'Floor handoff complete. Verify the wheelchair is stopped and arm manually.', False)
         completed = (status.get('direct_goal_completion') or {}).get('request') or {}
         if (completed and status.get('goal_intent') is None and
                 (completed.get('task_id'), completed.get('goal_revision')) == latest_selection):
@@ -205,20 +212,22 @@ def panel_controls(status, *, live, execute, preview_selected, preview_ready, ru
                 review=not live and bool(status.get('review_available')),
                 shadow_start=not live and bool(shadow.get('available')) and not shadow.get('enabled', False),
                 shadow_stop=not live and bool(shadow.get('enabled')),
-                arm=live and execute and bool(status) and not commissioning,
+                arm=live and execute and bool(status) and not commissioning and not status.get('handoff_arm_inhibited'),
                 cancel=runtime_ready or commissioning, exit=True)
 
 
 def cancel_operator_goal(bridge, send, *, bag_ready, execute, cancel_goal=None):
-    try:
-        if bridge.last_submitted is not None:
-            return (cancel_goal or bridge.cancel)()
-        if bag_ready:
-            return send('shadow_navigation', dict(enabled=False))
-        return dict(accepted=True)
-    finally:
-        if execute:
-            send('arm', dict(enabled=False))
+    if execute:
+        with bridge.lock:
+            reply=send('operator_cancel', {})
+            if reply.get('accepted') is True:
+                bridge.last_submitted=None
+            return reply
+    if bridge.last_submitted is not None:
+        return (cancel_goal or bridge.cancel)()
+    if bag_ready:
+        return send('shadow_navigation', dict(enabled=False))
+    return dict(accepted=True)
 
 
 def motion_selection(config, *, path=None, profile=None, vehicle_profile=None):
@@ -304,6 +313,8 @@ def runtime_command(args, config, pose):
         command += ['--agent-seating']
     if getattr(args,'agent_execution',False):
         command += ['--agent-execution']
+    if getattr(args,'handoff_arm_token',None) is not None:
+        command += ['--handoff-arm-token',args.handoff_arm_token]
     if getattr(args,'trace_timing',False):
         command += ['--trace-timing']
     if getattr(args,'roll_gravity_deg',None) is not None:
@@ -337,7 +348,8 @@ def parser():
                    help='Bag only: use the selected static map as a retrospective test fixture')
     p.add_argument('--initial-z', type=float, help='LiDAR map Z initial guess, overriding the selected map hint')
     p.add_argument('--pose-file', help='Explicit saved LiDAR start, validated against this bag, map and --start; skips mouse initialization')
-    p.add_argument('--handoff-seed', help='Provisional cross-floor LiDAR seed for a nonexecuting live Agent observation')
+    p.add_argument('--handoff-seed', help='Provisional cross-floor LiDAR seed for live Agent localization')
+    p.add_argument('--handoff-arm-token',help=argparse.SUPPRESS)
     p.add_argument('--motion-config')
     p.add_argument('--motion-profile')
     p.add_argument('--runtime-config', help='Same machine scheduling override inspected by runtime.preflight')
@@ -380,8 +392,9 @@ def main(argv=None):
         p.error('--roll-gravity-deg requires a finite value in (0,15] degrees')
     if args.live and (args.start != 0 or args.rate != 1 or args.pause_at is not None or args.shadow_route_run):
         p.error('Live input does not accept bag playback options')
-    if args.handoff_seed and (not args.live or not args.agent_observations or args.execute or args.pose_file or args.initial_z is not None):
-        p.error('--handoff-seed requires nonexecuting live Agent observations, without --pose-file or --initial-z')
+    if args.handoff_seed and (not args.live or not args.agent_observations or
+            args.execute and not args.agent_execution or args.pose_file or args.initial_z is not None):
+        p.error('--handoff-seed requires live Agent observations and, for execution, --agent-execution')
     if args.pause_at is not None and (not math.isfinite(args.pause_at) or args.pause_at < 0):
         p.error('--pause-at must be finite and nonnegative')
     if args.execute and not (args.live and args.vehicle_profile and args.chassis_port):
@@ -398,6 +411,8 @@ def main(argv=None):
             p.error('--commissioning-request must point to a file')
     if args.agent_execution and not (args.execute and args.agent_observations):
         p.error('--agent-execution requires --execute and --agent-observations')
+    if args.handoff_arm_token is not None and not (args.handoff_arm_token and args.live and args.agent_execution):
+        p.error('--handoff-arm-token requires live Agent execution')
     if args.agent_follow_candidates and not args.agent_observations:
         p.error('--agent-follow-candidates requires --agent-observations')
     if args.t2_backend and not args.agent_follow_candidates:
@@ -559,6 +574,7 @@ def main(argv=None):
 
     bridge = ManualGoals(send, task_id='interactive-'+uuid.uuid4().hex,
                          frame=asset.manifest['frame_id'], map_snapshot_id=asset.manifest['snapshot_id'])
+    operator_cancel_stamp_s=None
     goal_recording = None
     if args.live and not commissioning:
         from .agent_bag_link import current_task_bag
@@ -746,6 +762,12 @@ def main(argv=None):
         if not result.get('accepted') and initial_preview.pose is not None:
             show_initial_candidate(initial_preview.pose,result.get('error','try again'))
 
+    def prepare_live_selection(prepare, values):
+        stamp=values['stamp_s']
+        if args.execute and operator_cancel_stamp_s is not None and 0<stamp<=operator_cancel_stamp_s:
+            raise ValueError('该选点早于最近一次取消。')
+        return prepare(**values)
+
     def goal(message):
         pose = message.pose
         values = dict(frame=message.header.frame_id,
@@ -753,7 +775,7 @@ def main(argv=None):
             quaternion=[pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w],
             stamp_s=message.header.stamp.to_sec())
         report(lambda: bridge.goal(**values) if goal_recording is None else
-               goal_recording.select(lambda: bridge.prepare_goal(**values), stamp_s=values['stamp_s']))
+               goal_recording.select(lambda: prepare_live_selection(bridge.prepare_goal,values), stamp_s=values['stamp_s']))
 
     def point(message):
         position = [message.point.x,message.point.y,message.point.z]
@@ -780,7 +802,7 @@ def main(argv=None):
             values = dict(frame=message.header.frame_id, position=position, stamp_s=message.header.stamp.to_sec())
             if goal_recording is None:
                 return bridge.point(**values)
-            return goal_recording.select(lambda: bridge.prepare_point(**values), stamp_s=values['stamp_s'])
+            return goal_recording.select(lambda: prepare_live_selection(bridge.prepare_point,values), stamp_s=values['stamp_s'])
         report(accept_point)
 
     def mark_review(result=None):
@@ -820,6 +842,9 @@ def main(argv=None):
             return dict(accepted=True, state='stopping', message='正在停止速度测试会话。')
         bag_ready=not args.live and runtime is not None and runtime.poll() is None and socket_path.exists()
         def stop():
+            nonlocal operator_cancel_stamp_s
+            if args.execute:
+                operator_cancel_stamp_s=rospy.Time.now().to_sec()
             if goal_recording is None or (goal_recording.active is None and goal_recording.pending is None):
                 return cancel_operator_goal(bridge,send,bag_ready=bag_ready,execute=args.execute)
             return cancel_operator_goal(bridge, send_goal_command, bag_ready=bag_ready, execute=args.execute,
@@ -1034,7 +1059,7 @@ def main(argv=None):
         else:
             terminal_actions[:0] = ['p pauses', 'r resumes', 'shadow_start / shadow_stop control shadow navigation']
         if args.execute and not commissioning:
-            terminal_actions.append('a arms')
+            terminal_actions.append('a arms after the Agent completes the floor handoff' if args.handoff_arm_token else 'a arms')
         print('Terminal (press Enter after each command): '+', '.join(terminal_actions)+'.', flush=True)
         while not stopped.is_set() and not rospy.is_shutdown():
             if commissioning and rviz.poll() is not None:

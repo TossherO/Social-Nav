@@ -1,17 +1,18 @@
-"""Local GUI for operator-driven Agent sessions; it never commands the chassis."""
+"""Local GUI for manual, autonomous and replay Agent sessions."""
 import argparse
 from datetime import datetime
 import json
 import math
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 import time
 import uuid
 
 from PyQt5 import QtCore, QtGui, QtWidgets
 import yaml
-from . import ROOT
+from . import ROOT, floor_files
 from .core.model_settings import DEFAULT_MODEL, MODEL_EFFORTS, default_efforts, validate_effort
 from .ui_data import ContextTimeline,blockage_text,connect_readonly,display_value,event_detail,event_summary,format_event_detail,goal_requirements,poll_session,request_context,select_detail
 
@@ -201,9 +202,13 @@ class DetailDialog(QtWidgets.QDialog):
 
 class ManualWindow(QtWidgets.QMainWindow):
     def __init__(self, socket='', catalog='', duration=1200, floor='', replay=False, auto_follow=False,
-                 auto_follow_single_person=False):
-        super().__init__();self.setWindowTitle('Social-Nav · Agent 人工调试');self.resize(1380,900)
+                 auto_follow_single_person=False, execute=False, worker_python=None):
+        super().__init__()
         self.replay=replay
+        self.execute=execute
+        self.worker_python=worker_python or sys.executable
+        self.mode='bag 影子回放' if replay else '自主执行' if execute else '人工驾驶'
+        self.setWindowTitle('Social-Nav · Agent '+self.mode);self.resize(1380,900)
         self.auto_follow=auto_follow
         self.auto_follow_single_person=auto_follow_single_person
         self.process=QtCore.QProcess(self);self.process.setWorkingDirectory(str(ROOT))
@@ -212,6 +217,7 @@ class ManualWindow(QtWidgets.QMainWindow):
         self.process.finished.connect(self.process_finished)
         self.process.errorOccurred.connect(self.process_error)
         self.buffer=b'';self.reader=None;self.detail_reader=None;self.session_path=None;self.last_error=''
+        self.task_failure=None
         self.state=None;self.status=None;self.status_received=0.;self.pending={};self.target=None
         self.annotation_names={}
         self.timeline=ContextTimeline();self.timeline_items=[];self.active_tools=[];self.detail_selection=None
@@ -234,6 +240,7 @@ class ManualWindow(QtWidgets.QMainWindow):
             QHeaderView::section { background: #e9eef6; border: 0; padding: 6px; font-weight: bold; }
         """)
         self.banner=QtWidgets.QLabel('bag 回放 · 仅生成影子建议，录制运动不是算法执行反馈' if self.replay else
+                                     '自主执行 · 先在 RViz 确认定位并人工使能，开始任务后轮椅可自主运动' if self.execute else
                                      '人工驾驶 · 观察会话不连接底盘 · 任务取消不会让手柄停车')
         self.banner.setStyleSheet('font-weight:bold;color:#8a4b00;padding:6px;background:#fff3d4')
         outer.addWidget(self.banner)
@@ -275,7 +282,7 @@ class ManualWindow(QtWidgets.QMainWindow):
         self.reuse_clear=QtWidgets.QPushButton('取消复用');self.reuse_clear.clicked.connect(self.clear_reuse)
         if self.replay and self.auto_follow:self.reuse_label.setText('启动后 Agent 将确认本次跟随人物')
         self.browse_buttons=[]
-        for row,(label,edit) in enumerate((('观察 socket',self.socket),('语义标注',self.catalog))):
+        for row,(label,edit) in enumerate((('导航 socket' if self.execute else '观察 socket',self.socket),('语义标注',self.catalog))):
             form.addWidget(QtWidgets.QLabel(label),row,0);form.addWidget(edit,row,1)
             browse=QtWidgets.QPushButton('选择会话目录' if row==0 else '选择文件')
             if row==0:browse.clicked.connect(self.choose_observation)
@@ -298,8 +305,11 @@ class ManualWindow(QtWidgets.QMainWindow):
         model_label.setBuddy(self.model)
         form.addWidget(model_label, 4, 0)
         form.addLayout(model_settings, 4, 1, 1, 3)
-        form.addWidget(QtWidgets.QLabel('历史任务'),5,0);form.addWidget(self.reuse_label,5,1)
-        form.addWidget(self.reuse_button,5,2);form.addWidget(self.reuse_clear,5,3)
+        if not self.execute:
+            form.addWidget(QtWidgets.QLabel('历史任务'),5,0);form.addWidget(self.reuse_label,5,1)
+            form.addWidget(self.reuse_button,5,2);form.addWidget(self.reuse_clear,5,3)
+        else:
+            for widget in (self.reuse_label,self.reuse_button,self.reuse_clear):widget.hide()
         form.addWidget(self.record_bag,6,1,1,3)
         outer.addWidget(QtWidgets.QLabel('任务、地图、实时状态和 RGB 可能发送至已配置的托管模型服务。'))
         self.status_label=QtWidgets.QPlainTextEdit('未连接');self.status_label.setReadOnly(True)
@@ -341,6 +351,7 @@ class ManualWindow(QtWidgets.QMainWindow):
         self.target_zoom=QtWidgets.QPushButton('放大查看目标示意图');self.target_zoom.setEnabled(False)
         self.target_zoom.clicked.connect(self.open_target_image);target_layout.addWidget(self.target_zoom)
         self.left_sections.addWidget(target_panel)
+        if self.execute:target_panel.hide()
         for index in range(3):self.left_sections.setStretchFactor(index,1)
         self.left_sections.setSizes([220,180,250])
         split.addWidget(left)
@@ -383,6 +394,7 @@ class ManualWindow(QtWidgets.QMainWindow):
         for name,label in [('review','立即复核'),('arrived','人工确认（备用）'),('skip','跳过当前子任务'),('pause','暂停任务'),('resume','恢复'),('continue','继续'),('cancel','取消任务')]:
             button=QtWidgets.QPushButton(label);button.clicked.connect(lambda _=False,n=name:self.send_command(n))
             controls.addWidget(button);self.buttons[name]=button
+            if self.execute and name in ('arrived','skip'):button.hide()
         self.message=QtWidgets.QLineEdit();self.message.setPlaceholderText('需要澄清时输入答复，或输入用于替换任务的新指令')
         controls.addWidget(self.message,1)
         for name,label in [('answer','发送答复'),('replace','替换任务')]:
@@ -395,7 +407,6 @@ class ManualWindow(QtWidgets.QMainWindow):
     def select_floor(self):
         floor=self.floor.currentData()
         if not floor:return
-        from .workflows.manual import floor_files
         try:
             _,catalog=floor_files(floor)
         except (OSError,ValueError,yaml.YAMLError,TypeError,KeyError):
@@ -404,7 +415,7 @@ class ManualWindow(QtWidgets.QMainWindow):
         self.catalog.setText(str(catalog))
         self.socket.clear()
         if catalog.is_file():
-            self.notice.setText('已选择楼层标注，请选择同一楼层的观察会话。')
+            self.notice.setText('已选择楼层标注，请选择同一楼层的导航会话。')
         else:
             self.notice.setText('当前楼层地图尚无对应语义标注，请先在该地图上标注，再选择观察会话。')
 
@@ -427,13 +438,30 @@ class ManualWindow(QtWidgets.QMainWindow):
         if path:edit.setText(path)
 
     def choose_observation(self):
-        path=QtWidgets.QFileDialog.getExistingDirectory(self,'选择观察会话目录',str(ROOT/'outputs/navigation/live_observation'))
+        session_root='live_execution' if self.execute else 'live_observation'
+        path=QtWidgets.QFileDialog.getExistingDirectory(self,'选择导航会话目录',str(ROOT/'outputs/navigation'/session_root))
         if not path:return
         directory=Path(path)
         candidate=directory/'run/commands.sock'
         if not candidate.exists():candidate=directory/'commands.sock'
+        if self.execute:self.socket.clear()
+        if not candidate.is_socket():
+            self.notice.setText('该目录中没有导航会话 socket，请选择正在运行的会话目录。')
+            return
+        elif self.execute:
+            try:
+                metadata=json.loads((candidate.parent.parent/'session.json').read_text())
+                if (metadata['source']!='live' or metadata['execute_requested'] is not True
+                        or metadata['agent_observations'] is not True):
+                    raise ValueError('会话未启用实机执行或 Agent 观察')
+                catalog=Path(metadata['config']['catalog'])
+                if not catalog.is_file():raise ValueError('该会话的语义标注文件不可用')
+            except (OSError,ValueError,KeyError,TypeError) as error:
+                self.notice.setText('无法选择执行会话：'+str(error));return
+            self.floor.setCurrentIndex(0)
+            self.catalog.setText(str(catalog))
+            self.notice.setText('已载入当前会话的语义标注。请在 RViz 确认定位并人工使能。')
         self.socket.setText(str(candidate))
-        if not candidate.exists():self.notice.setText('该目录中没有观察会话 socket；请确认选择的是正在运行的会话目录。')
 
     def set_reader(self,path):
         if self.reader is not None:
@@ -465,8 +493,7 @@ class ManualWindow(QtWidgets.QMainWindow):
         if self.process.state()!=QtCore.QProcess.NotRunning:return
         path,_=QtWidgets.QFileDialog.getOpenFileName(self,'选择历史任务会话',str(ROOT/'outputs/decision/agent'),'SQLite (*.sqlite)')
         if not path:return
-        from .core.reuse import load_registered_task
-        try:plan=load_registered_task(path)
+        try:plan=self.read_worker_data('decision.agent.core.reuse', 'load_registered_task', path)
         except (ValueError,OSError) as error:
             QtWidgets.QMessageBox.warning(self,'无法复用历史任务',str(error));return
         details=['原任务：'+plan['instruction'],'起始楼层：'+str(plan['initial_floor']),'']
@@ -498,8 +525,7 @@ class ManualWindow(QtWidgets.QMainWindow):
         self.planning_thinking.setEnabled(self.process.state()==QtCore.QProcess.NotRunning)
 
     def load_reuse(self,path):
-        from .core.reuse import load_registered_task
-        plan=load_registered_task(path)
+        plan=self.read_worker_data('decision.agent.core.reuse', 'load_registered_task', path)
         self.reuse_path=str(Path(path).resolve());self.reuse_plan=plan
         self.reuse_label.setText(Path(path).parent.name+' / '+Path(path).name)
         self.instruction.setText(plan['instruction']);self.instruction.setReadOnly(True)
@@ -509,14 +535,16 @@ class ManualWindow(QtWidgets.QMainWindow):
         if self.process.state()!=QtCore.QProcess.NotRunning:return
         socket=self.socket.text().strip();catalog=self.catalog.text().strip();instruction=self.instruction.text().strip()
         if not socket or (not Path(socket).exists() and not (self.replay and self.auto_follow)) or not Path(catalog).is_file() or not instruction:
-            self.notice.setText('请提供存在的观察 socket、语义标注和非空任务。');return
+            self.notice.setText('请提供存在的导航 socket、语义标注和非空任务。');return
         socket=str(Path(socket).resolve());catalog=str(Path(catalog).resolve())
         name=datetime.now().strftime('%Y%m%d_%H%M%S_%f')
-        output=ROOT/'outputs/decision/agent'/(('replay_ui_' if self.replay else 'manual_ui_')+name)
+        workflow='shadow' if self.replay else 'execute' if self.execute else 'manual'
+        prefix='replay_ui' if self.replay else 'live_ui' if self.execute else 'manual_ui'
+        output=ROOT/'outputs/decision/agent'/f'{prefix}_{name}'
         if not self.set_reader(output/'session.sqlite'):return
-        self.buffer=b'';self.pending={};self.target=None;self.last_error=''
+        self.buffer=b'';self.pending={};self.target=None;self.last_error='';self.task_failure=None
         self.target_text.setText('等待 Agent 选择目标');self.target_image.clear()
-        args=['-B','-m','decision.agent','shadow' if self.replay else 'manual','--runtime-socket',socket,'--catalog',catalog,
+        args=['-B','-m','decision.agent',workflow,'--runtime-socket',socket,'--catalog',catalog,
               '--instruction',instruction,'--interactive','--gui-commands','--duration',str(self.duration.value()),
               '--output',str(output),'--model',self.model.currentData(),'--thinking-mode','planning',
               '--planning-thinking-mode',self.planning_thinking.currentData(),
@@ -528,9 +556,9 @@ class ManualWindow(QtWidgets.QMainWindow):
         if self.replay:args.append('--require-bag')
         if self.replay and self.auto_follow:args.append('--auto-follow')
         if self.replay and self.auto_follow_single_person:args.append('--auto-follow-single-person')
-        self.process.start(sys.executable,args)
+        self.process.start(self.worker_python,args)
         self.settings_toggle.setChecked(False)
-        self.notice.setText('正在启动 bag 影子 Agent；等待定位和会话初始化。' if self.replay else '正在启动人工 Agent；等待定位和会话初始化。')
+        self.notice.setText(f'正在启动 Agent（{self.mode}），等待会话初始化。')
         self.refresh_status()
 
     def read_stdout(self):
@@ -541,7 +569,10 @@ class ManualWindow(QtWidgets.QMainWindow):
             except (ValueError,UnicodeDecodeError):continue
             if not isinstance(value,dict):continue
             event=value.get('event')
-            if event=='manual_status':
+            if value.get('reason')=='destination_observation_exited_after_rebind':
+                self.task_failure='目标楼层运行时在会话切换后退出，任务已终止。请检查目标楼层运行日志。'
+                self.notice.setText(self.task_failure)
+            if event in ('manual_status','live_status'):
                 self.status=value;self.status_received=time.monotonic()
             elif event=='elevator_transient':self.show_elevator_transient(value.get('data') or {})
             elif event=='elevator_transient_clear':self.clear_elevator_transient()
@@ -558,10 +589,13 @@ class ManualWindow(QtWidgets.QMainWindow):
                 index=self.floor.findData(value.get('floor_id'))
                 if index>=0:self.floor.setCurrentIndex(index)
                 self.socket.setText(str(value.get('runtime_socket') or ''))
-                self.notice.setText('已切换到目标楼层观察会话，Agent 将继续原任务。')
+                self.notice.setText('已切换到目标楼层。请按任务监控中的提示操作。' if self.execute else
+                                    '已切换到目标楼层观察会话，Agent 将继续原任务。')
             elif event=='manual_rviz_unavailable':self.notice.setText('RViz Agent 标记不可用：'+str(value.get('reason')))
             elif event=='agent_bag_recording' and value.get('status')=='failed':
                 self.notice.setText('自动录包失败：'+str(value.get('error') or '请检查录制日志'))
+            elif event=='agent_bag_link_unavailable':
+                self.notice.setText('录包未关联到当前导航会话：'+str(value.get('error') or '请检查录制状态'))
             elif 'event_rejected' in value:self.notice.setText('操作未执行：'+str(value['event_rejected']))
         self.refresh_status()
 
@@ -575,7 +609,7 @@ class ManualWindow(QtWidgets.QMainWindow):
         self.clear_elevator_transient()
         self.status=None;self.pending.clear()
         detail='；'+self.last_error if code and self.last_error else '；会话记录可继续查看。'
-        self.notice.setText(f'Agent 进程已结束（退出码 {code}）'+detail)
+        self.notice.setText(self.task_failure or f'Agent 进程已结束（退出码 {code}）'+detail)
         self.refresh_status()
 
     def process_error(self,error):
@@ -666,7 +700,10 @@ class ManualWindow(QtWidgets.QMainWindow):
         self.current_tree.clear()
         summary=f"最近请求 {stamp} · {len(messages)} 条消息 · {sum(len(m['images']) for m in messages)} 张图片"
         if event.get('value',{}).get('model'):
-            summary+=' · '+event_summary(event).removeprefix('模型请求 · ')
+            request_summary=event_summary(event)
+            prefix='模型请求 · '
+            if request_summary.startswith(prefix):request_summary=request_summary[len(prefix):]
+            summary+=' · '+request_summary
         self.request_summary.setText(summary)
         self.request_button.setEnabled(True)
         for index,message in enumerate(messages):
@@ -752,15 +789,34 @@ class ManualWindow(QtWidgets.QMainWindow):
         if len(self.timeline.entries)>before and self.process.state()==QtCore.QProcess.Running:
             self.context_tree.scrollToBottom()
 
+    def read_worker_data(self, module, name, *args):
+        if self.worker_python == sys.executable:
+            from importlib import import_module
+
+            return getattr(import_module(module), name)(*args)
+        script = ('from importlib import import_module\nimport json\nimport sys\n'
+                  'function = getattr(import_module(sys.argv[1]), sys.argv[2])\n'
+                  'print(json.dumps(function(*sys.argv[3:])))')
+        try:
+            result = subprocess.run([self.worker_python, '-B', '-c', script, module, name, *args],
+                                    cwd=ROOT, capture_output=True, text=True, timeout=5)
+        except subprocess.TimeoutExpired as error:
+            raise ValueError('读取 Agent 数据超时') from error
+        if result.returncode:
+            raise ValueError(result.stderr.strip().splitlines()[-1] if result.stderr.strip() else '无法读取 Agent 数据')
+        return json.loads(result.stdout)
+
     def show_tools(self):
-        from .tools.framework import native_tools
+        try:
+            tools=self.read_worker_data('decision.agent.tools.framework','native_tools')
+        except (OSError,ValueError) as error:
+            self.notice.setText('无法读取工具说明：'+str(error));return
         dialog=QtWidgets.QDialog(self);dialog.setWindowTitle('Agent 工具与参数');dialog.resize(950,650)
         outer=QtWidgets.QVBoxLayout(dialog)
         outer.addWidget(QtWidgets.QLabel('● 已包含于最近一次模型请求；○ 其他已实现工具。模型每轮可用工具可能不同。'))
         layout=QtWidgets.QHBoxLayout();outer.addLayout(layout)
         items=QtWidgets.QListWidget();detail=QtWidgets.QPlainTextEdit()
         detail.setReadOnly(True);layout.addWidget(items,1);layout.addWidget(detail,3)
-        tools=native_tools()
         for tool in tools:
             name=tool['function']['name']
             items.addItem(('● ' if name in self.active_tools else '○ ')+name)
@@ -858,7 +914,18 @@ class ManualWindow(QtWidgets.QMainWindow):
             route=''
             if s.get('route_index') is not None:
                 route=f" ｜ 下一途经点 {s['route_index']+1}/{s.get('route_count')}（定位估计）"
+            route_progress=''
+            if self.execute and s.get('route_count'):
+                count=s['route_count'];visited=s.get('route_visited_count')
+                if visited is None:
+                    route_progress='\n途经点进度：暂不可用'
+                else:
+                    route_progress=f'\n已通过 {visited}/{count} 个路线点'
+                    if visited<count:
+                        route_progress+=f' ｜ 当前目标：第 {visited+1} 点'
             task=STATUS.get(s.get('status'),s.get('status'));nav=STATUS.get(s.get('navigation_status'),s.get('navigation_status'))
+            if self.execute and s.get('status')=='waiting_navigation':
+                task='自主导航中，等待到达检查'
             stopped='是' if s.get('stopped') is True else '否' if s.get('stopped') is False else '未知'
             if s.get('reason')=='model_text_without_task_registration':
                 task='模型只返回文字，任务尚未登记；请查看输出并答复或替换任务'
@@ -868,6 +935,8 @@ class ManualWindow(QtWidgets.QMainWindow):
                 task='模型服务暂时不可用，等待自动重试'
             elif s.get('status')=='waiting_user' and s.get('reason'):
                 task='等待用户继续（'+s['reason']+'）'
+            elif s.get('reason')=='awaiting_destination_manual_arm':
+                task='请在一楼新 RViz 确认停稳并人工使能'
             preview=s.get('reference_preview') or {}
             index=s.get('route_index') if s.get('route_index') is not None else 0
             expected=str(s.get('call_id'))+':'+str(index)
@@ -880,7 +949,10 @@ class ManualWindow(QtWidgets.QMainWindow):
             if self.replay:ref='请查看 RViz 和运行记录'
             if s.get('environment_fault'):ref='局部环境图体素超限，正在等待重建'
             if s.get('association_waiting'):ref='等待同一地图重新关联，并取得新停稳证据'
-            mode='bag 影子回放' if self.replay else '人工驾驶'
+            if self.execute:
+                ref=str(s.get('planning_reason') or s.get('planning_status') or '等待目标')
+                route+=f" ｜ 底盘：{s.get('chassis_state') or '未知'}"
+            mode=self.mode
             self.set_status_text(f"{mode} ｜ 定位：{loc} ｜ 位姿：{pose} ｜ Agent：{task} ｜ "
                 f"静止估计：{stopped} ｜ 导航：{nav} ｜ 模型：{'请求中' if s.get('model_busy') else '空闲'}{route}"
                 f" ｜ 参考路径：{ref} ｜ 定位源时间：{s.get('source_stamp_s')}")
@@ -895,12 +967,15 @@ class ManualWindow(QtWidgets.QMainWindow):
             trigger=(monitor.get('last_trigger') or {}).get('reasons') or []
             review=monitor.get('last_review') or {}
             summary=('子任务：'+str(s.get('goal_description') or '等待登记')+'（'+str(s.get('floor_id') or '楼层未知')+'）'+
+                route_progress+
                 '\n'+detail+' ｜ 停稳：'+stopped+
                 '\n参考路径：'+ref+(' ｜ '+route.strip(' ｜') if route else '')+
                 '\n监控重点：'+str(monitor.get('focus') or '等待子任务')+
                 '\n最近触发：'+('、'.join(MONITOR_TRIGGER_LABELS.get(x.get('kind'),str(x.get('kind','未知'))) for x in trigger) if trigger else '无')+
                 '\n模型判断：'+MONITOR_REVIEW_LABELS.get(review.get('result'),str(review.get('result') or '无'))+
                 ('\n判断依据：'+str(review['evidence']) if review.get('evidence') else ''))
+            if s.get('reason')=='awaiting_destination_manual_arm':
+                summary='等待一楼重新使能。请确认定位与停稳，再在新 RViz 点击“轮椅使能”。\n'+summary
             conditional=monitor.get('conditional_review') or {}
             if s.get('navigation_status')=='blocked' and s.get('blockage'):
                 summary+='\n当前规划反馈：'+blockage_text(s['blockage'])
@@ -953,23 +1028,42 @@ class ManualWindow(QtWidgets.QMainWindow):
                     states['awaiting_destination_localization']=manual_hint.get(handoff.get('status'),
                         '人工选点窗口未启动，排查下方原因后点“重开选点窗口”')
                 decision=s.get('elevator_decision') or {}
-                hint=s.get('error')
+                hint=s.get('error') or s.get('reason')
+                wait_reason=handoff.get('wait_reason')
+                if handoff.get('localization_ready'):
+                    states['awaiting_destination_localization']='已取得目标楼层定位，正在切换会话'
+                if wait_reason=='destination_disarm_required':
+                    wait_reason='请在目标楼层 RViz 点击“取消”退出使能并停稳，保持当前定位窗口打开。'
+                elif wait_reason=='destination_chassis_status_unavailable':
+                    wait_reason='正在等待新鲜的底盘状态。请保持退出使能，并保留当前定位窗口。'
+                elif wait_reason=='destination_registration_timeout_waiting_disarm':
+                    wait_reason='目标楼层当前配准未恢复。请在目标 RViz 点击“取消”退出使能并停稳，再重新选点。'
+                elif handoff.get('status')=='waiting_arm_release':
+                    wait_reason='目标楼层会话已切换，正在等待目标 RViz 开放人工使能。'
                 if hint=='destination_registration_timeout':
                     hint='上一次配准超时，未取得有效的目标楼层定位。'
+                elif isinstance(hint,str) and hint.startswith('destination_rebind_failed'):
+                    detail=hint.partition(': ')[2]
+                    hint='上一次已取得配准，但会话换绑检查未通过。'+(' '+detail if detail else '')
+                elif hint=='waiting_source_execution_exit':
+                    states['monitoring_ride']='已退出使能，正在关闭二楼导航。请等待交接完成。'
+                    hint=None
                 elif hint=='destination_observation_exited':
                     hint='目标楼层观察进程已退出。'
                 elif hint=='model_temporarily_unavailable':
                     hint='模型服务暂时不可用。将按监控周期使用新观测重试。'
+                elif self.execute and s['elevator_status']=='monitoring_ride' and not hint:
+                    hint='二楼导航已退出。请使用原车手柄乘梯，并驶到一楼标准起点。'
                 summary=('乘梯任务：'+str(s.get('goal_description') or '')+
                     '\n阶段：'+states.get(s['elevator_status'],str(s['elevator_status']))+
                     '\n地图切换：'+str(handoff.get('status') or '尚未开始')+
-                    ('（'+str(handoff['wait_reason'])+'）' if handoff.get('wait_reason') else '')+
+                    ('（'+str(wait_reason)+'）' if wait_reason else '')+
                     ('\n最近提示：'+str(hint) if hint else '')+
                     ('\n最近判断：'+str(decision.get('judgment'))+'；'+str(decision.get('evidence')) if decision else '')+
                     '\n乘梯图像与逐次判断仅在监测期间保留。')
             update_readonly_text(self.task_monitor,summary)
         else:
-            self.set_status_text(('bag 影子回放' if self.replay else '人工驾驶')+' ｜ '+('等待新状态或连接已失效' if running else '未连接；历史记录为只读'))
+            self.set_status_text(self.mode+' ｜ '+('等待新状态或连接已失效' if running else '未连接；历史记录为只读'))
             update_readonly_text(self.task_monitor,'等待任务状态')
         busy=bool(self.pending);status=self.status.get('status') if fresh else None
         nav=self.status.get('navigation_status') if fresh else None
@@ -992,7 +1086,7 @@ class ManualWindow(QtWidgets.QMainWindow):
             elif name=='pause':enabled=enabled and status not in ('paused','stopping','succeeded','partial','failed','cancelled')
             elif name in ('cancel','replace'):enabled=enabled and status not in ('stopping','succeeded','partial','failed','cancelled')
             if name=='replace' and (self.status or {}).get('elevator_status'):enabled=False
-            if self.replay and name in ('arrived','skip'):enabled=False
+            if (self.replay or self.execute) and name in ('arrived','skip'):enabled=False
             button.setEnabled(bool(enabled))
         self.start_button.setEnabled(self.process.state()==QtCore.QProcess.NotRunning)
         self.history_button.setEnabled(self.process.state()==QtCore.QProcess.NotRunning)
@@ -1044,6 +1138,9 @@ class ManualWindow(QtWidgets.QMainWindow):
     def closeEvent(self,event):
         if self.process.state()!=QtCore.QProcess.NotRunning:
             if self.status is not None and not self.pending:self.send_command('cancel')
+            if self.execute:
+                self.notice.setText('请等任务停止后再关闭窗口。可在 RViz 点击“取消 / 退出使能”。')
+                event.ignore();return
             if not self.process.waitForFinished(2000):
                 self.process.terminate()
                 if not self.process.waitForFinished(1000):self.process.kill();self.process.waitForFinished(1000)
@@ -1057,13 +1154,16 @@ class ManualWindow(QtWidgets.QMainWindow):
 
 
 def main():
-    parser=argparse.ArgumentParser(description='人工驾驶 Agent 本机可视化')
+    parser=argparse.ArgumentParser(description='Agent 本机交互与可视化')
     parser.add_argument('--runtime-socket',default='')
     parser.add_argument('--catalog',default='')
+    parser.add_argument('--worker-python',default=sys.executable,help='运行 Agent 任务的 Python，默认与窗口相同')
     parser.add_argument('--duration',type=int,default=1200)
     parser.add_argument('--floor',choices=('floor1','floor2'),default='',help='选择本机一楼或二楼语义标注预设')
     parser.add_argument('--session',default='',help='只读打开已有 session.sqlite')
-    parser.add_argument('--replay',action='store_true',help='连接不执行运动的 bag 回放影子会话')
+    mode=parser.add_mutually_exclusive_group()
+    mode.add_argument('--replay',action='store_true',help='连接不执行运动的 bag 回放影子会话')
+    mode.add_argument('--execute',action='store_true',help='连接已启用 Agent 自主执行的导航会话')
     parser.add_argument('--reuse-session',default='',help='预载已登记的历史任务')
     parser.add_argument('--auto-follow',action='store_true',help='定位就绪后自动启动历史任务的第一项跟随')
     parser.add_argument('--auto-follow-single-person',action='store_true',help='回放画面只有一人且具备三维轨迹时直接跟随，多人时由 Agent 选人')
@@ -1085,10 +1185,13 @@ def main():
         parser.error('--auto-follow 要求 --replay、--reuse-session、--runtime-socket 和 --catalog')
     if args.auto_follow_single_person and not args.auto_follow:
         parser.error('--auto-follow-single-person 要求 --auto-follow')
+    if args.execute and args.reuse_session:
+        parser.error('自主执行目前只支持新任务')
     app=QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
     if args.floor and (args.runtime_socket or args.catalog):parser.error('--floor 不能与 --runtime-socket 或 --catalog 同时使用')
     window=ManualWindow(args.runtime_socket,args.catalog,args.duration,args.floor,replay=args.replay,
-                        auto_follow=args.auto_follow,auto_follow_single_person=args.auto_follow_single_person)
+                        auto_follow=args.auto_follow,auto_follow_single_person=args.auto_follow_single_person,
+                        execute=args.execute,worker_python=args.worker_python)
     window.model.setCurrentIndex(window.model.findData(args.model))
     for combo, effort in zip((window.planning_thinking, window.execution_thinking, window.monitor_thinking), efforts):
         if effort is not None:

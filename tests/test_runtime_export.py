@@ -8,30 +8,20 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from perception.environment.free_memory import ConfirmedFreeMemory, remembered_free
 from perception.environment.layers import GridSnapshot, load_config
 from perception.environment.navigation import safety_capsule
 from perception.environment.scene import SceneInputs, assemble_scene
-from perception.environment.support import NavigationSupport
 from runtime.export import SceneExporter, materialize_scene
-from tests.test_environment_navigation import observation, prior_asset
+from tests.navigation_fixtures import mapped_scan, surveyed_asset
 from tests.test_environment_scene import person, rgb
-from tests.test_environment_support import points
 
 
 class SceneExportTests(unittest.TestCase):
     def fixture(self):
-        config = load_config()
-        asset = prior_asset()
-        raw = observation()
-        fused = NavigationSupport(config).apply(raw, asset, observation=points(raw))
-        capsule = safety_capsule(fused, extra_fields=('last_observed', 'near_field_free', 'coverage', 'ground_support'))
-        host = ConfirmedFreeMemory().update(capsule, asset)
-        hits = np.zeros((60, 60), bool)
-        hits[8, 12] = True
-        host = GridSnapshot(host.metadata, dict(host.layers, current_obstacle_hits=hits))
-        for value in (*host.layers.values(), *fused.layers.values()):
-            value.flags.writeable = False
+        config = dict(load_config(), window_m=6.)
+        asset = surveyed_asset()
+        fused = mapped_scan(asset, config=config, position=(3.,3.,0.), points=[[1.25,.85,-.2]])
+        host = safety_capsule(fused, extra_fields=('last_observed','coverage','ground_support','current_obstacle_hits'))
         people = dict(person(), localization_binding=dict(session_id='test', generation=0, frame_id='odom'))
         scene = assemble_scene(host, clock_domain='synthetic', settings=config['scene'],
                                stamp_ns=10000000000, people=people)
@@ -47,7 +37,9 @@ class SceneExportTests(unittest.TestCase):
             self.assertEqual(archived.record[field], scene.record[field])
         np.testing.assert_array_equal(archived.geometry.layers['current_obstacle_hits'],
                                       scene.geometry.layers['current_obstacle_hits'])
-        np.testing.assert_array_equal(remembered_free(archived, asset=asset), remembered_free(scene, asset=asset))
+        np.testing.assert_array_equal(archived.geometry.layers['navigation_source_stamp'],
+                                      scene.geometry.layers['navigation_source_stamp'])
+        self.assertEqual(archived.verify_navigation(asset=asset,check_asset=True).layers['occupancy'][8,12],100)
         self.assertIn('ground_z', archived.geometry.layers)
         self.assertTrue(all(not value.flags.writeable for value in archived.geometry.layers.values()))
 

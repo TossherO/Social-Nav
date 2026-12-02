@@ -6,6 +6,7 @@ import queue
 import subprocess
 from pathlib import Path
 import time
+from .. import floor_files
 from ..adapters.manual import ManualNavigation
 from ..adapters.runtime import ManualRuntimeClient
 from ..core.session import AgentSession
@@ -80,14 +81,6 @@ def display_final_yaw(pose, route):
     """Show a selected single-goal heading or an explicitly selected route heading."""
     if route is not None:return route.get('final_yaw')
     return float(pose[2]) if len(pose)==3 else None
-
-
-def floor_files(floor):
-    import yaml
-    from .. import ROOT
-    filename={'floor1':'interactive_floor1.yaml','floor2':'interactive.yaml'}[floor]
-    path=ROOT/'navigation/commissioning'/filename
-    return path,ROOT/yaml.safe_load(path.read_text())['catalog']
 
 
 def floor_catalogs_for_manual(catalog):
@@ -239,13 +232,7 @@ def run(args):
                         goal_id=requirement['goal_id'],goal_description=requirement['description'],
                         floor_id=requirement['floor_id'],call_id=None,status=session.state['status'],reason=session.state.get('reason'),
                         navigation_status='elevator',localization_status='unavailable',input_stale=True,
-                        elevator_status=session.elevator.transition.status,model_busy=_actor.model.busy,
-                        elevator_standard_start=session.elevator.standard is not None,
-                        elevator_manual_selection=(session.elevator.last_attempt or {}).get('source')=='operator_rviz',
-                        elevator_decision=session.elevator.feedback,
-                        error=(session.elevator.wait_reason or (session.elevator.last_attempt or {}).get('result')
-                               or session.state.get('reason')),
-                        floor_handoff=session.elevator.handoff.snapshot() if session.elevator.handoff else None))
+                        model_busy=_actor.model.busy,**session.elevator.gui_status()))
                 return
             display.check()
             record=session.skill.record

@@ -440,6 +440,10 @@ class RuntimeLiveNavigation(RuntimeShadowNavigation):
     """Live intents with localization-derived arrival, never hardware certification."""
     scope = 'live'
 
+    @property
+    def ros_master_uri(self):
+        return self.client.session_status().get('ros_master_uri')
+
     def __init__(self, catalog, client):
         from navigation.control.tracking import load_config
         self.tracking = load_config()
@@ -510,6 +514,7 @@ class RuntimeLiveNavigation(RuntimeShadowNavigation):
                 visit['handle'] = copy.deepcopy(self.handle)
             count = len(self.request['route_waypoints'])
             route_status = dict(route_index=min(len(visits),count-1),route_count=count,
+                                route_visited_count=len(visits) if current else None,
                                 route_visits=visits,route_start_stamp_s=visits[0]['stamp_s'] if visits else None)
             arrival = arrival and evidence.get('request_binding')==request_binding
             if arrival:

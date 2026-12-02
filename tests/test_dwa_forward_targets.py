@@ -131,6 +131,40 @@ class DwaForwardTargetTests(unittest.TestCase):
                         else:
                             self.assertEqual(w, 0.)
 
+    def test_bend_preview_prefers_rolling_brake_over_full_stop(self):
+        motion = dict(self.controller.motion, allow_in_place_rotation=True,
+                      max_forward_mps=.80, max_reverse_mps=.30, max_reverse_acceleration_mps2=.15,
+                      max_angular_acceleration_rps2=.40, max_angular_deceleration_rps2=1.,
+                      max_forward_deceleration_mps2=1., max_reverse_deceleration_mps2=.50)
+        fixture = self.fixture
+        self.controller = DwaController(fixture.cfg, motion, fixture.geometry)
+        self.controller.diagnostics = True
+        fixture.req['goal_behavior'] = 'pass_through'
+        start = np.array([2., 2., 0.])
+        for gear, speed, evidence in ((1, .721, 'forward_motion_evidence'),
+                                      (-1, .27, 'reverse_motion_evidence')):
+            for sign in (-1, 1):
+                with self.subTest(gear=gear, sign=sign):
+                    self.controller.clear()
+                    path = [advance(start, [gear, 0.], -.12), advance(start, [gear, 0.], .03)]
+                    for turn, length, count in ((sign * .873, .60, 14), (0., .30, 2),
+                                                (sign * .873, .30, 7), (0., 1., 4)):
+                        for _ in range(count):
+                            path.append(advance(path[-1], [gear, turn], length / count))
+                    self.use_path(np.asarray(path).tolist())
+                    measured = [gear * speed, -sign * .019]
+                    result = self.command(measured, **{evidence: True})
+                    velocity, yaw_rate = result['velocity']
+                    self.assertIn([0., 0.], result['sampling']['choices'])
+                    self.assertGreater(gear * velocity, .10)
+                    self.assertLess(gear * velocity, speed)
+                    self.assertGreaterEqual(sign * yaw_rate, .20)
+                    gate = LocalSafety(fixture.geometry, motion, .05, simulation=True)
+                    checked = gate.gate(result, fixture.req, fixture.scene,
+                                        dict(fixture.feedback, velocity=measured, **{evidence: True}),
+                                        now=10., clock_domain='synthetic', dt=.1)
+                    self.assertEqual(checked['state'], 'allowed', checked)
+
     def test_arc_only_radius_and_stop_limit_bound_forward_targets(self):
         fixture = self.fixture
         motion = dict(self.controller.motion, allow_in_place_rotation=False, min_turning_radius_m=1.2)

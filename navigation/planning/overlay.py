@@ -11,11 +11,11 @@ def flat_navigation(grid):
 
 
 def unresolved_obstacles(raw):
-    """Keep expiry evidence unless the detailed map verified its static free baseline."""
+    """Keep expiry evidence where the navigation view has no verified static free support."""
     from perception.environment.obstacle_memory import EXPIRY_LAYER
     pending=raw.layers.get(EXPIRY_LAYER)
     proof=raw.metadata.get('navigation_fusion') or {}
-    if pending is None or not proof.get('static_free_baseline') or flat_navigation(raw):
+    if pending is None or not (proof.get('static_free_baseline') or flat_navigation(raw)):
         return pending
     source=raw.layers['navigation_source']
     restored=(raw.layers['navigation_occupancy']==0)&((source==3)|(source==4))
@@ -118,6 +118,21 @@ def project_expiry_unknown(prior, local, local_from_map, points, expiry):
     return pending
 
 
+def projected_unresolved_obstacles(prior, local, transform, y, x, points, raw, *, flat_prior=None):
+    """Preserve the static destination's own evidence across grid projection."""
+    pending = project_expiry_unknown(prior,local,transform,points,unresolved_obstacles(raw))
+    if flat_prior is not None:
+        rows = np.flatnonzero(pending & (prior.layers['occupancy'][y,x] == 0))
+        yy, xx = y[rows], x[rows]
+        measured, manual = flat_prior.measured[yy,xx], flat_prior.manual[yy,xx]
+        if not raw.metadata['navigation_fusion'].get('replay_fixed_map',False):
+            stamp = raw.metadata['stamp_s']
+            measured &= flat_prior.dates[yy,xx] <= stamp
+            manual &= flat_prior.manual_support_stamp[yy,xx] <= stamp
+        pending[rows[measured | manual]] = False
+    return pending
+
+
 def reference_overlay_cells(prior, local, raw, local_from_map, *, bounds=None):
     """Return the mapped window and occupancy changes without copying the static raster."""
     m,pm=local.metadata,prior.metadata
@@ -172,7 +187,7 @@ def add_unsupported_people_contact(prior, local, contact, raw, transform, y, x, 
     return int(supported.sum())
 
 
-def reference_overlay(prior, local, raw, local_from_map, scene, *, people_contact=None):
+def reference_overlay(prior, local, raw, local_from_map, scene, *, people_contact=None, flat_prior=None):
     """Caller checks scene/association/asset first; reuse the planner's base SE2."""
     transform=np.asarray(local_from_map)
     report=dict(source_scene=scene.record['input_fingerprint'],source_as_of=scene.record['as_of'],
@@ -195,7 +210,7 @@ def reference_overlay(prior, local, raw, local_from_map, scene, *, people_contac
     old=prior.layers['occupancy'][y,x]
     conditional=prior.layers.get('conditional_obstacle')
     soft=conditional[y,x] if conditional is not None and not flat_navigation(scene.geometry) else np.zeros(len(x),bool)
-    pending=project_expiry_unknown(prior,local,transform,points,unresolved_obstacles(scene.geometry))
+    pending=projected_unresolved_obstacles(prior,local,transform,y,x,points,scene.geometry,flat_prior=flat_prior)
     pending&=((old!=100)|soft)&~hit
     free&=~pending
     report['pending_reobservation']=int(pending.sum())

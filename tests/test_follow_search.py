@@ -88,7 +88,7 @@ class FollowSearchGeometryTests(unittest.TestCase):
             target_reference='base_link',goal=[2.5,2.,0.],map_snapshot_id='static-a',
             search_bounds=dict(anchor_xy_m=[2.,2.],radius_m=.1,map_snapshot_id='static-a',loss_binding='loss'))
         feedback=dict(status='valid',source='synthetic',stamp_s=10.,clock_domain='synthetic',
-                      local_identity=['test',0,'odom'],pose=[2.,2.,0.],velocity=[0.,0.])
+                      local_identity=['test',0,'odom'],pose=[2.,2.,0.],velocity=[.2,0.])
         proposal=dict(status='candidate',control_mode='dwa',velocity=[.36,0.],request_binding=fingerprint(request),
                       scene_binding=scene.record['input_fingerprint'],trajectory_as_of=10.,trajectory_binding='synthetic')
         gate=LocalSafety(self.geometry,motion,.05,simulation=True,asset=static)

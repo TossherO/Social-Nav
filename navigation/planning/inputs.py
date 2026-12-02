@@ -5,7 +5,7 @@ import yaml
 from perception.environment.scene import SceneInputs
 from perception.environment.storage import StaticEnvironmentMap
 from perception.detection_tracking.inference.geometry import validate_transform
-from .backend import ROOT
+from .backend import DEFAULT_COMFORT_CLEARANCE_M, DEFAULT_COMFORT_CLEARANCE_WEIGHT, ROOT
 
 
 PLANNING_CONFIG_PATH = Path(__file__).with_name('configs') / 'planning.yaml'
@@ -28,10 +28,14 @@ def load_config(path=None):
         raise ValueError('Clearance cost gain must be in [0,1]')
     pose=cfg['pose_search']
     pose.setdefault('cache_heuristic',True)
+    pose.pop('reverse_penalty',None)
+    pose.setdefault('comfort_clearance_m',DEFAULT_COMFORT_CLEARANCE_M)
+    pose.setdefault('comfort_clearance_weight',DEFAULT_COMFORT_CLEARANCE_WEIGHT)
     if type(pose['cache_heuristic']) is not bool:raise ValueError('Invalid heuristic cache policy')
     if (type(pose['enabled']) is not bool or type(pose['max_states']) is not int or not 1<=pose['max_states']<=600000
-            or not np.isfinite(pose['reverse_penalty']) or pose['reverse_penalty']<1
-            or not np.isfinite(pose['turn_weight']) or pose['turn_weight']<=0):
+            or any(type(pose[key]) not in (int,float) or not np.isfinite(pose[key]) or pose[key]<0
+                   for key in ('turn_weight','comfort_clearance_m','comfort_clearance_weight'))
+            or pose['comfort_clearance_m']==0):
         raise ValueError('Invalid footprint-state search configuration')
     if (type(pose['max_expansions']) is not int or not 1<=pose['max_expansions']<=pose['max_states'] or
             not np.isfinite(pose['max_search_s']) or not 0<pose['max_search_s']<=5 or

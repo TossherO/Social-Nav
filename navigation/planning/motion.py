@@ -142,6 +142,8 @@ def load_motion_config(path=None, *, profile=None, live=False):
 def planning_motion_constraints(motion):
     constraints = dict(allow_reverse=motion['allow_reverse'],
                        allow_in_place_rotation=motion.get('allow_in_place_rotation', False))
+    for key in ('max_forward_mps', 'max_reverse_mps', 'max_angular_rps'):
+        constraints[key] = motion[key]
     radius = minimum_turning_radius(motion)
     if radius is not None:
         constraints['min_turning_radius_m'] = radius

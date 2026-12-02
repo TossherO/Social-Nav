@@ -8,9 +8,13 @@ import numpy as np
 from interfaces.runtime import rgb_age_s, source_stamp_ns
 from perception.detection_tracking.inference.geometry import validate_transform
 from .context import fingerprint, layer_binding
-from .near_field import HISTORY_DTYPES,DYNAMIC_DTYPES,GROUND_DTYPES
 from .obstacle_memory import EXPIRY_LAYER
 
+# Dtypes for reading saved geometry from the earlier local mapper.
+HISTORY_DTYPES = dict(near_field_free=bool, near_field_free_classified_at=np.float64,
+    near_field_obstacle=bool, near_field_obstacle_stamp=np.float64, near_field_obstacle_expires_at=np.float64)
+DYNAMIC_DTYPES = dict(person_background_free=bool)
+GROUND_DTYPES = dict(ground_conflict=bool)
 GRID_EVIDENCE_DTYPES = {EXPIRY_LAYER: bool, 'current_obstacle_hits': bool}
 
 
@@ -37,25 +41,6 @@ def people_observation(bundle):
     people=bundle.record.get('people',{})
     if people.get('status')!='valid':return None
     return dict(copy.deepcopy(people['data']),health='valid',clock_domain=bundle.record['clock_domain'])
-
-
-def live_scene_status(bundle, pose, now, max_age):
-    """Historical scene health never overrides a newer failed/reset local estimate."""
-    if bundle is None:
-        return dict(ready=False,reason='waiting_for_scene',age_s=None)
-    row = bundle.record
-    age = now-row['as_of']
-    reason = None
-    if pose is None or local_identity(pose) != local_identity(row):
-        reason = 'localization_lifecycle_changed_or_unavailable'
-    elif pose['health'] != 0:
-        reason = 'current_localization_invalid'
-    elif not np.isfinite(age) or not 0 <= age <= max_age:
-        reason = 'scene_future_or_stale'
-    elif row['health'] != 'valid':
-        reason = 'scene_modalities_incomplete'
-    return dict(ready=reason is None,reason=reason,age_s=float(age) if np.isfinite(age) else None,
-                observation_id=row['observation_id'],as_of=row['as_of'])
 
 
 @dataclass(frozen=True)
@@ -244,17 +229,6 @@ def assemble_scene(snapshot, *, clock_domain, rgb=None, people=None, settings, s
         record['stamp_ns']=source_stamp_ns(stamp,stamp_ns)
     record['input_fingerprint'] = fingerprint(record)
     return SceneInputs(record,snapshot,pixels)
-
-
-def assign_grid_layers(message, layers):
-    """Both regular genpy and numpy_msg accept these optional empty array values."""
-    from .navigation import NAVIGATION_DTYPES
-    for name,dtype in dict(HISTORY_DTYPES,**DYNAMIC_DTYPES,**GROUND_DTYPES,**NAVIGATION_DTYPES,
-                           **GRID_EVIDENCE_DTYPES).items():
-        if hasattr(message,name):setattr(message,name,b'' if dtype in (bool,np.uint8) else np.empty(0,dtype))
-    for name,values in layers.items():
-        if not hasattr(message,name):raise ValueError('Grid message cannot preserve layer '+name)
-        setattr(message,name,values.tobytes() if values.dtype in (bool,np.uint8) else values.ravel())
 
 
 def snapshot_from_message(message):

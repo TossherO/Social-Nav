@@ -6,7 +6,6 @@ import threading
 import sqlite3
 import unittest
 from unittest.mock import patch
-from types import SimpleNamespace
 
 import numpy as np
 import yaml
@@ -52,31 +51,6 @@ class RecordingTests(unittest.TestCase):
             with self.assertRaises(ValueError):sealed_scan_summary(path)
             with self.assertRaises(ValueError):list(read_scans(path))
             with self.assertRaises(ValueError):sampled_scan_stamps(path,.2)
-
-    def test_publication_precedes_archive_failure_without_invalidating_geometry(self):
-        from perception.environment.ros.node import EnvironmentNode
-        from perception.environment.layers import GridSnapshot
-        node=EnvironmentNode.__new__(EnvironmentNode);events=[]
-        snapshot=GridSnapshot(dict(stamp_s=1.,geometry_status='OBSERVED',rays_used=False),{})
-        node.config=load_config();node.rate_identity,node.rate_anchor,node.rate_tick=None,None,0
-        node.engine=SimpleNamespace(last_stamp=None,update=lambda *a,**k:snapshot,
-            reset=lambda:events.append('reset'))
-        node.counts=dict(processed=0,rays_used=0,geometry_errors=0)
-        node.timings=[];node.publish_timings=[];node.observation_ages=[]
-        node.record_scans=True;node.recording_error=None;node.clock='test'
-        def submit(*args):events.append('archive');return False
-        node.journal=SimpleNamespace(submit=submit,summary=lambda:dict(error='disk unavailable'))
-        node.publish=lambda *args:events.append('publish');node.publish_status=lambda:None
-        node.rospy=SimpleNamespace(Time=SimpleNamespace(now=lambda:SimpleNamespace(to_sec=lambda:1.1)),
-            logerr_throttle=lambda *args:None)
-        pose=SimpleNamespace(health=0,VALID=0,session_id='s',generation=0,source='fast_lio',child_frame_id='rslidar',
-            header=SimpleNamespace(stamp=SimpleNamespace(to_sec=lambda:1.),frame_id='odom'),
-            pose=SimpleNamespace(position=SimpleNamespace(x=0,y=0,z=0),orientation=SimpleNamespace(x=0,y=0,z=0,w=1)))
-        with patch('perception.environment.ros.node.pointcloud_fields',return_value=dict(x=np.ones(1),y=np.zeros(1),z=np.zeros(1))):
-            node.process(10**9,SimpleNamespace(fields=[]),pose,.1,{})
-        self.assertEqual(events,['publish','archive'])
-        self.assertEqual(node.counts['geometry_errors'],0)
-        self.assertEqual(node.status,'OBSERVED');self.assertEqual(node.recording_error,'disk unavailable')
 
     def test_archive_freezes_inputs_and_drains_before_sealing(self):
         entered,release=threading.Event(),threading.Event()

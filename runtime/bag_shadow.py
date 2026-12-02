@@ -278,7 +278,9 @@ class BagShadow:
             self.state, self.reason = 'planning', None
             if self.request is not None and section == self.section and progress < self.target_progress:
                 delta = np.linalg.norm(np.asarray(self.request['goal'][:2])-goal[:2])
-                if stamp-self.last_submit < self.settings['min_update_s'] or delta < self.settings['goal_shift_m']:
+                advance = min(self.settings['goal_shift_m'],self.settings['lookahead_m']/2)
+                if (self.target_progress-progress>advance or stamp-self.last_submit < self.settings['min_update_s']
+                        or delta < self.settings['goal_shift_m']):
                     return self.request
             self.revision += 1
             self.section, self.last_submit, self.target_progress = section, stamp, target_progress

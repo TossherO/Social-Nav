@@ -55,13 +55,13 @@ def main():
         else:
             p.add_argument('--runtime-socket', required=True)
             p.add_argument('--duration', type=float, default=600)
+            p.add_argument('--gui-commands', action='store_true', help=argparse.SUPPRESS)
+            p.add_argument('--cross-floor', action='store_true', help='启用跨楼层任务；乘梯时由人工驾驶和操作电梯')
+            p.add_argument('--record-bag',action='store_true',help='任务登记后自动录制原始导航传感器话题')
+            p.add_argument('--bag-output-root',default='/home/tl/rosbag',help='自动录包输出根目录')
             if name == 'manual':
-                p.add_argument('--gui-commands', action='store_true', help=argparse.SUPPRESS)
-                p.add_argument('--cross-floor', action='store_true', help='启用人工驾驶跨楼层任务与乘梯观察')
                 p.add_argument('--reuse-session', help='从只读历史会话复用已登记要求，从第一项重新执行')
                 p.add_argument('--reuse-digest', help=argparse.SUPPRESS)
-                p.add_argument('--record-bag',action='store_true',help='任务登记后自动录制原始导航传感器话题')
-                p.add_argument('--bag-output-root',default='/home/tl/rosbag',help='自动录包输出根目录')
     p = sub.add_parser('evaluate', help='运行少量合成工具反馈场景，不调用API')
     p.add_argument('--output', required=True)
     args = parser.parse_args()
@@ -71,7 +71,7 @@ def main():
         except ValueError as error:
             parser.error(str(error))
     if hasattr(args, 'catalog') and args.catalog is None:
-        from .workflows.manual import floor_files
+        from . import floor_files
         args.catalog = str(floor_files('floor2')[1])
     if args.command == 'catalog':
         emit(Catalog.load(args.catalog,condition=args.map_condition).prompt())

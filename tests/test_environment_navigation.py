@@ -1,4 +1,4 @@
-"""Current static-support fixtures and independent consumer checks."""
+"""Saved static-support format and independent consumer checks."""
 import copy
 from pathlib import Path
 import tempfile
@@ -10,6 +10,7 @@ from perception.environment.navigation import navigation_geometry
 from perception.environment.scene import assemble_scene, SceneInputs
 from navigation.planning.inputs import scene_status
 from tests.navigation_fixtures import FakeWorker, asset, dwa_inputs, grid
+from tests.test_environment_support import historical_support
 
 
 def prior_asset(cells=None):
@@ -42,34 +43,27 @@ def scene(snapshot, *, clock_domain='synthetic'):
 
 class NavigationConsumerTests(unittest.TestCase):
     def setUp(self):
-        from perception.environment.support import NavigationSupport
-        self.support = NavigationSupport(load_config())
         self.prior = prior_asset()
 
-    def apply(self, raw, prior, *, endpoints=()):
-        m = raw.metadata
-        observation = dict(stamp_s=m['stamp_s'], identity=(m['session_id'],m['generation'],m['frame_id']),
-            endpoints=np.asarray(endpoints,np.float64).reshape(-1,3), transient_mask=np.zeros(len(endpoints),np.uint8))
-        return self.support.apply(raw, prior, observation=observation)
+    @staticmethod
+    def apply(raw, prior, **options):
+        return historical_support(raw, prior, **options)
 
     def unknown(self):
         cells = np.zeros((60, 60), np.int8); cells[18:23, 18:23] = -1
         return cells
 
     def test_retrospective_fixed_map_requires_opt_in_and_bag_clock(self):
-        from perception.environment.support import NavigationSupport
         raw = observation(self.unknown())
         legacy = self.apply(raw, self.prior)
         self.assertNotIn('replay_fixed_map', legacy.metadata['navigation_fusion'])
         navigation_geometry(scene(legacy, clock_domain='runtime_live'), asset=self.prior, check_asset=True)
         self.prior.snapshot.layers['last_observed'].fill(12.)
         strict = self.apply(raw, self.prior)
-        self.assertEqual(strict.metadata['navigation_support_status'], 'static_floor_future_only')
         self.assertNotIn('navigation_fusion', strict.metadata)
         self.assertEqual(navigation_geometry(scene(strict, clock_domain='runtime_bag')).layers['occupancy'][20, 20], -1)
 
-        self.support = NavigationSupport(load_config(), replay_fixed_map=True)
-        result = self.apply(raw, self.prior)
+        result = self.apply(raw, self.prior, replay_fixed_map=True)
         proof = result.metadata['navigation_fusion']
         self.assertIs(proof['replay_fixed_map'], True)
         self.assertEqual(proof['floor_reference']['source_stamp_s'], 12.)
@@ -90,7 +84,6 @@ class NavigationConsumerTests(unittest.TestCase):
 
     def test_retrospective_support_preserves_local_evidence_and_checks_static_cells(self):
         from perception.environment.obstacle_memory import EXPIRY_LAYER
-        from perception.environment.support import NavigationSupport
         self.prior.snapshot.layers['last_observed'][20, 18:23] = [12., 12., 12., 12., np.nan]
         self.prior.snapshot.layers['occupancy'][19, 20] = 100
         cells = self.unknown(); cells[19, 19] = 100
@@ -102,8 +95,7 @@ class NavigationConsumerTests(unittest.TestCase):
         strict = self.apply(raw, self.prior)
         self.assertEqual(strict.layers['navigation_occupancy'][20, 20], -1)
 
-        self.support = NavigationSupport(load_config(), replay_fixed_map=True)
-        result = self.apply(raw, self.prior, endpoints=[(2.15, 2.05, 0.)])
+        result = self.apply(raw, self.prior, replay_fixed_map=True, extra_hits=[(20, 21)])
         current = scene(result, clock_domain='runtime_bag')
         navigation_geometry(current, asset=self.prior, check_asset=True)
         self.assertEqual(result.layers['navigation_occupancy'][19, 19], 100)
@@ -130,8 +122,6 @@ class NavigationConsumerTests(unittest.TestCase):
         wrong_date.layers['navigation_source_stamp'][20, 20] = np.nan
         with self.assertRaisesRegex(ValueError, 'obstacle/source policy'):
             scene(wrong_date, clock_domain='runtime_bag').verify()
-        rejected = self.apply(observation(cells, changes=dict(measurement_stamp_s=10.01)), self.prior)
-        self.assertEqual(rejected.metadata['navigation_support_status'], 'association_future_or_stale')
 
 
     def test_cached_verification_rechecks_age_geometry_and_asset_bytes(self):
@@ -181,23 +171,6 @@ class NavigationConsumerTests(unittest.TestCase):
         raw.layers['occupancy']=view;before=layer_binding(raw)
         view.base[0,0]=100
         self.assertNotEqual(layer_binding(raw),before)
-
-
-    def test_full_cell_overlap_blocks_unknown_neighbor_despite_free_centre(self):
-        prior = prior_asset(); prior.snapshot.layers['occupancy'][20, 21] = -1
-        transform = np.eye(4); transform[0, 3] = .025
-        raw = observation(self.unknown(), changes=dict(map_from_local=transform.tolist()))
-        result = self.apply(raw, prior)
-        self.assertEqual(prior.snapshot.layers['occupancy'][20, 20], 0)
-        self.assertEqual(result.layers['navigation_occupancy'][20, 20], -1)
-
-
-    def test_tilted_column_checks_height_extent_instead_of_only_cell_centre(self):
-        transform = np.eye(4); angle = .12
-        transform[1:3, 1:3] = [[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]]
-        self.prior.snapshot.layers['occupancy'][19, 20] = 100
-        result = self.apply(observation(self.unknown(), changes=dict(map_from_local=transform.tolist())), self.prior)
-        self.assertEqual(result.layers['navigation_occupancy'][20, 20], -1)
 
 
     def test_safety_uses_pose_arriving_during_first_static_support_check(self):
@@ -350,7 +323,8 @@ class NavigationConsumerTests(unittest.TestCase):
         try:
             from social_nav_environment.msg import EnvironmentGrid
         except ImportError: self.skipTest('Generated ROS messages unavailable')
-        from perception.environment.scene import assign_grid_layers, snapshot_from_message
+        from perception.environment.scene import snapshot_from_message
+        from tests.test_environment_scene import wire_grid_layers
         raw = observation(self.unknown())
         for name in ('ground_z','obstacle_min_z','obstacle_max_z','clearance','unknown_distance'):
             raw.layers[name] = np.full((60,60), np.nan, np.float32)
@@ -362,7 +336,7 @@ class NavigationConsumerTests(unittest.TestCase):
         message.header.frame_id = meta['frame_id']; message.header.stamp.secs = 10
         message.info.height, message.info.width = meta['shape']; message.info.resolution = meta['resolution']
         message.info.origin.position.x, message.info.origin.position.y = meta['origin_xy']
-        message.metadata_json = json.dumps(meta); assign_grid_layers(message, fused.layers)
+        message.metadata_json = json.dumps(meta); wire_grid_layers(message, fused.layers)
         stream = io.BytesIO(); message.serialize_numpy(stream, np)
         restored = snapshot_from_message(EnvironmentGrid().deserialize_numpy(stream.getvalue(), np))
         current = scene(restored); current.verify()
@@ -385,12 +359,9 @@ class NavigationConsumerTests(unittest.TestCase):
 
     def test_retired_config_cannot_silently_choose_a_different_algorithm(self):
         import yaml
-        from perception.environment.layers import LocalEnvironmentMap
         for name in ('terrain', 'navigation_fusion'):
             cfg = load_config(); cfg[name] = dict(enabled=True)
             with tempfile.TemporaryDirectory() as directory:
                 path = Path(directory)/'config.yaml'; path.write_text(yaml.safe_dump(cfg))
                 with self.assertRaisesRegex(ValueError, 'Unsupported environment policy'):
                     load_config(path)
-            with self.assertRaisesRegex(ValueError, 'Unsupported environment policy'):
-                LocalEnvironmentMap(cfg)

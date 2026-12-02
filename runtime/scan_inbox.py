@@ -15,7 +15,11 @@ class ScanCadence:
         self.identity = None
         self.next_ns = 0
 
-    def due(self, row):
+    def due(self, row, *, selected_by=None):
+        # The upstream clock already selected this scan. A second clock with a
+        # later origin would periodically drop valid frames even at equal rates.
+        if selected_by is not None and self.period_ns <= selected_by.period_ns:
+            return True
         identity = (row['session_id'], row['generation'], row['frame_id'])
         return self.identity != identity or row['stamp_ns'] + self.lead_ns >= self.next_ns
 
@@ -46,7 +50,9 @@ class LatestScanInbox:
 
     def submit_if_current(self,packet,submit):
         with self.condition:
-            if packet['_input_epoch']==self.epoch:submit()
+            if packet['_input_epoch']!=self.epoch:return False
+            submit()
+            return True
 
     def _run(self):
         try:
@@ -56,7 +62,7 @@ class LatestScanInbox:
                     if packet['kind']=='scan':
                         row=packet['state'];identity=tuple(row[k] for k in ('session_id','generation','frame_id'))
                         if row['health']!=0 or self.identity is not None and identity!=self.identity:
-                            self.epoch+=1;self.invalidate()
+                            self.epoch+=1;self.invalidate(row)
                         self.identity=identity;packet['_input_epoch']=self.epoch
                         self.observe(packet);self.received+=1
                         if self.pending is not None:

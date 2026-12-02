@@ -48,9 +48,11 @@ pose_search:
   state_resolution_m: 0.2
   # 局部搜索状态的空间分辨率，单位为米。
   local_state_resolution_m: 0.1
-  # 倒车路径代价系数。
-  reverse_penalty: 1.4
-  # 转弯代价权重。
+  # 车体轮廓到障碍的舒适净距，单位为米。
+  comfort_clearance_m: 0.35
+  # 舒适净距不足时附加的代价权重。
+  comfort_clearance_weight: 3.2
+  # 转向和切换动作的代价权重。
   turn_weight: 0.3
 # 行人预测及社交代价设置。
 people:
@@ -113,6 +115,11 @@ reference:
   rolling_search_s: 0.12
   rolling_retry_s: 0.12
   rolling_crop_padding_m: 1.0
+  # 相关临时占据解除后可以重新比较。净距代价较高的路径持续有效达到此间隔时，也可尝试一次。
+  rolling_reselect_interval_s: 1.5
+  # 路径替换需同时达到等效前进距离的绝对降幅和相对降幅。
+  rolling_reselect_gain_m: 0.5
+  rolling_reselect_gain_fraction: 0.15
   # 多帧持续受阻达到该时长后，才提前比较改道，单位为秒。
   control_blockage_confirm_s: 1.0
   # 参考路径请求的最短重试间隔，单位为秒。

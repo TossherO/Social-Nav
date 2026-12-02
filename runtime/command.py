@@ -18,7 +18,7 @@ from .transport import Connection, exchange_request
 
 ACTIVE_FOLLOW_STATES = ('starting', 'running', 'searching')
 SESSION_COMMANDS = ('session_status', 'playback', 'arm', 'shadow_navigation', 'save_anomaly_review',
-                    'commissioning_prepare', 'record_goal_evidence')
+                    'commissioning_prepare', 'record_goal_evidence', 'operator_cancel', 'release_handoff_arm_inhibit')
 
 
 class AgentState:
@@ -329,6 +329,9 @@ class CommandInbox:
         self.manual_preview_owner=None
         self.direct_goal_owner=None
         self.direct_goal_revisions={}
+        self.live_goal_revisions={}
+        self.operator_rearm_required=False
+        self.operator_cancel_arm_revision=None
         self.route_preempted=False
         if self.path.exists():raise FileExistsError(self.path)
         # Linux sockaddr_un limits the address length even before symlink
@@ -386,6 +389,64 @@ class CommandInbox:
                 if owner is not None and owner['task_id']==task and value['goal_revision']>=owner['goal_revision']:
                     self.direct_goal_owner=None
             self.pending.append((kind,value))
+
+    def operator_cancel(self, value):
+        if (value != {} or self.session is None or not self.session.live or not self.session.execute or
+                self.session.commissioning is not None):
+            raise ValueError('Operator cancel requires an ordinary live execution session')
+        with self.lock:
+            chassis=self.session.status().get('chassis') or {}
+            self._operator_cancel_locked(chassis)
+        return dict(accepted=True,execution_feedback=False)
+
+    def _operator_cancel_locked(self, chassis):
+        owner=self.agent_owner
+        target=self.direct_goal_owner
+        follow_call=None
+        if owner is not None:
+            target=dict(task_id=owner.get('internal_task_id',owner['task_id']),
+                        goal_revision=owner.get('internal_revision',owner['goal_revision']))
+            if owner.get('kind')=='follow':
+                follow_call=owner['request_id']
+                self.agent_state.clear_follow_observations(stopped_call_id=follow_call)
+        if target is not None:
+            target={key:target[key] for key in ('task_id','goal_revision')}
+        self.agent_owner=self.direct_goal_owner=None
+        self.route_preempted=True
+        self.operator_rearm_required=True
+        revision=chassis.get('arm_revision')
+        if type(revision) is int:
+            self.operator_cancel_arm_revision=revision
+        self.session.note_command('operator_cancel',{})
+        if not self.pending or self.pending[-1][0]!='operator_cancel':
+            self.pending.append(('operator_cancel',dict(target=target,follow_call=follow_call)))
+        self.safety.command('operator_cancel',{})
+
+    def release_idle_agent_execution(self, value):
+        if (not self.agent_execution or self.session.commissioning is not None or not isinstance(value,dict) or
+                set(value)!={'arm_revision','map_binding'} or type(value['arm_revision']) is not int):
+            raise ValueError('Idle release requires a live Agent execution revision and map association')
+        with self.lock:
+            state=self.agent_state.snapshot()
+            control=state.get('control') or {}
+            chassis=self.session.status().get('chassis') or {}
+            binding=control.get('map_binding') or {}
+            age=state.get('received_age_s')
+            if (self.agent_owner is not None or self.direct_goal_owner is not None or self.pending or
+                    not self._live_chassis_ready(chassis) or value['arm_revision']!=chassis['arm_revision'] or
+                    type(age) not in (int,float) or not 0 <= age <= .5 or
+                    binding.get('valid') is not True or binding!=value['map_binding'] or
+                    not self._idle_goal_stopped(control)):
+                raise ValueError('idle_execution_release_unavailable')
+            self._operator_cancel_locked(chassis)
+        return dict(accepted=True,execution_feedback=False)
+
+    def _live_chassis_ready(self, chassis):
+        revision=chassis.get('arm_revision')
+        # Cancel consumes one arm revision. Require newer feedback from a later arm.
+        return (not self.operator_rearm_required and chassis.get('state')=='armed' and
+                chassis.get('status_fresh') and type(revision) is int and
+                (self.operator_cancel_arm_revision is None or revision>self.operator_cancel_arm_revision+1))
 
     def owns_direct_goal(self, request):
         if not direct_rviz_goal(request):return False
@@ -464,8 +525,10 @@ class CommandInbox:
             active=control.get('request')
             if kind=='goal':
                 chassis=self.session.status().get('chassis') or {}
-                if chassis.get('state')!='armed' or not chassis.get('status_fresh'):
+                if not self._live_chassis_ready(chassis):
                     raise ValueError('manual_arming_required')
+                if value['goal_revision']<=self.live_goal_revisions.get(value['task_id'],-1):
+                    raise ValueError('retired_or_superseded_agent_goal_revision')
                 if state.get('received_age_s') is None or state['received_age_s']>.5 or not (control.get('map_binding') or {}).get('valid'):
                     raise ValueError('live_navigation_state_unavailable')
                 if 'route_waypoints' in value:
@@ -489,6 +552,7 @@ class CommandInbox:
                 if value['mode']!='mapped':raise ValueError('Agent execution requires a mapped goal')
                 self.agent_owner=dict(request_id=value['request_id'],task_id=value['task_id'],
                                       goal_revision=value['goal_revision'],arm_revision=chassis.get('arm_revision'))
+                self.live_goal_revisions[value['task_id']]=value['goal_revision']
             else:
                 owner=self.agent_owner
                 if (owner is None or value['task_id']!=owner['task_id'] or
@@ -537,6 +601,7 @@ class CommandInbox:
                     not (control.get('map_binding') or {}).get('valid')):
                 raise ValueError('agent_retarget_ownership_or_state_invalid')
             owner['goal_revision']=request['goal_revision']
+            self.live_goal_revisions[request['task_id']]=request['goal_revision']
             self.route_preempted=True
             self.session.note_command('goal',request)
             self.safety.command('goal',request)
@@ -579,6 +644,8 @@ class CommandInbox:
                         any(not isinstance(handle.get(k),str) or not handle[k] or len(handle[k])>128 for k in ('task_id','goal_id','call_id')) or
                         any(type(handle.get(k)) is not int or handle[k]<0 for k in ('plan_revision','goal_revision'))):
                     raise ValueError('follow_handle_or_intent_invalid')
+                if live and handle['goal_revision']<=self.live_goal_revisions.get(handle['task_id'],-1):
+                    raise ValueError('retired_or_superseded_agent_goal_revision')
                 ref=intent['reference']
                 if (not isinstance(ref,dict) or ref.get('task_id')!=handle['task_id'] or
                         ref.get('task_revision')!=handle['plan_revision'] or ref.get('goal_id')!=handle['goal_id'] or
@@ -598,7 +665,7 @@ class CommandInbox:
                         type(record.get('stamp_s')) not in (int,float) or record['stamp_s']>control.get('stamp_s',-1)):
                     raise ValueError('follow_agent_observation_context_changed')
                 chassis={} if not live else self.session.status().get('chassis') or {}
-                if live and (chassis.get('state')!='armed' or not chassis.get('status_fresh')):
+                if live and not self._live_chassis_ready(chassis):
                     raise ValueError('manual_arming_required')
                 if (state.get('received_age_s') is None or state['received_age_s']>.5 or
                         live and not (control.get('map_binding') or {}).get('valid')):
@@ -616,6 +683,7 @@ class CommandInbox:
                 self.agent_owner=dict(kind='follow',manual=manual,request_id=handle['call_id'],task_id=handle['task_id'],
                     goal_revision=handle['goal_revision'],internal_task_id='follow:'+handle['call_id'],internal_revision=0,
                     arm_revision=chassis.get('arm_revision'),live=live,heartbeat_mono=time.monotonic())
+                if live:self.live_goal_revisions[handle['task_id']]=handle['goal_revision']
                 pending=dict(copy.deepcopy(value),reference_crop=crop)
                 if manual:pending['manual']=True
                 self.pending.append(('follow_start',pending))
@@ -708,16 +776,20 @@ class CommandInbox:
 
     @staticmethod
     def _held_goal_stopped(control,owner):
+        cancelled=control.get('cancelled_request') or {}
+        return (cancelled.get('task_id')==owner.get('internal_task_id',owner['task_id']) and
+                cancelled.get('goal_revision')==owner.get('internal_revision',owner['goal_revision']) and
+                CommandInbox._idle_goal_stopped(control))
+
+    @staticmethod
+    def _idle_goal_stopped(control):
         from navigation.control.tracking import load_config
         from numbers import Real
-        cancelled=control.get('cancelled_request') or {}
         feedback=control.get('idle_feedback') or {}
         velocity=feedback.get('velocity')
         stamp=feedback.get('stamp_s');now=control.get('stamp_s')
         settings=load_config()
-        return (control.get('request') is None and cancelled.get('task_id')==owner.get('internal_task_id',owner['task_id']) and
-            cancelled.get('goal_revision')==owner.get('internal_revision',owner['goal_revision']) and
-            (control.get('localization') or {}).get('health')==0 and
+        return (control.get('request') is None and (control.get('localization') or {}).get('health')==0 and
             feedback.get('local_identity')==[(control.get('localization') or {}).get(k)
                                             for k in ('session_id','generation','frame_id')] and
             feedback.get('status')=='valid' and feedback.get('source')=='causal_algorithm_poses_not_chassis_feedback' and
@@ -784,7 +856,14 @@ class CommandInbox:
                 if set(request)!={'kind','value'}:raise ValueError('Use kind and value')
                 if request['kind'] in SESSION_COMMANDS:
                     if self.session is None:raise ValueError('Interactive session is not enabled')
-                    if request['kind']=='shadow_navigation':
+                    if request['kind']=='operator_cancel':
+                        reply=self.operator_cancel(request['value'])
+                    elif request['kind']=='arm':
+                        with self.lock:
+                            reply=self.session.handle('arm',request['value'])
+                            if reply.get('accepted') and request['value']['enabled']:
+                                self.operator_rearm_required=False
+                    elif request['kind']=='shadow_navigation':
                         with self.lock:
                             value=request['value']
                             if isinstance(value,dict) and value.get('enabled') is True:
@@ -846,6 +925,8 @@ class CommandInbox:
                     connection.send(self.agent_live_retarget(request['value']));continue
                 if request['kind']=='agent_live_cancel_owned':
                     connection.send(self.agent_live_cancel_owned(request['value']));continue
+                if request['kind']=='agent_live_release_idle':
+                    connection.send(self.release_idle_agent_execution(request['value']));continue
                 if request['kind'] in ('agent_live_follow_start','agent_live_follow_finish','agent_live_follow_cancel',
                                        'agent_manual_follow_start','agent_manual_follow_finish','agent_manual_follow_cancel','agent_manual_follow_lost',
                                        'agent_live_follow_lost','agent_shadow_follow_start','agent_shadow_follow_finish',

@@ -5,6 +5,9 @@ import copy
 import numpy as np
 
 
+LIVE_ELEVATOR_DEPARTURES = {('floor2', 'floor1'): 'a-01'}
+
+
 def standard_destination_seed(transition, standard, scan):
     """Bind a user-selected, map-specific LiDAR seed to a fresh post-ride scan."""
     pose=standard.get('pose_rpy_xyz')

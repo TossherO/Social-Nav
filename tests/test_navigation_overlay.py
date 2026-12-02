@@ -63,7 +63,7 @@ class ReferenceOverlayTests(unittest.TestCase):
         self.assertFalse(result.layers['occupancy'].flags.writeable)
         np.testing.assert_array_equal(self.prior.layers['occupancy'],original)
 
-    def test_pending_clears_only_with_a_verified_detailed_static_free_baseline(self):
+    def test_pending_projection_preserves_verified_static_free_baseline(self):
         from navigation.planning.overlay import unresolved_obstacles
         from perception.environment.obstacle_memory import EXPIRY_LAYER
         pending=np.ones((1,4),bool)
@@ -72,7 +72,37 @@ class ReferenceOverlayTests(unittest.TestCase):
         detail=GridSnapshot(dict(navigation_fusion=dict(static_free_baseline=True)),layers)
         self.assertEqual(unresolved_obstacles(detail).tolist(),[[False,False,True,True]])
         flat=GridSnapshot(dict(navigation_fusion=dict(method='flat_static_map')),layers)
-        np.testing.assert_array_equal(unresolved_obstacles(flat),pending)
+        self.assertEqual(unresolved_obstacles(flat).tolist(),[[False,False,True,True]])
+
+    def test_flat_pending_overlap_cannot_erase_supported_destination_cell(self):
+        from types import SimpleNamespace
+        from perception.environment.obstacle_memory import EXPIRY_LAYER
+        from navigation.planning.overlay import projection, projected_unresolved_obstacles
+
+        cells = self.local.layers['occupancy']
+        pending = np.zeros_like(cells,dtype=bool)
+        pending[25,26] = True
+        layers = {EXPIRY_LAYER:pending,'navigation_source':np.where(pending,7,0).astype(np.uint8),
+                  'navigation_occupancy':np.full_like(cells,-1)}
+        raw = GridSnapshot(dict(self.local.metadata,navigation_fusion=dict(method='flat_static_map'),
+                                stamp_s=2.),layers)
+        transform = np.eye(3)
+        transform[0,2] = .03
+        y,x,points = projection(self.prior,self.local,transform)
+        measured = np.zeros_like(cells,dtype=bool)
+        dates = np.full_like(cells,3.,dtype=float)
+        flat_prior = SimpleNamespace(measured=measured,manual=np.zeros_like(measured),
+                                     dates=dates,manual_support_stamp=dates)
+        base = projected_unresolved_obstacles(self.prior,self.local,transform,y,x,points,raw,
+                                              flat_prior=flat_prior)
+        candidates = np.flatnonzero(base)
+        self.assertGreaterEqual(len(candidates),2)
+        yy,xx = y[candidates],x[candidates]
+        measured[yy,xx]=True
+        dates[yy[0],xx[0]]=1.
+        fixed = projected_unresolved_obstacles(self.prior,self.local,transform,y,x,points,raw,
+                                               flat_prior=flat_prior)
+        np.testing.assert_array_equal(np.flatnonzero(fixed),candidates[1:])
 
     def test_static_derived_free_cannot_recursively_supply_prior_unknowns(self):
         self.local.layers['occupancy'][20,20]=-1

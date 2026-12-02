@@ -6,7 +6,7 @@ import time
 
 import numpy as np
 
-from navigation.planning.continuity import check_reference,content_valid,context_binding,goal_binding,local_goal
+from navigation.planning.continuity import check_reference,content_valid,context_binding,goal_binding,local_goal,reference_validation_stamp
 from navigation.planning.inputs import association_status,navigation_grid,request_status,scene_status
 from navigation.planning.planner import se2,transform_poses
 from perception.mapping_localization.context import pose_matrix
@@ -43,14 +43,16 @@ def person_heatmap(model, bounds, lead_s, resolution=.2):
     return np.column_stack((x[ix],y[iy])),field[iy,ix],labels
 
 
-def display_packet(result,reference,request,scene,row,control,reason,*,now,clock_domain,clock_rate,clock_mono=None,goal_hint=None,search_map=None):
+def display_packet(result,reference,request,scene,row,control,reason,*,now,clock_domain,clock_rate,
+                   clock_mono=None,goal_hint=None,search_map=None,route_visited_count=None):
     """Copy only small metadata; finalized results remain immutable shared objects."""
     clock_mono=time.monotonic() if clock_mono is None else clock_mono
     record=None if scene is None else copy.deepcopy({k:scene.record[k] for k in (
         *IDENTITY,'as_of','clock_domain','localization','geometry','prior','input_fingerprint')})
     return dict(result=result,reference=reference,request=copy.deepcopy(request),goal_hint=copy.deepcopy(goal_hint),scene=record,search_map=search_map,
         row=copy.deepcopy(row),proposal=copy.deepcopy(control.get('proposal')),reason=control.get('reason'),
-        reference_reason=reason,now_s=now,clock_domain=clock_domain,clock_rate=clock_rate,mono=clock_mono)
+        reference_reason=reason,now_s=now,clock_domain=clock_domain,clock_rate=clock_rate,mono=clock_mono,
+        route_visited_count=route_visited_count)
 
 
 class NavigationView:
@@ -79,7 +81,7 @@ class NavigationView:
         valid=row['health']==0
         pose,z,ground_source=self.observe(row,surface)
         out=dict(frame_id=row['frame_id'],stamp_s=row['stamp_s'],localization_row=row,history=list(self.history),
-            raw_history=list(self.raw_history),pose=pose,reference=None,trajectory=None,goal=None,search_map=None,
+            raw_history=list(self.raw_history),pose=pose,reference=None,trajectory=None,goal=None,search_map=None,route=None,
             text='SHADOW | no control observation',level='waiting',z=z,ground_source=ground_source,
             text_z=z+1.6 if np.isfinite(z) else float(row['position'][2])+.8)
         if stopped:
@@ -105,13 +107,22 @@ class NavigationView:
                     hint=packet.get('goal_hint')
                     goal=hint if hint is not None and not request_status(hint,scene,now,packet['clock_domain']) else request
                     out['goal']=local_goal(goal,scene,self.geometry,self.asset,self.planning)
+                    if request['mode']=='mapped' and request.get('route_waypoints') and self.static_surface is not None:
+                        xy=np.asarray(request['route_waypoints'],float)[:,:2]
+                        floor=self.static_surface.visible_static_heights(xy)
+                        missing=~np.isfinite(floor)
+                        plane=self.static_surface.plane
+                        floor[missing]=xy[missing]@plane[:2]+plane[2]
+                        out['route']=dict(frame_id=request['frame_id'],points=np.c_[xy,floor],
+                                          visited_count=packet.get('route_visited_count'))
             except ValueError as error:common=str(error)
             except (KeyError,TypeError):common='display_context_invalid'
         reference=packet['reference']
         if common is None and reference is not None:
             try:
                 check_reference(reference,request,scene,self.asset,self.reference_max_age_s)
-                if not 0<=now-reference['as_of']<=self.reference_max_age_s:raise ValueError('reference_future_or_stale')
+                validation_stamp=reference_validation_stamp(reference)
+                if not 0<=now-validation_stamp<=self.reference_max_age_s:raise ValueError('reference_future_or_stale')
                 result_frame=reference['result']['frame_id']
                 data=dict(points=np.asarray(reference['result']['path'],float),frame_id=result_frame,
                           stamp_s=reference['as_of'],display_stamp_s=reference['as_of'])
@@ -123,7 +134,7 @@ class NavigationView:
                     data.update(local_from_map=se2(self.geometry.pose(world))@np.linalg.inv(se2(mapped)),
                                 map_from_local=map_from_local,display_stamp_s=row['stamp_s'])
                 out['reference']=data
-                ref_reason='ready (age %.2fs)'%(now-reference['as_of'])
+                ref_reason='ready (age %.2fs)'%(now-validation_stamp)
             except (ValueError,KeyError,TypeError) as error:ref_reason=str(error)
         snapshot=packet.get('search_map')
         if (snapshot is not None and common is None and self.asset is not None and

@@ -6,7 +6,7 @@ JOBS="${BUILD_JOBS:-2}"
 case "$PROFILE" in
   interfaces) PACKAGES='social_nav_localization;social_nav_people';;
   mapping) PACKAGES='social_nav_localization;social_nav_people;fast_lio;roll';;
-  environment) PACKAGES='social_nav_localization;social_nav_people;social_nav_environment;fast_lio;roll';;
+  environment) PACKAGES='social_nav_environment';;
   sensors) PACKAGES='wheelchair_sensors;rslidar_sdk;realsense2_camera;realsense2_description';;
   visualization) PACKAGES='social_nav_rviz';;
   all) PACKAGES='';;

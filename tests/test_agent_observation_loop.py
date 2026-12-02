@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from types import SimpleNamespace
 import numpy as np
 from decision.agent.core.async_model import AsyncModel
@@ -104,6 +105,37 @@ class ObservationLoopTests(unittest.TestCase):
         worker.close()
         self.assertEqual(len(published), 1)
         self.assertEqual(published[0].record['rgb']['pixel_sha256'], self.observation.record['rgb']['pixel_sha256'])
+
+    def test_localization_failure_discards_an_inflight_observation_before_agent_or_seating(self):
+        started=threading.Event()
+        resume=threading.Event()
+        published=[]
+        seats=[]
+        invalidated=[]
+        seating=SimpleNamespace(observe=lambda *args:seats.append(args[0]),invalidate_observations=invalidated.append)
+        worker=ObservationWorker(lambda record,image:published.append(record),seating=seating)
+        from_scene=Observation.from_scene
+
+        def delayed(*args,**kwargs):
+            started.set()
+            if not resume.wait(3):raise TimeoutError('Test did not release observation')
+            return from_scene(*args,**kwargs)
+
+        try:
+            with patch.object(Observation,'from_scene',side_effect=delayed):
+                pixels=np.zeros((20,30,3),np.uint8)
+                self.assertTrue(worker.submit(self.scene,pixels,9.95,'camera'))
+                self.assertTrue(started.wait(3))
+                worker.invalidate_observations('localization_invalid')
+                self.assertTrue(worker.submit(self.scene,pixels,9.95,'camera'))
+                resume.set()
+                worker.close()
+        finally:
+            resume.set()
+            if not worker.closed:worker.close()
+        self.assertEqual(invalidated,['localization_invalid'])
+        self.assertEqual(seats,[self.scene])
+        self.assertEqual(len(published),1)
 
     def test_local_occupancy_projection_is_bound_and_immutable(self):
         from perception.environment.context import fingerprint

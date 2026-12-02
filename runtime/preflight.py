@@ -162,27 +162,21 @@ def inspect(config_path, *, motion_path=None, motion_profile=None, vehicle_profi
     libraries = {}
     if settings is not None:
         from navigation.control.device import DWA_PREDICTION_SYMBOL
+        from navigation.planning.backend import POSE_SEARCH_ABI
 
         specs = {
-            'environment': (settings['environment_library'], ['sn_occupancy_new_cuda', 'sn_occupancy_suspend_free_history',
-                                                             'sn_occupancy_local_ground_conflicts', 'sn_occupancy_uncertain_person_hits',
-                                                             'sn_occupancy_refresh_view_distances', 'sn_occupancy_free_ray_columns',
-                                                             'sn_occupancy_clear_observed_columns',
-                                                             'sn_occupancy_manual_free_support',
-                                                             'sn_occupancy_static_free_baseline',
-                                                             'sn_occupancy_lower_boundary_returns',
-                                                             'sn_navigation_support_with_measured_clear']),
             'dwa': (settings['dwa_library'], [DWA_PREDICTION_SYMBOL]),
             'collision': (settings['collision_library'], ['sn_collision_batch_stream']),
             'lio': ('outputs/runtime/build/localization/libsocial_nav_lio.so', ['sn_lio_create', 'sn_lio_step']),
             'roll': ('outputs/runtime/build/localization/libsocial_nav_roll.so', ['sn_roll_create', 'sn_roll_step']),
-            'reference': ('outputs/runtime/build/planning/libsocial_nav_pose_search.so', ['social_nav_pose_plan']),
+            'reference': ('outputs/runtime/build/planning/libsocial_nav_pose_search.so',
+                          ['social_nav_pose_abi_version', 'social_nav_pose_plan_v2', 'social_nav_pose_score_v2']),
         }
         if motion is not None and motion['allow_in_place_rotation']:
             specs['reference'][1].append('social_nav_pose_supports_differential_arcs')
+        check('flat_map_kernels', lambda: probe(sys.executable,
+            'from perception.environment.local_flat import LocalFlatEnvironment; print("CPU flat map imports available")'))
         if config and config.get('static_map'):
-            check('flat_map_kernels', lambda: probe(sys.executable,
-                'from perception.environment.flat_map import FlatMapEnvironment; print("CPU flat map imports available")'))
             from navigation.planning.inputs import PLANNING_CONFIG_PATH
             planner = check('mapped_guide_configuration', lambda: yaml_file(PLANNING_CONFIG_PATH))
             if planner:
@@ -193,8 +187,10 @@ def inspect(config_path, *, motion_path=None, motion_profile=None, vehicle_profi
                 libraries[found] = symbols
         for path, symbols in libraries.items():
             check('library_abi:'+Path(path).name, lambda path=path, symbols=symbols: probe(sys.executable,
-                'import ctypes,json,sys; p,s=json.load(sys.stdin); lib=ctypes.CDLL(p); '
-                '[getattr(lib,x) for x in s]; print("loadable; required symbols present; kernels not executed")', [path, symbols]))
+                'import ctypes,json,sys; p,s,expected=json.load(sys.stdin); lib=ctypes.CDLL(p); '
+                '[getattr(lib,x) for x in s]; '
+                'assert "social_nav_pose_abi_version" not in s or lib.social_nav_pose_abi_version()==expected, "pose-search ABI mismatch"; '
+                'print("loadable; required symbols present; kernels not executed")', [path, symbols, POSE_SEARCH_ABI]))
         check('system_ros_python', lambda: probe(settings['input_python'],
             'import rosbag,rospy,sensor_msgs.msg; print("ROS native imports available; no master started")'))
     check('project_ros_messages', lambda: probe(sys.executable,

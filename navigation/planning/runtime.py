@@ -75,7 +75,8 @@ class ReferenceQuery:
             rolling=job.get('rolling'),
             on_mapped_grid=capture if job.get('display_enabled') else None,**progress)
         envelope=reference_envelope(result,job['request'],scene,asset)
-        if captured:
+        # A rejected optional replacement never changes the accepted route's display.
+        if captured and (not (job.get('rolling') or {}).get('reselect') or result['status']=='path_found'):
             grid,local_from_map=captured[0]
             self.display_map=encode_display_map(grid,local_from_map,job['job_id'],envelope)
         return envelope

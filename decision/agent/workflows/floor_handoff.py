@@ -1,4 +1,4 @@
-"""Supervise an observation-only runtime replacement for a floor transition."""
+"""Observe the elevator ride and replace the interactive floor runtime."""
 import copy
 import io
 import json
@@ -14,7 +14,9 @@ import hashlib
 import numpy as np
 from decision.agent import ROOT, CONFIG_DIR
 from decision.agent.adapters.manual import ManualNavigation
-from decision.agent.adapters.runtime import ManualRuntimeClient
+from decision.agent.adapters.runtime import LiveRuntimeClient, ManualRuntimeClient, navigation_ros_master
+from decision.agent.adapters.shadow import RuntimeLiveNavigation
+from runtime.transport import exchange_request
 
 
 REGISTRATION_TIMEOUT_S = 30.
@@ -43,7 +45,7 @@ def scan_alignment_preview(crop,bounds,base_pose,base_xy_dm):
     return out.getvalue()
 
 
-def observation_owner(socket_path, *, allow_missing=False):
+def observation_owner(socket_path, *, allow_missing=False, execute=False):
     """Identify only the same-user interactive process that owns this session."""
     socket_path=Path(socket_path).resolve()
     if socket_path.name!='commands.sock' or socket_path.parent.name!='run':
@@ -51,9 +53,10 @@ def observation_owner(socket_path, *, allow_missing=False):
     directory=socket_path.parent.parent
     record=json.loads((directory/'session.json').read_text())
     pid=record.get('owner_pid')
-    if (record.get('source')!='live' or record.get('execute_requested') is not False or
+    if (record.get('source')!='live' or record.get('execute_requested') is not execute or
+            record.get('commissioning_request') is not None or
             record.get('agent_observations') is not True or type(pid) is not int or pid<=1):
-        raise ValueError('The prior session is not an owned observation-only Agent runtime')
+        raise ValueError('The prior session is not an owned interactive Agent runtime')
     proc=Path('/proc')/str(pid)
     try:
         owner=proc.stat().st_uid
@@ -65,12 +68,66 @@ def observation_owner(socket_path, *, allow_missing=False):
         if allow_missing:return None
         raise ValueError('Observation owner has already stopped') from None
     if owner!=os.getuid():raise ValueError('Observation owner belongs to another user')
-    if 'runtime.interactive' not in args or '--output' not in args:
+    if ('runtime.interactive' not in args or '--output' not in args or
+            execute and ('--execute' not in args or '--agent-execution' not in args)):
         raise ValueError('Observation owner is not the expected interactive process')
     i=args.index('--output')
     if i+1>=len(args) or (ROOT/args[i+1]).resolve()!=directory:
         raise ValueError('Observation owner output does not match the selected socket')
     return pid
+
+
+def source_execution_options(socket_path):
+    path=Path(socket_path).resolve().parent.parent/'command.json'
+    args=json.loads(path.read_text())
+    if (not isinstance(args,list) or not all(isinstance(value,str) for value in args) or
+            '--execute' not in args or args.count('--chassis-port')!=1):
+        raise ValueError('The source execution command is missing its chassis port')
+    options=['--execute','--agent-execution']
+    for flag in ('--chassis-port','--vehicle-profile','--motion-config','--motion-profile'):
+        if flag in args:
+            index=args.index(flag)
+            if args.count(flag)!=1 or index+1>=len(args) or args[index+1].startswith('--') or not args[index+1]:
+                raise ValueError('Invalid source execution option: '+flag)
+            options.extend((flag,args[index+1]))
+    return options
+
+
+def release_floor_goal(session, requirement, *, timeout_s=2.):
+    """Disarm in the source waiting area and wait for a newer stopped measurement."""
+    from ..core.completion import elevator_departure_evidence
+
+    navigation=session.navigation
+    record=session.skill.record
+    state=navigation.tick()
+    evidence=elevator_departure_evidence(session,requirement,state)
+    if evidence['status']!='inside' or not evidence['stopped']:
+        raise ValueError('Confirm a fresh stopped pose inside the source elevator waiting area before handing over')
+    held_stamp=state['stamp_s']
+    handle=record['handle']
+    if handle is not None:
+        navigation.cancel(handle)
+    else:
+        chassis=navigation.value.get('chassis') or {}
+        navigation.client.release_idle_execution(arm_revision=chassis.get('arm_revision'),map_binding=state['map_binding'])
+    deadline=time.monotonic()+timeout_s
+    while time.monotonic()<deadline:
+        state=navigation.tick()
+        control=navigation.value['control']
+        stop_stamp=state.get('stop_measurement_stamp_s')
+        evidence=elevator_departure_evidence(session,requirement,state)
+        if (state.get('chassis_state')=='disarmed' and state.get('chassis_status_fresh') is True and
+                state.get('stopped') is True and (handle is None or state.get('stop_observation') is True) and
+                evidence['status']=='inside' and
+                type(stop_stamp) in (int,float) and held_stamp<stop_stamp<=state['stamp_s'] and
+                control.get('request') is None and not navigation.value.get('agent_owner')):
+            if handle is not None:
+                record.update(handle=None,status='succeeded')
+            navigation.handle=navigation.request=None
+            session._save('source_floor_exited_execution',dict(evidence,stopped=True,source_handle=handle))
+            return
+        time.sleep(.05)
+    raise ValueError('Source-floor disarm and stopped feedback were not confirmed')
 
 
 def follow_runtime_options(socket_path):
@@ -134,7 +191,7 @@ def load_standard_start(target,floor):
 
 
 class ElevatorRide:
-    """Observation-only equipment used by the ordinary task loop."""
+    """Observe the manually driven ride and coordinate the source and destination runtimes."""
     def __init__(self, configs, socket_path, output):
         self.configs,self.socket_path,self.output=configs,socket_path,output
         self.transition=self.camera=self.handoff=self.frame=None
@@ -146,16 +203,23 @@ class ElevatorRide:
         self.standard=None
         self.standard_reference=None
         self.standard_attempted=False
+        self.source_pid=None
+        self.ros_master_uri=None
 
     def start(self, session, goal_id):
         from ..core.elevator_transition import ElevatorTransition
+        from ..core.elevator_links import LIVE_ELEVATOR_DEPARTURES
         from ..adapters.elevator_camera import ElevatorCamera
         from ..adapters.shadow import load_catalog_map
         from ..tools.spatial import render
         requirement=session.task_goals.current(goal_id)['requirement']
-        if (self.transition or session.navigation.scope!='manual' or requirement.get('stage_type')!='elevator' or
-                session.skill.record['handle'] is not None):
-            raise ValueError('Elevator observation requires a manual elevator stage without an active navigation call')
+        live=session.navigation.scope=='live'
+        record=session.skill.record
+        if (self.transition or session.navigation.scope not in ('manual','live') or
+                requirement.get('stage_type')!='elevator' or
+                live and (requirement.get('floor_id'),requirement.get('to_floor')) not in LIVE_ELEVATOR_DEPARTURES or
+                not live and record['handle'] is not None):
+            raise ValueError('Elevator observation requires a supported floor transition and a released source goal')
         enabled=session.navigation.value.get('local_skills') or {}
         if enabled.get('follow') is True:
             # Detect unrecorded legacy settings before stopping the source
@@ -172,15 +236,24 @@ class ElevatorRide:
         transition=ElevatorTransition(task_id=session.state['task_id'],goal_id=goal_id,
             from_floor=requirement['floor_id'],to_floor=requirement['to_floor'],
             destination_map_id=target.value['localization_map_id'])
-        pid=observation_owner(self.socket_path)
+        pid=observation_owner(self.socket_path,execute=live) if live else observation_owner(self.socket_path)
+        # The source socket closes during boarding. Keep its master for both
+        # the independent sensors and any destination localization retries.
+        master=navigation_ros_master(session.navigation)
+        if live:
+            source_execution_options(self.socket_path)
+            release_floor_goal(session,requirement)
         self.camera=ElevatorCamera()
         try:
-            self.camera.start(session.navigation.geometry.base_from_lidar)
+            self.camera.start(session.navigation.geometry.base_from_lidar,ros_master_uri=master)
             os.kill(pid,signal.SIGINT)
         except BaseException:
             self.camera.close()
             raise
         self.transition=transition
+        self.ros_master_uri=master
+        self.source_pid=pid if live else None
+        if live:self.wait_reason='waiting_source_execution_exit'
         self.standard=copy.deepcopy(standard)
         self.standard_reference=reference
         self.standard_attempted=False
@@ -190,12 +263,32 @@ class ElevatorRide:
         return dict(status='accepted',source_floor=transition.from_floor,destination_floor=transition.to_floor)
 
     def poll(self,session):
+        if self.source_pid is not None:
+            try:owner=observation_owner(self.socket_path,allow_missing=True,execute=True)
+            except (OSError,ValueError) as error:
+                self.wait_reason='source_execution_exit_unconfirmed: '+str(error)[:180]
+                return
+            if owner is not None:
+                self.wait_reason='waiting_source_execution_exit'
+                return
+            self.source_pid=None
+            self.wait_reason=None
         if self.handoff is not None:
             result=self.handoff.tick()
-            if result['status']=='complete':
+            if result['status'] in ('waiting_arm_release','complete','failed_after_rebind'):
                 self.socket_path=str(self.handoff.run_dir/'run/commands.sock')
+            if result['status']=='failed_after_rebind':
                 self.close()
-                session.state.update(elevator_active=False,status='ready',reason=None)
+                session.state.update(elevator_active=False,waiting_floor_arm=False,status='failed',reason=result['error'])
+                session._save('destination_floor_runtime_lost',dict(observation_dir=result['observation_dir'],log=result['log']))
+                return
+            if result['status']=='complete':
+                self.close()
+                if session.navigation.scope=='live':
+                    session.state.update(elevator_active=False,waiting_floor_arm=True,
+                                         status='waiting_monitor',reason='awaiting_destination_manual_arm')
+                else:
+                    session.state.update(elevator_active=False,status='ready',reason=None)
                 session._save('destination_localization_available')
                 return
             if result['status']!='failed':
@@ -207,6 +300,8 @@ class ElevatorRide:
             self.handoff=None
             if self.standard is not None:
                 self.wait_reason=result['error']
+                if self.wait_reason=='destination_rebind_failed' and result.get('wait_reason'):
+                    self.wait_reason+=': '+result['wait_reason']
                 if self.last_attempt['source']!='operator_rviz' or result.get('manual_pose_confirmed'):
                     self.start_manual_selection(session)
                 return
@@ -300,7 +395,8 @@ class ElevatorRide:
     def _new_handoff(self,session,seed):
         floor=self.transition.to_floor
         return FloorHandoff(session=session,transition=self.transition,target_catalog=session.task_goals.floor_catalogs[floor],
-            config_path=self.configs[floor],seed=seed,output=self.output,source_socket=self.socket_path)
+            config_path=self.configs[floor],seed=seed,output=self.output,source_socket=self.socket_path,
+            ros_master_uri=self.ros_master_uri)
 
     def attachments(self):
         history=self.retained[-2:] if self.standard_reference else self.retained
@@ -332,10 +428,22 @@ class ElevatorRide:
         self.attempt_overlay=None
         self.last_stamp=None
         self.wait_reason=None
+        self.source_pid=None
+        self.ros_master_uri=None
+
+    def gui_status(self):
+        return dict(elevator_status=self.transition.status,
+            elevator_standard_start=self.standard is not None,
+            elevator_manual_selection=(self.last_attempt or {}).get('source')=='operator_rviz',
+            elevator_decision=self.feedback,
+            error=self.wait_reason or (self.last_attempt or {}).get('result'),
+            floor_handoff=self.handoff.snapshot() if self.handoff else None)
 
 
 class FloorHandoff:
-    def __init__(self, *, session, transition, target_catalog, config_path, seed, output, source_socket):
+    """Bind the task to the localized destination before releasing manual arm control in live mode."""
+
+    def __init__(self, *, session, transition, target_catalog, config_path, seed, output, source_socket, ros_master_uri):
         if transition.status!='awaiting_destination_localization':
             raise ValueError('The Agent has not observed elevator exit')
         if session.skill.record['handle'] is not None:
@@ -348,10 +456,14 @@ class FloorHandoff:
                 target_catalog.value.get('localization_map_id')!=transition.destination_map_id):
             raise ValueError('Floor handoff does not match the active task and catalogs')
         self.session,self.transition,self.target_catalog=session,transition,target_catalog
+        self.ros_master_uri=ros_master_uri
+        self.execute=session.navigation.scope=='live'
         self.config=Path(config_path).resolve();self.output=Path(output).resolve()
         self.output.mkdir(parents=True,exist_ok=True)
         identity=uuid.uuid4().hex
         self.seed_path=self.seed_stamp=self.deadline=None
+        self.localization_ready=False
+        self.destination_disarm_pending=False
         if seed is not None:
             self._validate_seed(seed)
             self.seed_path=self.output/('floor_seed_'+identity+'.json')
@@ -362,7 +474,9 @@ class FloorHandoff:
         self.log_path=self.output/('floor_observation_'+identity+'.log')
         enabled=self.session.navigation.value.get('local_skills') or {}
         self.follow_options=follow_runtime_options(source_socket) if enabled.get('follow') is True else []
-        self.owner_pid=observation_owner(source_socket,allow_missing=True)
+        self.execution_options=source_execution_options(source_socket) if self.execute else []
+        self.owner_pid=(observation_owner(source_socket,allow_missing=True,execute=True) if self.execute else
+                        observation_owner(source_socket,allow_missing=True))
         self.process=None;self.log=None;self.status='stopping_source';self.error=None;self.wait_reason=None
         if self.owner_pid is not None:
             try:os.kill(self.owner_pid,signal.SIGINT)
@@ -398,8 +512,10 @@ class FloorHandoff:
         except (FileNotFoundError,StopIteration):return True
 
     def tick(self):
-        if self.status in ('complete','failed'):
+        if self.status in ('complete','failed','failed_after_rebind'):
             return self.snapshot()
+        if self.status=='waiting_arm_release':
+            return self._release_arm_control()
         if self.status=='waiting_manual_pose':
             path=self.run_dir/'initial_pose.json'
             if path.exists():
@@ -417,15 +533,15 @@ class FloorHandoff:
                 self.seed_stamp=stamp
                 self.deadline=confirmed+REGISTRATION_TIMEOUT_S
                 self.status='starting_destination'
-        if self.deadline is not None and time.monotonic()>=self.deadline:
-            self.status='failed';self.error='destination_registration_timeout'
-            return self.snapshot()
         if self.status=='stopping_source' and self._source_stopped():
+            if self.deadline is not None and time.monotonic()>=self.deadline:
+                return self._wait_for_registration()
             # All runtime arguments are passed positionally, not interpolated as shell text.
             args=[sys.executable,'-B','-m','runtime.interactive','--live','--config',str(self.config),
-                  '--output',str(self.run_dir),'--agent-observations',
-                  '--vehicle-profile','configs/wheelchair_vehicle.yaml',
-                  '--gpu',os.environ.get('GPU_ID','0')]
+                  '--output',str(self.run_dir),'--agent-observations','--gpu',os.environ.get('GPU_ID','0')]
+            args.extend(self.execution_options)
+            if self.execute:args.extend(['--handoff-arm-token',self.run_dir.name])
+            if '--vehicle-profile' not in args:args.extend(['--vehicle-profile','configs/wheelchair_vehicle.yaml'])
             if self.seed_path is not None:args.extend(['--handoff-seed',str(self.seed_path)])
             enabled=self.session.navigation.value.get('local_skills') or {}
             if enabled.get('follow') is True:args.extend(['--agent-follow-candidates',*self.follow_options])
@@ -434,7 +550,8 @@ class FloorHandoff:
                 self.log=self.log_path.open('x')
                 self.process=subprocess.Popen(['bash','-c',
                     'source perception/scripts/ros1_env.sh && source navigation/commissioning/performance.env && exec taskset -c "$SOCIAL_NAV_COMMISSIONING_CPU_LIST" "$@" --environment-update-hz "$SOCIAL_NAV_COMMISSIONING_ENVIRONMENT_HZ" --environment-window-m "$SOCIAL_NAV_COMMISSIONING_WINDOW_M" --roll-gravity-deg "$SOCIAL_NAV_COMMISSIONING_ROLL_GRAVITY_DEG"',
-                    'floor-observer',*args],cwd=ROOT,stdout=self.log,stderr=subprocess.STDOUT,start_new_session=True)
+                    'floor-observer','env','ROS_MASTER_URI='+self.ros_master_uri,*args],
+                    cwd=ROOT,stdout=self.log,stderr=subprocess.STDOUT,start_new_session=True)
             except OSError as error:
                 self.status='failed';self.error='destination_start_failed: '+type(error).__name__
                 return self.snapshot()
@@ -443,36 +560,98 @@ class FloorHandoff:
             if self.process.poll() is not None:
                 self.status='failed';self.error='destination_observation_exited';return self.snapshot()
             if self.status=='waiting_manual_pose':return self.snapshot()
+            self.localization_ready=False
             socket_path=self.run_dir/'run/commands.sock'
-            if not socket_path.exists():return self.snapshot()
+            if not socket_path.exists():
+                self.wait_reason='destination_localization_not_ready'
+                return self._wait_for_registration()
+            chassis_wait=None
             try:
-                navigation=ManualNavigation(self.target_catalog,ManualRuntimeClient(socket_path),automatic_arrival=True)
+                navigation=(RuntimeLiveNavigation(self.target_catalog,LiveRuntimeClient(socket_path)) if self.execute else
+                            ManualNavigation(self.target_catalog,ManualRuntimeClient(socket_path),automatic_arrival=True))
                 state=navigation.tick();mapped=(navigation.value.get('control') or {}).get('agent_mapped_pose') or {}
+                if self.execute:
+                    chassis_wait=self._destination_chassis_wait(state)
                 binding=state.get('map_binding') or {}
                 if (state.get('input_stale') or state.get('origin_pose') is None or
                         state.get('localization_status')!='valid' or mapped.get('source')!='current_localization_and_scene_association' or
                         self.seed_stamp is not None and (mapped.get('association_stamp_s') is None or
                                                         mapped['association_stamp_s']<self.seed_stamp)):
-                    self.wait_reason='destination_localization_not_ready'
-                    return self.snapshot()
+                    self.wait_reason=chassis_wait or 'destination_localization_not_ready'
+                    return self._wait_for_registration()
                 association=dict(binding,local_session_id=state['session_id'],local_generation=state['generation'],
                                  local_frame=state['frame_id'],measurement_stamp_s=mapped.get('association_stamp_s'))
                 if self.seed_path is None:association['initial_pose_source']='operator_rviz'
                 candidate=copy.deepcopy(self.transition)
                 candidate.accept_localization(association=association,now_s=state['stamp_s'],max_age_s=1.,
                                               clock_domain=state['clock_domain'])
+                self.localization_ready=True
+                if chassis_wait:
+                    self.deadline=None
+                    self.wait_reason=chassis_wait
+                    return self.snapshot()
                 self.session.rebind_manual_floor(self.target_catalog,navigation,candidate)
                 self.transition.association=candidate.association
                 self.transition.status=candidate.status
             except (OSError,EOFError,ValueError,KeyError,TypeError) as error:
-                self.wait_reason=type(error).__name__+': '+str(error)[:180]
-                return self.snapshot()
+                self.wait_reason=chassis_wait or type(error).__name__+': '+str(error)[:180]
+                return self._wait_for_registration()
+            if self.execute:
+                self.status='waiting_arm_release'
+                return self._release_arm_control()
+            self.wait_reason=None
+            self.status='complete'
+            return self.snapshot()
+        return self._wait_for_registration()
+
+    def _destination_chassis_wait(self,state):
+        if state.get('chassis_status_fresh') is True:
+            if state.get('chassis_state') in ('checking_stationary','arming','armed'):
+                self.destination_disarm_pending=True
+                return 'destination_disarm_required'
+            if state.get('chassis_state')=='disarmed':
+                self.destination_disarm_pending=False
+                return None
+        return 'destination_chassis_status_unavailable'
+
+    def _wait_for_registration(self):
+        now=time.monotonic()
+        if self.status=='starting_destination' and self.deadline is None:
+            self.deadline=now+REGISTRATION_TIMEOUT_S
+        if self.deadline is not None and now>=self.deadline:
+            if self.destination_disarm_pending:
+                self.wait_reason='destination_registration_timeout_waiting_disarm'
+            else:
+                self.status='failed'
+                self.error='destination_rebind_failed' if self.localization_ready else 'destination_registration_timeout'
+        return self.snapshot()
+
+    def _release_arm_control(self):
+        if self.process.poll() is not None:
+            self.localization_ready=False
+            self.status='failed_after_rebind'
+            self.error='destination_observation_exited_after_rebind'
+            self.wait_reason=None
+            return self.snapshot()
+        try:
+            reply=exchange_request(self.run_dir/'run/commands.sock','release_handoff_arm_inhibit',
+                                   dict(token=self.run_dir.name),timeout=.5)
+            if reply.get('accepted') is not True:
+                reason=reply.get('error','Destination arm control release was rejected')
+                if reason in ('destination_disarm_required','destination_chassis_status_unavailable'):
+                    self.wait_reason=reason
+                    return self.snapshot()
+                raise ValueError(reason)
+        except (OSError,EOFError,ValueError) as error:
+            self.wait_reason='destination_arm_control_pending: '+str(error)[:180]
+        else:
             self.wait_reason=None
             self.status='complete'
         return self.snapshot()
 
     def snapshot(self):
         return dict(status=self.status,error=self.error,wait_reason=self.wait_reason,
+                    localization_ready=self.localization_ready,
                     manual_pose_confirmed=self.seed_path is None and self.seed_stamp is not None,
                     observation_dir=str(self.run_dir),log=str(self.log_path))
 

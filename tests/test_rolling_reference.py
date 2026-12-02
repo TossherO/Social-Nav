@@ -4,8 +4,13 @@ import unittest
 
 import numpy as np
 
+from navigation.planning.continuity import reference_envelope
+from navigation.planning.footprint import VehicleGeometry, path_poses
 from navigation.planning.reference import ReferenceRuntime
+from navigation.planning.rolling import path_distance, released_cells, reselection_anchor
 from navigation.planning.runtime import ReferenceQuery
+from perception.environment.context import fingerprint
+from perception.environment.flat_map import HARD, PENDING, RETAINED, STATIC_FREE
 from perception.environment.layers import load_config as environment_config
 from perception.environment.scene import assemble_scene
 from tests.navigation_fixtures import FakeWorker, asset, grid, request
@@ -56,6 +61,14 @@ class RollingReferenceTests(unittest.TestCase):
         self.reference.worker.reply(envelope)
         return envelope,job
 
+    def replace_worker_result(self,envelope,**changes):
+        result=dict(envelope['result'],**changes)
+        result.pop('result_binding')
+        result['result_binding']=fingerprint(result)
+        replacement=reference_envelope(result,self.route,self.scene,self.asset)
+        self.reference.worker.reply(replacement)
+        return replacement
+
     def test_long_goal_prepares_two_overlapping_uncut_paths(self):
         self.update()
         near,_=self.solve()
@@ -73,6 +86,311 @@ class RollingReferenceTests(unittest.TestCase):
         self.assertFalse(tail['result']['rolling_final'])
         self.assertEqual(tail,self.tick()['result'])
         self.assertEqual(self.route['goal'],tail['result']['request']['goal'])
+
+    def test_clear_final_reference_is_checked_without_generating_a_new_path(self):
+        self.route['goal']=[4.,3.,0.]
+        self.update()
+        original,_=self.solve()
+        self.assertTrue(original['result']['rolling_final'])
+        self.tick()
+        self.reference.path_cursor=(original['binding'],1)
+        for stamp in (13.1,16.2):
+            self.stamp=stamp
+            self.update()
+            checked=self.tick()['result']
+            self.assertEqual(original['result'],checked['result'])
+            self.assertEqual(original['as_of'],checked['as_of'])
+            self.assertEqual(stamp,checked['revalidation']['as_of'])
+            self.assertEqual((checked['binding'],1),self.reference.path_cursor)
+            self.assertIsNone(self.reference.worker.job)
+            self.assertEqual(stamp,self.reference.status(now=stamp,clock_domain='simulation')
+                             ['planning_observation']['source_stamp_s'])
+
+    def test_guide_moves_a_rolling_endpoint_when_live_obstacle_blocks_its_heading(self):
+        geometry=VehicleGeometry([[-.28,-.33],[.82,-.33],[.82,.33],[-.28,.33]],
+                                 np.eye(4),source='synthetic')
+        self.query=ReferenceQuery(self.reference.planning,geometry)
+        self.route['goal']=[19.,3.]
+        blocked=self.cells.copy()
+        blocked[31:35,73:77]=100
+        self.update(cells=blocked)
+        envelope,job=self.solve()
+        result=envelope['result']
+        self.assertFalse(job['rolling']['detour'])
+        self.assertEqual('path_found',result['status'],result['reason'])
+        self.assertEqual('free',result['footprint_check']['status'])
+        self.assertLess(result['rolling_endpoint'][1],2.8)
+        self.assertEqual(self.route['goal'],result['request']['goal'])
+
+    def test_failed_continuation_retries_from_checked_overlap(self):
+        self.update()
+        self.solve()
+        self.reference.last_sent=float('inf')
+        self.tick()
+        self.reference.rolling_attempt=1
+        _,job=self.solve()
+        self.assertIn('prefix',job['rolling'])
+
+    def prepare_detour(self,blocked=None):
+        if blocked is None:
+            blocked=self.cells.copy()
+            blocked[:38,43:45]=100
+        self.update(cells=blocked)
+        detour,_=self.solve()
+        self.assertEqual('path_found',detour['result']['status'])
+        self.reference.last_sent=float('inf')
+        self.assertEqual(detour,self.tick()['result'])
+        self.stamp+=.2
+        return blocked,detour
+
+    def advance_to_reselection(self,detour,cells=None):
+        """Supply a subsequent measured pose and progress from the same reference."""
+        poses=np.asarray(detour['result']['path'])
+        minimum=self.reference.settings['rolling_overlap_m']/2
+        cursor=next(i for i in range(len(poses)) if reselection_anchor(poses,i,minimum) is not None)
+        pose=poses[cursor]
+        if cursor:
+            self.stamp+=1.2
+        self.update(pose,cells=cells)
+        record=self.scene.record
+        observed=self.reference.note_control(dict(request=self.route,scene_binding=record['input_fingerprint'],
+            clock_domain=record['clock_domain'],stamp_s=record['as_of'],feedback=dict(status='valid'),
+            proposal=dict(reference_binding=detour['binding'],verified_path_index=cursor,status='candidate',
+                          velocity=[.2,0.])))
+        self.assertIsNotNone(observed)
+        self.assertEqual((detour['binding'],cursor),self.reference.path_cursor)
+        return pose
+
+    def test_released_obstacle_replaces_only_after_a_better_reference_is_ready(self):
+        self.route['goal']=[6.3,3.,0.]
+        _,detour=self.prepare_detour()
+        pose=self.advance_to_reselection(detour)
+        self.reference.last_sent=-np.inf
+        self.assertEqual(detour,self.tick()['result'])
+        shortcut,job=self.solve()
+        result=shortcut['result']
+        self.assertEqual('reselection',result['rolling_stage'])
+        np.testing.assert_allclose(detour['result']['path'][-1],result['path'][-1],atol=1e-6)
+        self.assertEqual(job['rolling']['prefix'],result['path'][:len(job['rolling']['prefix'])])
+        anchor=job['rolling']['prefix_start']+len(job['rolling']['prefix'])-1
+        self.assertEqual(detour['result']['path'][anchor:],job['rolling']['reselect']['old_suffix'])
+        scores=result['rolling_reselection_score']
+        self.assertEqual(detour['result']['result_binding'],scores['source_result'])
+        self.assertEqual(self.scene.record['input_fingerprint'],scores['scene_binding'])
+        self.assertGreater(scores['old']['path_score_m'],scores['new']['path_score_m'])
+        self.assertLess(scores['new']['motion_time_s'],scores['old']['motion_time_s'])
+        self.assertEqual(shortcut,self.tick()['result'])
+        self.stamp+=self.reference.settings['rolling_reselect_interval_s']+.1
+        self.update(pose)
+        self.reference.last_reselection=self.reference.last_sent=-np.inf
+        self.assertEqual(shortcut,self.tick()['result'])
+        self.assertIsNone(self.reference.worker.job)
+
+    def test_sustained_clearance_can_accept_a_longer_suffix_once(self):
+        self.route['goal']=[6.3,3.,0.]
+        self.update()
+        original,_=self.solve()
+        original=self.replace_worker_result(original,path_quality=dict(clearance_cost_m=.9))
+        result=original['result']
+        self.assertEqual(original,self.tick()['result'])
+        self.stamp+=.2
+        self.update()
+        self.reference.last_sent=-np.inf
+        self.assertEqual(original,self.tick()['result'])
+        self.assertIsNone(self.reference.worker.job)
+
+        self.stamp+=self.reference.settings['rolling_reselect_interval_s']
+        close_wall=self.cells.copy()
+        close_wall[25:27,25:57]=100
+        self.update(cells=close_wall)
+        candidate,job=self.solve()
+        rolling=job['rolling']
+        self.assertEqual('sustained_clearance_cost',rolling['reselect']['trigger'])
+        self.assertIsNone(rolling['reselect']['release_as_of'])
+        prefix=rolling['prefix']
+        start,finish=np.asarray(rolling['reselect']['old_suffix'])[[0,-1]]
+        suffix=path_poses([[start[0],start[1]],[start[0]+.3,start[1]],
+                           [start[0]+1.,start[1]+.3],[finish[0]-.8,finish[1]],finish[:2]],
+                          start[2],finish[2])
+        path=prefix+suffix[1:].tolist()
+        length=path_distance(path)
+        self.assertGreater(length,result['path_length_m'])
+        selected=self.replace_worker_result(candidate,path=path,path_length_m=length,
+            path_quality=dict(clearance_cost_m=.7),
+            rolling_reselection_score=dict(source_result=rolling['source_result'],
+                scene_binding=self.scene.record['input_fingerprint'],
+                old=dict(path_score_m=5.),new=dict(path_score_m=4.1)))
+        self.assertEqual(selected,self.tick()['result'])
+        self.assertEqual(prefix,selected['result']['path'][:len(prefix)])
+        self.assertEqual(finish.tolist(),selected['result']['path'][-1])
+
+        # Revalidation preserves this accepted route after the cooldown.
+        self.stamp+=self.reference.settings['rolling_reselect_interval_s']
+        self.update()
+        self.reference.last_reselection=self.reference.last_sent=-np.inf
+        self.assertEqual(selected['result'],self.tick()['result']['result'])
+        self.assertIsNone(self.reference.worker.job)
+
+    def test_release_cannot_improve_a_clear_straight_suffix(self):
+        self.route['goal']=[6.3,3.,0.]
+        nearby=self.cells.copy()
+        nearby[37,40]=100
+        self.update(cells=nearby)
+        original,_=self.solve()
+        self.assertEqual(original,self.tick()['result'])
+        self.stamp+=.2
+        self.advance_to_reselection(original)
+        candidate,job=self.solve()
+        self.assertEqual('released_cell',job['rolling']['reselect']['trigger'])
+        result=candidate['result']
+        self.assertEqual('rolling_reselection_insufficient_gain',result['reason'])
+        self.assertAlmostEqual(result['rolling_score_bound']['old_score_m'],result['rolling_score_bound']['lower_bound_m'])
+        self.assertNotIn('costmap_build',result['timing_ms'])
+        self.assertNotIn('footprint_state_search',result['timing_ms'])
+        self.assertEqual(original,self.tick()['result'])
+
+    def test_score_from_another_observation_keeps_the_old_reference(self):
+        self.route['goal']=[6.3,3.,0.]
+        _,detour=self.prepare_detour()
+        self.advance_to_reselection(detour)
+        candidate,_=self.solve()
+        comparison=dict(candidate['result']['rolling_reselection_score'],
+                        scene_binding=detour['result']['input_binding']['scene'])
+        self.replace_worker_result(candidate,rolling_reselection_score=comparison)
+        self.assertEqual(detour,self.tick()['result'])
+        self.assertIn('rolling_reselection_score_source_mismatch',
+                      [event.get('reason') for event in self.reference.drain_events()
+                       if event['event']=='reselection_discarded'])
+
+    def test_late_shortcut_is_discarded_if_the_exclusion_returns(self):
+        self.route['goal']=[6.3,3.,0.]
+        blocked=self.cells.copy()
+        blocked[27:29,24:55]=100
+        _,detour=self.prepare_detour(blocked)
+        pose=self.advance_to_reselection(detour)
+        candidate,job=self.solve()
+        self.assertIn('reselect',job['rolling'])
+        self.assertEqual('path_found',candidate['result']['status'])
+        self.stamp+=.1
+        self.update(pose,cells=blocked)
+        status=self.tick()
+        self.assertEqual(detour,status['result'])
+        self.assertEqual('clear',status['planning_observation']['status'])
+        self.assertIn('rolling_reselection_release_unconfirmed',
+                      [event.get('reason') for event in self.reference.drain_events()
+                       if event['event']=='reselection_discarded'])
+
+    def test_insufficient_gain_preserves_the_old_reference_and_clear_feedback(self):
+        self.route['goal']=[6.3,3.,0.]
+        wall=self.cells.copy()
+        wall[:38,31:33]=100
+        blocked=wall.copy()
+        blocked[29,36]=100
+        self.update(cells=blocked)
+        detour,_=self.solve()
+        self.assertEqual(detour,self.tick()['result'])
+        self.stamp+=.2
+        self.update(cells=wall)
+        self.reference.last_sent=-np.inf
+        self.assertEqual(detour,self.tick()['result'])
+        self.assertIsNone(self.reference.worker.job)
+        self.assertIsNotNone(self.reference.rolling_release)
+        released_at=self.stamp
+        self.advance_to_reselection(detour,cells=wall)
+        candidate,job=self.solve()
+        self.assertEqual(released_at,job['rolling']['reselect']['release_as_of'])
+        self.assertEqual('path_found',candidate['result']['status'])
+        status=self.tick()
+        self.assertEqual(detour,status['result'])
+        self.assertEqual('clear',status['planning_observation']['status'])
+        self.assertIn('rolling_reselection_insufficient_gain',
+                      [event.get('reason') for event in self.reference.drain_events()
+                       if event['event']=='reselection_discarded'])
+
+    def test_released_cell_far_from_route_never_submits_reselection(self):
+        self.route['goal']=[6.3,3.,0.]
+        wall=self.cells.copy()
+        wall[:38,31:33]=100
+        blocked=wall.copy()
+        blocked[50,65]=100
+        self.update(cells=blocked)
+        detour,_=self.solve()
+        self.assertEqual(detour,self.tick()['result'])
+        self.stamp+=.2
+        self.advance_to_reselection(detour,cells=wall)
+        self.reference.last_sent=-np.inf
+        self.assertEqual(detour,self.tick()['result'])
+        self.assertIsNone(self.reference.worker.job)
+
+    def test_later_unrelated_release_keeps_a_still_open_shortcut_through_cooldown(self):
+        self.route['goal']=[6.3,3.,0.]
+        distant=self.cells.copy()
+        distant[50,65]=100
+        blocked=distant.copy()
+        blocked[:38,43:45]=100
+        self.update(cells=blocked)
+        detour,_=self.solve()
+        self.reference.last_reselection=time.monotonic()
+        self.assertEqual(detour,self.tick()['result'])
+        self.stamp+=.2
+        pose=self.advance_to_reselection(detour,cells=distant)
+        first_release=self.stamp
+        self.reference.last_sent=-np.inf
+        self.assertEqual(detour,self.tick()['result'])
+        self.assertIsNone(self.reference.worker.job)
+        self.stamp+=.1
+        self.update(pose)
+        self.reference.last_reselection=-np.inf
+        shortcut,job=self.solve()
+        self.assertEqual(first_release,job['rolling']['reselect']['release_as_of'])
+        self.assertEqual(shortcut,self.tick()['result'])
+
+    def test_reoccupied_shortcut_is_forgotten_before_cooldown_ends(self):
+        self.route['goal']=[6.3,3.,0.]
+        blocked,detour=self.prepare_detour()
+        self.reference.last_reselection=time.monotonic()
+        pose=self.advance_to_reselection(detour)
+        self.reference.last_sent=-np.inf
+        self.assertEqual(detour,self.tick()['result'])
+        self.assertIsNone(self.reference.worker.job)
+        self.stamp+=.1
+        self.update(pose,cells=blocked)
+        self.reference.last_reselection=-np.inf
+        self.assertEqual(detour,self.tick()['result'])
+        self.assertIsNone(self.reference.worker.job)
+
+    def test_reselection_of_ordered_leg_cannot_replace_the_next_leg(self):
+        self.route['route_waypoints']=[[6.9,3.],[19.,3.]]
+        _,detour=self.prepare_detour()
+        self.assertFalse(detour['result']['rolling_reaches_waypoint'])
+        self.advance_to_reselection(detour)
+        candidate,job=self.solve()
+        self.assertIn('reselect',job['rolling'])
+        self.assertEqual(detour['result']['rolling_endpoint'],candidate['result']['rolling_endpoint'])
+        self.stamp+=.1
+        self.update((6.9,3.,0.),index=1)
+        self.assertIsNone(self.tick()['planning_observation'])
+        self.assertIn('superseded_route_progress',
+                      [event.get('reason') for event in self.reference.drain_events()
+                       if event['event']=='reselection_discarded'])
+
+    def test_clearance_compares_only_aligned_overlapping_temporary_cells(self):
+        from perception.environment.obstacle_memory import EXPIRY_LAYER
+        old=grid(np.full((1,5),-1,np.int8))
+        current=grid(np.full((1,5),-1,np.int8))
+        for snapshot in (old,current):
+            snapshot.metadata['navigation_fusion']={'method':'flat_static_map'}
+        old.layers.update(navigation_occupancy=np.array([[100,100,100,-1,100]],np.int8),
+                          navigation_source=np.array([[RETAINED,RETAINED,HARD,PENDING,RETAINED]]),
+                          **{EXPIRY_LAYER:np.array([[False,False,False,True,False]])})
+        current.metadata['origin_xy']=[.1,0.]
+        current.layers.update(navigation_occupancy=np.array([[0,0,0,-1,0]],np.int8),
+                              navigation_source=np.full((1,5),STATIC_FREE),
+                              **{EXPIRY_LAYER:np.array([[True,False,True,True,False]])})
+        np.testing.assert_allclose(released_cells(old,current),[[.15,.05],[.35,.05]])
+        self.assertEqual(0,len(released_cells(current,current)))
+        current.metadata['origin_xy']=[.11,0.]
+        self.assertEqual(0,len(released_cells(old,current)))
 
     def test_new_distant_hit_crops_and_old_continuation_is_discarded(self):
         self.update(velocity=(.25,0.))
@@ -123,6 +441,28 @@ class RollingReferenceTests(unittest.TestCase):
         final=self.query.query(dict(job,sent_mono=time.monotonic()),self.scene,self.asset)
         self.assertEqual(self.route['goal'],final['result']['request']['goal'])
         self.assertFalse(final['result']['rolling_final'])
+
+    def test_waypoint_heading_follows_the_corridor_around_a_wall(self):
+        self.cells[:53,41:44]=100
+        self.asset=asset(self.cells)
+        self.route.update(goal=[7.,3.],route_waypoints=[[3.5,3.],[7.,3.]])
+        self.update()
+        first,_=self.solve()
+        result=first['result']
+        self.assertEqual('path_found',result['status'],result['reason'])
+        self.assertEqual([3.5,3.],result['rolling_endpoint'])
+        # The next waypoint is due east, but passage around the wall is north.
+        self.assertGreater(result['rolling_preferred_yaw_rad'],.5)
+
+    def test_final_position_only_has_no_outgoing_heading(self):
+        self.route.update(goal=[1.65,3.])
+        self.update()
+        first,_=self.solve()
+        result=first['result']
+        self.assertEqual('path_found',result['status'],result['reason'])
+        self.assertTrue(result['rolling_final'])
+        self.assertNotIn('rolling_preferred_yaw_rad',result)
+        self.assertEqual(0.,result['path_quality']['preferred_yaw_cost_m'])
 
     def test_occupied_required_waypoint_is_reported_beyond_the_near_horizon(self):
         self.route['route_waypoints']=[[12.,3.],[19.,3.]]

@@ -101,28 +101,3 @@ class StaticPriorView:
         row.pop('input_fingerprint')
         row['input_fingerprint'] = fingerprint(row)
         return SceneInputs(row,bundle.geometry,bundle.rgb,grid)
-
-
-def live_prior_status(bundle, pose, association, now, max_age, max_association_age):
-    """A new failure/reassociation immediately withdraws an older displayed prior."""
-    from .scene import local_identity
-    reason = None
-    view = bundle.record.get('prior_geometry',{}) if bundle else {}
-    if view.get('status') != 'valid':
-        reason = view.get('reason','prior_not_enabled')
-    elif pose is None or local_identity(pose) != local_identity(bundle.record) or pose['health'] != 0:
-        reason = 'current_localization_unavailable'
-    elif not 0 <= now-bundle.record['as_of'] <= max_age:
-        reason = 'scene_future_or_stale'
-    elif association is None or not association.get('valid'):
-        reason = 'current_association_unavailable'
-    elif association['stamp_s'] > now or association['stamp_s'] < bundle.record['as_of']:
-        reason = 'current_association_time_mismatch'
-    elif (association.get('measurement_stamp_s') is None or
-          not 0 <= now-association['measurement_stamp_s'] <= max_association_age):
-        reason = 'current_association_future_or_stale'
-    elif any(association.get(key) != bundle.record['prior'].get(key) for key in (
-            'map_id','asset_fingerprint','map_frame','local_frame','local_session_id','local_generation',
-            'association_session','association_generation','coverage_fingerprint')):
-        reason = 'association_binding_changed'
-    return dict(ready=reason is None,reason=reason)

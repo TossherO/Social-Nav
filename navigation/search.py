@@ -20,7 +20,12 @@ def _inputs(inputs, *, now, clock_domain):
     geometry=inputs.get('geometry');global_grid=inputs.get('global_grid');scene=inputs.get('scene')
     if geometry is None or global_grid is None:raise ValueError('search_geometry_or_map_unavailable')
     if scene is not None:
-        scene.verify();local=scene.geometry
+        from navigation.planning.overlay import flat_navigation
+        if flat_navigation(scene.geometry):
+            asset = inputs.get('static_asset')
+            local = scene.verify_navigation(now=now,asset=asset,check_asset=asset is not None)
+        else:
+            local = scene.verify().geometry
         if (scene.record['as_of']!=stamp or scene.record['clock_domain']!=clock_domain or
                 scene.record['geometry']['status']!='valid' or scene.record['localization']['status']!='valid'):
             raise ValueError('search_scene_source_mismatch')
@@ -247,7 +252,7 @@ def follow_candidates(scene, asset, geometry, last=None, *, anchor=None, margin=
         transform=np.asarray(record['prior'].get('map_from_local'),dtype=float)
         if matrix.shape==(4,4) and transform.shape==(4,4) and np.isfinite(matrix).all() and np.isfinite(transform).all():
             local_pose=geometry.pose(matrix);map_pose=geometry.pose(transform@matrix)
-            inputs=dict(stamp_s=stamp,clock_domain=record['clock_domain'],scene=scene,geometry=geometry,
+            inputs=dict(stamp_s=stamp,clock_domain=record['clock_domain'],scene=scene,geometry=geometry,static_asset=asset,
                         global_grid=navigation_grid(asset),local_pose=local_pose,pose=map_pose)
             search_anchor=map_pose[:2] if anchor is None else anchor
             try:

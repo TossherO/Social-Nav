@@ -140,8 +140,8 @@ def query_geometry(snapshot, points, *, frame):
                 row['ground_estimated']=bool(layers['ground_estimated'][y,x])
                 row['ground_height_source']=('estimated_manual_plane' if row['ground_estimated'] else
                     'supported' if layers['ground_support'][y,x] and row['ground_z'] is not None else 'unavailable')
-            row['coverage'] = float(layers['coverage'][y,x])
-            seen = float(layers['last_observed'][y,x])
+            row['coverage'] = float(layers['coverage'][y,x]) if 'coverage' in layers else None
+            seen = float(layers['last_observed'][y,x]) if 'last_observed' in layers else np.nan
             row['last_observed_s'] = seen if np.isfinite(seen) else None
             if 'near_field_free' in layers:
                 row['historical_free']=bool(layers['near_field_free'][y,x])

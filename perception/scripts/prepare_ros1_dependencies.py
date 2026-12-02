@@ -36,7 +36,7 @@ def main():
     args = parser.parse_args()
     if ROOT not in OUTPUT.resolve().parents:
         raise ValueError('Build output must resolve inside the project before writing dependencies')
-    mapping = args.profile in ('mapping', 'environment', 'all')
+    mapping = args.profile in ('mapping', 'all')
     record = json.loads((CACHE / 'roll_dependencies.json').read_text()) if mapping else None
     prefix = OUTPUT / 'dependencies/roll'
     if mapping and not (prefix / '.prepared').exists():

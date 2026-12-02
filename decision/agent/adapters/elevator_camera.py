@@ -17,11 +17,12 @@ class ElevatorCamera:
         self.scan=None
         self.error=None
 
-    def start(self, base_from_lidar):
+    def start(self, base_from_lidar, *, ros_master_uri):
         if self.process is not None:raise ValueError('Camera bridge already started')
         self.process=subprocess.Popen(
-            ['bash','-c','source perception/scripts/ros1_env.sh && exec /usr/bin/python3 -B -m decision.agent.workflows.elevator_camera "$@"',
-             'elevator-sensors','--base-from-lidar',json.dumps(base_from_lidar.tolist(),allow_nan=False)],
+            ['bash','-c','source perception/scripts/ros1_env.sh && exec env "$@"',
+             'elevator-sensors','ROS_MASTER_URI='+ros_master_uri,'/usr/bin/python3','-B','-m',
+             'decision.agent.workflows.elevator_camera','--base-from-lidar',json.dumps(base_from_lidar.tolist(),allow_nan=False)],
             stdout=subprocess.PIPE,text=True,bufsize=1)
         self.thread=threading.Thread(target=self._read,daemon=True,name='elevator-camera')
         self.thread.start()

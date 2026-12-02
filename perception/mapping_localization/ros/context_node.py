@@ -47,7 +47,8 @@ def main():
     from geometry_msgs.msg import PoseStamped
     rospy.init_node('localization_context')
     import yaml
-    config = yaml.safe_load(Path(rospy.get_param('~config')).read_text())
+    config_path = Path(__file__).resolve().parents[2]/'environment/configs/environment.yaml'
+    config = yaml.safe_load(config_path.read_text())
     mode = rospy.get_param('~mode')
     source = ('fast_lio' if mode == 'odometry' else 'roll_fast_lio')
     if rospy.get_param('/stationary_imu/enabled', False):

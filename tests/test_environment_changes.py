@@ -26,68 +26,30 @@ class ChangeTests(unittest.TestCase):
         self.config=load_config()
         self.association=dict(map_from_local=np.eye(4).tolist(),association_session='a',association_generation=0)
 
-    def test_confirmed_free_keeps_its_measurement_and_new_hits_revoke_it(self):
-        from perception.environment.free_memory import ConfirmedFreeMemory, LAYER
+    def test_historical_confirmed_free_checks_time_and_identity(self):
+        from perception.environment.free_memory import LAYER, remembered_free
+        from perception.environment.scene import assemble_scene
+        from tests.test_environment_navigation import observation, prior_asset
+        from tests.test_environment_support import historical_support
 
-        memory=ConfirmedFreeMemory()
-        source=asset()
-        def snapshot(stamp, value, *, source_stamp=None, x=0., generation=0, inherited=False):
-            cells=np.full((60,60),-1,np.int8)
-            ix=30-round(x/.1)
-            if 0<=ix<60:
-                cells[30,ix]=value
-            grid=evidence(cells,stamp,generation)
-            grid.metadata.update(origin_xy=[x,0.],navigation_fusion={'test':True},association=dict(
-                self.association,valid=True,map_id='map-a',map_frame='map'))
-            grid.layers.update(navigation_occupancy=cells,near_field_free=np.full(cells.shape,inherited))
-            if source_stamp is not None:
-                grid.layers['last_observed'][:]=source_stamp
-            return grid
-
-        first=memory.update(snapshot(10.,0),source)
-        memory.update(snapshot(30.,-1,x=4.),source)
-        returned=memory.update(snapshot(40.,-1),source)
-        self.assertEqual(returned.layers[LAYER][30,30],10.)
-        hit=memory.update(snapshot(41.,100),source)
-        self.assertFalse(np.isfinite(hit.layers[LAYER][30,30]))
-        stale=memory.update(snapshot(42.,0,source_stamp=40.5),source)
-        self.assertFalse(np.isfinite(stale.layers[LAYER][30,30]))
-        inherited=memory.update(snapshot(43.,0,inherited=True),source)
-        self.assertFalse(np.isfinite(inherited.layers[LAYER][30,30]))
-        cleared=memory.update(snapshot(44.,0),source)
-        self.assertEqual(cleared.layers[LAYER][30,30],44.)
-        self.assertEqual(first.layers[LAYER][30,30],10.)
-        reset=memory.update(snapshot(45.,-1,generation=1),source)
-        self.assertFalse(np.isfinite(reset.layers[LAYER][30,30]))
-
-    def test_confirmed_free_rejects_old_measurements_after_a_raw_hit_without_fusion(self):
-        from perception.environment.free_memory import ConfirmedFreeMemory, LAYER
-
-        def snapshot(stamp, cell, *, fusion=True, measured=None):
-            cells = np.full((60, 60), -1, np.int8)
-            cells[30, 30] = cell
-            grid = evidence(cells, stamp)
-            grid.metadata['association'] = dict(self.association, valid=True, map_id='map-a', map_frame='map')
-            if fusion:
-                grid.metadata['navigation_fusion'] = {'test': True}
-                grid.layers['navigation_occupancy'] = cells
-            if measured is not None:
-                grid.layers['last_observed'][30, 30] = measured
-            return grid
-
-        memory, source = ConfirmedFreeMemory(), asset()
-        first = memory.update(snapshot(10., 0), source)
-        self.assertEqual(first.layers[LAYER][30, 30], 10.)
-        hit = memory.update(snapshot(11., 100, fusion=False), source)
-        self.assertNotIn(LAYER, hit.layers)
-        repeated_stamp = memory.update(snapshot(11., 0, measured=10.5), source)
-        self.assertEqual(repeated_stamp.layers[LAYER][30, 30], -np.inf)
-        recovered = memory.update(snapshot(12., -1), source)
-        self.assertEqual(recovered.layers[LAYER][30, 30], -np.inf)
-        stale = memory.update(snapshot(13., 0, measured=10.5), source)
-        self.assertEqual(stale.layers[LAYER][30, 30], -np.inf)
-        fresh = memory.update(snapshot(14., 0), source)
-        self.assertEqual(fresh.layers[LAYER][30, 30], 14.)
+        source = prior_asset()
+        raw = historical_support(observation(), source)
+        association = raw.metadata['association']
+        identity = [raw.metadata['session_id'], raw.metadata['generation'], raw.metadata['frame_id'],
+                    association['map_id'], association['map_frame'], association['association_session'],
+                    association['association_generation'], association.get('map_revision'),
+                    source.manifest['snapshot_id'], source.manifest['layers_sha256']]
+        raw.metadata['confirmed_free_memory'] = dict(identity=identity, as_of=10.)
+        raw.layers[LAYER] = np.full((60, 60), -np.inf)
+        raw.layers[LAYER][30, 30] = 8.
+        current = assemble_scene(raw, clock_domain='synthetic', settings=self.config['scene'])
+        self.assertEqual(remembered_free(current, asset=source)[30, 30], 8.)
+        self.assertIsNone(remembered_free(current, asset=source, now=11.))
+        raw.layers[LAYER][30, 30] = 11.
+        with self.assertRaisesRegex(ValueError, 'Invalid confirmed-free evidence'):
+            remembered_free(current, asset=source)
+        identity[1] = 1
+        self.assertIsNone(remembered_free(current, asset=source))
 
     def test_working_map_applies_remembered_free_to_unknown_and_occupied(self):
         cells=np.zeros((60,60),np.int8);cells[30,30]=-1;cells[34,34]=100

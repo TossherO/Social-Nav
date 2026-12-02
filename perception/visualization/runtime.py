@@ -216,7 +216,8 @@ class RuntimeDisplay:
     def frozen_basemap(self,paused,snapshot=None,*,row=None,grid=None,review_epoch=None):
         self.buffer.frozen_basemap(paused,snapshot,row,grid=grid,review_epoch=review_epoch)
 
-    def navigation(self,result,reference,request,scene,row,control,reason,*,now,clock_domain,clock_rate,clock_mono,grid=None,goal_hint=None,search_map=None):
+    def navigation(self,result,reference,request,scene,row,control,reason,*,now,clock_domain,clock_rate,clock_mono,
+                   grid=None,goal_hint=None,search_map=None,route_visited_count=None):
         # Finalized results are replaced, never mutated after publication.
         if self.buffer.settings['navigation_hz']==0:return
         def make_item():
@@ -225,7 +226,8 @@ class RuntimeDisplay:
             if self.subscribed(*NAVIGATION_TOPICS,'reference_search_map','basemap_source') or show_risk:
                 from .navigation import display_packet
                 packet=display_packet(result,reference,request,scene,row,control,reason,
-                    now=now,clock_domain=clock_domain,clock_rate=clock_rate,clock_mono=clock_mono,goal_hint=goal_hint,search_map=search_map)
+                    now=now,clock_domain=clock_domain,clock_rate=clock_rate,clock_mono=clock_mono,goal_hint=goal_hint,
+                    search_map=search_map,route_visited_count=route_visited_count)
                 if show_risk and scene is not None:
                     # Only keep immutable host metadata, without retaining device-backed grids.
                     packet['risk_source']=(scene.record,scene.geometry.metadata)
@@ -790,6 +792,21 @@ class RuntimeDisplay:
         if view['goal'] is not None and np.isfinite(view['goal_z']):
             add('goal',2,'sphere',(.75,.4,1.,1.),(.25,.25,.25),
                 position=(view['goal'][0],view['goal'][1],view['goal_z']+.1))
+        route=view.get('route')
+        if route is not None:
+            visited=route['visited_count']
+            grouped={}
+            for index,(x,y,z) in enumerate(route['points']):
+                grouped.setdefault((x,y,z),[]).append(index)
+            for (x,y,z),indices in grouped.items():
+                active=visited in indices
+                passed=visited is not None and indices[-1]<visited
+                color=(1.,.68,.14,1.) if active else (.48,.56,.61,1.) if passed else (.38,.82,1.,1.)
+                add('route_waypoint',indices[0],'sphere',color,(.25,.25,.25),
+                    position=(x,y,z+.24),source_frame=route['frame_id'])
+                add('route_waypoint_label',indices[0],'text',color,(0.,0.,.32),
+                    position=(x,y,z+.52),text=' / '.join(str(index+1) for index in indices),
+                    source_frame=route['frame_id'])
         color={'ready':(.4,1.,.65,1.),'waiting':(1.,.85,.4,1.),'error':(1.,.35,.3,1.)}[view['level']]
         x,y=(0.,0.) if pose is None else pose[:2]
         add('status',3,'text',color,(0.,0.,.25),position=(x,y,view['text_z']),text=view['text'])

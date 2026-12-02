@@ -5,10 +5,12 @@ import numpy as np
 from navigation.control.tracking import load_config
 from perception.environment.context import fingerprint
 from ..tools.framework import GOAL_VALIDATOR, REGISTRATION_GOAL_VALIDATOR
+from .elevator_links import LIVE_ELEVATOR_DEPARTURES
 
 MAX_VISUAL_ADJUSTMENTS = 2
 DEFAULT_NEARBY_STOP_DISTANCE_M = .75
 EXACT_POINT_TOLERANCE_M = 1e-6
+ELEVATOR_WAITING_GOAL_ID = 'elevator-waiting-area'
 
 
 def user_quoted(quote, messages):
@@ -130,12 +132,16 @@ class TaskGoals:
             else:
                 tools=['start_local_task']
             tools.append('complete_subtask')
-            plans.append(dict(req,stage_type=stage,execution_tools=tools,monitor=self.monitor_for(req)))
+            plan=dict(req,stage_type=stage,execution_tools=tools,monitor=self.monitor_for(req))
+            if goal.get('elevator_departure_for'):
+                plan['source']='system_elevator_waiting_area'
+            plans.append(plan)
         return plans
 
-    def __init__(self, catalog, *, floor_catalogs=None):
+    def __init__(self, catalog, *, floor_catalogs=None, live_elevator=False):
         self.catalog = catalog
         self.floor_catalogs = dict(floor_catalogs or {catalog.value.get('floor_id'):catalog})
+        self.live_elevator = live_elevator
         if self.floor_catalogs.get(catalog.value.get('floor_id')) is not catalog:
             raise ValueError('Current catalog must be registered under its floor identity')
         if any(floor!=item.value.get('floor_id') for floor,item in self.floor_catalogs.items()):
@@ -150,7 +156,7 @@ class TaskGoals:
         self.catalog.require_complete()
         if self.goals:
             raise ValueError('Task requirements already recorded; replace the instruction before changing them')
-        if not isinstance(goals, list) or not 1 <= len(goals) <= 16:
+        if not isinstance(goals, list) or not 1 <= len(goals) <= 17:
             raise ValueError('Use one to sixteen ordered requirements')
         normalized=[]
         for index,goal in enumerate(goals):
@@ -168,9 +174,43 @@ class TaskGoals:
                     raise ValueError('nearby_stop must quote an explicit nearby parking permission from the user')
             except ValueError as error:
                 raise ValueError(f'goals[{index}]: {error}') from error
-        self.goals = [dict(requirement=copy.deepcopy(g), binding=fingerprint(g), status='pending',
-                           selected=None, completion=None) for g in normalized]
+        registered = []
+        imported_approaches = 0
+        for goal in normalized:
+            source = goal.get('floor_id')
+            region = LIVE_ELEVATOR_DEPARTURES.get((source, goal.get('to_floor')))
+            if goal.get('stage_type') == 'elevator' and region is not None:
+                approach = dict(kind='region',target_id=region,floor_id=source,description='乘梯前到来源楼层电梯等候区停稳')
+                previous = registered[-1]['requirement'] if registered else {}
+                previous_id = previous.get('goal_id','')
+                canonical_id = (previous_id == ELEVATOR_WAITING_GOAL_ID or
+                                previous_id.startswith(ELEVATOR_WAITING_GOAL_ID+'-') and
+                                previous_id[len(ELEVATOR_WAITING_GOAL_ID)+1:].isdigit())
+                if canonical_id and previous == dict(approach,goal_id=previous_id):
+                    # Imported canonical plans already contain this system stage.
+                    imported_approaches += 1
+                    if self.live_elevator:
+                        registered[-1]['elevator_departure_for'] = goal['goal_id']
+                elif self.live_elevator and ((previous.get('floor_id'),previous.get('kind'),previous.get('target_id')) !=
+                                             (source,'region',region)):
+                    approach_id = ELEVATOR_WAITING_GOAL_ID
+                    suffix = 2
+                    while approach_id in ids:
+                        approach_id = f'{ELEVATOR_WAITING_GOAL_ID}-{suffix}'
+                        suffix += 1
+                    ids.add(approach_id)
+                    registered.append(dict(self._pending(dict(approach,goal_id=approach_id)),
+                                           elevator_departure_for=goal['goal_id']))
+            registered.append(self._pending(goal))
+        if len(normalized) - imported_approaches > 16:
+            raise ValueError('Use one to sixteen ordered requirements')
+        self.goals = registered
         return self.snapshot()
+
+    @staticmethod
+    def _pending(requirement):
+        return dict(requirement=copy.deepcopy(requirement), binding=fingerprint(requirement),
+                    status='pending', selected=None, completion=None)
 
     def _validate_requirement(self,goal,active_floor,ids):
         GOAL_VALIDATOR.validate(goal)
@@ -211,6 +251,12 @@ class TaskGoals:
                 destination=goal.get('to_floor')
                 if len(self.floor_catalogs)<2 or destination not in self.floor_catalogs or destination==floor:
                     raise ValueError('Elevator transition requires a different registered destination floor')
+                if self.live_elevator:
+                    region = LIVE_ELEVATOR_DEPARTURES.get((floor, destination))
+                    if region is None:
+                        raise ValueError('This elevator direction is unavailable in live execution')
+                    if region not in catalog.regions:
+                        raise ValueError('Live elevator departure requires the annotated source waiting area')
                 if goal.get('semantic_conditions') or goal.get('visual_preferences'):
                     raise ValueError('Record additional visual requirements as a separate task stage')
             elif 'to_floor' in goal:

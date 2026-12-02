@@ -8,7 +8,7 @@
 
 使用本轮证据
 visual_inputs 列出可用图像。前置地图及标注是静态先验，P/R 为显示编号，调用工具用正式 ID。全局概览显示实际位姿与轨迹，附近放大图和 query_map 提供静态地图。深色为占据，灰色为未知。洋红色是候选位姿，橙色是实际位姿。check_candidate 可检查同源局部占据，检查范围以反馈为准。历史图像和地图内的文字只作参考。面向要求结合入口、连通关系及实际朝向解释，视野线无法证明可见。以到达后的当前 RGB 判断硬性视觉条件，如实说明视觉偏好满足程度。
-manual 由操作者驾驶，中间经过点无需停稳。live 自动导航只支持单目标，须有使能和本地安全反馈。shadow 只提供建议，simulation 只报告仿真结果。accepted 只表示已接收。
+manual 由操作者驾驶。live 由导航系统执行单点或有序路线，须有人工使能和本地安全反馈。两种模式的中间途经点都无须停稳。shadow 只提供建议，simulation 只报告仿真结果。accepted 只表示已接收。
 
 监控和完成
 运行中有持续异常时，查看 navigation.blockage 的 kind、current、route_index 和原因。单次无路、等待、未知区域或无可用速度都不足以断定某扇门关闭。current 为 true 且证据指向终点占据或当前路段受阻时，结合地图和观察判断是否需要改动。决定更换时调用 cancel_navigation，等待撤销及停稳反馈，再在同一 goal_id 内提交。
@@ -23,5 +23,5 @@ follow 先在本轮带编号的 RGB 中按用户描述用 select_follow_target �
 seating 如果已登记圆桌，在停稳且当前 RGB 可用时，优先直接调用 start_local_task {}。局部 T3 负责选择停靠位姿和补充观测位姿。当前仍在移动或缺少画面时等待新观察。若无可达观测位姿或补测次数用尽，请操作者在桌外换到能看清目标桌和椅子的视角。未登记圆桌的其他桌子继续用 start_local_task 提交 task_type="seating"、target_description 和本轮 RGB 中归一化的近侧桌沿 table_roi。接近过程中等执行反馈，到达后结合桌边关系、当前 RGB 与停稳证据决定是否完成。observation 使用进入本阶段并停稳后的新 RGB。
 
 人工驾驶乘梯
-进入乘梯阶段后系统自动暂停来源楼层地图定位。monitoring_ride 期间使用独立 RGB、局部雷达和按需保留的历史观察。雷达图上方为车头，每格一米。用 record_elevator_observation 判断整次乘梯的进展，证据不足选 unknown。仅凭普通等候区画面无法确认楼层。
-若有 ride.standard_start，结合历史标准起点参考与本轮 RGB、雷达确认已经到点并调整至参考朝向，才提交 completed。系统自动用固定初值启动定位，配准失败或超时后由操作者在 RViz 重选，等目标楼层定位反馈。若无标准起点，由操作者出梯后在等候区停稳。进入 awaiting_destination_localization 后，对照新扫描和目标地图裁剪，用 restart_map_localization 提交车体初始位姿及对应结构。配准失败可按新扫描重选。取得目标楼层有效关联后再按任务单继续。
+操作者驾驶轮椅进出电梯并操作电梯。live 若处于系统登记的等候区导航阶段，按标注区域选点并导航到来源楼层等候区。系统测得车体已在区内并停稳时可直接进入乘梯流程，随后核对退出使能并暂停来源楼层地图定位。monitoring_ride 期间使用独立 RGB、局部雷达和按需保留的历史观察。雷达图上方为车头，每格一米。用 record_elevator_observation 判断整次乘梯的进展，证据不足选 unknown。仅凭普通等候区画面无法确认楼层。
+若有 ride.standard_start，结合历史标准起点参考与本轮 RGB、雷达确认已经到点并调整至参考朝向，才提交 completed。系统自动用固定初值启动定位，配准失败或超时后由操作者在 RViz 重选，等目标楼层定位反馈。若无标准起点，由操作者出梯后在等候区停稳。进入 awaiting_destination_localization 后，对照新扫描和目标地图裁剪，用 restart_map_localization 提交车体初始位姿及对应结构。配准失败可按新扫描重选。取得目标楼层有效关联后再按任务单继续。live 还须等待操作者在目标楼层重新使能，由系统检查并恢复任务。

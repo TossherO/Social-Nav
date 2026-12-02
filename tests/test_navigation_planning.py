@@ -1,12 +1,8 @@
 """Geometry safety, real upstream searches, and stale-result/lifecycle boundaries."""
 import copy
-import io
 import json
 from pathlib import Path
-import sqlite3
-import tempfile
 import unittest
-from unittest.mock import patch
 import numpy as np
 from perception.environment.layers import load_config as environment_config
 from perception.environment.scene import assemble_scene
@@ -304,74 +300,6 @@ class PlanningTests(unittest.TestCase):
         self.assertEqual(Planner(legacy,geometry).query(req,asset=asset(cells))['status'],'no_path')
         cells[20:30,30]=-1
         self.assertNotEqual(Planner(self.config,geometry).query(req,asset=asset(cells))['status'],'path_found')
-
-
-class CausalSceneReplayTests(unittest.TestCase):
-    def test_invalid_pose_clears_history_even_with_the_same_local_session(self):
-        from perception.environment.replay import replay_scans
-        state=[]
-        class Evidence:
-            def __init__(self,config):pass
-            def reset(self):state.clear()
-            def update(self,points,transform,stamp,identity,**kwargs):
-                state.append(stamp)
-                snapshot=grid();snapshot.metadata['stamp_s']=stamp
-                snapshot.metadata['retained_observations']=list(state)
-                return snapshot
-            def close(self):pass
-        rows=[dict(stamp_s=t,health=2 if t==9.9 else 0,session_id='same',generation=0,frame_id='odom',
-                   child_frame_id='lidar',position=[0,0,0],quaternion_xyzw=[0,0,0,1])
-              for t in [9.7,9.8,9.9,10.,10.1]]
-        db=sqlite3.connect(':memory:');self.addCleanup(db.close)
-        db.execute('CREATE TABLE scans(stamp REAL PRIMARY KEY,payload BLOB)')
-        for stamp in [9.8,9.9,10.1]:
-            buffer=io.BytesIO();np.savez(buffer,points=np.array([[2.,0,0]]),times=np.array([stamp]),frame=np.asarray('lidar'))
-            db.execute('INSERT INTO scans VALUES (?,?)',(stamp,buffer.getvalue()))
-        with patch('perception.environment.replay.LocalEnvironmentMap',Evidence):
-            result=list(replay_scans(db,rows,{'algorithm_parameters':{'preprocess':{'blind':1.}}},
-                                     environment_config(),9.7,10.1))
-        self.assertIsNone(result[1][0])
-        self.assertEqual(result[-1][0].metadata['retained_observations'],[10.1])
-        self.assertEqual(result[-1][2]['invalid_scans'],1)
-
-    def test_raw_deskew_uses_measured_past_poses_and_excludes_future_firings(self):
-        from perception.environment.replay import rebuild_scenes
-        from scipy.spatial.transform import Rotation
-        from perception.environment.scene import SceneInputs
-        captured=[]
-        class Evidence:
-            def __init__(self,config):pass
-            def reset(self):pass
-            def update(self,points,transform,stamp,identity,**kwargs):
-                captured.append((points.copy(),kwargs['ray_origins'].copy()))
-                result=grid();result.metadata['world_from_lidar']=transform.tolist()
-                return result
-            def close(self):pass
-        with tempfile.TemporaryDirectory() as directory:
-            root=Path(directory);run=root/'run';run.mkdir()
-            rows=[]
-            for t,x,yaw in [(9.8,1.8,0.),(9.9,1.9,np.pi/4),(10.,2.,np.pi/2),(10.1,100.,np.pi)]:
-                rows.append(dict(stamp_s=t,health=0,session_id='test',generation=0,frame_id='odom',child_frame_id='lidar',
-                                 position=[x,2.,0.],quaternion_xyzw=Rotation.from_euler('z',yaw).as_quat().tolist()))
-            (run/'localization.jsonl').write_text('\n'.join(json.dumps(r) for r in rows))
-            (run/'run.json').write_text(json.dumps(dict(success=True,source='bag',bag='synthetic-not-opened',
-                playback=dict(bag_fingerprint=dict(kind='synthetic')),algorithm_parameters=dict(preprocess=dict(blind=1.)))))
-            original=grid();transform=np.asarray(original.metadata['world_from_lidar'])
-            transform[:3,:3]=Rotation.from_euler('z',np.pi/2).as_matrix();original.metadata['world_from_lidar']=transform.tolist()
-            scene=assemble_scene(original,clock_domain='synthetic',settings=environment_config()['scene']);scene.save(root/'scene')
-            def raw(command,**kwargs):
-                db=sqlite3.connect(command[-1]);db.execute('CREATE TABLE scans(stamp REAL PRIMARY KEY,payload BLOB)')
-                stream=io.BytesIO();np.savez(stream,points=np.array([[2.,0,0],[2.,0,0],[.2,0,0]]),
-                    times=np.array([9.9,10.01,9.9]),frame=np.asarray('lidar'))
-                db.execute('INSERT INTO scans VALUES (?,?)',(10.,stream.getvalue()));db.commit();db.close()
-            with patch('perception.environment.replay.subprocess.run',side_effect=raw),patch('perception.environment.replay.LocalEnvironmentMap',Evidence):
-                rebuild_scenes(run,[root/'scene'],root/'out')
-            self.assertEqual(len(captured),1)
-            np.testing.assert_allclose(captured[0][0],[[np.sqrt(2),.1-np.sqrt(2),0]],atol=1e-6)
-            np.testing.assert_allclose(captured[0][1],[[1.9,2.,0]],atol=1e-6)
-            rebuilt=SceneInputs.load(root/'out/scene')
-            self.assertEqual(rebuilt.record['derivation']['future_firings_excluded'],1)
-            self.assertNotEqual(rebuilt.record['input_fingerprint'],scene.record['input_fingerprint'])
 
 
 if __name__ == '__main__': unittest.main()

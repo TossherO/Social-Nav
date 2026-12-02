@@ -17,10 +17,9 @@ using Key = uint64_t;
 Key pack(const octomap::OcTreeKey& k) { return (Key(k[0])<<32)|(Key(k[1])<<16)|Key(k[2]); }
 octomap::OcTreeKey unpack(Key k) { return octomap::OcTreeKey((k>>32)&65535,(k>>16)&65535,k&65535); }
 struct Voxel {
-    float log_odds=0, highest_hit=-INFINITY;
+    float log_odds=0;
     double stamp=0, hit_stamp=0, ordinary_stamp=-INFINITY;
     PointEvidence evidence=OrdinaryHit;
-    bool last_free_ray=false;
 };
 struct Votes {
     int hits=0, free=0;
@@ -31,7 +30,7 @@ struct Tree {
     // Use OctoMap's key/ray/sensor model with directly erasable bounded evidence.
     // This avoids old OctoMap's partial-node deletion path and stale evidence.
     std::unordered_map<Key,Voxel> seen;
-    // Allocated only by offline static fusion; online CPU/CUDA semantics stay unchanged.
+    // Count independent survey observations when static review is requested.
     std::unordered_map<Key,Votes> votes;
     double vote_interval=0, ray_end_margin=0, obstacle_ttl=INFINITY;
     bool hit_invalidates_free=false;
@@ -65,7 +64,6 @@ bool rayMayTouchBox(const octomap::point3d& a, const octomap::point3d& b, const 
 }
 extern "C" {
 int sn_occupancy_uncertain_person_hits() { return 1; }
-int sn_occupancy_lower_boundary_returns() { return 1; }
 const char* sn_occupancy_error() { return error.c_str(); }
 void* sn_occupancy_new(double resolution) {
     try { return new Tree(resolution); } catch(const std::exception& e) { error=e.what(); return nullptr; }
@@ -136,8 +134,7 @@ int sn_occupancy_update_masked(void* ptr, const float* xyz, int n, const double*
                 it=t.seen.erase(it);
             } else ++it;
         }
-        std::unordered_set<Key> hits, moving_hits, unconfirmed_hits, omitted_hits, misses;
-        std::unordered_map<Key,float> hit_heights;
+        std::unordered_set<Key> hits, moving_hits, unconfirmed_hits, misses;
         std::unordered_set<Key> review_free, physical_hits;
         octomap::KeyRay ray;
         for(int i=0;i<n;++i) {
@@ -149,17 +146,12 @@ int sn_occupancy_update_masked(void* ptr, const float* xyz, int n, const double*
             octomap::OcTreeKey key;
             if(length<=maxrange && inside(p,box) && t.octree.coordToKeyChecked(p,key)) {
                 const auto packed=pack(key);
-                if(!(transient && transient[i]==MovablePersonHit && omit_transient)) {
-                    auto entry=hit_heights.emplace(packed,p.z());
-                    if(!entry.second)entry.first->second=std::max(entry.first->second,p.z());
-                }
-                if(t.vote_interval>0) physical_hits.insert(pack(key));
+                if(t.vote_interval>0) physical_hits.insert(packed);
                 if(transient && transient[i]==UnconfirmedHit) {
-                    unconfirmed_hits.insert(pack(key));
+                    unconfirmed_hits.insert(packed);
                 } else if(transient && transient[i]==MovablePersonHit) {
-                    if(!omit_transient) moving_hits.insert(pack(key));
-                    else omitted_hits.insert(pack(key));
-                } else hits.insert(pack(key));
+                    if(!omit_transient) moving_hits.insert(packed);
+                } else hits.insert(packed);
             }
             if(ray_stride<=0 || i%ray_stride) continue;
             if(length>maxrange) p=sensor+(p-sensor)*(maxrange/length);
@@ -187,13 +179,10 @@ int sn_occupancy_update_masked(void* ptr, const float* xyz, int n, const double*
                 std::min(t.octree.getClampingThresMaxLog(),
                     v.log_odds+(hit?t.octree.getProbHitLog():t.octree.getProbMissLog())));
             v.stamp=stamp;
-            v.last_free_ray=!hit;
             if(hit) {
-                v.highest_hit=std::max(v.highest_hit,hit_heights.at(key));
                 v.evidence=evidence;v.hit_stamp=stamp;
                 if(evidence==OrdinaryHit)v.ordinary_stamp=stamp;
             }
-            if(v.log_odds<=0.f)v.highest_hit=-INFINITY;
         };
         for(const auto k:misses) if(!hits.count(k) && !moving_hits.count(k) && !unconfirmed_hits.count(k)) {
             update(k,false);
@@ -201,11 +190,6 @@ int sn_occupancy_update_masked(void* ptr, const float* xyz, int n, const double*
         for(const auto k:moving_hits) if(!hits.count(k) && !unconfirmed_hits.count(k)) update(k,true,MovablePersonHit);
         for(const auto k:unconfirmed_hits) if(!hits.count(k)) update(k,true,UnconfirmedHit);
         for(const auto k:hits) update(k,true);
-        for(const auto k:omitted_hits) {
-            // A physical return still invalidates free proof when its occupancy is tracked separately.
-            auto found=t.seen.find(k);
-            if(found!=t.seen.end()) found->second.last_free_ray=false;
-        }
         if(t.static_retention) {
             for(const auto k:hits)
                 if(!inside(t.octree.keyToCoord(unpack(k)),box)) t.outside_hits.push_back(k);
@@ -249,119 +233,6 @@ int sn_occupancy_read(void* ptr, float* output, int capacity, double stamp) {
             output[5*i+4]=stamp-item.second.stamp; ++i;
         }
         return i;
-    } catch(const std::exception& e) { error=e.what(); return -1; }
-}
-static int check_free_ray_columns(void* ptr, const int32_t* columns, const double* cutoff,
-    int n, double free_probability, uint8_t* out, bool clear_hits) {
-    auto& t=*static_cast<Tree*>(ptr);
-    for(int i=0;i<n;++i) {
-        const int32_t* key=columns+4*i;
-        const int x=key[0], y=key[1], first=key[2], count=key[3];
-        bool clear=x>=-32768 && x<32768 && y>=-32768 && y<32768 &&
-            first>=-32768 && first<32768 && count>0 && count<=32768-first;
-        for(int z=first;clear && z<first+count;++z) {
-            const auto found=t.seen.find(pack(octomap::OcTreeKey(x+32768,y+32768,z+32768)));
-            if(found==t.seen.end()) { clear=false; break; }
-            const auto& v=found->second;
-            const float probability=1.f-1.f/(1.f+std::exp(v.log_odds));
-            clear=v.last_free_ray && v.stamp>cutoff[i] && (clear_hits || probability<=float(free_probability));
-        }
-        if(clear && clear_hits) for(int z=first;z<first+count;++z) {
-            auto& v=t.seen.at(pack(octomap::OcTreeKey(x+32768,y+32768,z+32768)));
-            v.log_odds=std::min(v.log_odds,float(std::log(free_probability/(1.-free_probability)))-1e-5f);
-            v.ordinary_stamp=-INFINITY;v.highest_hit=-INFINITY;
-        }
-        out[i]=clear;
-    }
-    return 0;
-}
-int sn_occupancy_free_ray_columns(void* ptr,const int32_t* columns,const double* cutoff,
-    int n,double free_probability,uint8_t* out) {
-    return check_free_ray_columns(ptr,columns,cutoff,n,free_probability,out,false);
-}
-int sn_occupancy_clear_observed_columns(void* ptr,const int32_t* columns,const double* cutoff,
-    int n,double free_probability,uint8_t* out) {
-    return check_free_ray_columns(ptr,columns,cutoff,n,free_probability,out,true);
-}
-// Exclusive person columns: ordinary occupied evidence always wins.
-int sn_occupancy_person_columns(void* ptr,const double* floor,int height,int width,
-    const double* origin,const double* p,double stamp,const double* endpoints,const uint8_t* moving,int n,uint8_t* out) {
-    try {
-        auto& t=*static_cast<Tree*>(ptr);std::vector<uint8_t> tags(height*width,0);
-        auto mark=[&](double x,double y,double z,bool person) {
-            int ix=std::floor((x-origin[0])/p[0]),iy=std::floor((y-origin[1])/p[0]);
-            if(ix<0 || ix>=width || iy<0 || iy>=height)return;
-            int i=iy*width+ix;double h=z-floor[i];
-            if(std::isfinite(h) && h>=p[1] && h<=p[2])tags[i]|=person?1:2;
-        };
-        for(const auto& item:t.seen) {
-            float probability=1.f-1.f/(1.f+std::exp(item.second.log_odds));
-            if(probability<float(p[3]))continue;
-            auto xyz=t.octree.keyToCoord(unpack(item.first));
-            int ix=std::floor((xyz.x()-origin[0])/p[0]),iy=std::floor((xyz.y()-origin[1])/p[0]);
-            if(ix<0 || ix>=width || iy<0 || iy>=height)continue;
-            int i=iy*width+ix;
-            const double h=lower_boundary_height(double(xyz.z())-floor[i],item.second.highest_hit,floor[i],p[0],p[1]);
-            if(std::isfinite(h) && h>=p[1] && h<=p[2])
-                tags[i]|=item.second.evidence==MovablePersonHit && stamp-item.second.ordinary_stamp>t.obstacle_ttl?1:2;
-        }
-        for(int j=0;j<n;++j)mark(endpoints[3*j],endpoints[3*j+1],endpoints[3*j+2],moving && moving[j]==MovablePersonHit);
-        for(int i=0;i<height*width;++i)out[i]=tags[i]==1;
-        return 0;
-    } catch(const std::exception& e) { error=e.what();return -1; }
-}
-// Project directly from resident evidence. Channel-major output:
-// occupancy, observed, last_observed, coverage, obstacle_min_z, obstacle_max_z.
-int sn_occupancy_project(void* ptr, const double* floor, const uint8_t* support,
-    const int32_t* required, int height, int width, const double* origin,
-    const double* p, double stamp, const double* endpoints, int n, double* out) {
-    try {
-        auto& t=*static_cast<Tree*>(ptr);
-        const int size=height*width, bins=std::ceil((p[2]-p[1])/p[0])+1;
-        std::vector<uint8_t> free(size*bins,0);
-        for(int i=0;i<size;++i) {
-            out[i]=-1; out[size+i]=0; out[2*size+i]=-INFINITY;
-            out[3*size+i]=0; out[4*size+i]=INFINITY; out[5*size+i]=-INFINITY;
-        }
-        auto cell=[&](double x,double y) {
-            const int ix=std::floor((x-origin[0])/p[0]), iy=std::floor((y-origin[1])/p[0]);
-            return ix>=0 && ix<width && iy>=0 && iy<height ? iy*width+ix : -1;
-        };
-        auto hit=[&](int i,double h) {
-            out[i]=100; out[4*size+i]=std::min(out[4*size+i],h); out[5*size+i]=std::max(out[5*size+i],h);
-        };
-        for(const auto& item:t.seen) {
-            const auto xyz=t.octree.keyToCoord(unpack(item.first));
-            const int i=cell(xyz.x(),xyz.y()); if(i<0) continue;
-            out[size+i]=1;
-            const float age=stamp-item.second.stamp;
-            out[2*size+i]=std::max(out[2*size+i],stamp-double(age));
-            const double h=p[6] ? double(float(xyz.z()-float(floor[i]))) : double(xyz.z())-floor[i];
-            if(!std::isfinite(floor[i])) continue;
-            const int first=std::ceil((floor[i]+p[1])/p[0]-.5-1e-5);
-            const int last=std::floor((floor[i]+p[2])/p[0]-.5+1e-5);
-            const int key=std::llround(double(xyz.z())/p[0]-.5);
-            if(key<first-1 || key>last)continue;
-            const float probability=1.f-1.f/(1.f+std::exp(item.second.log_odds));
-            if(probability>=float(p[3])) {
-                const double measured=lower_boundary_height(h,item.second.highest_hit,floor[i],p[0],p[1]);
-                if(measured==h ? key>=first : measured>=p[1] && measured<=p[2])hit(i,measured);
-            }
-            if(probability<=float(p[4]) && key>=first) {
-                free[i*bins+key-first]=1;
-            }
-        }
-        for(int i=0;i<size;++i) {
-            int count=0; for(int z=0;z<bins;++z) count+=free[i*bins+z];
-            out[3*size+i]=float(std::min(1.,double(count)/required[i]));
-            if(out[3*size+i]>=float(p[5]) && support[i] && out[i]!=100) out[i]=0;
-        }
-        for(int j=0;j<n;++j) {
-            int i=cell(endpoints[3*j],endpoints[3*j+1]); if(i<0) continue;
-            const double h=endpoints[3*j+2]-floor[i];
-            if(std::isfinite(h) && h>=p[1] && h<=p[2]) hit(i,h);
-        }
-        return t.seen.size();
     } catch(const std::exception& e) { error=e.what(); return -1; }
 }
 }

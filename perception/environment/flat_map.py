@@ -1,4 +1,4 @@
-"""Rolling two-dimensional scan evidence for ordinary mapped navigation."""
+"""Rolling two-dimensional scan evidence and mapped navigation projection."""
 
 from dataclasses import dataclass
 from functools import lru_cache
@@ -8,12 +8,14 @@ import numpy as np
 from numba import njit, types
 from scipy.ndimage import binary_propagation, distance_transform_edt, uniform_filter
 
-from perception.detection_tracking.inference.geometry import validate_transform
+from perception.detection_tracking.inference.geometry import transform_boxes, validate_boxes, validate_transform
 from .context import fingerprint
+from .dynamic import people_boxes
 from .geometry import shift_array
 from .layers import GridSnapshot, load_config
 from .navigation import NAVIGATION_DTYPES, association_reason, manual_free_cells
-from .obstacle_memory import EXPIRY_LAYER
+from .obstacle_memory import EXPIRY_LAYER, HIT_TIME_TOLERANCE_S, OBSTACLE_TIMING_DEFAULTS
+from .person_objects import ownership_record, point_owners
 
 
 METHOD = 'flat_static_map'
@@ -25,21 +27,20 @@ FLOOR_SUPPORT_RADIUS_M = .55
 OBSTACLE_CLEAR_WINDOW_S = .5
 
 
-def _manual_floor(cells, requested, supported, floor, observed_height, dates, steep, resolution):
-    """Use nearby surveyed ground reachable through known flat free cells."""
+def _manual_floor(cells, requested, supported, floor, observed_height, dates, resolution):
+    """Use nearby surveyed ground reachable through known free cells."""
     approved = requested & supported
     reference_stamp = np.full(cells.shape,-np.inf)
     samples = supported & ~requested & (cells == 0) & np.isfinite(dates)
     if not samples.any():
         return approved, reference_stamp
-    # A connected neighborhood excludes hard walls, unknown strips and
-    # already identified grade changes without reading display estimates.
-    passable = (cells == 0) & ~steep
+    # A connected neighborhood excludes hard walls and unknown strips.
+    passable = cells == 0
     radius = int(np.ceil(FLOOR_SUPPORT_RADIUS_M/resolution))
     dy, dx = np.ogrid[-radius:radius+1,-radius:radius+1]
     disk = (dx*dx+dy*dy)*resolution**2 <= FLOOR_SUPPORT_RADIUS_M**2
     y_max, x_max = cells.shape
-    for y, x in zip(*np.nonzero(requested & ~supported & ~steep)):
+    for y, x in zip(*np.nonzero(requested & ~supported)):
         y0, y1 = max(0,y-radius), min(y+radius+1,y_max)
         x0, x1 = max(0,x-radius), min(x+radius+1,x_max)
         area = np.s_[y0:y1,x0:x1]
@@ -98,37 +99,22 @@ class FlatPrior:
         if not sample.any():
             return cls(cells, np.asarray(grid.metadata['origin_xy']), resolution, empty, sample,
                        sample, sample, measured,np.full(cells.shape,-np.inf))
-        # Smooth only for the grade check. Measure endpoint heights using the
-        # surveyed local surface so floor drift does not become an obstacle.
+        # Detect local height outliers while retaining the measured floor.
         window = max(3, 2*round(.20/resolution)+1)
         weights = uniform_filter(sample.astype(np.float32), window, mode='constant')
         sums = uniform_filter(np.where(sample, z, 0).astype(np.float32), window, mode='constant')
         smooth = np.divide(sums, weights, out=empty.copy(), where=weights > .18)
-        grade_window = max(3, 2*round(.45/resolution)+1)
-        grade_weights = uniform_filter(sample.astype(np.float32),grade_window,mode='constant')
-        grade_sums = uniform_filter(np.where(sample,z,0).astype(np.float32),grade_window,mode='constant')
-        grade_surface = np.divide(grade_sums,grade_weights,out=empty.copy(),where=grade_weights > .25)
-        step = max(1, round(.80/resolution))
-        steep = np.zeros(cells.shape, bool)
-        for axis in (0, 1):
-            low = [slice(None), slice(None)]
-            high = low.copy()
-            low[axis], high[axis] = slice(None, -step), slice(step, None)
-            low, high = tuple(low), tuple(high)
-            slope = np.abs(grade_surface[high]-grade_surface[low]) > .085*step*resolution
-            steep[low] |= slope
-            steep[high] |= slope
-        trusted = sample & ~steep & np.isfinite(smooth) & (np.abs(z-smooth) <= .12)
+        trusted = sample & np.isfinite(smooth) & (np.abs(z-smooth) <= .12)
         floor = np.where(trusted, z, np.nan).astype(np.float32)
         if trusted.any():
             distance, indices = distance_transform_edt(~trusted, return_indices=True)
             # Nearby unmeasured cells get a classification datum, but only
             # actual local ground/ray evidence may make these cells free.
-            use = ~sample & ~steep & (distance*resolution <= FLOOR_SUPPORT_RADIUS_M)
+            use = ~sample & (distance*resolution <= FLOOR_SUPPORT_RADIUS_M)
             floor[use] = z[indices[0][use], indices[1][use]]
         requested = manual_free_cells(grid)
         manual, manual_time = _manual_floor(cells,requested,trusted,floor,
-                                          np.where(estimated,np.nan,z),measured,steep,resolution)
+                                          np.where(estimated,np.nan,z),measured,resolution)
         floor[requested & ~manual] = np.nan
         return cls(cells, np.asarray(grid.metadata['origin_xy']), resolution, floor,
                    trusted, trusted & (cells == 0) & np.isfinite(measured), manual, measured, manual_time)
@@ -178,7 +164,7 @@ class _HitBands:
 
 @njit(nogil=True, cache=True)
 def _ray_columns(endpoints, origins, selected, floor, origin, resolution, lower, upper, bins,
-                 offsets, hit_heights):
+                 offsets, hit_heights, targets):
     """Measure this scan's full-column coverage and crossings of actual hit heights."""
     height, width = floor.shape
     words = (bins + 63) // 64
@@ -203,23 +189,25 @@ def _ray_columns(endpoints, origins, selected, floor, origin, resolution, lower,
         enter = 0.
         while enter < 1. and (ix != ex or iy != ey):
             leave = min(next_x, next_y, 1.)
-            if (leave > enter+1e-8 and 0 <= ix < width and 0 <= iy < height
+            if (leave > enter+1e-8 and 0 <= ix < width and 0 <= iy < height and targets[iy, ix]
                     and np.isfinite(floor[iy, ix])):
                 za, zb = start[2]+dz*enter, start[2]+dz*leave
-                lo, hi = min(za, zb)-floor[iy, ix], max(za, zb)-floor[iy, ix]
+                low_z, high_z = min(za, zb), max(za, zb)
+                lo, hi = low_z-floor[iy, ix], high_z-floor[iy, ix]
                 if lo <= upper and hi >= lower:
                     cell = iy * width + ix
                     for row in range(offsets[cell], offsets[cell+1]):
                         bottom, top = hit_heights[row, 0], hit_heights[row, 1]
                         # Equivalent transformed float32 heights can differ by an ULP.
-                        if lo-1e-6 <= bottom <= hi+1e-6:
+                        if low_z-1e-6 <= bottom <= high_z+1e-6:
                             crossed[row, 0] = True
-                        if lo-1e-6 <= top <= hi+1e-6:
+                        if low_z-1e-6 <= top <= high_z+1e-6:
                             crossed[row, 1] = True
-                    first = min(bins-1, max(0, math.floor((lo-lower)/resolution)))
-                    last = min(bins-1, math.floor((hi-lower)/resolution))
-                    for b in range(first, last+1):
-                        coverage[b//64, iy, ix] |= np.uint64(1) << np.uint64(b%64)
+                    if targets[iy, ix] & 1:
+                        first = min(bins-1, max(0, math.floor((lo-lower)/resolution)))
+                        last = min(bins-1, math.floor((hi-lower)/resolution))
+                        for b in range(first, last+1):
+                            coverage[b//64, iy, ix] |= np.uint64(1) << np.uint64(b%64)
             if next_x <= leave:
                 ix += step_x
                 next_x += stride_x
@@ -229,12 +217,7 @@ def _ray_columns(endpoints, origins, selected, floor, origin, resolution, lower,
             if not (0 <= ix < width and 0 <= iy < height):
                 break
             enter = leave
-    complete = np.ones(floor.shape, np.bool_)
-    for word in range(words):
-        bits = min(64, bins - 64*word)
-        required = np.uint64(0xffffffffffffffff) >> np.uint64(64 - bits)
-        complete &= coverage[word] == required
-    return complete, crossed
+    return coverage, crossed
 
 
 @njit(nogil=True, cache=True)
@@ -330,17 +313,17 @@ def _project(origin, size, resolution, transform, reference, prior_origin, prior
             elif updated:
                 state[y, x] = CURRENT_HIT if current[y, x] else RETAINED
                 times[y, x] = seen
-            elif waiting:
-                state[y, x] = PENDING
             elif local_free:
                 state[y, x] = LOCAL_FREE
             elif free:
                 state[y, x] = MANUAL_FREE if approved else STATIC_FREE
                 times[y, x] = oldest if not approved else np.nan
+            elif waiting:
+                state[y, x] = PENDING
     return state, times, raw, pending, local_floor, surveyed, current, conflict
 
 
-def _reference(model, sensor, stamp, replay_fixed, band):
+def _reference(model, sensor, stamp, replay_fixed, band, *, measured_only=False):
     ij = np.floor((sensor[:2]-model.origin)/model.resolution).astype(int)
     radius = round(.8/model.resolution)
     x, y = ij
@@ -350,24 +333,35 @@ def _reference(model, sensor, stamp, replay_fixed, band):
     area = np.s_[max(0,y-radius):y+radius+1, max(0,x-radius):x+radius+1]
     floor = model.floor[area]
     measured = model.measured[area].copy()
-    manual = model.manual[area]
     if not replay_fixed:
         measured &= model.dates[area] <= stamp
-        manual = manual & (model.manual_support_stamp[area] <= stamp)
-    valid = measured | manual
+    valid = measured
+    if not measured_only:
+        manual = model.manual[area]
+        if not replay_fixed:
+            manual = manual & (model.manual_support_stamp[area] <= stamp)
+        valid |= manual
     valid &= (sensor[2]-floor >= band[0]) & (sensor[2]-floor <= band[1])
     if valid.any():
         return float(np.median(floor[valid]))
     return None
 
 
-def _expected_geometry(meta, model, config, replay_fixed):
+def _expected_geometry(meta, model, config, replay_fixed, *, measured_only=False):
     transform = np.asarray(meta['association']['map_from_local'])
-    lidar = transform @ np.asarray(meta['world_from_lidar'])
+    lidar = transform @ validate_transform(meta['world_from_lidar'])
     stamp = meta['stamp_s']
     altitude = _reference(model, lidar[:3, 3], stamp, replay_fixed,
-                          (config['ground_min_below_sensor_m'], config['ground_max_below_sensor_m']))
+                          (config['ground_min_below_sensor_m'], config['ground_max_below_sensor_m']),
+                          measured_only=measured_only)
     return transform, lidar, altitude
+
+
+def has_measured_floor_reference(metadata, asset):
+    """Check for a dated surveyed floor in the same area and height band as the map reference."""
+    _, _, altitude = _expected_geometry(metadata, asset.flat_prior, _verification_settings(),
+                                        replay_fixed=False, measured_only=True)
+    return altitude is not None
 
 
 def _project_window(meta, model, transform, altitude, config, replay_fixed, dynamic, dynamic_time):
@@ -403,13 +397,52 @@ def _map_window(model, lidar, size, resolution, maximum_height):
     return crop, window
 
 
+def _matched_detections(people, meta, config, clock_domain, observation_id, stamp_ns):
+    """Use current measured 3D boxes with a confirmed track in the same scan."""
+    identity = meta['session_id'], meta['generation']
+    stamp, frame = meta['stamp_s'], meta['frame_id']
+    boxes, status = people_boxes(people, stamp, identity, frame, config, clock_domain=clock_domain)
+    if status['status'] != 'valid':
+        return (), (), (), status
+    if (observation_id is None or stamp_ns is None or people.get('observation_id') != observation_id
+            or people.get('stamp_ns') != stamp_ns or people['stamp_s'] != stamp
+            or not isinstance(people.get('session_id'), str) or type(people.get('generation')) is not int
+            or not isinstance(people.get('input_fingerprint'), str)
+            or people.get('detection_frame_id') != meta['sensor_frame']
+            or people.get('pose_stamp_s') != stamp or people.get('pose_health') != 'valid'
+            or (people.get('localization_binding') or {}).get('source') != meta['localization_source']
+            or not np.array_equal(people.get('world_from_lidar'), meta['world_from_lidar'])):
+        status.update(status='unavailable', reason='scan_detection_binding_mismatch', selected_tracks=0)
+        return (), (), (), status
+    detections = validate_boxes(people['detections'])
+    records = {str(track['track_id']): track for track in people['tracks'] if 'track_id' in track}
+    matched, measured, track_ids = [], [], []
+    used = set()
+    for box, track_id in zip(boxes, status.pop('track_ids')):
+        track = records.get(track_id)
+        index = None if track is None else track.get('detection_index')
+        if (type(index) is not int or not 0 <= index < len(detections) or index in used or track_id in track_ids
+                or track['last_observed_stamp_s'] != stamp or detections[index, 7] < config['min_score']):
+            continue
+        used.add(index)
+        matched.append(box)
+        measured.append(detections[index])
+        track_ids.append(track_id)
+    if len(track_ids) > 128:
+        status.update(status='unavailable', reason='person_object_budget_exceeded', selected_tracks=0)
+        return (), (), (), status
+    status.update(selected_tracks=len(track_ids), track_ids=track_ids)
+    return matched, measured, track_ids, status
+
+
 class FlatMapEnvironment:
     """Keep scan evidence on the map lattice and publish a local-frame capsule."""
 
     def __init__(self, asset, config, *, replay_fixed_map=False):
         self.asset = asset
-        self.model = asset.flat_prior
+        self.model = None if asset is None else asset.flat_prior
         self.config = config
+        self.obstacle_timing = {key: config.get(key, default) for key, default in OBSTACLE_TIMING_DEFAULTS.items()}
         self.fixed = replay_fixed_map
         self.revision = 0
         self.reset()
@@ -418,6 +451,7 @@ class FlatMapEnvironment:
         self.key = self.last_pose = self.stamp = None
         self.history = None
         self.bands = None
+        self.column_misses = {}
         self.previous_view = None
 
     close = reset
@@ -427,11 +461,48 @@ class FlatMapEnvironment:
         _warm_rays()
         warm_projection()
 
-    def _update_cells(self, points, origins, lidar, stamp, crop, window):
+    def _review_long_obstacles(self, coverage, candidates, deadline, stamp, window):
+        """Collect source times for the traversed heights of each long-lived column."""
+        bins = np.arange(self.bands.bins)
+        bits = np.uint64(1) << (bins % 64).astype(np.uint64)
+        minimum = stamp-self.config['voxel_ttl_s']
+        clear = np.zeros(candidates.shape, bool)
+        for y, x in zip(*np.nonzero(candidates & coverage.any(axis=0))):
+            key = (y+window[0].start)*self.bands.width + x+window[1].start
+            dates = self.column_misses.get(key)
+            if dates is None:
+                dates = self.column_misses[key] = np.full(len(bins), -np.inf)
+            crossed = (coverage[bins//64, y, x] & bits) != 0
+            dates[crossed] = stamp
+            if ((dates > deadline[y, x]) & (dates >= minimum)).all():
+                clear[y, x] = True
+                del self.column_misses[key]
+        return clear
+
+    def _local_free(self, coverage, grounded, unobstructed, stamp):
+        if coverage is None:
+            return np.zeros(grounded.shape, bool)
+        required = np.full(coverage.shape[0], np.iinfo(np.uint64).max, np.uint64)
+        required[-1] >>= np.uint64(-self.bands.bins % 64)
+        return (coverage == required[:, None, None]).all(axis=0) & grounded & unobstructed
+
+    def _grounded(self, observed, model):
+        return observed
+
+    def _update_cells(self, points, origins, lidar, stamp, crop, window, measured, transform, boxes):
         config, model = self.config, crop
         occupancy, floor = model.occupancy, _available_floor(model,stamp,self.fixed)
         shape = floor.shape
-        latest, previous, drop_time, confirmed = (values[window] for values in self.history)
+        times = self.history[(slice(None), *window)]
+        latest, previous, streak_start, ordinary_hit, locked_until, cutoff, drop_time = times
+        timing = self.obstacle_timing
+        ttl = config['obstacle_ttl_s']
+        short_ttl = min(ttl, config.get('dynamic', {}).get('transient_ttl_s', .2))
+        expiry = np.isfinite(locked_until) & (stamp > locked_until)
+        cutoff[expiry] = locked_until[expiry]
+        locked_until[expiry] = -np.inf
+        pending_review = np.isfinite(cutoff)
+        long_obstacle = np.isfinite(locked_until) | pending_review
         origin = model.origin
         endpoints = (points @ lidar[:3, :3].T+lidar[:3, 3]).astype(np.float32)
         local = endpoints-lidar[:3, 3]
@@ -452,14 +523,52 @@ class FlatMapEnvironment:
         np.add.at(counts, (y[below], x[below]), 1)
         drop_time[grounded & (counts == 0)] = -np.inf
         drop_time[counts >= 2] = stamp
+        grounded = self._grounded(grounded, model)
         obstacle = (relative >= lower) & (relative <= upper) & (occupancy[y, x] != 100)
+        occluded = np.zeros(shape, bool)
+        mask_points = np.empty((0, 3), np.float32)
+        owners = np.empty(0, np.int32)
+        if len(measured) and obstacle.any():
+            rows = np.flatnonzero(obstacle)
+            map_points = endpoints[keep[rows]]
+            # Edge growth is confined to surveyed free cells away from hard walls.
+            def edge_allowed(points, _):
+                xy = np.floor((points[:, :2]-origin)/model.resolution).astype(np.int32)
+                inside = np.flatnonzero(((xy >= 1) & (xy < np.asarray(shape[::-1])-1)).all(axis=1))
+                xx, yy = xy[inside].T
+                supported = model.measured[yy, xx]
+                if not self.fixed:
+                    supported &= model.dates[yy, xx] <= stamp
+                for dy in (-1, 0, 1):
+                    for dx in (-1, 0, 1):
+                        supported &= occupancy[yy+dy, xx+dx] != 100
+                allowed = np.zeros(len(points), bool)
+                allowed[inside] = supported
+                return allowed
+
+            owners = point_owners(map_points, measured, config, lidar[:3, 3], edge_allowed=edge_allowed,
+                                  ground_heights=floor[y[rows], x[rows]])
+            selected = np.flatnonzero(owners >= 0)
+            local_points = (map_points[selected]-transform[:3, 3]) @ transform[:3, :3]
+            # A detection may disagree with its filtered track position. Keep
+            # only returns that its independent contact circle can cover.
+            centres = np.asarray(boxes)[owners[selected], :2]
+            valid = np.linalg.norm(local_points[:, :2]-centres, axis=1) <= .98
+            selected = selected[valid]
+            occluded[y[rows[selected]], x[rows[selected]]] = True
+            obstacle[rows[selected]] = False
+            mask_points, owners = local_points[valid], owners[selected]
         x, y, relative = x[obstacle], y[obstacle], relative[obstacle]
         hit = np.zeros(shape, bool)
         hit[y, x] = True
         bands = self.bands
         rows, band_y, band_x = bands.in_window(window)
-        retire = np.isfinite(latest) & (stamp-latest > config['dynamic']['transient_ttl_s']) & ~confirmed
-        full_free = np.zeros(shape, bool)
+        vote_window = max(timing['obstacle_confirmation_window_s'], timing['long_obstacle_max_gap_s'])
+        keep_votes = stamp-latest <= vote_window+HIT_TIME_TOLERANCE_S
+        retire = np.isfinite(latest) & ~(long_obstacle | keep_votes |
+                                        (stamp <= latest+short_ttl) | (stamp <= ordinary_hit+ttl))
+        unobstructed = ~(hit | occluded)
+        coverage = None
         if origins is not None and len(endpoints):
             if not _ray_columns.signatures:
                 _warm_rays()
@@ -471,38 +580,94 @@ class FlatMapEnvironment:
             offsets[0] = 0
             n = np.bincount(band_y*shape[1]+band_x, minlength=floor.size)
             np.cumsum(n, out=offsets[1:])
-            covered, crossed = _ray_columns(endpoints, origins, selected, floor, origin,
-                                             model.resolution, lower, upper, bands.bins,
-                                             offsets, bands.records['height'][rows])
-            full_free = covered & grounded & ~hit
+            # Ordinary hits use crossings at their measured heights. Long-lived
+            # obstacles require newer rays throughout the supported collision column.
+            review_long = long_obstacle & (model.trusted | grounded) & unobstructed & ~np.isfinite(drop_time)
+            targets = ((grounded & unobstructed) | review_long).astype(np.uint8)
+            ordinary_bands = ~long_obstacle[band_y, band_x]
+            targets[band_y[ordinary_bands], band_x[ordinary_bands]] |= 2
+            coverage, crossed = _ray_columns(endpoints, origins, selected, floor, origin,
+                                            model.resolution, lower, upper, bands.bins,
+                                            offsets, bands.records['height'][rows], targets)
+            deadline = np.where(pending_review, cutoff, latest)
+            retire |= self._review_long_obstacles(coverage, review_long, deadline, stamp, window)
             # Keep separate source stamps for both measured edges of each
             # hit band. A pass exclusively above or below an edge cannot clear it.
             band_index, edge = np.nonzero(crossed)
-            bands.records['crossed_at'][rows[band_index], edge] = stamp
+            clear_edge = ~occluded[band_y[band_index], band_x[band_index]]
+            bands.records['crossed_at'][rows[band_index[clear_edge]], edge[clear_edge]] = stamp
             pending_band = (bands.records['crossed_at'][rows] < stamp-OBSTACLE_CLEAR_WINDOW_S).any(axis=1)
             clear = np.zeros(shape, bool)
             clear[band_y, band_x] = True
             clear[band_y[pending_band], band_x[pending_band]] = False
-            retire |= clear & ~hit
-        latest[retire] = previous[retire] = -np.inf
-        confirmed[retire] = False
+            retire |= clear & unobstructed & ~long_obstacle
+        times[:-1, retire] = -np.inf
         band = np.clip(np.floor((relative-lower)/model.resolution).astype(np.int64), 0, bands.bins-1)
         cell = (y.astype(np.int64)+window[0].start)*bands.width + x + window[1].start
-        bands.update(rows[retire[band_y, band_x]], cell*bands.bins+band, relative)
-        confirmed[hit] |= stamp-previous[hit] <= config['obstacle_confirmation_window_s']
+        hit_keys = cell*bands.bins+band
+        bands.update(rows[retire[band_y, band_x]], hit_keys, endpoints[keep[obstacle], 2])
+        # After cutoff a return invalidates its own free-height evidence.
+        # Other post-cutoff crossings can still contribute to a later review.
+        if self.column_misses:
+            for key in np.unique(hit_keys[pending_review[y,x]]):
+                column, height = divmod(key, bands.bins)
+                dates = self.column_misses.get(column)
+                if dates is not None:
+                    dates[height] = -np.inf
+        confirmed = hit & (stamp-previous <= timing['obstacle_confirmation_window_s']+HIT_TIME_TOLERANCE_S)
+        ordinary_hit[confirmed] = stamp
+        streak_start[hit] = np.where(stamp-latest[hit] <= timing['long_obstacle_max_gap_s']+HIT_TIME_TOLERANCE_S,
+                                     streak_start[hit], stamp)
+        locked = hit & (np.isfinite(locked_until) |
+                        (stamp-streak_start >= timing['long_obstacle_min_span_s']-HIT_TIME_TOLERANCE_S))
+        locked_until[locked] = stamp+timing['long_obstacle_hold_s']
+        cutoff[locked] = -np.inf
         previous[hit], latest[hit] = latest[hit], stamp
         state = np.zeros(shape, np.uint8)
+        full_free = self._local_free(coverage, grounded, unobstructed & ~np.isfinite(drop_time), stamp)
         state[full_free & (occupancy != 100)] = LOCAL_FREE
-        pending = confirmed & (stamp-latest > config['obstacle_ttl_s'])
-        state[pending] = PENDING
-        state[np.isfinite(latest) & ~pending] = RETAINED
+        state[np.isfinite(cutoff)] = PENDING
+        latest_active = np.isfinite(locked_until) | ((stamp <= latest+short_ttl) & (latest > cutoff))
+        retained = latest_active | ((stamp <= ordinary_hit+ttl) & (ordinary_hit > cutoff))
+        state[retained] = RETAINED
         state[hit] = CURRENT_HIT
         drops = np.isfinite(drop_time)
         state[drops] = GROUND_DROP
-        return state, np.maximum(latest, drop_time)
+        observed_at = np.where(latest_active | hit, latest, ordinary_hit)
+        return state, np.maximum(observed_at, drop_time), mask_points, owners
+
+    def _lifecycle(self, meta):
+        association = meta['association']
+        return (meta['session_id'], meta['generation'], meta['frame_id'],
+                *(association.get(k) for k in ('association_session', 'association_generation', 'map_revision')))
+
+    def _prepare(self, meta, points, pose):
+        max_age = min(MAX_ASSOCIATION_AGE_S, self.config['association_max_age_s'])
+        reason = association_reason(GridSnapshot(meta, {}), self.asset, max_age)
+        if reason is None:
+            transform, lidar, altitude = _expected_geometry(meta, self.model, self.config, self.fixed)
+            if altitude is not None:
+                return transform, lidar, altitude, None
+            reason = 'flat_floor_unavailable'
+        self.reset()
+        return None, None, None, reason
+
+    def _view(self, meta, crop, transform, altitude, dynamic, dates):
+        source, seen, raw, pending, floor, surveyed, current, conflict = _project_window(
+            meta, crop, transform, altitude, self.config, self.fixed, dynamic, dates)
+        seen[source == LOCAL_FREE] = meta['stamp_s']
+        return source, seen, raw, pending, floor, surveyed, current, conflict
+
+    def _proof(self, meta, altitude):
+        return dict(method=METHOD, source_snapshot_id=meta['snapshot_id'], as_of=meta['stamp_s'],
+                    association_binding=fingerprint(meta['association']),
+                    max_association_age_s=min(MAX_ASSOCIATION_AGE_S, self.config['association_max_age_s']),
+                    static_map=static_binding(self.asset), projected_floor_z=altitude,
+                    replay_fixed_map=self.fixed)
 
     def update(self, points, pose, stamp, identity, *, frame, association, scan_duration=None,
-               ray_origins=None, localization_source=None, sensor_frame=None, **_):
+               ray_origins=None, localization_source=None, sensor_frame=None,
+               people=None, clock_domain=None, observation_id=None, stamp_ns=None):
         if not np.isfinite(stamp):
             raise ValueError('Flat map scan time must be finite')
         pose = validate_transform(pose)
@@ -517,28 +682,12 @@ class FlatMapEnvironment:
                     geometry_status='OBSERVED', association=association, world_from_lidar=pose.tolist(),
                     localization_source=localization_source, sensor_frame=sensor_frame, compute_backend='cpu_flat',
                     rays_used=False, ray_origin_model='hits_only', scan_duration_s=scan_duration)
-        max_age = min(MAX_ASSOCIATION_AGE_S, config['association_max_age_s'])
-        reason = association_reason(GridSnapshot(meta, {}), self.asset, max_age)
-        if reason is None:
-            transform, lidar, altitude = _expected_geometry(meta, self.model, config, self.fixed)
-            if altitude is None:
-                reason = 'flat_floor_unavailable'
-        if reason is not None:
-            self.reset()
-            meta.update(geometry_status='GROUND_UNAVAILABLE', navigation_support_status=reason)
-            return GridSnapshot(meta, dict(occupancy=np.full((size,size),-1,np.int8))).with_immutable_layers()
-        key = (*identity, frame, *(association.get(k) for k in ('association_session','association_generation','map_revision')))
+        key = self._lifecycle(meta)
         if key != self.key:
             self.reset()
             self.key = key
         if self.stamp is not None and stamp <= self.stamp:
             raise ValueError('Flat map scan time must advance')
-        if self.history is None:
-            shape = self.model.floor.shape
-            self.history = (np.full(shape, -np.inf), np.full(shape, -np.inf),
-                            np.full(shape, -np.inf), np.zeros(shape, bool))
-            bins = math.ceil((config['max_height_m']-config['min_obstacle_height_m'])/self.model.resolution)
-            self.bands = _HitBands(shape[1], bins)
         points = np.asarray(points, np.float32)
         if points.ndim != 2 or points.shape[1] != 3:
             raise ValueError('Expected Nx3 deskewed points')
@@ -549,6 +698,16 @@ class FlatMapEnvironment:
             ray_origins = np.asarray(ray_origins,np.float32)
             if ray_origins.shape != (len(finite),3) or not np.isfinite(ray_origins).all():
                 raise ValueError('Invalid per-point ray origins')
+        transform, lidar, altitude, reason = self._prepare(meta, points, pose)
+        if reason is not None:
+            meta.update(geometry_status='GROUND_UNAVAILABLE', navigation_support_status=reason)
+            return GridSnapshot(meta, dict(occupancy=np.full((size,size),-1,np.int8))).with_immutable_layers()
+        if self.history is None:
+            shape = self.model.floor.shape
+            self.history = np.full((7, *shape), -np.inf)
+            bins = math.ceil((config['max_height_m']-config['min_obstacle_height_m'])/self.model.resolution)
+            self.bands = _HitBands(shape[1], bins)
+        if explicit_origins:
             # The input worker interpolates origins in the local odometry
             # frame. Only the endpoints are in the deskewed LiDAR frame.
             ray_origins = (ray_origins[finite]@transform[:3,:3].T+transform[:3,3]).astype(np.float32)
@@ -561,13 +720,23 @@ class FlatMapEnvironment:
         self.stamp, self.last_pose = stamp, pose
         # Projection needs only the overlapping square of the immutable prior.
         crop, window = _map_window(self.model,lidar,size,config['resolution'],config['max_height_m'])
-        dynamic, dates = self._update_cells(points, ray_origins, lidar, stamp, crop, window)
-        source, seen, raw, pending, floor, surveyed, current, conflict = _project_window(
-            meta, crop, transform, altitude, config, self.fixed, dynamic, dates)
+        boxes, detections, track_ids = (), (), ()
+        person_status = dict(status='disabled')
+        person_config = config.get('dynamic', {})
+        if person_config.get('enabled'):
+            boxes, detections, track_ids, person_status = _matched_detections(
+                people, meta, person_config, clock_domain, observation_id, stamp_ns)
+        measured = transform_boxes(detections, lidar) if len(detections) else ()
+        dynamic, dates, owned_points, owners = self._update_cells(
+            points, ray_origins, lidar, stamp, crop, window, measured, transform, boxes)
+        meta['dynamic_filter'] = dict(person_status, masked_points=len(owned_points))
+        if len(owned_points):
+            meta['person_objects'] = ownership_record(owned_points, owners, boxes, track_ids, people, stamp, identity, frame)
+        source, seen, raw, pending, floor, surveyed, current, conflict = self._view(
+            meta, crop, transform, altitude, dynamic, dates)
         navigation = np.full(source.shape,-1,np.int8)
-        navigation[np.isin(source, (LOCAL_FREE,STATIC_FREE,MANUAL_FREE))] = 0
-        navigation[np.isin(source, (CURRENT_HIT,HARD,RETAINED))] = 100
-        seen[source == LOCAL_FREE] = stamp
+        navigation[(source == LOCAL_FREE) | (source == STATIC_FREE) | (source == MANUAL_FREE)] = 0
+        navigation[(source == CURRENT_HIT) | (source == HARD) | (source == RETAINED)] = 100
         if self.previous_view is None:
             changes = dict(cells=navigation.size, local_bounds_xyxy=[0,0,size,size])
         else:
@@ -577,11 +746,7 @@ class FlatMapEnvironment:
             bounds = None if not len(x) else [int(x.min()),int(y.min()),int(x.max())+1,int(y.max())+1]
             changes = dict(cells=len(x),local_bounds_xyxy=bounds)
         self.previous_view = origin, navigation
-        proof = dict(method=METHOD, source_snapshot_id=meta['snapshot_id'], as_of=stamp,
-                     association_binding=fingerprint(association), max_association_age_s=max_age,
-                     static_map=static_binding(self.asset), projected_floor_z=altitude,
-                     replay_fixed_map=self.fixed)
-        meta.update(navigation_fusion=proof, navigation_support_status='active',
+        meta.update(navigation_fusion=self._proof(meta, altitude), navigation_support_status='active',
                     navigation_changes=changes,
                     rays_used=ray_origins is not None,
                     ray_origin_model=('pose_interpolated_origins' if explicit_origins else
@@ -595,16 +760,21 @@ class FlatMapEnvironment:
 
 
 def verify(scene, *, now=None, asset=None, check_asset=False):
+    record = scene.record
+    return verify_mapped_grid(scene.geometry, stamp=record['as_of'], association=record['prior'],
+                              clock_domain=record['clock_domain'], now=now, asset=asset, check_asset=check_asset)
+
+
+def verify_mapped_grid(raw, *, stamp, association, clock_domain, now=None, asset=None, check_asset=False):
     """Independently check map identity, source time and projected static constraints."""
-    raw = scene.geometry
     meta, layers = raw.metadata, raw.layers
     proof = meta['navigation_fusion']
-    stamp = scene.record['as_of']
-    assoc = scene.record['prior']
+    assoc = association
     age = proof['max_association_age_s']
     measured = assoc.get('measurement_stamp_s')
     replay_fixed = proof['replay_fixed_map']
-    if (type(replay_fixed) is not bool or (replay_fixed and scene.record['clock_domain'] != 'runtime_bag')
+    if (proof.get('method') != METHOD or type(replay_fixed) is not bool
+            or (replay_fixed and clock_domain != 'runtime_bag')
             or type(age) not in (int,float) or not 0 < age <= MAX_ASSOCIATION_AGE_S
             or proof['source_snapshot_id'] != meta['snapshot_id'] or proof['as_of'] != stamp
             or stamp != meta['stamp_s'] or proof['association_binding'] != fingerprint(assoc)
@@ -624,24 +794,38 @@ def verify(scene, *, now=None, asset=None, check_asset=False):
                    for k in (EXPIRY_LAYER,'ground_conflict','current_obstacle_hits'))):
         raise ValueError('Invalid flat navigation geometry')
     nav, source, times = (layers[k] for k in NAVIGATION_DTYPES)
-    free = np.isin(source, (LOCAL_FREE,STATIC_FREE,MANUAL_FREE))
-    occupied = np.isin(source, (CURRENT_HIT,HARD,RETAINED))
-    dated = np.isin(source, (LOCAL_FREE,CURRENT_HIT,STATIC_FREE,RETAINED))
-    if (np.any(source > PENDING) or not np.isin(cells, (-1,0,100)).all()
+    local_free = source == LOCAL_FREE
+    current = source == CURRENT_HIT
+    static_free = source == STATIC_FREE
+    manual = source == MANUAL_FREE
+    hard = source == HARD
+    retained = source == RETAINED
+    static = static_free | manual
+    free = local_free | static
+    occupied = current | hard | retained
+    dated = local_free | current | static_free | retained
+    pending = layers[EXPIRY_LAYER]
+    if (np.any(source > PENDING) or np.any((cells != -1) & (cells != 0) & (cells != 100))
             or not np.array_equal(nav, np.where(occupied,100,np.where(free,0,-1)))
             or not np.array_equal(np.isfinite(times), dated)
             or np.any((cells == 100) & ~occupied)
-            or np.any((source == LOCAL_FREE) & ((cells != 0) | (times != stamp)))
-            or np.any((source == CURRENT_HIT) & ((times != stamp) | ~layers['current_obstacle_hits']))
+            or np.any(local_free & ((cells != 0) | (times != stamp)))
+            or np.any(current & ((times != stamp) | ~layers['current_obstacle_hits']))
             or np.any(layers['current_obstacle_hits'] & ~occupied)
             or np.any(layers['ground_conflict'] & ~occupied)
-            or np.any((source == RETAINED) & (cells != 100))
-            or not np.array_equal(source == PENDING, layers[EXPIRY_LAYER] & (source != HARD))
-            or np.any((times > stamp) & ~((source == STATIC_FREE) & replay_fixed))):
+            or np.any(retained & (cells != 100))
+            or not np.array_equal(source == PENDING, pending & ~hard & ~static)
+            or np.any(pending & (cells != -1))
+            or np.any((times > stamp) & ~(static_free & replay_fixed))):
         raise ValueError('Flat navigation source policy mismatch')
     if check_asset:
         if (association_reason(raw, asset, age, now=now) or proof['static_map'] != static_binding(asset)):
             raise ValueError('Flat navigation map binding mismatch')
+        resolution = meta['resolution']
+        sensor = validate_transform(meta['world_from_lidar'])[:2, 3]
+        expected_origin = np.floor((sensor-size*resolution/2)/resolution)*resolution
+        if not np.array_equal(meta['origin_xy'], expected_origin):
+            raise ValueError('Flat navigation grid origin mismatch')
         config = _verification_settings()
         model = asset.flat_prior
         transform, lidar, altitude = _expected_geometry(meta, model, config, replay_fixed)
@@ -649,14 +833,16 @@ def verify(scene, *, now=None, asset=None, check_asset=False):
             raise ValueError('Flat navigation floor mismatch')
         crop, _ = _map_window(model,lidar,size,meta['resolution'],config['max_height_m'])
         empty = np.zeros(crop.floor.shape,np.uint8)
-        expected, dates, *_ = _project_window(meta,crop,transform,altitude,config,replay_fixed,
-                                            empty,np.zeros(crop.floor.shape))
-        static = np.isin(source,(STATIC_FREE,MANUAL_FREE))
-        if (not np.array_equal(source == HARD, expected == HARD)
+        expected, dates, _, _, floor, surveyed, *_ = _project_window(
+            meta,crop,transform,altitude,config,replay_fixed,empty,np.zeros(crop.floor.shape))
+        if (not np.array_equal(hard, expected == HARD)
                 or np.any((cells == 0) & (expected == HARD))
                 or not np.array_equal(source[static], expected[static])
                 or not np.array_equal(times[static], dates[static], equal_nan=True)):
             raise ValueError('Flat navigation static projection mismatch')
+        if (('ground_z' in layers and not np.array_equal(layers['ground_z'], floor, equal_nan=True))
+                or ('ground_support' in layers and not np.array_equal(layers['ground_support'], surveyed | (cells == 0)))):
+            raise ValueError('Flat navigation ground projection mismatch')
     return GridSnapshot(dict(meta,navigation_view='flat_scan_and_static_map',
                         snapshot_id=meta['snapshot_id']+':navigation'),dict(occupancy=nav))
 
@@ -675,7 +861,8 @@ def _warm_rays():
         return
     f32, f64, i64 = types.float32, types.float64, types.int64
     _ray_columns.compile((_readonly(f32,2),_readonly(f32,2),_readonly(i64,1),_readonly(f32,2),
-                          _readonly(f64,1),f64,f64,f64,i64,_readonly(types.int32,1),_readonly(f32,2)))
+                          _readonly(f64,1),f64,f64,f64,i64,_readonly(types.int32,1),_readonly(f32,2),
+                          _readonly(types.uint8,2)))
     _ray_columns.disable_compile()
 
 

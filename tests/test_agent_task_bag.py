@@ -36,7 +36,7 @@ class TaskBagTests(unittest.TestCase):
     def status(self,status,**fields):
         self.recorder.status_file.write_text(json.dumps(dict(status=status,**fields)))
 
-    def test_live_recording_is_shared_only_with_its_session_while_held(self):
+    def test_live_recording_stays_open_and_relinks_after_switching_floors(self):
         from unittest.mock import patch
         from runtime.agent_bag_link import current_task_bag
 
@@ -45,6 +45,9 @@ class TaskBagTests(unittest.TestCase):
         endpoint.parent.mkdir();endpoint.touch()
         visible=run/'commands.sock'
         visible.symlink_to(endpoint)
+        destination=self.output/'floor1'
+        (destination/'run').mkdir(parents=True)
+        (destination/'run/commands.sock').touch()
         self.session.navigation.client=SimpleNamespace(path=visible)
         self.session.task_goals.goals=[{'goal':'first'}]
         self.assertFalse(self.recorder.before_request(None))
@@ -57,6 +60,13 @@ class TaskBagTests(unittest.TestCase):
             self.assertIsNone(current_task_bag(self.output,'http://different:11311'))
             info=current_task_bag(self.output,self.session.navigation.ros_master_uri)
             self.assertEqual((info['bag'],info['revision']),(str(bag),1))
+            self.session.navigation=SimpleNamespace(ros_master_uri=self.session.navigation.ros_master_uri,
+                client=SimpleNamespace(path=destination/'run/commands.sock'))
+            self.recorder.update()
+            self.popen.assert_called_once()
+            self.assertEqual(self.proc.signals,[])
+            self.assertIsNone(current_task_bag(self.output,self.session.navigation.ros_master_uri))
+            self.assertEqual(current_task_bag(destination,self.session.navigation.ros_master_uri)['bag'],str(bag))
             self.recorder.stop()
             self.assertIsNone(current_task_bag(self.output,self.session.navigation.ros_master_uri))
 

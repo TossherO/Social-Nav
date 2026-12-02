@@ -60,13 +60,14 @@ def dispatch_structured(command, actor, consumed):
         if (selected is not None and getattr(session.navigation,'handle',None)==selected and completed and
                 completed[-1].get('handle')==selected and completed[-1].get('goal_id')==goal_id):
             handle=selected
-    if (session.navigation.scope not in ('manual','shadow') or value['task_id']!=state['task_id'] or
+    scope=session.navigation.scope
+    if (scope not in ('manual','shadow','live') or value['task_id']!=state['task_id'] or
             type(value['revision']) is not int or value['revision']!=state['revision'] or
             value['goal_id']!=goal_id or value['call_id']!=handle.get('call_id')):
         return dict(event='operator_command',command_id=command_id,accepted=False,reason='task_or_goal_changed')
     name=value['name'];text=value['text']
-    if session.navigation.scope=='shadow' and name in ('arrived','skip'):
-        return dict(event='operator_command',command_id=command_id,accepted=False,reason='unavailable_in_shadow')
+    if scope!='manual' and name in ('arrived','skip'):
+        return dict(event='operator_command',command_id=command_id,accepted=False,reason='unavailable_in_'+scope)
     if name not in ('continue','pause','resume','cancel','arrived','review','answer','replace','skip'):
         return dict(event='operator_command',command_id=command_id,accepted=False,reason='unknown_command')
     if name in ('answer','replace'):

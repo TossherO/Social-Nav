@@ -4,7 +4,7 @@ import tempfile
 import threading
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, patch
 
 from perception.environment.layers import load_config
 from perception.environment.scene import assemble_scene
@@ -22,6 +22,24 @@ def mapped_row(stamp, x, *, healthy=True):
 
 
 class BagShadowTests(unittest.TestCase):
+    def test_route_goal_stays_fixed_until_vehicle_nears_it(self):
+        geometry=square_vehicle_geometry()
+        settings=dict(route_replay=dict(lookahead_m=3.,min_update_s=2.,goal_shift_m=1.),
+                      input_python='/usr/bin/python3')
+        shadow=BagShadow(None,None,settings,geometry,asset(),start=0.,duration=None,cache=Path('/tmp'),
+                         route_run=None,output=Path('/tmp'))
+        shadow.route=RecordedRoute([mapped_row(10.+k*.2,2.+k*.1) for k in range(100)],geometry,'map')
+        shadow.enabled=True
+        def select(stamp,x):
+            row=mapped_row(stamp,x)
+            scene=SimpleNamespace(record=dict(row,as_of=stamp))
+            return shadow.select(scene,row,now=stamp,clock_domain='runtime_bag',planning={'max_geometry_age_s':.5})
+        with patch('navigation.planning.inputs.scene_status',return_value=None), \
+                patch('navigation.planning.inputs.association_status',return_value=None):
+            first=select(10.,2.)
+            self.assertIs(first,select(12.4,3.2))
+            self.assertGreater(select(14.2,4.1)['goal_revision'],first['goal_revision'])
+
     def test_route_breaks_on_loss_and_does_not_bridge_untrusted_samples(self):
         track=RecordedRoute([mapped_row(10.,2.),mapped_row(10.2,2.4),mapped_row(10.4,2.8),
                              mapped_row(10.6,3.2,healthy=False),mapped_row(10.8,3.6),

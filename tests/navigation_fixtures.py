@@ -30,6 +30,54 @@ def asset(cells=None):
         layers_sha256=hashlib.sha256(current.layers['occupancy'].tobytes()).hexdigest()))
 
 
+def surveyed_asset(cells=None, *, resolution=.1, survey_stamp=1., ground_z=-.85, manual_free=None):
+    from perception.environment.context import layer_binding
+    from perception.environment.flat_map import FlatPrior
+
+    static = asset(cells).snapshot
+    static.metadata['resolution'] = resolution
+    shape = static.layers['occupancy'].shape
+    heights = np.broadcast_to(ground_z, shape).astype(np.float32)
+    static.layers.update(last_observed=np.full(shape, survey_stamp, np.float64),
+                         ground_z=heights, ground_support=np.isfinite(heights))
+    if manual_free is not None:
+        static.layers.update(manual_edit=manual_free, assumed_free=manual_free)
+    static = static.with_immutable_layers()
+    return SimpleNamespace(snapshot=static, flat_prior=FlatPrior.prepare(static),
+                           manifest=dict(snapshot_id='static-a', layers_sha256=layer_binding(static)))
+
+
+def mapped_scan(source, *, stamp=10., measured=None, position=(2., 2., 0.), points=(),
+                ray_origins=None, config=None, association=None, replay_fixed_map=False,
+                cells=None, expiry=None):
+    """Project a scan or injected map-lattice evidence through the real 2D mapper."""
+    from perception.environment.flat_map import CURRENT_HIT, LOCAL_FREE, PENDING, FlatMapEnvironment
+
+    config = dict(environment_config() if config is None else config)
+    engine = FlatMapEnvironment(source, config, replay_fixed_map=replay_fixed_map)
+    if cells is not None:
+        def evidence(_points, _origins, _lidar, time, _crop, window, *_rest):
+            observed = cells[window]
+            state = np.zeros(observed.shape, np.uint8)
+            state[observed == 0] = LOCAL_FREE
+            state[observed == 100] = CURRENT_HIT
+            if expiry is not None:
+                state[expiry[window] & (observed == -1)] = PENDING
+            return state, np.full(state.shape, time), np.empty((0, 3)), np.empty(0, np.int32)
+        engine._update_cells = evidence
+    pose = np.eye(4)
+    pose[:3, 3] = position
+    prior = dict(valid=True, status='PRIOR_ASSOCIATED', stamp_s=stamp,
+                 measurement_stamp_s=stamp-.1 if measured is None else measured,
+                 map_id=source.snapshot.metadata['map_id'], map_frame=source.snapshot.metadata['frame_id'],
+                 map_from_local=np.eye(4).tolist(), local_session_id='test', local_generation=0,
+                 local_frame='odom', association_session='association', association_generation=0, map_revision=0)
+    prior.update(association or {})
+    sensor_points = np.asarray(points, np.float32).reshape(-1, 3) - pose[:3, 3]
+    return engine.update(sensor_points, pose, stamp, ('test', 0), frame='odom', association=prior,
+                         localization_source='roll_fast_lio', sensor_frame='lidar', ray_origins=ray_origins)
+
+
 def request(mode='static', **changes):
     values = dict(request_id='r', task_id='t', goal_revision=0, mode=mode, frame_id='map' if mode != 'local' else 'odom',
                   target_reference='base_link', goal=[4., 4.], map_snapshot_id='static-a')

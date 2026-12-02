@@ -7,14 +7,14 @@ import numpy as np
 import cv2
 
 
-def point_owners(points, boxes, config, sensor, plane=None, *, edge_allowed=None):
+def point_owners(points, boxes, config, sensor, plane=None, *, edge_allowed=None, ground_heights=None):
     """Bounded XY clustering inside weak boxes; no per-cell ground prerequisite."""
     settings=config['dynamic'];resolution=config['resolution']
     owner=np.full(len(points),-1,np.int32)
     if not len(boxes) or not len(points):
         return owner
     best=np.full(len(points),np.inf)
-    ground=None if plane is None else points[:,:2]@plane[:2]+plane[2]
+    ground=ground_heights if plane is None else points[:,:2]@plane[:2]+plane[2]
     radius=settings['object_radius_limit_m']
     # Leave a conservative margin before applying the original Euclidean gate.
     extent=2*radius

@@ -10,7 +10,8 @@ from .keyframes import Keyframes
 from .trajectory import Trajectory
 from .route import route_replacement_evidence
 from .monitor import TaskMonitor
-from .completion import same_pose, stage_evidence
+from .completion import elevator_departure_evidence, same_pose, stage_evidence
+from .elevator_links import LIVE_ELEVATOR_DEPARTURES
 from .context import robot_context
 from .model_projection import ModelReferenceNames
 from .store import encode
@@ -58,10 +59,10 @@ class AgentSession:
         if hasattr(navigation, 'catalog'):
             navigation.catalog = self.catalog
         if floor_catalogs is not None:
-            if navigation.scope!='manual':raise ValueError('Cross-floor task catalogs require manual mode')
+            if navigation.scope not in ('manual','live'):raise ValueError('Cross-floor task catalogs require a live runtime')
             floor_catalogs=dict(floor_catalogs)
             floor_catalogs[self.catalog.value['floor_id']]=self.catalog
-        self.task_goals = TaskGoals(self.catalog,floor_catalogs=floor_catalogs)
+        self.task_goals = TaskGoals(self.catalog,floor_catalogs=floor_catalogs,live_elevator=navigation.scope=='live')
         self.monitor = TaskMonitor(self.catalog)
         self.conversation = self._new_conversation(instruction)
         self.state = dict(task_id=task_id, revision=1, instruction=instruction, status='ready', reason=None,
@@ -86,7 +87,7 @@ class AgentSession:
         self.store.save(self.state, kind, {} if value is None else value)
 
     def rebind_manual_floor(self, catalog, navigation, transition):
-        """Move an existing manual task to an independently localized floor.
+        """Move an existing task to an independently localized floor.
 
         The transition owner must invalidate in-flight model work before this
         operation. Nothing here launches a runtime or moves the wheelchair.
@@ -95,7 +96,7 @@ class AgentSession:
         if not isinstance(transition,ElevatorTransition):
             raise ValueError('A recorded elevator transition is required')
         proof=transition.snapshot()
-        if (self.navigation.scope!='manual' or navigation.scope!='manual' or
+        if (self.navigation.scope not in ('manual','live') or navigation.scope!=self.navigation.scope or
                 self.skill.record['handle'] is not None or navigation.handle is not None or
                 proof['status']!='completed' or proof['observations'] or proof['task_id']!=self.state['task_id'] or
                 proof['from_floor']!=self.catalog.value.get('floor_id') or
@@ -108,6 +109,9 @@ class AgentSession:
                 requirement.get('floor_id')!=proof['from_floor']):
             raise ValueError('Current task stage is not the matching elevator transition')
         state=navigation.tick()
+        if navigation.scope=='live' and (state.get('chassis_state')!='disarmed' or
+                                         state.get('chassis_status_fresh') is not True):
+            raise ValueError('The destination chassis must be disarmed before switching floors')
         binding=state.get('map_binding') or {}
         mapped=(navigation.value.get('control') or {}).get('agent_mapped_pose') or {}
         association=proof['association']
@@ -1686,7 +1690,8 @@ class AgentSession:
             self.requested_bounds = None
             self.requested_static_crop = False
             self._clear_candidates()
-            self.task_goals = TaskGoals(self.catalog,floor_catalogs=self.task_goals.floor_catalogs)
+            self.task_goals = TaskGoals(self.catalog,floor_catalogs=self.task_goals.floor_catalogs,
+                                        live_elevator=self.navigation.scope=='live')
             self.monitor = TaskMonitor(self.catalog)
             self.conversation = self._new_conversation(s['instruction'])
             s['assistant_text'] = None
@@ -1717,6 +1722,66 @@ class AgentSession:
         if callable(drain):
             for event in drain():self.store.event(event['event'],event)
 
+    def _start_elevator_observation(self, goal_id):
+        ready=getattr(self,'elevator_start_ready',None)
+        if ready is not None and not ready():
+            return
+        try:
+            result=self.pause_map_localization(goal_id)
+            if result.get('status')!='accepted':
+                raise ValueError(result.get('reason','elevator_observation_start_refused'))
+            if self.state['reason']=='starting_elevator_observation':
+                self.state['reason']=None
+            self._save('elevator_observation_started',dict(source='registered_elevator_stage',result=result))
+        except (OSError,EOFError,ValueError,KeyError,TypeError) as error:
+            self.state.update(status='needs_clarification',reason='elevator_observation_start_failed')
+            self._save('elevator_observation_start_failed',dict(error_type=type(error).__name__,
+                reason=str(error)[:240],automatically_retried=False))
+
+    def _tick_live_elevator_departure(self, stage, feedback):
+        if (stage is None or self.elevator is None or stage.get('destination_localization') or
+                self.state['status'] not in ('ready','waiting_navigation','waiting_observation','waiting_monitor')):
+            return False
+        current = stage['requirement']
+        departure_for = stage.get('elevator_departure_for')
+        if departure_for:
+            ride = next(goal['requirement'] for goal in self.task_goals.goals
+                        if goal['requirement']['goal_id'] == departure_for)
+        elif current.get('stage_type') == 'elevator':
+            ride = current
+        else:
+            return False
+        record = self.skill.record
+        if record['handle'] is not None and record['status'] != 'held':
+            return False
+        evidence = elevator_departure_evidence(self, ride, feedback)
+        if departure_for and evidence['status'] == 'outside':
+            if self.state['reason'] == 'awaiting_source_elevator_stop':
+                self.state.update(status='ready',reason=None)
+                self._save('source_elevator_waiting_area_outside',evidence)
+            return False
+        if evidence['status'] == 'outside':
+            self.state.update(status='needs_clarification',reason='outside_source_elevator_waiting_area')
+            self._save('source_elevator_waiting_area_outside',evidence)
+            return True
+        waiting = 'starting_elevator_observation' if evidence['stopped'] else 'awaiting_source_elevator_stop'
+        if self.state['reason'] != waiting:
+            self.state.update(status='waiting_monitor',reason=waiting)
+            self._save('awaiting_source_elevator_departure',evidence)
+        if not evidence['stopped']:
+            return True
+        if departure_for:
+            proof = dict(evidence, source='live_elevator_waiting_area', scope='live',physical_acceptance=False)
+            if record['goal_id'] == current['goal_id'] and record['status'] == 'held' and record['completed']:
+                last = record['completed'][-1]
+                if last['goal_id'] == current['goal_id'] and last['handle'] == record['handle']:
+                    proof['navigation_arrival'] = last
+            self._complete_stage(current['goal_id'],proof,dict(inside_waiting_area=True,stopped=True),
+                                 dict(source='measured_source_waiting_area'))
+            self._save('elevator_waiting_area_confirmed',proof)
+        self._start_elevator_observation(ride['goal_id'])
+        return True
+
     def tick(self):
         s = self.state
         if s.get('elevator_active'):
@@ -1727,27 +1792,31 @@ class AgentSession:
                     if self._wake_monitor():
                         self.elevator.frame=sample
             return s
+        if s.get('waiting_floor_arm') and s['status'] not in TERMINAL:
+            if s['status']=='paused':
+                return s
+            try:
+                feedback=self.navigation.tick()
+            except (OSError,EOFError,ValueError):
+                feedback={}
+            if (feedback.get('chassis_state')!='armed' or feedback.get('chassis_status_fresh') is not True or
+                    feedback.get('input_stale') or feedback.get('localization_status')!='valid' or
+                    feedback.get('origin_pose') is None or feedback.get('idle_stop_observation') is not True or
+                    spatial_context(feedback)!=self.skill.context):
+                s.update(status='waiting_monitor',reason='awaiting_destination_manual_arm')
+                return s
+            s.update(waiting_floor_arm=False,status='ready',reason=None)
+            self._save('destination_floor_armed')
+            return s
         stage=next_unfinished_goal(self.task_goals.goals)
-        # Starting the independent observation is equipment setup for an
-        # already registered elevator stage, not a model judgment about entry.
-        # Do it before checking the source map again: movement into the lift can
-        # invalidate that map while an asynchronous model request is in flight.
+        # In manual mode the operator can already be moving into the lift,
+        # where the source-floor map may no longer produce valid localization.
         if (stage is not None and stage['requirement'].get('stage_type')=='elevator' and
                 not stage.get('destination_localization') and self.elevator is not None and
                 self.navigation.scope=='manual' and self.skill.record.get('handle') is None and
                 not self.skill.record['association_waiting'] and
                 s['status'] in ('ready','waiting_navigation','waiting_observation','waiting_monitor')):
-            ready=getattr(self,'elevator_start_ready',None)
-            if ready is not None and not ready():return s
-            try:
-                result=self.pause_map_localization(stage['requirement']['goal_id'])
-                if result.get('status')!='accepted':
-                    raise ValueError(result.get('reason','elevator_observation_start_refused'))
-                self._save('elevator_observation_started',dict(source='registered_elevator_stage',result=result))
-            except (OSError,EOFError,ValueError,KeyError,TypeError) as error:
-                s.update(status='needs_clarification',reason='elevator_observation_start_failed')
-                self._save('elevator_observation_start_failed',dict(error_type=type(error).__name__,
-                    reason=str(error)[:240],automatically_retried=False))
+            self._start_elevator_observation(stage['requirement']['goal_id'])
             return s
         self.navigation.want_follow_candidates=bool(stage and stage['requirement'].get('stage_type')=='follow' and
                                                     self.skill.record['handle'] is None)
@@ -1779,9 +1848,12 @@ class AgentSession:
             self.observation=self.spatial_view=self.presented_completion=None
             self._clear_candidates()
             self.monitor.reset_runtime()
-            self._save('navigation_environment_reset',dict(epoch=epoch,reason='environment_voxel_budget_exceeded'))
+            self._save('navigation_environment_reset',dict(epoch=epoch,reason=feedback.get('environment_fault') or 'environment_changed'))
         if (feedback.get('environment_fault') and self.skill.record['connected'] and
                 not self.skill.record['context_lost'] and s['status'] not in TERMINAL):
+            return s
+        if (self.navigation.scope=='live' and self.skill.record['connected'] and
+                not self.skill.record['context_lost'] and self._tick_live_elevator_departure(stage,feedback)):
             return s
         if self.seating_active is not None:
             seating_viewpoint = 'observation_pose' in self.seating_active
@@ -2012,6 +2084,11 @@ class AgentSession:
         if len(self.task_goals.floor_catalogs)>1:
             current['cross_floor']=dict(current_floor=self.catalog.value['floor_id'],
                                         available_floors=list(self.task_goals.floor_catalogs))
+            if self.navigation.scope=='live':
+                current['cross_floor']['supported_elevator_transitions']=[dict(floor_id=source,to_floor=destination,
+                    source_waiting_region_id=region) for (source,destination),region in LIVE_ELEVATOR_DEPARTURES.items()
+                    if source in self.task_goals.floor_catalogs and destination in self.task_goals.floor_catalogs and
+                    region in self.task_goals.floor_catalogs[source].regions]
         current['keyframes'] = self.keyframes.index(s['revision'])
         self.presented_completion = None
         if stage is not None and ride is None:

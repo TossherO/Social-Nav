@@ -14,10 +14,6 @@ cmake --build "$BUILD_ROOT/localization" --parallel "${BUILD_JOBS:-2}"
 # Keep the offline mapping library separately replaceable from live localization.
 install -m 755 "$BUILD_ROOT/localization/libsocial_nav_roll.so" "$BUILD_ROOT/localization/.libsocial_nav_roll_mapping.so.tmp"
 mv -f "$BUILD_ROOT/localization/.libsocial_nav_roll_mapping.so.tmp" "$BUILD_ROOT/localization/libsocial_nav_roll_mapping.so"
-cmake -S "$PROJECT/perception/environment/native" -B "$BUILD_ROOT/environment" \
-  -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER="$HOST_COMPILER" -DCMAKE_CUDA_COMPILER="$CUDA_COMPILER" \
-  -DSOCIAL_NAV_CUDA_ARCH="$SOCIAL_NAV_CUDA_ARCH"
-cmake --build "$BUILD_ROOT/environment" --parallel "${BUILD_JOBS:-2}"
 cmake -S "$PROJECT/navigation/planning/native" -B "$BUILD_ROOT/planning" \
   -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER="$HOST_COMPILER" -DCMAKE_CUDA_COMPILER="$CUDA_COMPILER" \
   -DSOCIAL_NAV_BUILD_CUDA=ON -DSOCIAL_NAV_CUDA_ARCH="$SOCIAL_NAV_CUDA_ARCH"

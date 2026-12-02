@@ -13,7 +13,8 @@ from .inputs import (association_status, scene_status, cell_of, validate_grid, r
                      validate_map_keepout_circle, navigation_grid, navigation_binding, outside)
 from .curvature import motion_valid,reference_tails
 from .rollout import distinct_reference_indices,project_action,reference_actions,shared_suffix,verified_translation_tail
-from .rolling import MappedGuide, cropped_search_grid, eligible, next_target, splice_matches
+from .rolling import (MappedGuide, cropped_occupancy, cropped_search_grid, eligible, guide_heading,
+                      next_target, required_score_gain, splice_matches)
 
 
 def se2(pose):
@@ -166,6 +167,34 @@ class Planner:
         self._previous_reference=None
         self._rolling_guide=MappedGuide(self)
 
+    def _footprint_backend(self):
+        if self._pose_backend is None:
+            from .backend import FootprintSearch
+            settings=self.config['pose_search']
+            self._pose_backend=FootprintSearch(settings.get('native_library',self.config['native_library']),
+                                               cache_heuristic=settings.get('cache_heuristic',True))
+        return self._pose_backend
+
+    def _reselection_bound(self, grid, suffix):
+        """Score the old suffix on current evidence before building the whole floor's costs."""
+        from .backend import DEFAULT_COMFORT_CLEARANCE_M
+        from .pose_grid import PoseGrid
+        policy=self.config['motion_constraints']
+        if not all(k in policy for k in ('max_forward_mps','max_reverse_mps','max_angular_rps')):
+            return None   # Older frozen jobs can still run the full comparison.
+        forward=policy['max_forward_mps']
+        fastest=max(forward,policy['max_reverse_mps']) if policy['allow_reverse'] else forward
+        delta=suffix[-1]-suffix[0]
+        # Translation and rotation may overlap. Even with no obstacles a new
+        # route must cover the chord and attain this exact final orientation.
+        lower=forward*max(np.hypot(*delta[:2])/fastest,abs(wrap(delta[2]))/policy['max_angular_rps'])
+        comfort=self.config['pose_search'].get('comfort_clearance_m',DEFAULT_COMFORT_CLEARANCE_M)
+        padding=self.geometry.radius+self.config['safety_margin_m']+comfort+2*grid.metadata['resolution']
+        crop,_=cropped_occupancy(grid,suffix[:,:2],padding)
+        old=PoseGrid(crop,self.geometry,self.config,backend=self._footprint_backend()).score_detail(suffix)
+        return dict(old_score_m=old['path_score_m'],lower_bound_m=float(lower),
+                    required_gain_m=required_score_gain(self.config['reference'],old['path_score_m']))
+
     def reset(self):
         """An explicit replay seek starts a fresh computational history."""
         self._cost_binding,self._costs,self._clearance=None,None,None
@@ -211,7 +240,7 @@ class Planner:
     def _mapped_reference(self, scene, asset, contact, local_from_map, keepout_cells, follow_last_position, timing,
                           people_background=None):
         from perception.environment.free_memory import remembered_free
-        from .overlay import apply_map_keepout,reference_overlay
+        from .overlay import apply_map_keepout,flat_navigation,reference_overlay
         source=navigation_grid(asset)
         r=scene.record
         key=(asset.manifest['snapshot_id'],asset.manifest['layers_sha256'],r['input_fingerprint'],
@@ -230,7 +259,8 @@ class Planner:
         revised=apply_map_keepout(revised,keepout_cells)
         measured,overlay=reference_overlay(revised,contact if people_background is None else people_background,
             scene.geometry.layers['occupancy'],local_from_map,scene,
-            people_contact=contact if people_background is not None else None)
+            people_contact=contact if people_background is not None else None,
+            flat_prior=asset.flat_prior if flat_navigation(scene.geometry) else None)
         timing['reference_current_overlay']=(time.perf_counter()-began)*1000
         began=time.perf_counter()
         search=measured if follow_last_position else reference_grid(measured,geometry_only=True)
@@ -277,7 +307,7 @@ class Planner:
                 result['current_local_path'].update(valid=False,reason='requires_actual_start_motion_join')
         result['timing_ms']['total'] = (time.perf_counter()-begin)*1000
         result['result_binding'] = fingerprint(result)
-        if scene is not None and result['status']=='path_found':
+        if scene is not None and result['status']=='path_found' and not (rolling or {}).get('reselect'):
             from .continuity import context_binding
             continuity=result.get('reference_continuity',{})
             self._previous_reference=dict(context=context_binding(request,scene,asset),path=result['path'],
@@ -322,6 +352,7 @@ class Planner:
         out['algorithm'] = algorithm
         rolling_settings=self.config.get('reference',{})
         rolling=(rolling if algorithm=='hybrid_astar' and eligible(r,rolling_settings) else None)
+        reselect=None if rolling is None else rolling.get('reselect')
         if rolling is None and 'route_waypoints' in r:
             raise ValueError('ordered_route_requires_mapped_rolling_planning')
         if rolling is not None:
@@ -485,6 +516,26 @@ class Planner:
                 return
             goal=alternatives[0]
         timing['endpoints']=(time.perf_counter()-costs_begin)*1000
+        old_suffix=None
+        if reselect is not None:
+            finish=np.asarray(reselect['finish'],float)
+            if finish.shape!=(3,) or not np.isfinite(finish).all():
+                raise ValueError('invalid_rolling_reselection_finish')
+            old_suffix=np.asarray(reselect.get('old_suffix'),float)
+            if (old_suffix.ndim!=2 or old_suffix.shape[1]!=3 or
+                    not 2<=len(old_suffix)<=self.config['max_path_samples'] or
+                    not np.isfinite(old_suffix).all() or
+                    not np.allclose(old_suffix[[0,-1],:2],[start[:2],finish[:2]],rtol=0,atol=1e-6) or
+                    abs(wrap(old_suffix[0,2]-start[2]))>1e-6 or abs(wrap(old_suffix[-1,2]-finish[2]))>1e-6):
+                out.update(status='unavailable',reason='rolling_reselection_suffix_unavailable')
+                return
+            before_bound=time.perf_counter()
+            bound=self._reselection_bound(grid,old_suffix)
+            timing['rolling_score_bound']=(time.perf_counter()-before_bound)*1000
+            if bound is not None and bound['old_score_m']-bound['lower_bound_m']+1e-6<bound['required_gain_m']:
+                out.update(status='unavailable',reason='rolling_reselection_insufficient_gain',
+                           rolling_stage='reselection',rolling_plan_index=plan_index,rolling_score_bound=bound)
+                return
         compare_begin=time.perf_counter()
         radius=self.geometry.radius if self.config['search_geometry']=='circle' else self.geometry.inscribed_radius
         cost_parameters=(radius,self.config['max_cells'],self.config['safety_margin_m'],
@@ -532,45 +583,84 @@ class Planner:
         search_grid=grid
         search_costs=costs
         search_clearance=self._clearance
+        preferred_yaw=None
         if rolling is not None:
             from .continuity import context_binding
             from .overlay import apply_map_keepout
             horizon=rolling_settings['rolling_horizon_m']
             key=(context_binding(r,scene,asset),plan_index)
-            guide,arc,reused=self._rolling_guide.target(apply_map_keepout(work_grid,keepout_cells),costs,
-                start,semantic_goal,key,horizon,timing,detour=rolling.get('detour',False))
+            guide_goal=semantic_goal if reselect is None else finish
+            guide_grid=apply_map_keepout(work_grid,keepout_cells)
+            guide,arc,reused=self._rolling_guide.target(guide_grid,costs,
+                start,guide_goal,key,horizon,timing,detour=rolling.get('detour',False),reselect=reselect is not None)
             if guide is None:
-                out.update(status='unavailable' if rolling.get('detour') else 'no_path',
-                           reason='rolling_scene_corridor_unavailable' if rolling.get('detour') else 'rolling_static_corridor_unavailable')
+                live=rolling.get('detour') or reselect is not None
+                out.update(status='unavailable' if live else 'no_path',
+                           reason='rolling_scene_corridor_unavailable' if live else 'rolling_static_corridor_unavailable')
                 return
             out['rolling_guide_reused']=reused
-            distance=min(horizon,arc[-1])
-            candidate_distances=np.unique(np.minimum(arc[-1],np.array([horizon,horizon+0.5,horizon-0.5,horizon-1.0])))
-            candidate_distances=[distance]+[value for value in candidate_distances if value!=distance]
             margin=self.config['safety_margin_m']
-            for length in candidate_distances:
-                reaches_target=length>=arc[-1]-1e-6
-                endpoint=semantic_goal if reaches_target else np.array([np.interp(length,arc,guide[:,axis]) for axis in (0,1)])
-                issue=goal_cell_issue(grid,self.geometry,endpoint,margin)
-                if issue is None and len(endpoint)==3:
-                    state=footprint_status(grid,self.geometry,endpoint,margin)
-                    issue=None if state=='free' else 'goal_footprint_'+state
-                if issue is None:
-                    goal,distance=endpoint,length
-                    break
-                if reaches_target:
-                    out['rolling_target_issue']=issue
+            if reselect is not None:
+                # Compare the same remaining route interval, including its finish pose.
+                goal,distance=guide_goal,arc[-1]
+                reaches_target=reselect['reaches_waypoint']
+                state=footprint_status(grid,self.geometry,goal,margin)
+                if state!='free':
+                    out.update(status='unavailable',reason='rolling_reselection_finish_'+state)
+                    return
             else:
-                issue=out.get('rolling_target_issue','rolling_endpoint_unconfirmed')
-                out.update(status='no_path' if issue.endswith('occupied') else 'unavailable',reason=issue)
-                return
+                distance=min(horizon,arc[-1])
+                distances=np.unique(np.minimum(arc[-1],np.array([horizon,horizon+0.5,horizon-0.5,horizon-1.0])))
+                for length in [distance]+[value for value in distances if value!=distance]:
+                    reaches_target=length>=arc[-1]-1e-6
+                    endpoint=semantic_goal if reaches_target else np.array([
+                        np.interp(length,arc,guide[:,axis]) for axis in (0,1)])
+                    issue=goal_cell_issue(grid,self.geometry,endpoint,margin)
+                    if issue is None and len(endpoint)==3:
+                        state=footprint_status(grid,self.geometry,endpoint,margin)
+                        issue=None if state=='free' else 'goal_footprint_'+state
+                    if issue is None:
+                        goal,distance=endpoint,length
+                        break
+                    if reaches_target:
+                        out['rolling_target_issue']=issue
+                else:
+                    issue=out.get('rolling_target_issue','rolling_endpoint_unconfirmed')
+                    out.update(status='no_path' if issue.endswith('occupied') else 'unavailable',reason=issue)
+                    return
             final_target=bool(reaches_target and semantic_final)
+            if reselect is None and not final_target and len(goal)==2:
+                lookahead=rolling_settings['rolling_overlap_m']
+                if reaches_target:
+                    next_goal,_=next_target(r,plan_index+1)
+                    preferred_yaw=self._rolling_guide.outgoing_heading(grid,costs,goal,next_goal,lookahead)
+                else:
+                    preferred_yaw=guide_heading(guide,arc,distance,lookahead)
+                    # The static guide can end beside a live obstacle where
+                    # the base centre fits but the body cannot face along the
+                    # corridor. Prefer a confirmed endpoint on the live guide.
+                    if (not rolling.get('detour') and preferred_yaw is not None and
+                            footprint_status(grid,self.geometry,[*goal,preferred_yaw],margin)!='free'):
+                        live_guide,live_arc,_=self._rolling_guide.target(guide_grid,costs,
+                            start,guide_goal,key,horizon,timing,detour=True)
+                        if live_guide is not None and live_arc[-1]>horizon+1e-6:
+                            endpoint=np.array([np.interp(horizon,live_arc,coordinate)
+                                               for coordinate in live_guide.T])
+                            yaw=guide_heading(live_guide,live_arc,horizon,lookahead)
+                            if yaw is not None and footprint_status(grid,self.geometry,[*endpoint,yaw],margin)=='free':
+                                guide,arc,goal,distance,preferred_yaw=live_guide,live_arc,endpoint,horizon,yaw
+                                out['rolling_guide_reused']=False
+                if preferred_yaw is not None:
+                    out['rolling_preferred_yaw_rad']=preferred_yaw
             out.update(rolling_final=final_target and plan_index==rolling['route_index'],
                        rolling_final_pending=final_target and plan_index!=rolling['route_index'],
                        rolling_plan_index=plan_index,rolling_route_index=rolling['route_index'],
-                       rolling_reaches_waypoint=bool(reaches_target),rolling_endpoint=goal.tolist(),
-                       rolling_stage='continuation' if prefix is not None else 'near')
+                       rolling_reaches_waypoint=bool(reaches_target),
+                       rolling_endpoint=goal.tolist() if reselect is None else reselect['endpoint'],
+                       rolling_stage='reselection' if reselect is not None else 'continuation' if prefix is not None else 'near')
             extent=np.vstack([guide[arc<=distance],goal[:2]])
+            if old_suffix is not None:
+                extent=np.vstack([extent,old_suffix[:,:2]])
             padding=rolling_settings['rolling_crop_padding_m']+self.geometry.radius
             padding*=2 if rolling.get('expand') else 1
             search_grid,search_costs,search_clearance=cropped_search_grid(grid,costs,self._clearance,extent,padding)
@@ -644,7 +734,6 @@ class Planner:
             from .pose_grid import PoseGrid
             attempts.append(dict(backend=out['search_backend'],footprint_check=check))
             out.pop('reference_continuity',None)
-            start_is_actual=prefix is None
             pose_settings=self.config
             if rolling is not None and not (out['rolling_final'] or out['rolling_final_pending']):
                 pose_settings=dict(self.config,pose_search=dict(self.config['pose_search'],goal_approach_straight_m=0.))
@@ -653,19 +742,17 @@ class Planner:
             began=time.perf_counter()
             reused=pose_binding==self._pose_binding
             if not reused:
-                if self._pose_backend is None:
-                    from .backend import FootprintSearch
-                    self._pose_backend=FootprintSearch(self.config['pose_search'].get('native_library',self.config['native_library']),
-                        cache_heuristic=self.config['pose_search'].get('cache_heuristic',True))
                 self._pose_grid=PoseGrid(search_grid,self.geometry,pose_settings,costs=search_costs,clearance=search_clearance,
-                    local=mode=='local',backend=self._pose_backend)
+                    local=mode=='local',backend=self._footprint_backend())
                 self._pose_binding=pose_binding
             limit=min(.18,self.config['pose_search']['max_search_s']) if alternatives else search_budget
             began_check=0.
+            motion=out['input_binding'].get('start_motion')
+            score_inputs={'start_motion':motion['velocity_and_stopping_travel']} if motion and prefix is None else {}
+            if preferred_yaw is not None:
+                score_inputs['preferred_yaw']=preferred_yaw
             for endpoint in alternatives or [goal]:
-                motion=out['input_binding'].get('start_motion')
-                motion_args={'start_motion':motion['velocity_and_stopping_travel']} if motion and start_is_actual else {}
-                candidate,detail=self._pose_grid.search(start,endpoint,guide=poses,max_search_s=limit,**motion_args)
+                candidate,detail=self._pose_grid.search(start,endpoint,guide=poses,max_search_s=limit,**score_inputs)
                 detail['geometry_cache_reused']=reused
                 attempts.append(dict(backend='bounded_curvature_hybrid_astar',**detail))
                 goal=endpoint
@@ -687,6 +774,14 @@ class Planner:
             uncertain=check['status'] in ('unknown','uncertified_clearance','budget_exceeded','search_budget_exceeded')
             out.update(status='unavailable' if uncertain else 'no_path',
                        reason='returned_path_'+check['status']); return
+        if rolling is not None and out['search_backend']=='bounded_curvature_hybrid_astar':
+            score_begin=time.perf_counter()
+            out['path_quality']=self._pose_grid.score_detail(poses,**score_inputs)
+            if old_suffix is not None:
+                out['rolling_reselection_score']=dict(source_result=rolling['source_result'],
+                    scene_binding=scene.record['input_fingerprint'],
+                    old=self._pose_grid.score_detail(old_suffix,**score_inputs),new=out['path_quality'])
+            timing['rolling_path_scoring']=(time.perf_counter()-score_begin)*1000
         if prefix is not None:
             if not splice_matches(prefix,poses,waypoint=plan_index!=rolling['route_index']):
                 out.update(status='unavailable',reason='rolling_splice_motion_mismatch');return

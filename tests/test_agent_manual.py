@@ -250,7 +250,7 @@ class ManualTests(unittest.TestCase):
             self.assertTrue(self.nav.snapshot()['manual_arrival_observation'])
             old_context=session.context()
             old_status=session.state['status']
-            self.control.update(environment_epoch=1,environment_fault='environment_voxel_budget_exceeded',
+            self.control.update(environment_epoch=1,environment_fault='localization_invalid',
                                 map_binding=None,agent_mapped_pose=None)
             self.state['observation']=None
             self.update(target,10.8);session.tick()

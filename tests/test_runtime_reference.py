@@ -12,7 +12,7 @@ from navigation.planning.runtime import ReferenceQuery, Worker
 from perception.environment.layers import GridSnapshot, load_config as environment_config
 from perception.environment.scene import assemble_scene
 from runtime.control import ControlLoop
-from tests.navigation_fixtures import FakeWorker, asset, bundle, request
+from tests.navigation_fixtures import FakeWorker, asset, bundle, mapped_scan, request, surveyed_asset
 
 
 def reference_fixture():
@@ -27,43 +27,33 @@ def reference_fixture():
 
 class SearchSceneTests(unittest.TestCase):
     def test_fused_scene_reuses_host_evidence_with_or_without_expiry(self):
-        from perception.environment.free_memory import ConfirmedFreeMemory, remembered_free
         from perception.environment.navigation import safety_capsule
         from perception.environment.obstacle_memory import EXPIRY_LAYER
-        from perception.environment.support import NavigationSupport
-        from tests.test_environment_navigation import observation, prior_asset
-        from tests.test_environment_support import points
 
-        config = environment_config()
-        asset = prior_asset()
-        reference_fields = ('coverage', 'ground_support', 'last_observed', 'near_field_free')
+        config = dict(environment_config(), window_m=6.)
+        asset = surveyed_asset()
+        reference_fields = ('coverage', 'ground_support', 'last_observed', 'current_obstacle_hits')
         for expiry, person_background in ((False, False), (False, True), (True, False), (True, True)):
             with self.subTest(expiry=expiry, person_background=person_background):
-                support = NavigationSupport(config)
-                memory = ConfirmedFreeMemory()
-                for stamp, value in ((10., 0), (10.1, -1)):
-                    raw = observation(np.full((60, 60), value, np.int8), stamp=stamp)
-                    if expiry and value == -1:
-                        raw.layers[EXPIRY_LAYER] = np.zeros((60, 60), bool)
-                        raw.layers[EXPIRY_LAYER][25, 25] = True
-                    if person_background:
-                        raw.layers['person_background_free'] = np.zeros((60, 60), bool)
-                    fused = support.apply(raw, asset, observation=points(raw))
-                    capsule = safety_capsule(fused, extra_fields=reference_fields)
-                    for layer in capsule.layers.values():
-                        layer.flags.writeable = False
-                    host = memory.update(capsule, asset)
+                cells = np.zeros((60,60),np.int8)
+                if expiry:
+                    cells[25,25] = -1
+                fused = mapped_scan(asset,config=config,stamp=10.1,position=(3.,3.,0.),cells=cells,expiry=cells == -1)
+                if person_background:
+                    fused.layers['person_background_free'] = np.zeros(cells.shape,bool)
+                    fused.layers['person_background_free'].flags.writeable = False
+                host = safety_capsule(fused, extra_fields=reference_fields)
                 scene = assemble_scene(host, clock_domain='synthetic', settings=config['scene'], stamp_ns=10100000000)
                 device = SimpleNamespace(metadata=fused.metadata, _layers=fused.layers, materialize=Mock())
                 search = ControlLoop._search_scene(SimpleNamespace(device=device), scene)
                 self.assertIs(search.verify(), scene)
                 device.materialize.assert_not_called()
-                dates = remembered_free(search, asset=asset)
-                self.assertEqual(np.count_nonzero(np.isfinite(dates)), 3600 - expiry)
-                np.testing.assert_array_equal(np.unique(dates[np.isfinite(dates)]), [10.])
+                dates = search.geometry.layers['navigation_source_stamp']
+                self.assertEqual(np.count_nonzero(dates == 10.1),3600-expiry)
+                self.assertEqual(dates[25,25],1. if expiry else 10.1)
                 self.assertEqual(search.record['stamp_ns'], 10100000000)
                 self.assertEqual(search.record['as_of'], 10.1)
-                self.assertEqual(EXPIRY_LAYER in search.geometry.layers, expiry)
+                self.assertEqual(search.geometry.layers[EXPIRY_LAYER][25,25],expiry)
                 self.assertTrue(all(not layer.flags.writeable for layer in search.geometry.layers.values()))
 
                 partial = GridSnapshot(host.metadata, {k:v for k,v in host.layers.items() if k != 'coverage'})
@@ -293,50 +283,35 @@ class SharedReferenceTests(unittest.TestCase):
                             self.assertEqual(envelope, status['result'])
 
     def test_mapped_reference_uses_latest_fused_path_evidence(self):
-        from perception.environment.free_memory import ConfirmedFreeMemory
-        from perception.environment.obstacle_memory import EXPIRY_LAYER
-        from perception.environment.support import NavigationSupport
-        from tests.test_environment_navigation import observation, prior_asset
-        from tests.test_environment_support import points
-
         fixture = reference_fixture()
         config = environment_config()
-        self.assertTrue(config['navigation_support']['enabled'])
         req = request('mapped', goal=[4.2, 2., 0.], goal_behavior='stop')
-        for case in ('occupied', 'unknown', 'support_lost', 'remembered', 'static_free', 'pending_on_static_free', 'beside', 'outside'):
+        for case in ('occupied', 'unknown', 'support_lost', 'static_free', 'pending_on_static_free', 'beside', 'outside'):
             for inflight in (False, True):
                 with self.subTest(case=case, inflight=inflight):
                     static = np.zeros((60, 60), np.int8)
                     if case not in ('static_free', 'pending_on_static_free'):
                         static[15:28, 29:36] = -1
-                    source = prior_asset(static)
-                    support = NavigationSupport(config)
-                    memory = ConfirmedFreeMemory()
+                    source = surveyed_asset(static)
 
-                    def scene_at(stamp, cells, *, expires=False, origin=(0., 0.), position=2.):
-                        raw = observation(cells, stamp=stamp, origin=origin)
-                        raw.metadata['world_from_lidar'][0][3] = position
-                        if expires:
-                            raw.layers[EXPIRY_LAYER] = cells == -1
-                        fused = support.apply(raw, source, observation=points(raw))
+                    def scene_at(stamp, cells, *, expires=False, outside=False):
+                        options = dict(config, window_m=2.6 if outside else 6.)
+                        position = (5.,2.,0.) if outside else (2.,2.,0.)
+                        fused = mapped_scan(source,stamp=stamp,cells=cells,config=options,position=position,
+                                            expiry=cells == -1 if expires else None)
                         self.assertIn('navigation_fusion', fused.metadata)
-                        return assemble_scene(memory.update(fused, source), clock_domain='synthetic',
-                                              settings=config['scene'])
+                        return assemble_scene(fused, clock_domain='synthetic', settings=config['scene'])
 
                     first = scene_at(10., np.zeros_like(static))
                     latest_cells = np.zeros_like(static)
                     if case == 'occupied':
                         latest_cells[19:22, 31:33] = 100
-                    elif case in ('unknown', 'support_lost', 'remembered', 'static_free', 'pending_on_static_free'):
+                    elif case in ('unknown', 'support_lost', 'static_free', 'pending_on_static_free'):
                         latest_cells[19:22, 31:33] = -1
                     elif case == 'beside':
                         latest_cells[26:28, 31:33] = 100
-                    if case == 'support_lost':
-                        # No current free measurement or surviving free history supports this static unknown.
-                        memory.reset()
                     second = scene_at(10.2, latest_cells, expires=case in ('unknown', 'pending_on_static_free'),
-                                      origin=(3.7, 0.) if case == 'outside' else (0., 0.),
-                                      position=4. if case == 'outside' else 2.)
+                                      outside=case == 'outside')
                     with ReferenceRuntime(fixture.cfg, fixture.motion, fixture.geometry,
                                           worker_factory=FakeWorker) as runtime:
                         query = ReferenceQuery(runtime.planning, fixture.geometry)

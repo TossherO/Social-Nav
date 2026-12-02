@@ -14,7 +14,7 @@ from navigation.planning.motion import load_motion_config
 from navigation.planning.planner import Planner,se2
 from perception.visualization.navigation import NavigationView,display_packet
 from perception.visualization.surface import DisplayGrids,DisplaySurface,line_segments,navigation_grid
-from tests.navigation_fixtures import asset,bundle,request,grid
+from tests.navigation_fixtures import asset,bundle,request,grid,mapped_scan,surveyed_asset
 
 
 def ground_grid(z=-1.,stamp=10.):
@@ -24,17 +24,18 @@ def ground_grid(z=-1.,stamp=10.):
     return snapshot
 
 def navigation_display_fixture():
-    from perception.environment.layers import load_config as environment_config
-    from perception.environment.support import NavigationSupport
-    from tests.test_environment_navigation import observation,prior_asset
-    from tests.test_environment_support import points
-    static=prior_asset();static.snapshot.layers['ground_z'][:]=-.7
-    raw=observation(np.full((60,60),-1,np.int8))
-    raw.metadata['association']['map_from_local'][2][3]=.15
-    raw.layers['ground_z'][:]=np.nan;raw.layers['ground_support'][:]=False
-    raw.layers['occupancy'][25,25]=100
-    support=NavigationSupport(environment_config())
-    derived=support.apply(raw,static,observation=points(raw,[[2.05,2.05,-.3]],[1]))
+    from perception.environment.layers import GridSnapshot, load_config as environment_config
+
+    cells=np.zeros((60,60),np.int8);cells[49:,49:]=-1
+    heights=np.full(cells.shape,-.7,np.float32);heights[49:,49:]=np.nan
+    static=surveyed_asset(cells,ground_z=heights)
+    transform=np.eye(4);transform[2,3]=.15
+    config=dict(environment_config(),window_m=6.)
+    derived=mapped_scan(static,config=config,position=(3.,3.,0.),
+                        association=dict(map_from_local=transform.tolist()),
+                        points=[[2.05,2.05,-.3],[2.55,2.55,-.3]])
+    metadata={key:value for key,value in derived.metadata.items() if key != 'navigation_fusion'}
+    raw=GridSnapshot(metadata,dict(occupancy=derived.layers['occupancy']))
     return raw,derived,static
 
 
@@ -103,6 +104,35 @@ class NavigationDisplayTests(unittest.TestCase):
         invalid=NavigationView(self.geometry,self.cfg,asset=static).update(self.row,packet,mono=0.)
         self.assertIsNone(invalid['reference']);self.assertIsNone(invalid['trajectory'])
         self.assertIsNone(invalid['goal']);self.assertIn('association_unavailable',invalid['text'])
+
+    def test_mapped_route_points_show_without_a_reference_and_clear_on_goal_cancel(self):
+        static=surveyed_asset(np.zeros((60,60),np.int8),ground_z=np.full((60,60),-.7,np.float32))
+        from perception.environment.scene import assemble_scene
+        from perception.environment.layers import load_config as environment_config
+        current=bundle()
+        scene=assemble_scene(current.geometry,clock_domain='synthetic',settings=environment_config()['scene'])
+        req=request('mapped',goal=[4.,2.],goal_behavior='stop')
+        req['map_snapshot_id']=static.manifest['snapshot_id']
+        req['route_waypoints']=[[4.,2.],[4.,3.],[4.,2.]]
+        packet=display_packet(None,None,req,scene,self.row,{},None,
+            now=10.,clock_domain='synthetic',clock_rate=1.,clock_mono=0.,route_visited_count=1)
+        renderer=NavigationView(self.geometry,self.cfg,asset=static)
+        view=renderer.update(self.row,packet,mono=0.)
+        self.assertIsNone(view['reference'])
+        self.assertEqual(view['route']['frame_id'],'map')
+        self.assertEqual(view['route']['visited_count'],1)
+        np.testing.assert_allclose(view['route']['points'][:,:2],req['route_waypoints'])
+        from perception.visualization.runtime import RuntimeDisplay
+        updates=[]
+        display=SimpleNamespace(_navigation_marker_view=None,
+            _publish_marker_update=lambda name,specs,**_:updates.append(specs))
+        RuntimeDisplay._publish_navigation_markers(display,view)
+        labels={spec['text']:spec for spec in updates[-1] if spec['namespace']=='route_waypoint_label'}
+        self.assertEqual(set(labels),{'1 / 3','2'})
+        self.assertNotEqual(labels['2']['color'],labels['1 / 3']['color'])
+        cancelled=renderer.update(self.row,dict(packet,request=None),mono=0.)
+        RuntimeDisplay._publish_navigation_markers(display,cancelled)
+        self.assertFalse(any(spec['namespace'].startswith('route_waypoint') for spec in updates[-1]))
 
     def test_mapped_path_and_line_do_not_shift_after_localization_correction(self):
         try:
@@ -429,8 +459,8 @@ class NavigationMapDisplayTests(unittest.TestCase):
         self.assertEqual(view.layers['occupancy'][25,25],100)
         self.assertEqual(view.layers['occupancy'][55,55],-1)
         self.assertEqual(layer_binding(self.derived),before)
-        self.assertTrue(np.isnan(self.raw.layers['ground_z']).all())
-        self.assertFalse(self.raw.layers['ground_support'].any())
+        self.assertEqual(self.raw.layers['occupancy'][20,21],-1)
+        self.assertIs(self.raw.layers['occupancy'],self.derived.layers['occupancy'])
         self.assertEqual(view.metadata['stamp_s'],self.derived.metadata['stamp_s'])
         self.assertTrue(view.metadata['display_only'])
 
@@ -453,7 +483,9 @@ class NavigationMapDisplayTests(unittest.TestCase):
             with self.subTest(asset=asset is not None,valid=raw.metadata['association']['valid']):
                 view=navigation_grid(raw,asset)
                 np.testing.assert_array_equal(view.layers['occupancy'],raw.layers['navigation_occupancy'])
-                self.assertFalse(view.layers['ground_support'].any())
+                np.testing.assert_array_equal(view.layers['ground_z'],raw.layers['ground_z'])
+                self.assertFalse(view.layers['ground_support'][55,55])
+                self.assertTrue(np.isnan(view.layers['ground_z'][55,55]))
 
     def test_device_download_and_projection_are_shared_with_raw_diagnostic(self):
         calls=[];host=self.derived
@@ -465,7 +497,8 @@ class NavigationMapDisplayTests(unittest.TestCase):
         raw=cache.get(device,navigation=False);view=cache.get(device)
         self.assertIs(raw,host);self.assertIs(cache.get(device),view)
         self.assertEqual(len(calls),1)
-        self.assertEqual(calls[0]['fields'],['occupancy','ground_z','ground_support','navigation_occupancy','navigation_source'])
+        self.assertEqual(calls[0]['fields'],['occupancy','ground_z','ground_support','navigation_occupancy',
+                                           'navigation_source','observed','obstacle_expiry_unknown','ground_conflict'])
         self.assertEqual(calls[0]['consumer'],'optional_ros_display')
         self.assertIs(cache.get(self.raw),self.raw)
         unbound=copy.deepcopy(self.derived);del unbound.metadata['navigation_fusion']

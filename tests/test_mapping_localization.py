@@ -5,11 +5,10 @@ import json
 from pathlib import Path
 import sys
 import tempfile
-import threading
 import unittest
 from unittest.mock import patch
 
-from perception.mapping_localization.__main__ import arguments, algorithm_command, finalize_artifacts, wait_for_native_drain, merge_timings, wait_for_display_recording
+from perception.mapping_localization.__main__ import arguments, algorithm_command, finalize_artifacts, wait_for_native_drain, merge_timings
 
 
 class ReplayFinalizationTests(unittest.TestCase):
@@ -37,23 +36,6 @@ class ReplayFinalizationTests(unittest.TestCase):
                 self.assertTrue((output / 'people.jsonl').exists())
                 self.assertEqual((output / 'algorithm.log').exists(), keep_details or not success)
                 self.assertEqual((output / 'master.log').exists(), not success)
-
-    def test_waits_for_recorder_child_after_launcher_exit(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path=Path(directory)/'display.bag';active=Path(str(path)+'.active')
-            path.write_bytes(b'not_final_yet');active.write_bytes(b'complete_recording')
-            writer=threading.Timer(.03,lambda:active.replace(path));writer.start()
-            try:
-                binding=wait_for_display_recording(path,timeout=1)
-                self.assertEqual(path.read_bytes(),b'complete_recording')
-                self.assertEqual(binding['size'],len(b'complete_recording'))
-            finally:writer.join()
-
-    def test_missing_recording_still_fails_with_a_bounded_wait(self):
-        with tempfile.TemporaryDirectory() as directory:
-            with self.assertRaisesRegex(RuntimeError,'not finalized'):
-                wait_for_display_recording(Path(directory)/'missing.bag',timeout=.01)
-
 
 class TimingJoinTests(unittest.TestCase):
     def test_profiles_join_by_exact_observation_and_keep_missing_measurements_absent(self):
@@ -122,17 +104,14 @@ class TaskArgumentsTests(unittest.TestCase):
         self.rejected('mapping',extra=['--backend','pin_slam','--backend-python',sys.executable,
                                       '--people-python',sys.executable,'--step-replay','--image-association'])
 
-    def test_environment_and_mixed_route_are_explicit_native_options(self):
-        args=self.parse('localization',extra=['--environment','--allow-local-only','--scene'])
-        command=algorithm_command(args,self.root/'new_run',self.map,True)
-        self.assertIn('environment:=true',command)
-        self.assertIn('allow_local_only:=true',command)
-        self.assertIn('scene:=true',command)
-        self.assertIn('scene_people:=false',command)
-        self.rejected('localization',extra=['--allow-local-only'])
-        self.rejected('localization',extra=['--scene'])
-        self.rejected('localization',extra=['--association-coverage','missing.yaml'])
-        self.rejected('odometry',extra=['--environment','--allow-local-only'])
+    def test_mixed_route_enables_only_localization_context(self):
+        args = self.parse('localization', extra=['--allow-local-only'])
+        command = algorithm_command(args, self.root/'new_run', self.map, True)
+        self.assertIn('allow_local_only:=true', command)
+        self.assertNotIn('environment:=true', command)
+        self.rejected('localization', extra=['--environment'])
+        self.rejected('localization', extra=['--association-coverage', 'missing.yaml'])
+        self.rejected('odometry', extra=['--allow-local-only'])
 
     def test_generated_coverage_reaches_ros_localization_without_environment(self):
         args=self.parse('localization')
@@ -166,15 +145,6 @@ class TaskArgumentsTests(unittest.TestCase):
         self.assertEqual(error.exception.code, 2)
         self.assertFalse((self.root / 'new_run').exists())
 
-    def test_prior_scene_requires_explicit_scene_and_fixed_map_and_forwards_package(self):
-        self.rejected('mapping',extra=['--environment','--scene','--prior-map',str(self.map)])
-        self.rejected('localization',extra=['--environment','--prior-map',str(self.map)])
-        args = self.parse('localization',extra=['--environment','--scene','--prior-map',str(self.map)])
-        command = algorithm_command(args,self.root/'new_run',self.map,True)
-        self.assertIn('static_map:='+str(self.map),command)
-        explicit = self.parse('localization',extra=['--environment','--scene','--static-map',str(self.map)])
-        self.assertEqual(algorithm_command(explicit,self.root/'new_run',self.map,True),command)
-
     def test_six_combinations_select_pipeline_without_creating_outputs(self):
         for source in ('bag', 'live'):
             for mode in ('mapping', 'localization', 'odometry'):
@@ -183,11 +153,6 @@ class TaskArgumentsTests(unittest.TestCase):
                     self.assertEqual(args.backend, 'fast_lio' if mode == 'odometry' else 'roll_fast_lio')
                     self.assertEqual(args.pose, [.1, .2, .3, 2, 3, 4] if mode == 'localization' else [0]*6)
         self.assertFalse((self.root / 'new_run').exists())
-
-    def test_display_recording_requires_environment(self):
-        self.rejected('mapping',extra=['--record-display'])
-        args=self.parse('localization',extra=['--environment','--record-display'])
-        self.assertTrue(args.record_display)
 
     def test_odometry_rejects_prior_map_pose_or_incompatible_backend(self):
         for extra in (['--map', str(self.map)], ['--pose', '0', '0', '0', '0', '0', '0'],

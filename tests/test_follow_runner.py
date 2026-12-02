@@ -177,8 +177,13 @@ class FollowOwnershipTests(unittest.TestCase):
         self.control=dict(request=None,map_binding=dict(valid=True))
         self.inbox=object.__new__(CommandInbox)
         self.inbox.follow_enabled=True;self.inbox.agent_execution=True;self.inbox.agent_owner=None
+        self.inbox.direct_goal_owner=None;self.inbox.direct_goal_revisions={}
+        self.inbox.live_goal_revisions={}
+        self.inbox.operator_rearm_required=False
+        self.inbox.operator_cancel_arm_revision=None
         self.inbox.lock=threading.Lock();self.inbox.pending=deque();self.inbox.route_preempted=False
-        self.inbox.session=SimpleNamespace(execute=True,status=lambda:dict(chassis=self.chassis),note_command=lambda *_:None)
+        self.inbox.session=SimpleNamespace(live=True,execute=True,commissioning=None,
+            status=lambda:dict(chassis=self.chassis),note_command=lambda *_:None)
         self.inbox.safety=SimpleNamespace(command=lambda *args:self.events.append(args))
         self.handle=dict(task_id='f',goal_id='g',plan_revision=1,goal_revision=1,call_id='call')
         from tests.test_follow_recovery import candidate_observation
@@ -195,6 +200,18 @@ class FollowOwnershipTests(unittest.TestCase):
 
     def start(self):
         return self.inbox.agent_follow('start',dict(handle=self.handle,intent=dict(target_description='red jacket',reference=self.ref)),live=True)
+
+    def test_operator_cancel_removes_follow_owner_and_its_queued_goal(self):
+        self.assertTrue(self.start()['accepted'])
+        self.assertTrue(self.inbox.follow_goal(self.handle,self.req))
+        self.assertTrue(self.inbox.operator_cancel({})['accepted'])
+        self.assertIsNone(self.inbox.agent_owner)
+        self.assertEqual(self.events[-1],('operator_cancel',{}))
+        self.assertEqual(self.inbox.drain()[-1],('operator_cancel',
+            dict(target=dict(task_id='follow:call',goal_revision=1),follow_call='call')))
+        self.assertFalse(self.inbox.follow_goal(self.handle,dict(self.req,goal_revision=2)))
+        with self.assertRaisesRegex(ValueError,'retired_or_superseded'):
+            self.start()
 
     def test_follow_finish_blocks_later_goal_renewal_and_preserves_owner(self):
         self.assertTrue(self.start()['accepted'])
@@ -240,7 +257,13 @@ class FollowOwnershipTests(unittest.TestCase):
         self.assertFalse(self.inbox.follow_goal(self.handle,dict(self.req,goal_revision=2)))
         self.assertEqual(self.events[-1],('goal',manual))
         self.assertIsNone(self.inbox.follow_failed(self.handle))
-        self.control['request']=None;self.start();self.chassis['state']='disarmed'
+        self.control['request']=None
+        with self.assertRaisesRegex(ValueError,'retired_or_superseded'):
+            self.start()
+        self.handle=dict(self.handle,goal_revision=2,call_id='next')
+        self.req=dict(self.req,request_id='next',task_id='follow:next')
+        self.start()
+        self.chassis['state']='disarmed'
         self.assertFalse(self.inbox.follow_goal(self.handle,self.req))
         self.inbox.follow_failed(self.handle)
         self.assertEqual(self.events[-1][0],'cancel')

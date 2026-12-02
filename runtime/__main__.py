@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import numpy as np
 import yaml
 
@@ -44,7 +45,7 @@ def parser():
     p.add_argument('--record-planning',action='store_true',help='Bounded asynchronous planning evidence: 2 Hz maps plus footprint/ground/budget failure snapshots; preserves normal map scheduling')
     p.add_argument('--trace-timing',action='store_true',help='Bounded scalar timing events, flushed at shutdown; no map/image recording or scheduling change')
     p.add_argument('--replay-live-scheduling', action='store_true',
-                   help='Use live point-goal detector and map scheduling on a real-time localization bag')
+                   help='Use live detector and map scheduling on a 1x localization bag, including Agent observations')
     p.add_argument('--record-decision-inputs',action='store_true',help='Optional VLM worker: prepare YOLO associations and freeze causal three-frame task windows; no VLM request')
     p.add_argument('--record-t2-requests',action='store_true',help='Save actual T2 requests and results locally, including RGB images')
     p.add_argument('--agent-observations',action='store_true',help='Bounded optional Agent RGB/scene outlet; no YOLO, API or chassis output')
@@ -55,6 +56,7 @@ def parser():
     p.add_argument('--t2-raw-rgb',action='store_true',help='Experimental nonexecuting T2 without 2D detection or association')
     p.add_argument('--agent-seating',action='store_true',help='Enable current RGB/lidar table-edge selection for T3')
     p.add_argument('--agent-execution',action='store_true',help='Allow owned Agent goal intents through the existing safety path; requires manual arming')
+    p.add_argument('--handoff-arm-token',help=argparse.SUPPRESS)
     p.add_argument('--no-image',action='store_true',help='Compatibility flag: the core never loads YOLO; disallows optional VLM image preparation')
     p.add_argument('--runtime-config',default=str(ROOT/'configs/runtime.yaml'))
     p.add_argument('--environment-update-hz',type=float,help='Override the environment update rate without changing observation age limits')
@@ -97,9 +99,8 @@ def load_command_schedule(path):
 
 def _runtime_inputs(args):
     if args.replay_live_scheduling and (not args.bag or args.live or args.execute or args.rate != 1.
-            or args.mode != 'localization' or args.record_scans or args.record_views or args.record_decision_inputs
-            or args.agent_observations or args.agent_follow_candidates or args.agent_seating or args.test_person_extraction):
-        raise ValueError('--replay-live-scheduling requires an ordinary 1x localization bag without same-scan consumers')
+            or args.mode != 'localization' or args.record_scans or args.record_views or args.record_decision_inputs):
+        raise ValueError('--replay-live-scheduling requires a 1x localization bag without scan or decision archives')
     if args.replay_fixed_map and (args.live or args.execute or not args.static_map):
         raise ValueError('--replay-fixed-map requires nonexecuting bag playback and --static-map')
     if args.catalog and not args.static_map:
@@ -117,6 +118,8 @@ def _runtime_inputs(args):
             raise ValueError('Commissioning is a dedicated fixed-map velocity test session')
     if args.agent_execution and not (args.execute and args.agent_observations):
         raise ValueError('--agent-execution requires --execute and --agent-observations')
+    if args.handoff_arm_token is not None and not (args.handoff_arm_token and args.live and args.agent_execution):
+        raise ValueError('--handoff-arm-token requires live Agent execution')
     if args.agent_follow_candidates and (not args.agent_observations or args.no_image):
         raise ValueError('--agent-follow-candidates requires --agent-observations and RGB input')
     if args.t2_backend and not args.agent_follow_candidates:
@@ -188,21 +191,15 @@ def _runtime_inputs(args):
         raise ValueError('Environment window must be finite and in (0,60] metres')
     settings=runtime_settings(args.runtime_config)
     from perception.environment.layers import load_config as environment_config
-    env_config=environment_config();env_config['compute'].update(backend='cuda',device=0)
-    if args.replay_fixed_map and not env_config.get('navigation_support', {}).get('enabled'):
-        raise ValueError('--replay-fixed-map requires enabled static background support')
-    if args.commissioning_request is not None and not env_config.get('navigation_support',{}).get('enabled'):
-        raise ValueError('Commissioning requires enabled static background support')
+    env_config=environment_config()
     if args.test_person_extraction:
         if bag is None or args.live:
             raise ValueError('--test-person-extraction requires bag playback')
         env_config['dynamic']['min_score']=0.
     if args.environment_update_hz is not None:env_config['update_hz']=args.environment_update_hz
     if args.environment_window_m is not None:
-        support=env_config.get('navigation_support',{})
-        minimum=2*max(env_config['ground_fit_radius_m'],support.get('radius_m',0.) if support.get('enabled') else 0.)
-        if args.environment_window_m<minimum or args.environment_window_m/env_config['resolution']>600:
-            raise ValueError('Environment window must cover configured ground fitting and navigation support radii')
+        if args.environment_window_m<2*env_config['ground_fit_radius_m'] or args.environment_window_m/env_config['resolution']>600:
+            raise ValueError('Environment window must cover ground fitting and fit within 600 cells per axis')
         env_config['window_m']=args.environment_window_m
     if (not np.isfinite([args.start,args.rate]).all() or args.start<0 or
             args.duration is not None and (not np.isfinite(args.duration) or args.duration<=0)):
@@ -216,6 +213,10 @@ def _runtime_inputs(args):
 def _socket_pair(handles, *args):
     first, second = socket.socketpair(*args)
     return handles.enter_context(first), handles.enter_context(second)
+
+
+def _live_agent_scan_queue(args, *, archiving):
+    return args.agent_observations and (args.live or args.replay_live_scheduling) and not archiving
 
 
 def _close_resources(resources):
@@ -299,7 +300,7 @@ def _run(args, resources, handles):
     from perception.detection_tracking.inference.config import load_config as detection_config
     from perception.detection_tracking.inference.detector import SimpleDet3dDetector
     from perception.detection_tracking.inference.pipeline import PerceptionPipeline,Frame
-    from .environment import EnvironmentFault,LatestMapWorker
+    from .environment import LatestMapWorker
     from perception.environment.scene import assemble_scene
     from perception.mapping_localization.context import pose_matrix
     from navigation.planning.reference import ReferenceRuntime
@@ -318,7 +319,6 @@ def _run(args, resources, handles):
     if args.camera_calibration:
         from decision.vlm.image_inputs import camera_calibration
         camera_record=camera_calibration(args.camera_calibration)
-    support_enabled=env_config.get('navigation_support',{}).get('enabled',False)
     from perception.environment.scans import AsyncScanJournal
     record_scans=mode=='mapping' if args.record_scans is None else args.record_scans
     journal = resources['journal'] = AsyncScanJournal(output/'environment/scans.sqlite',env_config['scan_recording'],dict(config=env_config,
@@ -330,29 +330,14 @@ def _run(args, resources, handles):
         from .decision import DecisionRecorder
         decision_recorder = resources['decision_inputs'] = DecisionRecorder(output/'decision_inputs',metrics=metrics,
             image_policy=det_cfg['image_association'],camera_calibration=args.camera_calibration)
-    flat_mode = (support_enabled and asset is not None and mode == 'localization' and not is_commissioning
-                 and not (record_scans or args.record_views or args.agent_follow_candidates or args.agent_seating or args.record_decision_inputs
-                          or args.test_person_extraction))
-    navigation_support = None
-    free_memory = None
-    if flat_mode:
-        from perception.environment.flat_map import FlatMapEnvironment
-        environment = resources['environment'] = FlatMapEnvironment(
-            asset, env_config, replay_fixed_map=args.replay_fixed_map)
-        environment.warmup()
+    if asset is None:
+        from perception.environment.local_flat import LocalFlatEnvironment
+        environment = LocalFlatEnvironment(env_config)
     else:
-        from perception.environment.layers import LocalEnvironmentMap
-        from perception.environment.occupancy import OccupancyTree, VoxelBudgetExceeded
-        from perception.environment.navigation import CAPSULE_FIELDS, safety_capsule
-        factory=lambda resolution:OccupancyTree(resolution,library=ROOT/settings['environment_library'],backend='cuda',device=0)
-        environment = resources['environment'] = LocalEnvironmentMap(env_config,tree_factory=factory)
-        if support_enabled:
-            from perception.environment.support import NavigationSupport, finalize
-            navigation_support = NavigationSupport(env_config, library=ROOT/settings['environment_library'],
-                                                   replay_fixed_map=args.replay_fixed_map)
-            if asset is not None:
-                from perception.environment.free_memory import ConfirmedFreeMemory
-                free_memory = ConfirmedFreeMemory()
+        from perception.environment.flat_map import FlatMapEnvironment
+        environment = FlatMapEnvironment(asset, env_config, replay_fixed_map=args.replay_fixed_map)
+    resources['environment'] = environment
+    environment.warmup()
     planning['motion_constraints']=planning_motion_constraints(motion)
     planning['pose_search']['native_library']=str(ROOT/'outputs/runtime/build/planning/libsocial_nav_pose_search.so')
     motion.update(collision_backend='cuda',collision_library=str(ROOT/settings['collision_library']))
@@ -369,7 +354,7 @@ def _run(args, resources, handles):
         route_replay=RouteReplay(args.route,bag,args.route_floor,geometry,planning,settings['route_replay'],asset)
     reference = resources['reference'] = ReferenceRuntime(planning,motion,geometry,
         worker_factory=lambda *parts:Worker(*parts,metrics=metrics,
-            initial_asset=asset if flat_mode else None))
+            initial_asset=asset))
     batch=DeviceDwaBatch(device=device,library=ROOT/settings['dwa_library'],metrics=metrics)
     shadow=shadow_config(period_s=settings['control_period_s'])
     controller=DwaShadowController(planning,motion,geometry,asset=asset,device_batch=batch,settings=shadow,
@@ -396,8 +381,7 @@ def _run(args, resources, handles):
     safety = resources['safety'] = SafetyProcess(state_parent,planning,motion,geometry,clock_domain=clock_domain,asset=asset,
         slots=settings['shared_safety_slots'],slot_bytes=settings['shared_safety_slot_bytes'],settings=shadow,
         chassis_port=args.chassis_port,chassis_output=output/'chassis',trace_timing=args.trace_timing,
-        commissioning=commissioning,vehicle_limits=commissioning_vehicle_limits,
-        flat_map=flat_mode)
+        commissioning=commissioning,vehicle_limits=commissioning_vehicle_limits)
     main_pose,pose_input=_socket_pair(handles, socket.AF_UNIX, socket.SOCK_DGRAM);main_pose.setblocking(False)
     from .association import AssociationInbox
     association_socket,association_input=_socket_pair(handles, socket.AF_UNIX, socket.SOCK_DGRAM)
@@ -414,7 +398,8 @@ def _run(args, resources, handles):
         start_check=None if commissioning is None else CommissioningStartCheck(commissioning,asset,geometry,motion,planning)
         interactive = resources['interactive_session'] = InteractiveSession(live=args.live,safety=safety,output=output,
             execute=args.execute,bag_shadow=bag_shadow,commissioning=start_check,
-            commissioning_vehicle_limits=commissioning_vehicle_limits,planning_recorder=planning_recorder)
+            commissioning_vehicle_limits=commissioning_vehicle_limits,planning_recorder=planning_recorder,
+            handoff_arm_token=args.handoff_arm_token)
         if display is not None and not args.live:
             display.on_review_displayed=interactive.confirm_review_display
     commands = resources['commands'] = CommandInbox(output/'commands.sock',safety,session=interactive,agent_execution=args.agent_execution,
@@ -473,14 +458,11 @@ def _run(args, resources, handles):
         initial_goal=dict(request_id='runtime-goal',task_id='runtime-shadow',goal_revision=0,mode='mapped' if args.goal_frame=='map' else 'local',
             goal=args.goal,frame_id=args.goal_frame,target_reference='base_link',algorithm='hybrid_astar',goal_behavior='stop',motion_intent='forward_preferred')
         if asset is not None:initial_goal['map_snapshot_id']=asset.manifest['snapshot_id']
-    counts=dict(scans=0,maps=0,controls=0,safety=0,map_faults=0);source_metrics=None;last_device=None;failure=None;run_start=None;cpu_start=None
-    last_environment_fault=None;recovering_environment=False
-    def reset_map():
-        environment.reset()
-        if navigation_support is not None:navigation_support.reset()
-        if free_memory is not None:free_memory.reset()
+    counts=dict(scans=0,maps=0,controls=0,safety=0);source_metrics=None;last_device=None;failure=None;run_start=None;cpu_start=None
+    reset_map = environment.reset
     def compute_map(job):
-        nonlocal map_stream,recovering_environment
+        nonlocal map_stream
+        from perception.environment.device import DeviceGridSnapshot
         # Drain late matches at consumption, before any geometry or proof is built.
         options=dict(job['options'])
         options['association']=associations.select(options['association'])
@@ -491,82 +473,24 @@ def _run(args, resources, handles):
         torch.cuda.set_device(0)
         if map_stream is None:map_stream=torch.cuda.Stream()
         with torch.cuda.stream(map_stream):
-            if flat_mode:
-                from perception.environment.device import DeviceGridSnapshot
-                with metrics.span('environment_device'):
-                    capsule = environment.update(job['points'],job['pose'],job['stamp'],job['identity'],**options)
-                    status = capsule.metadata['navigation_support_status']
-                    support_counts[status] += 1
-                    names = ('occupancy','navigation_occupancy')
-                    layers = {}
-                    for name in names:
-                        if name in capsule.layers:
-                            values = capsule.layers[name].copy()
-                            layers[name] = torch.from_numpy(values).pin_memory().to(device, non_blocking=True)
-                            metrics.transfer('h2d',values.nbytes,'flat_navigation_dwa')
-                    grid = DeviceGridSnapshot.seal(capsule.metadata,layers,host=capsule)
-                metrics.trace('map_device_done',measurement_stamp_s=job['stamp'])
-                current = assemble_scene(capsule,clock_domain=clock_domain,people=job['people'],
-                                         stamp_ns=job['stamp_ns'],settings=env_config['scene'])
-                metrics.trace('map_ready',measurement_stamp_s=job['stamp'],scene_binding=current.record['input_fingerprint'])
-                return current,grid
             with metrics.span('environment_device'):
-                try:
-                    grid=environment.update(job['points'],job['pose'],job['stamp'],job['identity'],**options,
-                                            device=device,metrics=metrics,static_asset=asset)
-                except VoxelBudgetExceeded:
-                    # An explicitly requested scan archive must remain complete.
-                    if journal is not None:raise
-                    reset_map()
-                    recovering_environment=True
-                    return EnvironmentFault(job['stamp_ns'],job['options']['frame'],job['identity'],
-                                            env_config['max_voxels'],len(job['points']))
-                if recovering_environment and grid.metadata['geometry_status']!='OBSERVED':
-                    return None
-                if navigation_support is not None:
-                    grid=navigation_support.apply(grid,asset,observation=environment.support_observation,metrics=metrics)
-                    if asset is not None:
-                        status = grid.metadata.get('navigation_support_status', 'active')
-                        if status == 'static_floor_future_only' and not support_counts[status]:
-                            hint = '离线功能回放如需使用这张固定地图，请添加 --replay-fixed-map。' if bag is not None else '请核对静态地图与传感器时钟。'
-                            print('[静态地图] 附近地面证据晚于当前扫描，本帧无法用静态图补充近车空闲格。' + hint, flush=True)
-                        support_counts[status] += 1
+                capsule = environment.update(job['points'],job['pose'],job['stamp'],job['identity'],
+                    observation_id=job['observation_id'],stamp_ns=job['stamp_ns'],**options)
+                support_counts[capsule.metadata['navigation_support_status']] += 1
+                layers = {}
+                for name in ('occupancy','navigation_occupancy'):
+                    if name in capsule.layers:
+                        values = torch.from_numpy(capsule.layers[name].copy()).pin_memory()
+                        layers[name] = values.to(device, non_blocking=True)
+                        metrics.transfer('h2d',capsule.layers[name].nbytes,'flat_navigation_dwa')
+                grid = DeviceGridSnapshot.seal(capsule.metadata,layers,host=capsule)
             metrics.trace('map_device_done',measurement_stamp_s=job['stamp'])
-            with metrics.span('safety_capsule_materialize'):
-                fields=CAPSULE_FIELDS if navigation_support is not None else ('occupancy','person_background_free','obstacle_expiry_unknown')
-                reference_fields=('last_observed','near_field_free') if asset is not None else ()
-                if free_memory is not None or args.agent_seating and not args.execute:
-                    reference_fields+=('coverage','ground_support')
-                fields+=reference_fields
-                capsule=grid.materialize(consumer='safety_capsule',fields=[k for k in fields if k in grid._layers],metrics=metrics)
-                if navigation_support is not None:
-                    from perception.environment.device import DeviceGridSnapshot
-                    capsule=safety_capsule(finalize(capsule),extra_fields=reference_fields)
-                    grid=DeviceGridSnapshot.seal(capsule.metadata,grid.consume())
-                if free_memory is not None:
-                    capsule=free_memory.update(capsule,asset)
-                current_hits = environment.support_observation.get('current_obstacle_hits')
-                if current_hits is not None:
-                    from perception.environment.layers import GridSnapshot
-                    capsule = GridSnapshot(capsule.metadata, dict(capsule.layers, current_obstacle_hits=current_hits))
-                capsule=capsule.with_immutable_layers()
-                current=assemble_scene(capsule,clock_domain=clock_domain,people=job['people'],
-                                       stamp_ns=job['stamp_ns'],settings=env_config['scene'])
-            metrics.trace('map_ready',measurement_stamp_s=job['stamp'],scene_binding=current.record['input_fingerprint'])
-            recovering_environment=False
+            current = assemble_scene(capsule,clock_domain=clock_domain,people=job['people'],
+                                     stamp_ns=job['stamp_ns'],settings=env_config['scene'])
+            metrics.trace('map_ready',measurement_stamp_s=job['stamp'],scene_binding=current.record['input_fingerprint'],
+                masked_people_points=capsule.metadata.get('dynamic_filter',{}).get('masked_points',0))
             return current,grid
     def publish_map(result):
-        nonlocal last_environment_fault
-        if isinstance(result,EnvironmentFault):
-            counts['map_faults']+=1
-            last_environment_fault=dict(reason=result.reason,stamp_ns=result.stamp_ns,frame_id=result.frame,
-                                        limit=result.max_voxels,input_points=result.input_points)
-            metrics.trace('environment_fault',**last_environment_fault)
-            safety.invalidate_scene(result.reason)
-            if interactive is not None:interactive.note_safety_scene(None)
-            control_loop.invalidate_environment(result)
-            if display is not None:display.clear_environment(result.frame,result.stamp_ns/1e9)
-            return
         if result is None:control_loop.offer(None,None);return
         current,grid=result
         metrics.trace('map_publish_start',measurement_stamp_s=current.record['as_of'],scene_binding=current.record['input_fingerprint'])
@@ -577,6 +501,8 @@ def _run(args, resources, handles):
                       measurement_stamp_s=current.record['as_of'],scene_binding=current.record['input_fingerprint'])
         control_loop.offer(current,grid);counts['maps']+=1
         if display is not None:display.environment(grid,host=current.geometry)
+    archiving=any(source is not None for source in (journal,exporter,decision_recorder))
+    sync_latest_input=_live_agent_scan_queue(args,archiving=archiving)
     previous_interrupt=None;stop_requested=False
     try:
         with tempfile.TemporaryDirectory(prefix='social-nav-runtime-') as tmp:
@@ -587,10 +513,9 @@ def _run(args, resources, handles):
                 time.sleep(.01)
             safety_telemetry = resources['safety_telemetry'] = SafetyTelemetry(safety,record)
             control_loop = resources['control'] = ControlLoop(reference,controller,batch,safety,main_pose,commands,settings,env_config['scene'],metrics,record,asset=asset,initial_goal=initial_goal,clock_domain=clock_domain,display=display,route_replay=route_replay,planning_recorder=planning_recorder,session=interactive,follow_decision=follow_decision)
-            # Archives retain every selected scan and its matching optional
-            # inputs. Normal navigation bounds map work independently of the
-            # detector; the native tree has exactly one owning worker.
-            if not (journal or exporter or decision_recorder or agent_observer):
+            # Archives retain every selected scan and its matching optional inputs.
+            # Normal navigation bounds the work queue to the newest pending scan.
+            if not (archiving or agent_observer):
                 map_worker = resources['map_worker'] = LatestMapWorker(compute_map,publish_map,reset_map)
             cfg=Path(tmp)/'algorithm.yaml';cfg.write_text(yaml.safe_dump(config))
             command=[settings['input_python'],'-B','-m','runtime.input_worker','--socket-fd',str(child.fileno()),'--pose-fd',str(state_input.fileno()),
@@ -635,9 +560,11 @@ def _run(args, resources, handles):
                 if commissioning is not None or (args.execute and args.record_planning and args.live):
                     row=dict(row,**{key:packet[key] for key in ('source_mono','source_clock_s','producer_complete_mono') if key in packet})
                 record('localization',row)
-            early_map=(args.live or args.replay_live_scheduling) and map_worker is not None and follow_decision is None
+            limit_detector = sync_latest_input or args.replay_live_scheduling or args.live
+            same_scan_required = env_config['dynamic']['enabled']
+            early_map = limit_detector and map_worker is not None and not same_scan_required
             from .scan_inbox import LatestScanInbox,ScanCadence
-            map_rate=ScanCadence(env_config['update_hz'],centered=flat_mode)
+            map_rate=ScanCadence(env_config['update_hz'],centered=True)
             detector_rate=ScanCadence(settings['live_detector_hz'])
             latest_people=None
 
@@ -645,7 +572,8 @@ def _run(args, resources, handles):
                 row=packet['state'];stamp=packet['stamp_s']
                 map_rate.record(row)
                 return dict(points=arrays['deskewed'][:,:3],pose=pose,stamp=stamp,
-                    stamp_ns=row['stamp_ns'],identity=(row['session_id'],row['generation']),people=people,
+                    stamp_ns=row['stamp_ns'],observation_id=packet['observation_id'],
+                    identity=(row['session_id'],row['generation']),people=people,
                     options=dict(frame=row['frame_id'],association=packet['association'],
                         scan_duration=packet['scan_duration_s'],ray_origins=arrays.get('ray_origins'),
                         people=people if same_scan_people else None,clock_domain=clock_domain,
@@ -664,14 +592,39 @@ def _run(args, resources, handles):
                 metrics.trace('map_submit',measurement_stamp_s=job['stamp'])
                 map_worker.submit(job,identity=(*job['identity'],job['options']['frame']))
 
-            if map_worker is not None:
+            def invalidate_scan(row):
+                if map_worker is not None:
+                    map_worker.invalidate()
+                reason='localization_invalid' if row['health']!=0 else 'localization_lifecycle_changed'
+                safety.invalidate_scene(reason)
+                if interactive is not None:interactive.note_safety_scene(None)
+                cutoff=row['stamp_ns'] if row['health']!=0 else row['stamp_ns']-1
+                fault=SimpleNamespace(reason=reason, stamp_ns=cutoff,frame=row['frame_id'],
+                                      identity=(row['session_id'],row['generation']))
+                control_loop.invalidate_environment(fault)
+                if agent_observer is not None:agent_observer.invalidate_observations(reason)
+                if follow_decision is not None:follow_decision.invalidate_observations()
+                if display is not None:display.clear_environment(row['frame_id'],row['stamp_s'])
+
+            def offer_agent_observation(packet, arrays, people, scene, current_scene, clock):
+                if current_scene is not None:
+                    agent_observer.submit(current_scene,arrays.get('rgb'),packet['rgb_stamp'],packet['rgb_frame'],packet['camera_info'],
+                                          packet['rgb_stamp_ns'],points=arrays.get('deskewed'),clock=clock)
+                if commands.agent_state.seating is not None and (scene is None or current_scene is not None):
+                    commands.agent_state.seating.update_scene(current_scene,clock)
+                if follow_decision is not None:
+                    follow_decision.submit(people,arrays,scene=current_scene,context=control_loop.follow_context(),
+                        image_metadata=dict(rgb_stamp_ns=packet['rgb_stamp_ns'],rgb_frame=packet['rgb_frame'],
+                                            camera_info=packet['camera_info']))
+
+            if map_worker is not None or sync_latest_input:
                 def observe_scan(packet):
                     nonlocal first_observation
                     metrics.trace('scan_received',measurement_stamp_s=packet['stamp_s'])
                     if first_observation is None:first_observation=packet['stamp_s']
                     record_localization(packet,dict(packet['state'],clock_domain=clock_domain))
                     row=packet['state']
-                    if early_map and display is not None:
+                    if limit_detector and display is not None:
                         display.observe_localization(row,(packet['source_clock_s'],packet['source_mono']),packet['association'])
                     if not early_map or row['health']!=0 or not map_rate.due(row):return
                     arrays=reader.arrays(frame_ref(packet['buffer']))
@@ -684,7 +637,7 @@ def _run(args, resources, handles):
                     people=tracked[1] if tracked is not None and tracked[0]==packet['_input_epoch'] else None
                     job=map_job(packet,arrays,pose,people,same_scan_people=False)
                     queue_map(job,packet['source_mono'])
-                scan_inbox = resources['scan_inbox'] = LatestScanInbox(wire,observe_scan,map_worker.invalidate,settings['finalization_timeout_s'])
+                scan_inbox = resources['scan_inbox'] = LatestScanInbox(wire,observe_scan,invalidate_scan,settings['finalization_timeout_s'])
             while True:
                 with metrics.span('input_wait'):packet=wire.recv() if scan_inbox is None else scan_inbox.recv()
                 if packet['kind']=='end':source_metrics=packet['metrics'];break
@@ -704,12 +657,23 @@ def _run(args, resources, handles):
                         item=schedule.popleft();commands.offer(item['kind'],item['value'])
                     if control_loop.error:raise RuntimeError(control_loop.error)
                     if safety_telemetry.error:raise RuntimeError(safety_telemetry.error)
-                    if scan_inbox is None:record_localization(packet,row)
+                    if scan_inbox is None:
+                        record_localization(packet,row)
+                        if limit_detector and display is not None:
+                            display.observe_localization(row,(packet['source_clock_s'],packet['source_mono']),packet['association'])
                     elif packet['_input_epoch']!=input_epoch:
                         pipeline.reset();input_epoch=packet['_input_epoch']
                         detector_rate=ScanCadence(settings['live_detector_hz'])
-                    if early_map:
+                        if sync_latest_input:
+                            reset_map();scene,last_device=None,None
+                            map_rate=ScanCadence(env_config['update_hz'],centered=True)
+                    if limit_detector:
                         if not detector_rate.due(row):
+                            if scan_inbox is None and row['health'] != 0:
+                                pipeline.reset();reset_map();control_loop.offer(None,None)
+                                scene,last_device=None,None
+                                if commands.agent_state.seating is not None:
+                                    commands.agent_state.seating.update_scene(None,(packet['source_clock_s'],packet['source_mono']))
                             metrics.event('detector_rate_skipped')
                             continue
                         detector_rate.record(row)
@@ -723,6 +687,7 @@ def _run(args, resources, handles):
                     people['stamp_ns']=row['stamp_ns']
                     people['localization_binding']=dict(session_id=row['session_id'],generation=row['generation'],frame_id=row['frame_id'],source=row['source'])
                     record('people',people)
+                    if sync_latest_input and not scan_inbox.current(packet):continue
                     if early_map and people['health']=='valid':
                         latest_people=(packet['_input_epoch'],people)
                     if map_worker is not None:
@@ -731,14 +696,18 @@ def _run(args, resources, handles):
                     if pose is None:
                         # The scan inbox already invalidated asynchronous map work
                         # before making this failed localization observable here.
-                        if map_worker is None:reset_map();control_loop.offer(None,None)
+                        if scan_inbox is None:reset_map();control_loop.offer(None,None)
                         scene=None;last_device=None
                     elif (not early_map and (scan_inbox is None or scan_inbox.current(packet)) and
-                            'deskewed' in arrays and map_rate.due(row)):
+                            'deskewed' in arrays and map_rate.due(row,
+                                selected_by=detector_rate if limit_detector and same_scan_required else None)):
                         job=map_job(packet,arrays,pose,people,same_scan_people=True)
                         if map_worker is None:
                             metrics.trace('map_submit',measurement_stamp_s=stamp)
-                            result=compute_map(job);publish_map(result)
+                            result=compute_map(job)
+                            if sync_latest_input:
+                                if not scan_inbox.submit_if_current(packet,lambda:publish_map(result)):continue
+                            else:publish_map(result)
                             scene,last_device=result if isinstance(result,tuple) else (None,None)
                         else:
                             scan_inbox.submit_if_current(packet,lambda:queue_map(job,packet['source_mono']))
@@ -754,23 +723,17 @@ def _run(args, resources, handles):
                             next_export=stamp+1/settings['scene_export_hz']
                     clock=(packet['source_clock_s'],packet['source_mono'])
                     current_scene=scene if scene is not None and scene.record['stamp_ns']==row['stamp_ns'] else None
-                    if agent_observer is not None and current_scene is not None:
-                        agent_observer.submit(current_scene,arrays.get('rgb'),packet['rgb_stamp'],packet['rgb_frame'],packet['camera_info'],
-                                              packet['rgb_stamp_ns'],points=arrays.get('deskewed'),
-                                              clock=clock)
-                    if commands.agent_state.seating is not None and (scene is None or current_scene is not None):
-                        commands.agent_state.seating.update_scene(current_scene,clock)
-                    if follow_decision is not None:
-                        follow_decision.submit(people,arrays,scene=current_scene,context=control_loop.follow_context(),
-                            image_metadata=dict(rgb_stamp_ns=packet['rgb_stamp_ns'],rgb_frame=packet['rgb_frame'],
-                                                camera_info=packet['camera_info']))
+                    if agent_observer is not None:
+                        if sync_latest_input:
+                            if not scan_inbox.submit_if_current(packet,lambda:offer_agent_observation(packet,arrays,people,scene,current_scene,clock)):continue
+                        else:offer_agent_observation(packet,arrays,people,scene,current_scene,clock)
                     if decision_recorder is not None:
                         decision_recorder.submit(people,arrays,scene=current_scene,
                             image_metadata=dict(rgb_stamp_ns=packet['rgb_stamp_ns'],
                                 rgb_frame=packet['rgb_frame'],camera_info=packet['camera_info']))
                     if display is not None:
                         display.submit(arrays['raw'],row,people,rgb=arrays.get('rgb'),rgb_frame=packet['rgb_frame'],
-                            clock=clock,association=packet['association'],observe_localization=not early_map)
+                            clock=clock,association=packet['association'],observe_localization=not limit_detector)
                     now=packet['source_clock_s']+(time.monotonic()-packet['source_mono'])*args.rate
                     metrics.add('sensor_ready_to_compute_complete',time.monotonic()-packet['source_mono'])
                     metrics.add('source_observation_age',max(0.,now-stamp))
@@ -812,15 +775,15 @@ def _run(args, resources, handles):
             internal_ros_transport=False,native_localization=True,gpu_device=str(torch.cuda.get_device_name(0)),
             scope='supervised_live_navigation; inspect chassis events for transmitted targets; not physical acceptance' if args.execute else
                 'nonexecuting_shadow; bag motion is observed input, never navigation execution feedback',
-            detector=detector.metadata,environment_config=env_config,runtime_config=settings,scene_export=reports.get('exporter'),display=reports.get('display'),
+            detector=detector.metadata,environment_backend='cpu_flat' if asset is not None else 'cpu_flat_local',
+            environment_config=env_config,runtime_config=settings,scene_export=reports.get('exporter'),display=reports.get('display'),
             decision_inputs=decision_report,planning_record=reports.get('planning_recorder'),association_delivery=reports.get('associations'),
-            map_scheduling=dict(policy='synchronous_archive') if map_worker is None else dict(map_worker.counts,policy='one_active_one_latest_pending'),
+            map_scheduling=dict(policy='synchronous_same_scan' if sync_latest_input else 'synchronous_archive') if map_worker is None else dict(map_worker.counts,policy='one_active_one_latest_pending'),
             scan_scheduling=dict(policy='synchronous_archive') if scan_inbox is None else dict(policy='one_active_one_latest_pending',received=scan_inbox.received,replaced=scan_inbox.replaced),
             main_process_cpu_s=process_cpu_s,run_wall_s=run_wall_s,cleanup_errors=cleanup_errors)
         report['route_replay']=None if route_replay is None else route_replay.summary()
         report['shadow_navigation']=reports.get('bag_shadow')
         report['agent_observations']=reports.get('agent_observations')
-        report['last_environment_fault']=last_environment_fault
         if asset is not None:
             report['static_map_time_policy'] = map_time_policy
             report['static_support_counts'] = dict(support_counts)

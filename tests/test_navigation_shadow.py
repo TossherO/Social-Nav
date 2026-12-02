@@ -266,7 +266,7 @@ class ShadowTests(unittest.TestCase):
 
     def test_map_fault_rejects_current_and_delayed_proposals_using_old_geometry(self):
         self.assertEqual(self.safety.tick(10.,mono=0.)['state'],'allowed')
-        fault='environment_voxel_budget_exceeded'
+        fault='localization_invalid'
         self.safety.invalidate_scene(fault)
         stopped=self.safety.tick(10.01,mono=.01)
         self.assertEqual((stopped['reason'],stopped['velocity']),(fault,[0.,0.]))

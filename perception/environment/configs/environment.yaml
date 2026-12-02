@@ -1,21 +1,13 @@
-# XY 栅格与占据体素共用分辨率，单位为米。
-# XY 栅格分辨率及占据体素边长，单位为米。
+# XY 栅格分辨率及离线占据体素边长，单位为米。
 resolution: 0.10
-# 环境地图计算后端设置。
-compute:
-  # 使用的计算后端。
-  backend: cuda
-  # 使用的设备标识。
-  device: 0
-# 局部环境地图正方形窗口边长，单位为米。
+# 在线二维栅格的正方形窗口边长，单位为米。
 window_m: 18.0
 # 相对地面的障碍高度上限，单位为米。
 max_height_m: 1.8
 # 相对地面的障碍高度下限，单位为米。
 min_obstacle_height_m: 0.12
-# 短时近场遮挡期间保留地面和体素观测证据。
-# 已确认人物仍使用 dynamic.transient_ttl_s；未知区域不会因此填为空闲。
-# 局部体素观测证据的保留时间，单位为秒。
+# 无图地面和自由射线的最大保留时长，也是长期占据清除时射线的有效期，单位为秒。
+# 离线体素融合以此为下限，扩展到覆盖整个采集时段。
 voxel_ttl_s: 16.0
 # 普通障碍证据的保留时间，单位为秒。到期只撤销该项证据。
 obstacle_ttl_s: 2.0
@@ -25,40 +17,11 @@ obstacle_confirmation_window_s: 0.5
 long_obstacle_max_gap_s: 0.35
 long_obstacle_min_span_s: 2.0
 long_obstacle_hold_s: 2.0
-# 新命中是否撤销局部体素原有的自由概率。离线全图融合使用独立的累积传感器模型。
-hit_invalidates_free: true
-# 历史自由背景仅在最近地面扫描圈内复用。
-# 近场盲区历史自由背景与临时障碍设置。
-near_field:
-  # 是否启用本组功能。
-  enabled: true
-  # 估计近场盲区使用的最低激光束仰角，单位为度。
-  lowest_beam_deg: -15.0
-  # 近场历史复用或人物处理的最大半径，单位为米。
-  max_radius_m: 3.5
-  # 近场盲区边界内缩余量，单位为米。
-  boundary_margin_m: 0.15
-  # 允许使用近场盲区模型的传感器最大倾角，单位为弧度。
-  max_sensor_tilt_rad: 0.35
-  # 判定地面高度发生冲突的阈值，单位为米。
-  ground_change_m: 0.15
-  # 是否保留盲圈外候选，进入盲圈后才用于恢复。
-  remember_outside_ring: true
-# 派生导航视图复用有确认地面依据的实测静态自由背景；当前及保留的障碍点优先。
-# 不对未知区域进行通用填充。
-# 静态地图自由背景支持导航的设置。
-navigation_support:
-  # 是否启用本组功能。
-  enabled: true
-  # 导航支持半径，单位为米。
-  radius_m: 3.5
 # 射线和局部观测使用的最大距离，单位为米。
 max_range_m: 20.0
 # 处理的射线数量上限。
 max_rays: 5000
-# 局部三维环境图中保有观测证据的体素数量上限。
-max_voxels: 1800000
-# 局部环境地图的目标更新频率，单位为赫兹。
+# 在线二维栅格的目标更新频率，单位为赫兹。
 update_hz: 7.5
 # 去畸变后的点不包含运动中的射线原点。射线更新使用有界的单原点近似，
 # 并检查实测的相对运动。
@@ -118,20 +81,6 @@ free_vertical_coverage: 1.0
 occupied_probability: 0.65
 # 自由概率判定阈值。
 free_probability: 0.45
-# 点云输入话题。
-pointcloud_topic: /cloud_registered_lidar
-# 点云数据使用的坐标系。
-pointcloud_frame: lidar
-# 传感器坐标系。
-sensor_frame: rslidar
-# 定位状态输入话题。
-localization_topic: /localization/state
-# 等待匹配位姿的最长时间，单位为秒。
-pose_wait_s: 0.4
-# 当前模块的输出话题。
-output_topic: /perception/environment
-# 快照缓存容量。
-snapshot_cache_size: 12
 # 地图关联允许的最大年龄，单位为秒。
 association_max_age_s: 0.5
 # 确认地图关联所需的匹配次数。
@@ -144,15 +93,13 @@ dynamic:
   max_people_age_s: 0.25
   # 从最后一次实际检测开始，允许以当前点簇复核近期预测框的时间。
   prediction_mask_hold_s: 0.25
-  # 等待相关数据的时间，单位为秒。
-  wait_s: 0.12
   # 与当前三维检测模型的输出得分阈值一致。
   min_score: 0.2
   # 环境地图使用已确认实测人物框所需的最少命中次数。
   min_hits: 1
   # 人物处理范围的外扩余量，单位为米。
   padding_m: 0.12
-  # 近场历史复用或人物处理的最大半径，单位为米。
+  # 人物点处理的最大半径，单位为米。
   max_radius_m: 0.65
   # 人物对象半径允许上限，单位为米。
   object_radius_limit_m: 0.55
@@ -237,14 +184,8 @@ consumer:
   max_rgb_age_s: 0.3
   # 工具查询裁剪区域的栅格数上限。
   tool_crop_cells: 4096
-# 场景数据组装和缓存设置。
+# 场景数据组装设置。
 scene:
-  # 当前模块的输出话题。
-  output_topic: /perception/scene
-  # RGB 图像输入话题。
-  rgb_topic: /camera/color/image_raw
-  # 行人观察输入话题。
-  people_topic: /perception/people/json
   # RGB 图像允许的最大年龄，单位为秒。
   max_rgb_age_s: 0.3
   # 行人观察允许的最大年龄，单位为秒。
@@ -253,12 +194,6 @@ scene:
   max_people_pose_age_s: 0.1
   # 地图关联结果允许的最大年龄，单位为秒。
   max_association_age_s: 0.5
-  # 等待场景输入汇合的最长时间，单位为秒。
-  join_wait_s: 0.4
-  # 队列容量。
-  queue_size: 4
-  # 缓存条目数上限。
-  cache_size: 8
   # 静态先验裁剪半径，单位为米。
   prior_radius_m: 15.0
   # 静态先验裁剪的栅格数上限。

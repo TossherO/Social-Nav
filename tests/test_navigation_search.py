@@ -1,6 +1,7 @@
 """Native search reuse must preserve input ownership and no-path semantics."""
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 import weakref
 
 import numpy as np
@@ -79,6 +80,11 @@ class SearchCacheTests(unittest.TestCase):
         self.assertFalse(self.search()[1]['heuristic_cache_reused'])
         self.assertTrue(self.search()[1]['heuristic_cache_reused'])
         self.costs[4,4]=35
+        self.assertFalse(self.search()[1]['heuristic_cache_reused'])
+        self.clearance[4,4]=.8
+        self.assertFalse(self.search()[1]['heuristic_cache_reused'])
+        self.assertTrue(self.search()[1]['heuristic_cache_reused'])
+        self.config['pose_search']['comfort_clearance_weight'] *= .9
         self.assertFalse(self.search()[1]['heuristic_cache_reused'])
         self.assertFalse(self.search(goal=(5.,3.2))[1]['heuristic_cache_reused'])
         self.grid.metadata['origin_xy']=[.1,0.]
@@ -186,7 +192,7 @@ class StartMotionTests(unittest.TestCase):
     def test_analytic_connector_accounts_for_initial_braking(self):
         self.config['pose_search']['max_expansions']=1
         grid=self.grid()
-        goal=[1.7,1.7,-np.pi/2]
+        goal=[1.7,1.4,-np.pi/2]
         self.assertEqual(self.check_path(grid,goal)[0],-2)
         action,detail=self.check_path(grid,goal,start_motion=self.motion)
         self.assertEqual(detail['expanded'],1)
@@ -206,16 +212,90 @@ class StartMotionTests(unittest.TestCase):
         cells[16:24,7:29]=0
         self.assertEqual(self.check_path(self.grid(cells),goal,start_motion=self.motion)[0],-1)
 
-    def test_start_motion_is_optional_and_requires_valid_data_and_new_native_symbol(self):
+    def test_start_motion_is_optional_and_requires_valid_data(self):
         grid=self.grid()
         goal=[1.7,2.,0.]
         for invalid in ([1.,0.], [1.,0.,np.inf,0.], [.2,0.,-.2,0.]):
             with self.assertRaisesRegex(ValueError,'signed braking travel'):
                 grid.search(self.start,goal,start_motion=invalid)
-        self.backend.motion_call=None
         self.assertEqual(self.check_path(grid,goal)[0],-1)
-        with self.assertRaisesRegex(RuntimeError,'Rebuild .* measured start motion'):
-            grid.search(self.start,goal,start_motion=self.motion)
+        with patch('navigation.planning.backend.ctypes.CDLL', return_value=object()):
+            with self.assertRaisesRegex(RuntimeError,'Rebuild .* ABI 2'):
+                FootprintSearch(POSE_SEARCH_LIBRARY)
+
+    def test_native_score_uses_speed_limits_and_simultaneous_arc_motion(self):
+        self.config['motion_constraints'].update(max_forward_mps=.7, max_reverse_mps=.25, max_angular_rps=.6)
+        grid = self.grid()
+        angle, radius = .6, .4
+        arc_goal = [2. + radius*np.sin(angle), 2. + radius*(1.-np.cos(angle)), angle]
+        arc, detail = grid.search(self.start, arc_goal)
+        self.assertIsNotNone(arc)
+        score = grid.score_detail(arc)
+        self.assertAlmostEqual(score['motion_time_s'], angle/.6)
+        self.assertAlmostEqual(score['path_score_m'], detail['path_score_m'])
+        for goal, seconds in (([2.5, 2., 0.], .5/.7), ([1.5, 2., 0.], .5/.25), ([2., 2., angle], angle/.6)):
+            with self.subTest(goal=goal):
+                self.assertAlmostEqual(grid.score_detail([self.start, goal])['motion_time_s'], seconds)
+
+    def test_clearance_is_measured_from_the_oriented_footprint(self):
+        cells = np.zeros((60, 60), dtype=np.int8)
+        cells[:20] = 100
+        grid = self.grid(cells)
+        weight = self.config['pose_search']['comfort_clearance_weight']
+        for clearance in (.02, .12, .22, .32, .36):
+            y = 2. + .33 + clearance
+            score = grid.score_detail([[1.2, y, 0.], [3.2, y, 0.]])
+            expected = 2.*weight*max(0., 1.-clearance/.35)**2
+            self.assertAlmostEqual(score['clearance_cost_m'], expected)
+
+    def test_search_moves_clear_of_a_long_wall_on_either_side(self):
+        start, goal = [2., 5., 0.], [10., 5., 0.]
+        baseline = [start, goal]
+        for rows in (slice(57,93), slice(107,143)):
+            with self.subTest(rows=rows):
+                cells = np.zeros((200,240), np.int8)
+                cells[[0,-1]] = 100
+                cells[:,[0,-1]] = 100
+                cells[rows,75:165] = 100
+                snapshot = GridSnapshot(dict(shape=list(cells.shape), origin_xy=[0.,0.], resolution=.05),
+                                        dict(occupancy=cells))
+                grid = PoseGrid(snapshot, self.geometry, self.config, backend=self.backend)
+                route, detail = grid.search(start, goal)
+                self.assertIsNotNone(route, detail)
+                self.assertLess(grid.score(route), grid.score(baseline))
+                self.assertEqual(swept_check(snapshot, self.geometry, baseline, 0., 200000,
+                                             prefix=False)['status'], 'free')
+                self.assertEqual(swept_check(snapshot, self.geometry, route, .25, 200000,
+                                             prefix=False)['status'], 'free')
+
+    def test_preferred_heading_biases_path_and_leaves_a_feasible_narrow_reverse(self):
+        grid = self.grid()
+        point = [1.7, 1.7]
+        natural, _ = grid.search(self.start, point)
+        steered, detail = grid.search(self.start, point, preferred_yaw=0.)
+        np.testing.assert_allclose(steered[-1,:2], point)
+        self.assertLess(abs(wrap(steered[-1,2])), abs(wrap(natural[-1,2])))
+        self.assertLess(grid.score(steered, preferred_yaw=0.), grid.score(natural, preferred_yaw=0.))
+        self.assertAlmostEqual(grid.score(steered, preferred_yaw=0.), detail['path_score_m'], places=4)
+        self.assertGreater(abs(wrap(steered[-1,2])), .1)
+        with self.assertRaisesRegex(ValueError, 'two-dimensional goal'):
+            grid.search(self.start, [*point,0.], preferred_yaw=.2)
+        cells = np.full((60, 60), 100, np.int8)
+        cells[16:24, 7:29] = 0
+        narrow, _ = self.grid(cells).search(self.start, [1.7, 2.], preferred_yaw=np.pi)
+        self.assertIsNotNone(narrow)
+        self.assertEqual(int(reference_actions(narrow)[1][0]), -1)
+
+    def test_soft_heading_uses_gentle_arcs_for_a_lateral_shift(self):
+        for side in (-1, 1):
+            with self.subTest(side=side):
+                point = [5.1, 2.+side*.275]
+                route, detail = self.grid().search(self.start, point, preferred_yaw=0.)
+                self.assertIsNotNone(route, detail)
+                np.testing.assert_allclose(route[-1], [*point, 0.], atol=1e-6)
+                rates = twists(route, np.ones(len(route)-1))
+                self.assertTrue(np.all(rates[:, 0]>0.))
+                self.assertLess(np.max(abs(rates[:, 2]/rates[:, 0])), .7)
 
 
 @unittest.skipUnless(POSE_SEARCH_LIBRARY.is_file(), 'Build the standalone native pose-search library')

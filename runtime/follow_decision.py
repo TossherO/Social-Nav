@@ -129,6 +129,12 @@ class FollowDecisionWorker:
             self.reference=self.crop=None
             self.reid_interrupted=False
 
+    def invalidate_observations(self):
+        with self.lock:
+            self.epoch+=1;self.result=None;self.next_preview_stamp=None
+            self.reid_interrupted=True
+            self.buffer.reset()
+
     def interrupt_reid(self):
         """Require fresh consecutive confirmations after a rejected or missing source."""
         with self.lock:

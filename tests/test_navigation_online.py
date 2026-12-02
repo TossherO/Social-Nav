@@ -69,11 +69,10 @@ class OnlineTests(unittest.TestCase):
         self.assertNotEqual(scene.record['input_fingerprint'],self.bridge.scene.record['input_fingerprint'])
 
     def test_planning_uses_current_geometry_when_people_have_not_arrived(self):
-        from tests.test_environment_navigation import observation,prior_asset
-        self.bridge.asset=prior_asset()
-        cells=np.zeros((60,60),np.int8)
-        cells[25,25]=100
-        self.bridge.push_grid(observation(cells))
+        from tests.navigation_fixtures import mapped_scan,surveyed_asset
+        self.bridge.asset=surveyed_asset()
+        config=dict(environment_config(),window_m=4.)
+        self.bridge.push_grid(mapped_scan(self.bridge.asset,config=config,points=[[2.55,2.55,-.2]]))
         self.bridge.push_command('goal',self.req)
         self.bridge.step(10.)
         scene=self.runtime.latest['scene']

@@ -16,6 +16,7 @@ from decision.agent.workflows import manual
 
 class Navigation:
     scope='manual'
+    ros_master_uri='http://sensor-host:11315'
     def __init__(self,catalog,map_id,session,stamp):
         self.catalog=catalog;self.handle=None;self.status='idle';self.route=None
         self.geometry=SimpleNamespace(base_from_lidar=np.eye(4))
@@ -32,7 +33,8 @@ class Navigation:
 
 class Camera:
     def __init__(self):self.sequence=-1
-    def start(self,extrinsic):pass
+    def start(self,extrinsic,*,ros_master_uri):
+        self.ros_master_uri=ros_master_uri
     def close(self):pass
     def snapshot(self):
         self.sequence+=1
@@ -76,6 +78,7 @@ class CrossFloorWorkflowTests(unittest.TestCase):
                 sample=super().snapshot();sample['scan_record']['frame_id']='rslidar';return sample
         def launch(command,**kwargs):
             commands.append(command)
+            self.assertIn('ROS_MASTER_URI='+nav1.ros_master_uri,command)
             path=Path(command[command.index('--output')+1])
             (path/'run').mkdir(parents=True)
             if not manual_retry:(path/'run/commands.sock').touch()

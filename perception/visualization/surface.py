@@ -80,10 +80,11 @@ def navigation_grid(raw,asset=None,*,ground=True):
         if not objects:return raw
         cells=circle_view(raw,objects).layers['occupancy']
         return GridSnapshot(dict(m,display_only=True,display_occupancy='navigation'),dict(l,occupancy=cells))
-    if proof.get('method') == 'flat_static_map':
+    if proof.get('method') in ('flat_static_map', 'flat_local_scan'):
         layers=dict(l,occupancy=l['navigation_occupancy'])
         if ground and 'ground_z' in l:
-            source=np.where(np.isfinite(l['ground_z']),4,0).astype(np.uint8)
+            floor_source = 1 if proof['method'] == 'flat_local_scan' else 4
+            source=np.where(np.isfinite(l['ground_z']),floor_source,0).astype(np.uint8)
             source.flags.writeable=False
             layers['display_ground_source']=source
         return GridSnapshot(dict(m,display_only=True,display_occupancy='navigation'),
@@ -394,6 +395,7 @@ class NavigationGridSurface:
     """Render the current window using its own transform and display heights."""
 
     def __init__(self, asset):
+        self.asset = asset
         self.static = None if asset is None else static_navigation_grid(asset)
         if self.static is not None:
             self.ground, self.support, self.fitted = _ground_layers(self.static)
@@ -426,7 +428,7 @@ class NavigationGridSurface:
     def preview(self, raw, local, map_from_local, geometry):
         """Draw changed static cells and local unknown cells awaiting evidence."""
         from navigation.planning.overlay import (current_contact,flat_navigation,project_expiry_unknown,
-                                                 reference_overlay_cells,unresolved_obstacles)
+                                                 projected_unresolved_obstacles,reference_overlay_cells)
         from navigation.planning.planner import se2
 
         meta=self.static.metadata
@@ -437,10 +439,11 @@ class NavigationGridSurface:
         prior=self.static.layers['occupancy'][y,x]
         conditional=self.static.layers.get('conditional_obstacle')
         soft=prior!=100
-        if conditional is not None and not flat_navigation(raw):
+        flat=flat_navigation(raw)
+        if conditional is not None and not flat:
             soft|=conditional[y,x]
-        pending=unresolved_obstacles(raw)
-        unknown=project_expiry_unknown(self.static,local,local_from_map,local_xy,pending)&soft
+        unknown=projected_unresolved_obstacles(self.static,local,local_from_map,y,x,local_xy,raw,
+                                              flat_prior=self.asset.flat_prior if flat else None)&soft
         conflict=raw.layers.get('ground_conflict')
         if conflict is not None and conflict.any():
             conflict=conflict&(local.layers['occupancy']==-1)

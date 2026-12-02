@@ -151,7 +151,7 @@ class ManualReferenceTests(unittest.TestCase):
             loop._work()
         self.assertIsNone(loop.error)
         if recovered:
-            self.assertEqual(order.mock_calls[0].args,('environment_voxel_budget_exceeded',))
+            self.assertEqual(order.mock_calls[0].args,('environment_changed',))
             self.assertEqual(order.mock_calls[1][0],'update')
         self.assertEqual(loop.reference.update.call_args.args[0],preview['request'])
         self.assertIsNone(loop.controller.step.call_args.args[0])

@@ -58,39 +58,53 @@ def state_matches_scene(row, scene, now, max_age_s):
 
 def map_status(scene, asset, now):
     """Require a sealed navigation grid derived with the selected static map."""
-    prior = scene.record['prior']
-    if (scene.record['localization'].get('source') != MAP_SOURCE or not prior.get('valid') or
-            prior != scene.geometry.metadata.get('association')):
+    record, metadata = scene.record, scene.geometry.metadata
+    prior, localization = record['prior'], record['localization']
+    if (record.get('clock_domain') != 'runtime_live' or localization.get('source') != MAP_SOURCE or
+            localization.get('world_from_lidar') != metadata.get('world_from_lidar') or
+            not prior.get('valid') or prior != metadata.get('association') or
+            record.get('as_of') != metadata.get('stamp_s')):
         return 'commissioning_map_association_unavailable'
-    return grid_map_status(scene.geometry, asset, now)
+    return _map_status(scene.geometry, asset, now, scene=scene)
 
 
 def grid_map_status(grid, asset, now):
-    from perception.environment.context import fingerprint
-    from perception.environment.navigation import NAVIGATION_DTYPES, association_reason
-    from perception.environment.support import METHOD
+    return _map_status(grid, asset, now)
+
+
+def _map_status(grid, asset, now, *, scene=None):
+    from perception.environment.flat_map import (
+        MAX_ASSOCIATION_AGE_S, METHOD, has_measured_floor_reference, verify_mapped_grid,
+    )
+    from perception.environment.navigation import association_reason
 
     metadata = grid.metadata
     association = metadata.get('association') or {}
     proof = metadata.get('navigation_fusion') or {}
-    max_age_s = proof.get('max_association_age_s', 0.)
-    if not association.get('valid'):
+    stamp = metadata.get('stamp_s')
+    if (not isinstance(association, dict) or not association.get('valid') or
+            metadata.get('localization_source') != MAP_SOURCE or not _finite(stamp) or
+            not _finite(now) or stamp > now or not _finite(association.get('measurement_stamp_s'))):
         return 'commissioning_map_association_unavailable'
-    if 'replay_fixed_map' in proof or proof.get('method') != METHOD or not _finite(max_age_s) or not 0 < max_age_s <= 1.:
+    if not isinstance(proof, dict):
         return 'commissioning_fusion_unavailable'
-    if association_reason(grid, asset, max_age_s, now=now):
-        return 'commissioning_map_association_unavailable'
-    floor = proof.get('floor_reference') or {}
-    plane = floor.get('map_plane')
-    floor_stamp = floor.get('source_stamp_s')
-    if (proof.get('static_map') != {key: asset.manifest[key] for key in ('snapshot_id', 'layers_sha256')} or
-            proof.get('source_snapshot_id') != metadata['snapshot_id'] or proof.get('as_of') != metadata['stamp_s'] or
-            proof.get('association_binding') != fingerprint(association) or
-            any(key not in grid.layers for key in NAVIGATION_DTYPES) or
-            floor.get('source') != 'selected_static_map' or floor.get('stamp_s') != metadata['stamp_s'] or
-            floor.get('association_identity') != list(association_identity(association)) or
-            not _finite(floor_stamp) or floor_stamp > metadata['stamp_s'] or
-            not isinstance(plane, list) or len(plane) != 3 or not all(_finite(value) for value in plane)):
+    max_age = proof.get('max_association_age_s')
+    if (proof.get('method') != METHOD or proof.get('replay_fixed_map') is not False or
+            metadata.get('geometry_status') != 'OBSERVED' or metadata.get('compute_backend') != 'cpu_flat' or
+            not _finite(max_age) or not 0 < max_age <= MAX_ASSOCIATION_AGE_S or
+            not _finite(proof.get('projected_floor_z'))):
+        return 'commissioning_fusion_unavailable'
+    try:
+        if association_reason(grid, asset, max_age, now=now):
+            return 'commissioning_map_association_unavailable'
+        if not has_measured_floor_reference(metadata, asset):
+            return 'commissioning_fusion_unavailable'
+        if scene is None:
+            verify_mapped_grid(grid, stamp=stamp, association=association, clock_domain='runtime_live',
+                               now=now, asset=asset, check_asset=True)
+        else:
+            scene.verify_navigation(now=now, asset=asset, check_asset=True)
+    except (ValueError, KeyError, TypeError, IndexError):
         return 'commissioning_fusion_unavailable'
     return None
 

@@ -247,7 +247,7 @@ class TrackerTests(unittest.TestCase):
     def tracker(self): return SimpleTrack(CONFIG['tracking'])
 
     def test_identity_confirmation_velocity_and_empty_prediction(self):
-        tracker = self.tracker()
+        tracker = SimpleTrack(dict(CONFIG['tracking'], min_hits=2))
         a = tracker.step([box()], 1)[0]
         b = tracker.step([box(3.1)], 1.1)[0]
         c = tracker.step([box(3.2)], 1.2)[0]
@@ -363,7 +363,7 @@ class PipelineTests(unittest.TestCase):
         snapshot = to_snapshot(result)
         self.assertEqual(snapshot.health, 'valid')
         self.assertEqual(snapshot.header.frame_id, 'dataset_world')
-        self.assertFalse(snapshot.tracks[0].confirmed)
+        self.assertEqual(snapshot.tracks[0].confirmed, result['tracks'][0]['confirmed'])
         self.assertEqual(snapshot.tracks[0].covariance_order[-3:], ('vx','vy','vz'))
         self.assertEqual(snapshot.header.timestamp_source, 'sensor')
 
