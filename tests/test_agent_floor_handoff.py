@@ -160,6 +160,38 @@ class FloorHandoffTests(unittest.TestCase):
         self.assertIsNone(record['handle'])
         self.assertEqual(record['status'],'succeeded')
 
+    def test_cross_frame_standard_uses_transferred_pose_and_preserves_reference(self):
+        rgb=b'\xff\xd8reference\xff\xd9'
+        lidar=b'\x89PNG\r\n\x1a\nreference'
+        meta=dict(map_id='original',rgb_sha256=hashlib.sha256(rgb).hexdigest(),
+                  lidar_sha256=hashlib.sha256(lidar).hexdigest(),rgb=dict(stamp_s=1.))
+        original_metadata=json.dumps(meta).encode()
+        original_pose=[0.,0.,0.,1.,2.,3.]
+        transferred_pose=[0.,0.,.5,2.,3.,4.]
+        standard=dict(map_id='original',frame_id='map',reference='rslidar',
+            pose_rpy_xyz=original_pose,reference_observation='reference.json',
+            transferred=dict(map_id='survey',pose_rpy_xyz=transferred_pose,
+                             reference_observation_sha256=hashlib.sha256(original_metadata).hexdigest()))
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            (root/'elevator_standard_starts.json').write_text(json.dumps(dict(floor1=standard)))
+            reference=root/'reference.json'
+            reference.write_bytes(original_metadata)
+            (root/'rgb.jpg').write_bytes(rgb)
+            (root/'lidar.png').write_bytes(lidar)
+            with patch('decision.agent.workflows.floor_handoff.CONFIG_DIR',root),patch('decision.agent.workflows.floor_handoff.ROOT',root):
+                for map_id,expected in (('original',original_pose),('survey',transferred_pose)):
+                    with self.subTest(map_id=map_id):
+                        target=SimpleNamespace(value=dict(localization_map_id=map_id,frame_id='map'))
+                        pose,observation=load_standard_start(target,'floor1')
+                        self.assertEqual(pose['map_id'],map_id)
+                        self.assertEqual(pose['pose_rpy_xyz'],expected)
+                        self.assertEqual(observation,(meta,rgb,lidar))
+                reference.write_text(json.dumps(dict(meta,rgb=dict(stamp_s=2.))))
+                target=SimpleNamespace(value=dict(localization_map_id='survey',frame_id='map'))
+                with self.assertRaisesRegex(ValueError,'reference is missing or changed'):
+                    load_standard_start(target,'floor1')
+
     def test_live_destination_waits_for_fresh_arm_on_same_map(self):
         from decision.agent.core.session import AgentSession, spatial_context
         feedback=dict(clock_domain='runtime_live',session_id='floor1',generation=0,frame_id='odom',

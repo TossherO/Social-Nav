@@ -69,7 +69,8 @@ class BuildMapTests(unittest.TestCase):
         self.drop_last = False
 
     def args(self, *extra):
-        return build_map.parser().parse_args(['--bag', str(self.bag), '--out', str(self.out), '--pipeline', 'raw', *extra])
+        return build_map.parser().parse_args(['--bag', str(self.bag), '--out', str(self.out), '--pipeline', 'raw',
+                                              '--people-filter', 'off', *extra])
 
     def make_session(self, *args, **kwargs):
         self.session = FakeSession(*args, **kwargs)
@@ -153,6 +154,17 @@ class BuildMapTests(unittest.TestCase):
         self.assertEqual(self.session.calls[-1], 'close')
         with self.assertRaises(ValueError):
             sealed_scan_summary(self.out/'environment/scans.sqlite')
+
+    def test_requested_detector_failure_cannot_export_an_unfiltered_map(self):
+        with patch('perception.mapping_localization.mapping_detector.MappingPeopleFilter',
+                   side_effect=RuntimeError('detector initialization failed')):
+            with self.assertRaisesRegex(RuntimeError, 'detector initialization failed'):
+                self.run_fake('--people-filter', 'conservative', '--detector-python', '/usr/bin/python3')
+        self.assertIsNone(self.session)
+        run = json.loads((self.out/'run.json').read_text())
+        self.assertFalse(run['success'])
+        self.assertEqual(run['people_filter']['mode'], 'conservative')
+        self.assertFalse((self.out/'map').exists())
 
     def test_selected_tail_without_imu_coverage_is_an_error_even_for_short_runs(self):
         self.drop_last = True

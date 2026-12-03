@@ -35,6 +35,7 @@ class FloorMappingWorkflowTests(unittest.TestCase):
             result = build_map.build(self.args())
         self.assertTrue(result['success'])
         self.assertEqual(captured['pipeline'], 'raw')
+        self.assertEqual(captured['people_filter'], 'conservative')
         self.assertTrue(captured['robust_loop'])
         self.assertEqual(captured['loop_min_gap'], 0.)
         self.assertFalse(captured['loop_adaptive_noise'])

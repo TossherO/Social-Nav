@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Offline FAST-LIO + ROLL mapping, without detector/navigation processes.
+# Offline FAST-LIO + ROLL mapping, with optional LiDAR person filtering.
 set -eo pipefail
 MAP_PROJECT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "$MAP_PROJECT/perception/scripts/ros1_env.sh"

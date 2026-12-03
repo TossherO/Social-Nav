@@ -196,6 +196,8 @@ public:
     double lastInlierRatio = 0;
     double lastRegistrationError = -1;
     bool matchingValid = false;
+    double localizationVerticalPriorTimeConstant = 0.;
+    float localizationVerticalPriorWeight = 0.f;
     LocalizationGate localizationGate;
     Eigen::Affine3f gatePrediction = Eigen::Affine3f::Identity();
     bool waitForInitialPose = false, initialPoseReceived = false;
@@ -311,6 +313,9 @@ public:
         std::fill(transformTobeMapped,transformTobeMapped+6,0);
         std::fill(transformBeforeMapped,transformBeforeMapped+6,0);
         if(localizationMode) {
+            nh.param("roll/localizationVerticalPriorTimeConstant", localizationVerticalPriorTimeConstant, 0.);
+            if (!std::isfinite(localizationVerticalPriorTimeConstant) || localizationVerticalPriorTimeConstant < 0.)
+                throw std::invalid_argument("ROLL localizationVerticalPriorTimeConstant must be finite and nonnegative");
             roll_storage::load(saveKeyframeMapDirectory,*cloudKeyPoses6D,*cloudKeyPoses3D,cornerCloudKeyFrames,surfCloudKeyFrames,isIndoorKeyframe);
             mapLoaded=true;
             bool async=true;nh.param("roll/localizationAsyncSubmap",async,true);
@@ -348,8 +353,14 @@ public:
         int backend=stages.backend;stages={};stages.backend=backend;
         matcher->beginFrame();
         if(!std::isfinite(stamp)||stamp<=previousStamp)throw std::invalid_argument("Reversed ROLL scan time");
+        const double elapsed = stamp - previousStamp;
+        // Only a previously accepted map pose is a reference for the
+        // frontend's short-term motion. Initialization and reacquisition
+        // use the full observable map correction.
+        localizationVerticalPriorWeight = matchingValid ?
+            std::min(1000., localizationVerticalPriorTimeConstant / elapsed) : 0.f;
         previousStamp=stamp;timeLidarInfoStamp.seconds=stamp;cloudInfoTime=stamp;
-        if(n<1000){std::fill(out,out+19,0.);return 2;} // Original feature edge emits no observation.
+        if(n<1000){matchingValid=false;std::fill(out,out+19,0.);return 2;} // Original feature edge emits no observation.
         if(rosTimeStart<0)rosTimeStart=stamp;
         Eigen::Affine3f frontend;
         for(int i=0;i<4;++i)for(int j=0;j<4;++j)frontend.matrix()(i,j)=pose[i*4+j];
@@ -413,7 +424,8 @@ public:
 };
 static thread_local string rollError;
 // Bits 0/1: tracing and robust closure; bit 2: loop quality options.
-extern "C" int sn_roll_capabilities(){return 7;}
+// Bit 3: relative vertical pose prior in fixed-map localization.
+extern "C" int sn_roll_capabilities(){return 15;}
 extern "C" const char* sn_roll_error(){return rollError.c_str();}
 extern "C" void* sn_roll_create(const char* path){try{return new NativeRoll(YAML::LoadFile(path));}catch(const exception& e){rollError=e.what();return nullptr;}}
 extern "C" void sn_roll_destroy(void* p){delete static_cast<NativeRoll*>(p);}

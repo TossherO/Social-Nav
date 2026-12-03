@@ -187,44 +187,51 @@ class LOAMmapping : public ParamServer
             
         }
 
-        void match( )
+        void collectCorrespondences()
+        {
+            lidarCloudOri->clear();
+            coeffSel->clear();
+            if (edgeEnabled) {
+                TicToc corner;
+                cornerOptimization(iterCount);
+                cornerTime += corner.toc();
+            }
+            TicToc surf;
+            surfOptimization(iterCount);
+            surfTime += surf.toc();
+            TicToc opt;
+            combineOptimizationCoeffs();
+            optTime += opt.toc();
+            inlier_ratio2 = double(surfPointCorrNum + edgePointCorrNum) /
+                (lidarCloudSurfLastDSNum + lidarCloudCornerLastDSNum);
+        }
+
+        void match(float relativePosePriorWeight = 0.f)
         {
             ranMatch=true;
             iterCount = 0;
             for (; iterCount < optIteration; iterCount++)
             {
-                lidarCloudOri->clear();
-                coeffSel->clear();
-
-                if(edgeEnabled == true)
-                {
-                    TicToc corner;
-                    cornerOptimization(iterCount);
-                    cornerTime += corner.toc();
-                }
-
-
-                TicToc surf;
-                surfOptimization(iterCount);
-                surfTime += surf.toc();
-                TicToc opt;
-                combineOptimizationCoeffs();
-                optTime += opt.toc();
-                inlier_ratio2 = (double)(surfPointCorrNum + edgePointCorrNum)/( lidarCloudSurfLastDSNum+ lidarCloudCornerLastDSNum);
-                // surf only
-                // inlier_ratio2 = (double)surfPointCorrNum/ lidarCloudSurfLastDSNum;
-
+                collectCorrespondences();
                 // it is actually for map extension, otherwise cv error happens
                 // 0.2 or higher would seriously deteriarate the performance
                 if (inlier_ratio2 < 0.1 ) break; 
                 TicToc solve;
-                bool converged=LMOptimization(iterCount);
+                bool converged=LMOptimization(iterCount, relativePosePriorWeight);
                 solveTime+=solve.toc();
                 if (converged)
                 {
                     // cout<<"converged"<<endl;
                     break;              
                 }
+            }
+            // If the last regularized update exceeded the convergence
+            // tolerance, score the returned pose with fresh correspondences.
+            if (relativePosePriorWeight > 0.f && optIteration > 0 && iterCount == optIteration) {
+                collectCorrespondences();
+                mapRegistrationError.clear();
+                for (const auto& coeff : *coeffSel)
+                    mapRegistrationError.push_back(std::abs(coeff.intensity));
             }
             // The final LM step may terminate the loop before the next feature pass.
             affine_out = trans2Affine3f(transformTobeMapped);
@@ -506,7 +513,7 @@ class LOAMmapping : public ParamServer
 
     }
 
-    bool LMOptimization(int iterCount)
+    bool LMOptimization(int iterCount, float relativePosePriorWeight)
     {
         float srx = sin(transformTobeMapped[1]);
         float crx = cos(transformTobeMapped[1]);
@@ -563,8 +570,8 @@ class LOAMmapping : public ParamServer
         
         matAtA = matA.transpose() * matA;
         matAtB = matA.transpose() * matB;
-        // cv::solve(matAtA, matAtB, matX, cv::DECOMP_QR);
-        matX = matAtA.colPivHouseholderQr().solve(matAtB);
+        if (relativePosePriorWeight == 0.f || traceEnabled)
+            matX = matAtA.colPivHouseholderQr().solve(matAtB);
         const float rawRotation = matX.head<3>().norm(), rawTranslation = matX.tail<3>().norm();
 
         if (iterCount == 0) 
@@ -608,6 +615,29 @@ class LOAMmapping : public ParamServer
             degeneracyProjection = matVf * matVu.transpose();
         }
         
+        if (relativePosePriorWeight > 0.f)
+        {
+            // ZYX roll and pitch encode tilt independent of yaw. Translation
+            // is at the LiDAR origin, so changing tilt adds no lever-arm shift.
+            // Use the map-only Hessian's per-axis scales in radians and metres.
+            for (int axis : {0, 1, 5}) {
+                float error = transformGuess[axis] - transformTobeMapped[axis];
+                if (axis < 2)
+                    error = std::remainder(error, float(2. * M_PI));
+                const float precision = relativePosePriorWeight * matAtA(axis, axis);
+                matAtA(axis, axis) += precision;
+                matAtB(axis) += precision * error;
+            }
+            if (isDegenerate) {
+                // Optimize within the map-observable subspace. The prior
+                // cannot turn a weak map direction into a measured one.
+                const auto& projection = degeneracyProjection;
+                const auto identity = Eigen::Matrix<float, 6, 6>::Identity();
+                matAtA = (projection * matAtA * projection + identity - projection).eval();
+                matAtB = (projection * matAtB).eval();
+            }
+            matX = matAtA.colPivHouseholderQr().solve(matAtB);
+        }
         if (isDegenerate)
         {
             Eigen::Matrix<float,6,1> matX2 = matX;

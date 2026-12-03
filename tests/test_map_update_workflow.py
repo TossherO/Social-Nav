@@ -20,7 +20,8 @@ class MapUpdateWorkflowTests(unittest.TestCase):
                 if 'pick_start.sh' in command[1]:
                     (out/'initial_pose.json').write_text('{}')
 
-            args = workflow.arguments(['--bag', str(bag), '--gpu', '0', '--max-voxels', '20000000'])
+            args = workflow.arguments(['--bag', str(bag), '--gpu', '0', '--max-voxels', '20000000',
+                                       '--people-filter', 'off'])
             with patch.object(workflow, 'prepare', return_value=(bag, old_map, coverage, static, out)), \
                     patch.object(workflow.subprocess, 'run', side_effect=execute):
                 result = workflow.run(args)
@@ -35,6 +36,7 @@ class MapUpdateWorkflowTests(unittest.TestCase):
             self.assertEqual(calls[3][calls[3].index('--static-map')+1], str(static))
             self.assertEqual(calls[3][calls[3].index('--max-voxels')+1], '20000000')
             self.assertEqual(calls[1][calls[1].index('--pipeline')+1], 'raw')
+            self.assertEqual(calls[1][calls[1].index('--people-filter')+1], 'off')
             self.assertIn('--gpu', calls[1])
             self.assertIn('--gpu', calls[2])
 

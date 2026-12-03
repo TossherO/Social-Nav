@@ -5,7 +5,9 @@ import json
 import math
 import os
 from pathlib import Path
+import shutil
 import signal
+import subprocess
 import threading
 import time
 
@@ -13,12 +15,19 @@ ROOT = Path(__file__).resolve().parents[2]
 BACKEND_WINDOW = 4
 
 
+def add_people_filter_arguments(parser):
+    parser.add_argument('--people-filter', choices=('conservative', 'off'), default='conservative',
+        help='Filter consistently detected people before ROLL and scan export (default: conservative)')
+    parser.add_argument('--detector-python', help='Python executable for the isolated LiDAR detector')
+
+
 def parser():
     value = argparse.ArgumentParser(description=__doc__)
     value.add_argument('--bag', required=True, help='Read-only input ROS bag')
     value.add_argument('--out', required=True, help='New run directory beneath outputs/ or /tmp/')
     value.add_argument('--pipeline', choices=('floor', 'raw'), default='floor',
-        help='Default: single-floor robust mapping and floor correction; raw preserves the original mapping workflow')
+        help='Default: single-floor robust mapping and floor correction; raw skips floor corrections')
+    add_people_filter_arguments(value)
     value.add_argument('--gpu', help='CUDA_VISIBLE_DEVICES selection; otherwise preserve current visibility')
     value.add_argument('--start', type=float, default=0., help='Start offset in recorded seconds')
     value.add_argument('--duration', type=float, help='Optional recorded duration; default is the full remainder')
@@ -30,7 +39,8 @@ def parser():
     value.add_argument('--deskew-backend', choices=('cpu', 'cuda'))
     value.add_argument('--loop-closure', choices=('on', 'off'), help='Optional override; default preserves module configuration')
     value.add_argument('--trace-roll', action='store_true', help='Log ROLL loop-closure diagnostics to stderr')
-    value.add_argument('--robust-loop', action='store_true', help='Experimental trimmed loop ICP with overlap and correction gates')
+    value.add_argument('--robust-loop', action='store_true',
+        help='Use trimmed loop ICP with overlap and pose correction checks (always enabled in the floor pipeline)')
     value.add_argument('--loop-min-gap', type=float, default=0., help='Experimental minimum seconds between accepted robust loops')
     value.add_argument('--loop-adaptive-noise', action='store_true', help='Experimental robust-loop quality weighting')
     value.add_argument('--roll-library', help='Optional explicit ROLL native library for a separate offline candidate')
@@ -104,6 +114,24 @@ def write_json(path, value):
     path.write_text(json.dumps(value, allow_nan=False, ensure_ascii=False, indent=2)+'\n')
 
 
+def detector_interpreter(requested):
+    selected = requested or os.environ.get('SOCIAL_NAV_PYTHON')
+    if not selected:
+        helper = Path(os.environ.get('SOCIAL_NAV_RUNTIME_ENV', ROOT/'outputs/runtime/environment/activate.sh'))
+        if helper.is_file():
+            # Only the child interpreter is selected here. ROS stays in system Python.
+            selected = subprocess.check_output(
+                ['bash', '-c', 'source "$1" >&2 && command -v python', 'mapping-detector', str(helper)],
+                text=True).strip()
+        elif os.environ.get('CONDA_PREFIX'):
+            selected = str(Path(os.environ['CONDA_PREFIX'])/'bin/python')
+    executable = shutil.which(os.path.expanduser(selected)) if selected else None
+    if not executable:
+        raise ValueError('找不到行人检测解释器。请用 --detector-python 指定已有模型环境的 Python，'
+                         '或用 --people-filter off 显式关闭过滤。')
+    return executable
+
+
 def _build_raw(args, stop=None):
     import numpy as np
     import yaml
@@ -152,10 +180,10 @@ def _build_raw(args, stop=None):
                start=args.start, duration=args.duration, algorithm_parameters=config,
                imu_time_calibration=timing, scheduling='offline_bounded_backpressure_all_selected_scans',
                roll_library=None if roll_library is None else dict(path=str(roll_library),fingerprint=file_fingerprint(roll_library)),
-               driver='perception.mapping_localization.build_map',
+               driver='perception.mapping_localization.build_map', people_filter=dict(mode=args.people_filter),
                playback=dict(records='localization.jsonl', bag_fingerprint=fingerprint, start_offset_s=args.start))
     write_json(output/'run.json', run)
-    session = journal = None
+    session = journal = people = None
     failure = None
     counts = dict(bag_lidar_scans=source['lidar_scans'], selected_lidar_scans=0, scans=0, valid=0, journal_scans=0)
     metrics = Metrics()
@@ -172,12 +200,17 @@ def _build_raw(args, stop=None):
                 counts['selected_lidar_scans'] += 1
             yield record
 
-    print('开始纯建图：{}\n输出：{}'.format(bag, output), flush=True)
+    print('开始离线建图：{}\n行人过滤：{}\n输出：{}'.format(bag, args.people_filter, output), flush=True)
     try:
-        session = LocalizationSession(config_path, mode='mapping', allow_local_only=True, metrics=metrics,roll_library=roll_library)
+        if args.people_filter == 'conservative':
+            from .mapping_detector import MappingPeopleFilter
+            people = MappingPeopleFilter(detector_interpreter(args.detector_python),
+                                         os.environ.get('CUDA_VISIBLE_DEVICES', '0'), fingerprint)
+        session = LocalizationSession(config_path, mode='mapping', allow_local_only=True, metrics=metrics,
+                                      roll_library=roll_library, mapping_scan_filter=people)
         if not args.no_record_scans:
             journal = ScanJournal(output/'environment/scans.sqlite', environment['scan_recording'],
-                dict(config=environment, sensor_frame='rslidar',
+                dict(config=environment, sensor_frame='rslidar', people_filter=args.people_filter,
                      evidence='frontend_accepted_deskewed_points_not_feature_keyframes'))
         with (output/'localization.jsonl').open('x') as states, (output/'frontend.jsonl').open('x') as diagnostics:
             for batch in bag_observations(None, config, messages=messages()):
@@ -191,11 +224,14 @@ def _build_raw(args, stop=None):
                 last = batch['end']
                 state['clock_domain'] = 'recorded_bag_offline'
                 states.write(json.dumps(state, allow_nan=False, separators=(',', ':'))+'\n')
-                diagnostics.write(json.dumps(dict(stamp_s=state['stamp_s'], valid=front['valid'],
+                diagnostic = dict(stamp_s=state['stamp_s'], valid=front['valid'],
                     reason=front['reason'], residual_m=float(front['residual']) if np.isfinite(front['residual']) else None,
                     gyro_bias=front['gyro_bias'].tolist(), acc_bias=front['acc_bias'].tolist(),
                     processing_ms=front['processing_ms'], matching_ms=front['matching_ms'],
-                    effective_points=front['effective_points']), allow_nan=False, separators=(',', ':'))+'\n')
+                    effective_points=front['effective_points'])
+                if people is not None:
+                    diagnostic['mapping_removed_points'] = front['mapping_removed_points']
+                diagnostics.write(json.dumps(diagnostic, allow_nan=False, separators=(',', ':'))+'\n')
                 for key in ('processing_ms', 'matching_ms', 'map_update_ms'):
                     metrics.add('fast_lio_'+key, front[key]/1000.)
                 if state['health'] == 0:
@@ -203,7 +239,8 @@ def _build_raw(args, stop=None):
                     positions.append((state['stamp_s'], state['position']))
                     if journal is not None and len(cloud) and front['reason'] in (0, 4):
                         origins = interpolate_origins(cloud[:, 4], state['stamp_s'], list(positions),
-                                                      environment['max_origin_interpolation_gap_s'])
+                                                      environment['max_origin_interpolation_gap_s'],
+                                                      source_offset_bounds_ms=front.get('source_offset_bounds_ms'))
                         record = dict(session_id=state['session_id'], generation=state['generation'],
                             frame_id=state['frame_id'], sensor_frame=batch['sensor_frame'], rays_used=origins is not None,
                             ray_origin_model='pose_interpolated_origins' if origins is not None else 'endpoint_only_missing_origins',
@@ -241,6 +278,17 @@ def _build_raw(args, stop=None):
     except BaseException as error:
         failure = error
     finally:
+        if people is not None:
+            try:
+                run['people_filter'].update(people.summary())
+            except Exception as error:
+                if failure is None:
+                    failure = error
+            try:
+                people.close()
+            except Exception as error:
+                if failure is None:
+                    failure = error
         if session is not None:
             try:
                 session.close()
@@ -276,7 +324,7 @@ def _build_raw(args, stop=None):
             scheduling=run['scheduling'], backend_high_water=BACKEND_WINDOW,
             backpressure_wait_s=waited, metrics=metrics.summary(),
             timing_scope='wall time from native construction through map save and scan sealing; excludes initial configuration and metadata checks; stages may overlap',
-            scope='mapping_only_no_detector_no_navigation_no_motion', imu_time_calibration=timing,
+            scope='offline_mapping', people_filter=run['people_filter'], imu_time_calibration=timing,
             verification='map_export_completed_not_localization_accuracy_or_navigation_acceptance')
         write_json(output/'run.json', run)
         write_json(output/'summary.json', summary)

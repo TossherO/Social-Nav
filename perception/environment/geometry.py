@@ -59,25 +59,29 @@ def ground_cell_statistics(points, origin, resolution, width):
     return cells,median,middle(deviations[deviation_order]),count
 
 
-def interpolate_origins(offset_ms, stamp, samples, max_gap):
+def interpolate_origins(offset_ms, stamp, samples, max_gap, *, source_offset_bounds_ms=None):
     """Interpolate measured positions from signed first-point-relative offsets.
 
     Organized LiDAR packets can contain firings earlier than point zero. Keep
-    those offsets unchanged; scan-end time anchors the maximum, not zero.
+    those offsets unchanged. Scan-end time anchors the maximum of the original
+    sweep, even when person filtering removes its first or last return.
     """
     offsets = np.asarray(offset_ms,dtype=float)/1000
     if not len(offsets) or not np.isfinite(offsets).all():
         return None
-    duration = np.ptp(offsets)
+    start, end = ((offsets.min(), offsets.max()) if source_offset_bounds_ms is None
+                  else np.asarray(source_offset_bounds_ms, dtype=float) / 1000.)
+    duration = end - start
     if duration <= 0 or duration > max_gap or len(samples)<2:
         return None
     times = np.asarray([s[0] for s in samples],dtype=float)
     points = np.asarray([s[1] for s in samples],dtype=float)
-    required = stamp-offsets.max()+offsets
-    if (not np.isfinite(points).all() or times[-1]>stamp+1e-6 or times[0]>required.min()+1e-6 or
-            times[-1]<required.max()-1e-6 or np.any(np.diff(times)<=0)):
+    required = stamp-end+offsets
+    sweep_start = stamp-end+start
+    if (not np.isfinite(points).all() or times[-1]>stamp+1e-6 or times[0]>sweep_start+1e-6 or
+            times[-1]<stamp-1e-6 or np.any(np.diff(times)<=0)):
         return None
-    lo = max(0,np.searchsorted(times,required.min(),side='right')-1)
+    lo = max(0,np.searchsorted(times,sweep_start,side='right')-1)
     if np.any(np.diff(times[lo:])>max_gap):
         return None
     return np.column_stack([np.interp(required,times,points[:,axis]) for axis in range(3)]).astype(np.float32)

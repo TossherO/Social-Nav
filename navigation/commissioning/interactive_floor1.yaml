@@ -1,5 +1,6 @@
-# 一楼定位图保留两次补扫。语义标注对应人工修订后的静态图。
+# 一楼重新采集建图后的定位图、人工修订静态图和语义标注。
 map: outputs/perception/floor1/mapping/map
 static_map: outputs/perception/floor1/static_map
-catalog: outputs/decision/agent/floor1/floor1_catalog_reviewed.json
+catalog: outputs/decision/agent/floor1/floor1_catalog.json
+# 高度和倾角初值来自当前定位图的历史建图关键帧。
 initial_pose_hint: outputs/perception/floor1/reviewed_height_hint.json

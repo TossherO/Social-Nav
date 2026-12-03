@@ -7,6 +7,7 @@ import subprocess
 
 import yaml
 
+from .build_map import add_people_filter_arguments
 from .coverage import PriorCoverage, asset_digest, full_map_coverage
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -24,6 +25,7 @@ def arguments(argv=None):
     parser.add_argument('--config', default=str(DEFAULT_CONFIG), help='Interactive configuration used for map, static map and coverage defaults')
     parser.add_argument('--out', help='New run directory under outputs/ or /tmp/; default is timestamped')
     parser.add_argument('--gpu', help='CUDA_VISIBLE_DEVICES selection for mapping and localization')
+    add_people_filter_arguments(parser)
     parser.add_argument('--max-voxels', type=int, help='CPU voxel limit for the 3D update; defaults to the static settings')
     args = parser.parse_args(argv)
     if args.max_voxels is not None:
@@ -100,6 +102,8 @@ def run(args):
         # Local updates are registered to an existing map; independently
         # levelling the short local run would impose an unrelated floor frame.
         subprocess.run(['bash', str(scripts/'build_map.sh'), '--pipeline', 'raw', '--bag', str(bag), '--out', str(local),
+                        '--people-filter', args.people_filter,
+                        *(['--detector-python', args.detector_python] if args.detector_python else []),
                         *gpu], check=True, cwd=ROOT)
         stage = '在旧图中定位'
         print('\n[3/4] '+stage, flush=True)

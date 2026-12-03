@@ -17,6 +17,8 @@ roll:
   # 降低阈值以保留这些约束，同时继续滤除低于本阈值的弱方向。
   # 定位退化方向判定的特征值阈值。
   degeneracyEigenThreshold: 10.0
+  # 连续配准时约束相对 FAST-LIO 预测的高度和倾角修正。单位为秒，0 表示关闭。
+  localizationVerticalPriorTimeConstant: 1.2
   # 是否启用回环检测。
   loopClosureEnableFlag: false
   # 是否允许更新地图。

@@ -9,9 +9,15 @@
     ],
     "frame_id": "map",
     "reference": "rslidar",
-    "reference_observation": "outputs/decision/agent/floor1_current/standard_start_reference_20261119/reference.json",
+    "reference_observation": "outputs/field_demos/assets/floor1_20261119/standard_start_reference/reference.json",
     "pose_rpy_xyz": [0.00818070752432734, -0.05757735911287979, -0.05461936460395214, 0.7544114461690329, 0.07720594015507667, -0.13130580375753306],
     "source": "live_map_association_at_reference_capture_20261119_215144",
-    "scope": "standard_destination_start_initial_guess_not_localization_proof"
+    "scope": "standard_destination_start_initial_guess_not_localization_proof",
+    "transferred": {
+      "map_id": "roll:e9f8dcc257d2773b5c8eac6dc4192529da636a9437975a8299d102c4978ae7c4",
+      "pose_rpy_xyz": [0.00818070752432734, -0.05757735911287979, -0.021384677388626677, 1.802846112660338, -0.1433591008752883, -0.08694755027852918],
+      "reference_observation_sha256": "7d37dea3be215f2aadccea117bd4c13f9ea058a81996f1b70e60edcc2d1be699",
+      "source": "outputs/decision/agent/floor1/standard_start_transfer.json"
+    }
   }
 }

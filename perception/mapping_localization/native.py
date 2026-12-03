@@ -118,12 +118,13 @@ class NativeRoll:
         roll_config=(yaml.safe_load(Path(config).read_text()) or {}).get('roll',{})
         required=(1 if roll_config.get('traceLoopClosure',False) else 0)|(2 if roll_config.get('robustLoopClosure',False) else 0)
         if roll_config.get('robustLoopMinGap',0) or roll_config.get('robustLoopAdaptiveNoise',False):required |= 4
+        if roll_config.get('localizationMode') and roll_config.get('localizationVerticalPriorTimeConstant',0):required |= 8
         if required:
             if not hasattr(lib,'sn_roll_capabilities'):
-                raise RuntimeError('The ROLL library does not advertise the requested loop options; rebuild it or select an updated library')
+                raise RuntimeError('The ROLL library does not advertise the requested options; rebuild it or select an updated library')
             lib.sn_roll_capabilities.restype=C.c_int
             if lib.sn_roll_capabilities() & required != required:
-                raise RuntimeError('The ROLL library does not support all requested loop options')
+                raise RuntimeError('The ROLL library does not support all requested options; rebuild it or select an updated library')
         lib.sn_roll_error.restype=C.c_char_p
         lib.sn_roll_create.argtypes=[C.c_char_p];lib.sn_roll_create.restype=C.c_void_p
         lib.sn_roll_destroy.argtypes=[C.c_void_p]

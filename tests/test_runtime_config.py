@@ -62,6 +62,7 @@ class RuntimeConfigTests(unittest.TestCase):
                 self.assertEqual(config['odometry']['publish_state'],mode=='odometry')
                 self.assertIn('blind',config['preprocess'])
                 self.assertIn('initialGuess',config['roll'])
+                self.assertNotIn('localizationVerticalPriorTimeConstant', config['roll'])
                 self.assertEqual(config['matching_backend'],'cuda')
                 self.assertEqual(config['deskew_backend'],'cuda')
                 self.assertEqual(config['roll']['matchingBackend'],'cuda')
@@ -81,6 +82,7 @@ class RuntimeConfigTests(unittest.TestCase):
             (path/'GlobalMap.pcd').write_text('FIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nPOINTS 2\nDATA ascii\n0 0 0\n4 5 0\n')
             config,_=algorithm_config(mode='localization',map_directory=path,pose=[0.]*6)
             self.assertTrue(config['roll']['localizationMode'])
+            self.assertGreater(config['roll']['localizationVerticalPriorTimeConstant'], 0.)
             self.assertEqual(config['roll']['initialGuess'],[0.]*6)
             self.assertEqual(config['roll']['saveKeyframeMapDirectory'],str(path/'keyframes'))
             coverage=config['roll']['localization_coverage']
@@ -101,6 +103,7 @@ class RuntimeConfigTests(unittest.TestCase):
             bag.write_bytes(b'synthetic A')
             seed = [1., 2., 3., 0., 0., 0.]
             config, _ = algorithm_config(mode='localization', map_directory=root, pose=seed)
+            del config['roll']['localizationVerticalPriorTimeConstant']  # An older recorded session.
             playback = dict(start_offset_s=3., bag_fingerprint=file_fingerprint(bag), map_fingerprint=map_fingerprint(root))
             run = dict(bag=str(bag), start=None, playback=playback, algorithm_parameters=config)
             record = root / 'run.json'
@@ -111,6 +114,7 @@ class RuntimeConfigTests(unittest.TestCase):
             for source in (bag, moved):
                 cfg, _ = algorithm_config(**options, bag=source)
                 self.assertEqual(cfg['roll']['initialGuess'], seed)
+                self.assertNotIn('localizationVerticalPriorTimeConstant', cfg['roll'])
             with self.assertRaisesRegex(ValueError, 'start'):
                 algorithm_config(**options, bag=bag, start=0.)
             moved.write_bytes(b'synthetic B')

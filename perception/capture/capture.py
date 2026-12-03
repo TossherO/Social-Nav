@@ -28,8 +28,8 @@ TOPICS = {
     '/camera/color/camera_info': 'sensor_msgs/CameraInfo',
     '/tf_static': 'tf2_msgs/TFMessage',
 }
-RVIZ_GOAL_TOPICS = {topic: kind for topic, kind in TOPICS.items()
-                    if kind not in ('sensor_msgs/Image', 'sensor_msgs/CompressedImage')}
+TOPICS_WITHOUT_IMAGES = {topic: kind for topic, kind in TOPICS.items()
+                         if kind not in ('sensor_msgs/Image', 'sensor_msgs/CompressedImage')}
 STOP = threading.Event()
 
 
@@ -270,7 +270,8 @@ def record(args):
             raise FileExistsError('录包需要一个新的专用子目录，目录已存在：'+str(output))
     if requested.resolve() != requested:
         raise ValueError('输出根目录含软链接，请显式传入其真实路径：'+str(requested.resolve()))
-    topics = RVIZ_GOAL_TOPICS if segment_directory is not None else TOPICS
+    include_rgb = segment_directory is None and (args.kind == 'navigation' or args.with_rgb)
+    topics = TOPICS if include_rgb else TOPICS_WITHOUT_IMAGES
     command = [RECORDER, '--lz4', '--buffsize', '512', '--min-space', '1G', '-O', str(bag)]
     if args.duration is not None:
         command += ['--duration', str(args.duration)]
@@ -399,6 +400,7 @@ def main(argv=None):
     sensor.add_argument('--dry-run', action='store_true', help='只打印计划，不启动 master 或设备')
     capture = commands.add_parser('record', help='录制原始传感器话题，Ctrl+C 后自动检查和生成摘要')
     capture.add_argument('kind', choices=('mapping', 'navigation'))
+    capture.add_argument('--with-rgb', action='store_true', help='建图录包时额外录制前视 RGB 图像')
     destination = capture.add_mutually_exclusive_group()
     destination.add_argument('--output-root', default='/home/tl/rosbag', help='新采集目录的父目录')
     destination.add_argument('--output-bag', help='指定 bag 文件路径，其直接父目录由录制程序新建')

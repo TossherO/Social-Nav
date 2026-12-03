@@ -22,7 +22,8 @@ def make_figure(source, output, *, localization=False):
     from matplotlib import font_manager
     font = Path('/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc')
     if font.is_file():
-        font_manager.fontManager.addfont(str(font))
+        if hasattr(font_manager.fontManager, 'addfont'):
+            font_manager.fontManager.addfont(str(font))
         matplotlib.rcParams['font.sans-serif'] = [font_manager.FontProperties(fname=str(font)).get_name(), 'DejaVu Sans']
     matplotlib.rcParams['axes.unicode_minus'] = False
     import matplotlib.pyplot as plt

@@ -172,16 +172,27 @@ def load_standard_start(target,floor):
     standards=json.loads((CONFIG_DIR/'elevator_standard_starts.json').read_text())
     standard=standards.get(floor)
     if standard is None:return None,None
-    pose=standard.get('pose_rpy_xyz')
     map_id=target.value['localization_map_id']
-    if (map_id not in [standard['map_id'], *standard.get('same_frame_map_ids', [])] or
-            standard.get('frame_id')!=target.value['frame_id'] or standard.get('reference')!='rslidar' or
+    transferred=standard.get('transferred',{})
+    if map_id in [standard['map_id'], *standard.get('same_frame_map_ids', [])]:
+        pose=standard.get('pose_rpy_xyz')
+        reference_digest=None
+    elif transferred and map_id==transferred.get('map_id'):
+        pose=transferred.get('pose_rpy_xyz')
+        reference_digest=transferred.get('reference_observation_sha256')
+        if not isinstance(reference_digest,str) or len(reference_digest)!=64:
+            raise ValueError('Transferred elevator start requires its original reference digest')
+    else:
+        raise ValueError('Standard elevator start does not match the destination map')
+    if (standard.get('frame_id')!=target.value['frame_id'] or standard.get('reference')!='rslidar' or
             not isinstance(pose,list) or len(pose)!=6 or not np.isfinite(pose).all()):
         raise ValueError('Standard elevator start does not match the destination map')
     path=(ROOT/standard['reference_observation']).resolve()
     if not path.is_relative_to(ROOT.resolve()):raise ValueError('Standard reference must be inside the project')
-    meta=json.loads(path.read_text());rgb=(path.parent/'rgb.jpg').read_bytes();scan=(path.parent/'lidar.png').read_bytes()
-    if (meta.get('map_id')!=standard['map_id'] or hashlib.sha256(rgb).hexdigest()!=meta.get('rgb_sha256') or
+    metadata=path.read_bytes()
+    meta=json.loads(metadata);rgb=(path.parent/'rgb.jpg').read_bytes();scan=(path.parent/'lidar.png').read_bytes()
+    if ((reference_digest is not None and hashlib.sha256(metadata).hexdigest()!=reference_digest) or
+            meta.get('map_id')!=standard['map_id'] or hashlib.sha256(rgb).hexdigest()!=meta.get('rgb_sha256') or
             hashlib.sha256(scan).hexdigest()!=meta.get('lidar_sha256') or
             not rgb.startswith(b'\xff\xd8') or not rgb.endswith(b'\xff\xd9') or
             not scan.startswith(b'\x89PNG\r\n\x1a\n')):

@@ -577,7 +577,11 @@
             LM.traceEnabled = writeDetails;
             LM.reset(lidarCloudCornerLastDS, lidarCloudSurfLastDS, lidarCloudCornerFromMapDS,
                      lidarCloudSurfFromMapDS, affine_imu_to_map, localCornerTree, localSurfaceTree,submapBuilds);
+#ifdef SOCIAL_NAV_NATIVE_ROLL
+            LM.match(localizationVerticalPriorWeight);
+#else
             LM.match();
+#endif
             if (writeDetails) {
                 for (const auto& stats : LM.iterationTrace) {
                     registrationFile << timeLidarInfoStamp.toNSec() << ',' << stats.iteration << ','

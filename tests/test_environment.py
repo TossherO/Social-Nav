@@ -108,6 +108,10 @@ class GeometryTests(unittest.TestCase):
         # RS organized firings can precede point zero. A reference shift must
         # not change physical ray origins or discard the whole scan.
         np.testing.assert_allclose(interpolate_origins(times-.53,1.1,samples,.2),origins,atol=1e-6)
+        for selection in ([0, 1], [1], [1, 2]):
+            retained = interpolate_origins(times[selection], 1.1, samples, .2,
+                                          source_offset_bounds_ms=(0, 100))
+            np.testing.assert_array_equal(retained, origins[selection])
         self.assertIsNone(interpolate_origins(times,1.,samples,.2))
         self.assertIsNone(interpolate_origins(times,1.3,[(1.,[0,0,0]),(1.3,[.3,0,0])],.2))
         self.assertIsNone(interpolate_origins([0,0],1.1,samples,.2))

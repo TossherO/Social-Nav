@@ -24,8 +24,11 @@ def quaternion(rotation):
 
 
 class LocalizationSession:
-    def __init__(self,config_path,*,mode='odometry',coverage=None,allow_local_only=False,metrics=None,association_ready=None,latest_matching=False,roll_library=None):
+    def __init__(self,config_path,*,mode='odometry',coverage=None,allow_local_only=False,metrics=None,association_ready=None,latest_matching=False,roll_library=None,mapping_scan_filter=None):
         if mode not in ('mapping','localization','odometry'):raise ValueError('Unsupported native localization mode')
+        if mapping_scan_filter is not None and mode != 'mapping':
+            raise ValueError('A mapping scan filter requires a mapping session')
+        self.mapping_scan_filter = mapping_scan_filter
         self.mode=mode;self.latest_matching=bool(latest_matching and mode=='localization');self.session=uuid.uuid4().hex;self.config=yaml.safe_load(Path(config_path).read_text());self.metrics=metrics
         self.map_id='';self.asset_fingerprint=''
         if mode=='localization':
@@ -118,6 +121,14 @@ class LocalizationSession:
             try:measured,match=self.completed.get_nowait()
             except queue.Empty:break
         with self.context_lock:state,association=self.context.update(row)
+        # FAST-LIO estimates motion from the original scan. ROLL and the offline
+        # ray journal consume exactly the same retained, deskewed returns.
+        if self.mapping_scan_filter is not None:
+            retained = self.mapping_scan_filter(batch, cloud, pose, row)
+            result['mapping_removed_points'] = len(cloud) - len(retained)
+            if result['mapping_removed_points']:
+                result['source_offset_bounds_ms'] = (float(cloud[:, 4].min()), float(cloud[:, 4].max()))
+            cloud = retained
         if self.matcher is not None and len(cloud) and result['reason'] in (0,4):
             if self.metrics is not None:self.metrics.trace('match_submit',measurement_stamp_s=stamp)
             self.submit_match(('scan',cloud,pose,result['initial_lidar_pose'],row))

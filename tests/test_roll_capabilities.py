@@ -1,4 +1,4 @@
-"""An old native library must not silently ignore requested loop options."""
+"""An old native library must not silently ignore requested options."""
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -9,6 +9,23 @@ from perception.mapping_localization.native import NativeRoll
 
 
 class RollCapabilitiesTests(unittest.TestCase):
+    def test_localization_prior_requires_native_support(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory)/'config.yaml'
+            config.write_text('roll:\n  localizationMode: true\n  localizationVerticalPriorTimeConstant: 1.2\n')
+            names = ('sn_roll_error', 'sn_roll_create', 'sn_roll_destroy', 'sn_roll_step', 'sn_roll_save')
+            lib = SimpleNamespace(**{name: MagicMock() for name in names})
+            lib.sn_roll_capabilities = MagicMock(return_value=7)
+            lib.sn_roll_create.return_value = 1
+            with patch('perception.mapping_localization.native.C.CDLL', return_value=lib):
+                with self.assertRaisesRegex(RuntimeError, 'does not support'):
+                    NativeRoll(config, library='old.so')
+                lib.sn_roll_create.assert_not_called()
+                lib.sn_roll_capabilities.return_value = 15
+                instance = NativeRoll(config, library='new.so')
+                lib.sn_roll_create.assert_called_once()
+                instance.close()
+
     def test_requested_options_require_advertised_capabilities(self):
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory)/'config.yaml'

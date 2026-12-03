@@ -45,6 +45,16 @@ class CaptureShortcutsTests(unittest.TestCase):
                     with capture.exclusive('sensors'):
                         pass
 
+    def test_mapping_rgb_is_opt_in_and_navigation_keeps_rgb(self):
+        base = {'/rslidar_points', '/camera/imu', '/camera/color/camera_info', '/tf_static'}
+        for args, rgb in ((['mapping'], False), (['mapping', '--with-rgb'], True), (['navigation'], True)):
+            with self.subTest(args=args), contextlib.redirect_stdout(io.StringIO()) as stdout:
+                self.assertEqual(capture.main(['record', *args, '--dry-run']), 0)
+                plan = json.loads(stdout.getvalue())
+                expected = base | ({'/camera/color/image_raw'} if rgb else set())
+                self.assertEqual(set(plan['topics']), expected)
+                self.assertEqual(set(plan['command'][plan['command'].index('-O')+2:]), expected)
+
     def test_named_bag_uses_final_filename_from_record_start(self):
         with tempfile.TemporaryDirectory() as directory:
             bag = Path(directory)/'capture'/'spin_right_w-0.4radps.bag'
