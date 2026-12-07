@@ -5,6 +5,7 @@ from pathlib import Path
 import sqlite3
 
 from perception.environment.context import fingerprint, layer_binding
+from ..passage_site import passage_sites
 
 
 def _annotations(value):
@@ -110,13 +111,25 @@ def load_registered_task(path):
 def verify_registered_task(plan, catalogs, initial_floor):
     if plan['initial_floor']!=initial_floor:raise ValueError('当前楼层与历史任务起始楼层不一致')
     if not set(plan['assets']).issubset(catalogs):raise ValueError('当前未配置历史任务所需的全部楼层')
-    current=catalog_assets({floor:catalogs[floor] for floor in plan['assets']})
+    required_catalogs = {floor: catalogs[floor] for floor in plan['assets']}
+    current=catalog_assets(required_catalogs)
     for floor,old in plan['assets'].items():
         new=current[floor]
         for key,label in (('frame_id','坐标系'),('localization_map_id','定位地图'),
                           ('global_binding','静态地图'),('annotations','语义标注')):
             if not old.get(key) or old[key]!=new.get(key):
                 raise ValueError(f'{floor} 的{label}与历史任务不一致或缺失')
+    if any(passage_sites(catalog) for catalog in required_catalogs.values()):
+        # Check historical route shapes before bringing up an execution session.
+        # TaskGoals also recognizes a previously inserted waiting stage by its
+        # canonical requirement, so replaying a current plan adds no duplicate.
+        from .tasks import TaskGoals
+        try:
+            user_messages = [plan['instruction'], *(item['answer'] for item in plan['clarifications'])]
+            TaskGoals(catalogs[initial_floor], floor_catalogs=required_catalogs).record(
+                plan['goals'], user_messages=user_messages)
+        except ValueError as error:
+            raise ValueError(f'历史登记需要按当前人工通行规则重新登记：{error}') from error
     return copy.deepcopy(current)
 
 

@@ -5,6 +5,7 @@ import queue
 import time
 from ..adapters.runtime import LiveRuntimeClient
 from ..adapters.shadow import RuntimeLiveNavigation
+from ..core.assisted_passage import operator_status
 from ..core.session import AgentSession
 from ..core.store import Store, shared_budget
 from ..core.tasks import next_unfinished_goal
@@ -136,6 +137,7 @@ def run(args):
             emit(dict(event='live_status', task_id=session.state['task_id'], revision=session.state['revision'],
                 status=session.state['status'], reason=session.state.get('reason'),
                 goal_id=requirement.get('goal_id'), goal_description=requirement.get('description'),
+                assisted_passage_for=None if current is None else current.get('assisted_passage_for'),
                 floor_id=session.catalog.value.get('floor_id'), call_id=(record.get('handle') or {}).get('call_id'),
                 navigation_status=record['status'], blockage=record.get('blockage'), stage_type=record.get('stage_type'),
                 model_busy=current_actor.model.busy, monitor=session.monitor.snapshot(),
@@ -143,7 +145,7 @@ def run(args):
                 origin_pose=feedback.get('origin_pose'), source_stamp_s=feedback.get('origin_stamp_s'),
                 stopped=feedback.get('stopped'), chassis_state=feedback.get('chassis_state'),
                 planning_status=feedback.get('planning_status'), planning_reason=feedback.get('planning_reason'),
-                route_count=route_count, route_visited_count=visited))
+                route_count=route_count, route_visited_count=visited, **operator_status(session, feedback)))
 
         actor.run(console=Console(structured=gui) if args.interactive else None,
                   on_tick=report if gui or equipment or recorder else None, timeout_s=args.duration, emit=emit)

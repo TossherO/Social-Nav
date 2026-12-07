@@ -234,7 +234,7 @@ def assemble_scene(snapshot, *, clock_domain, rgb=None, people=None, settings, s
 def snapshot_from_message(message):
     """Reconstruct the exact published layers; metadata and wire header must agree."""
     import json
-    from .layers import GridSnapshot
+    from .layers import GridSnapshot, MAP_EVIDENCE_LAYER, MAP_EVIDENCE_WINDOW, map_evidence_shape
     meta = json.loads(message.metadata_json)
     if (meta['snapshot_id'] != message.snapshot_id or local_identity(meta) !=
             (message.session_id,message.generation,message.header.frame_id) or
@@ -271,4 +271,14 @@ def snapshot_from_message(message):
         raise ValueError('Grid wire lost dynamic person provenance')
     if meta.get('navigation_fusion') and any(name not in layers for name in NAVIGATION_DTYPES):
         raise ValueError('Grid wire lost navigation fusion provenance')
+    evidence = getattr(message, MAP_EVIDENCE_LAYER, ())
+    if len(evidence) or MAP_EVIDENCE_WINDOW in meta:
+        shape = map_evidence_shape(meta.get(MAP_EVIDENCE_WINDOW))
+        values = (np.frombuffer(evidence, np.uint8) if isinstance(evidence, (bytes, bytearray, memoryview))
+                  else np.asarray(evidence, dtype=np.uint8))
+        if values.size != shape[0]*shape[1]:
+            raise ValueError('Grid wire map evidence disagrees with its window')
+        values = values.reshape(shape)
+        values.flags.writeable = False
+        layers[MAP_EVIDENCE_LAYER] = values
     return GridSnapshot(meta,layers)

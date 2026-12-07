@@ -17,6 +17,7 @@ class DeviceBoundaryTests(unittest.TestCase):
         from navigation.control.device import DeviceDwaBatch
         from navigation.control.dwa import DwaController
         from navigation.planning.rollout import segments
+        from perception.environment.layers import GridSnapshot
         from tests.test_navigation_prediction import track, tracked_scene
 
         fixture=dwa_inputs()
@@ -31,7 +32,12 @@ class DeviceBoundaryTests(unittest.TestCase):
             self.assertEqual(people_count, len(model.tracks))
             self.assertEqual(bool(fields and polygon and vertices), bool(people_count))
             self.assertEqual(steps,len(risk_time)-1)
-            self.assertEqual((C.c_double*32).from_address(args[5])[26],risk_time[-1])
+            parameters=(C.c_double*32).from_address(args[5])
+            self.assertEqual(parameters[26],risk_time[-1])
+            self.assertEqual(parameters[31],forecast_progress)
+            raster=screening_grid if screening_grid is not None else grid
+            cells=np.ctypeslib.as_array((C.c_int8*raster.layers['occupancy'].size).from_address(args[6]))
+            np.testing.assert_array_equal(cells,raster.layers['occupancy'].ravel())
             output=np.ctypeslib.as_array((C.c_double*4).from_address(args[22]))
             output[:]=[3.,1.,np.inf,0.]
             return 0
@@ -47,12 +53,19 @@ class DeviceBoundaryTests(unittest.TestCase):
                 grid,_,dynamic=model.navigation_grid(scene)
                 layers={key:torch.tensor(value) for key,value in grid.layers.items()}
                 batch.bind(SimpleNamespace(metadata=scene.geometry.metadata,consume=lambda:layers))
+                forecast_progress=.4 if model.tracks else 0.
+                screening_grid=None
+                if model.tracks:
+                    cells=grid.layers['occupancy'].copy()
+                    cells[0,0]=100
+                    screening_grid=GridSnapshot(grid.metadata,{'occupancy':cells})
                 ranked,rejected,baseline=batch.evaluate(
                     controller,scene,model,[],grid,dynamic,choices,start,np.zeros(2),path,segments(path),0.,
-                    risk_time=risk_time)
+                    risk_time=risk_time,forecast_progress=forecast_progress,screening_grid=screening_grid)
                 self.assertEqual(ranked,[(3.,0,None)])
                 self.assertEqual(rejected,1)
                 self.assertEqual(baseline,{0:1.} if model.tracks else {})
+                np.testing.assert_array_equal(batch.navigation_occupancy.numpy(),grid.layers['occupancy'])
 
     def test_directional_dwa_device_integrates_both_speed_signs_and_reversals(self):
         import torch
@@ -157,7 +170,8 @@ class DeviceBoundaryTests(unittest.TestCase):
         config=dict(load_config(),window_m=6.)
         host=mapped_scan(prior,config=config,cells=cells)
         current=assemble_scene(host,clock_domain='synthetic',settings=config['scene'])
-        derived=DeviceGridSnapshot.seal(host.metadata,{k:torch.tensor(v,device='cuda') for k,v in host.layers.items()})
+        derived=DeviceGridSnapshot.seal(host.metadata,{k:torch.tensor(host.layers[k],device='cuda')
+            for k in ('occupancy','navigation_occupancy')})
         self.assertEqual(derived.consume()['occupancy'][30,30].item(),-1)
         self.assertEqual(derived.consume()['navigation_occupancy'][30,30].item(),0)
         result=Planner(fixture.cfg,fixture.geometry).query(fixture.req,scene=current,asset=prior,now=10.,clock_domain='synthetic')
@@ -239,7 +253,8 @@ class DeviceBoundaryTests(unittest.TestCase):
         from perception.environment.device import DeviceGridSnapshot
 
         host=mapped_scan(surveyed_asset(),points=[[2.2,2.35,-.2]])
-        device=DeviceGridSnapshot.seal(host.metadata,{k:torch.tensor(v,device='cuda') for k,v in host.layers.items()})
+        device=DeviceGridSnapshot.seal(host.metadata,{k:torch.tensor(host.layers[k],device='cuda')
+            for k in ('occupancy','current_obstacle_hits')})
         metrics=Metrics()
         partial=device.materialize(consumer='safety',fields=['occupancy','current_obstacle_hits'],metrics=metrics)
         self.assertEqual(set(partial.layers),{'occupancy','current_obstacle_hits'})

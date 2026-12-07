@@ -26,14 +26,15 @@ XY = dict(type='array', items=dict(type='number'), minItems=2, maxItems=2)
 POSE = dict(type='array', items=dict(type='number'), minItems=3, maxItems=3)
 GOAL = parameters({
     'goal_id': dict(TEXT,description='登记时为每个子任务分配唯一字符串，如 g1。执行时原样引用。'),
-    'kind': dict(type='string',enum=['point','region','reference','route','sequence','skill'],description='point为明确点，region为必须进入的区域，reference为自主选位姿的参考，route为自主选择途经点的多点任务，sequence为用户要求按顺序到达的标注点或区域；skill用于跟随、观察、就座或乘梯。'),
+    'kind': dict(type='string',enum=['point','region','reference','route','sequence','skill'],description='point为明确点，region为必须进入的区域，reference为自主选位姿的参考，route为自主选择途经点的多点任务，sequence为用户要求按顺序到达的标注点或区域；skill用于跟随、观察、就座、乘梯或人工通行。'),
     'target_id': dict(type='string',description='正式place_id或region_id，不是P/R显示编号；用户给出匿名坐标或参考无需标注时填空字符串。'),
     'description': dict(TEXT,description='对应原指令的这一子任务，不增加用户未要求的条件。'),
-    'stage_type': dict(type='string',enum=['navigation','follow','observation','seating','elevator'],
+    'stage_type': dict(type='string',enum=['navigation','follow','observation','seating','elevator','assisted_passage'],
         description='独立技能类型。省略时执行导航。'),
     'position': dict(XY,description='仅匿名点需要用户明确给出的地图[x,y]米；命名点可省略，区域不得填写。'),
     'floor_id': dict(TEXT,description='跨楼层任务中该阶段所在楼层；只使用当前任务提供的楼层身份。'),
     'to_floor': dict(TEXT,description='仅乘梯阶段填写目标楼层身份；由用户的跨楼层任务确定。'),
+    'exit_side': dict(TEXT,description='仅人工通行阶段使用，取值以地图目录的 exit_sides 为准。未指定方向时省略。'),
     'table_id': dict(TEXT,description='已标注圆桌停靠使用本楼层圆桌的正式 place_id。'),
     'initial_yaw': dict(type='number',description='仅点目标使用。用户明确指定的首次停靠地图 yaw，单位为弧度。'),
     'required_yaw': dict(type='number',description='用户硬性指定的完成朝向，使用地图 yaw 弧度。视觉调整仍须遵守。'),
@@ -75,10 +76,15 @@ GOAL['allOf'] = [
     {'if':{'properties':{'kind':{'const':'sequence'}}},
      'then':{'properties':{'target_id':{'const':''}},'required':['checkpoints']}},
     {'if':{'properties':{'kind':{'const':'skill'}}},
-     'then':{'required':['stage_type'],'properties':{'target_id':{'const':''},
-             'stage_type':{'enum':['follow','seating','observation','elevator']}}}},
+     'then':{'required':['stage_type'],
+             'properties':{'stage_type':{'enum':['follow','seating','observation','elevator','assisted_passage']}},
+             'if':{'properties':{'stage_type':{'const':'assisted_passage'}}},
+             'then':{'properties':{'target_id':TEXT}},
+             'else':{'properties':{'target_id':{'const':''}}}}},
     {'if':{'required':['stage_type'],'properties':{'stage_type':{'const':'elevator'}}},
      'then':{'required':['floor_id','to_floor']}},
+    {'if':{'required':['exit_side']},
+     'then':{'required':['stage_type'],'properties':{'stage_type':{'const':'assisted_passage'}}}},
 ]
 
 # The model-facing registration contract groups the target and constraints.
@@ -109,14 +115,15 @@ REGISTRATION_CONDITIONS = parameters({
 REGISTRATION_GOAL = parameters({
     'goal_id': GOAL['properties']['goal_id'],
     'stage': dict(type='string', enum=['point','region','reference','route','sequence',
-                                      'follow','observation','seating','elevator'],
+                                      'follow','observation','seating','elevator','assisted_passage'],
                   description='导航目标类型或独立技能类型；无需额外填写 kind 或 stage_type。'),
     'description': dict(TEXT,description='保留子任务原意，包括“区域中央”“靠某侧”等选点要求，供执行阶段结合地图和观察选点。'),
-    'target': dict(REGISTRATION_TARGET, description='point 只填 id 或 position，region 只填 id，sequence 只填 checkpoints。reference、route 有标注对象时填 id。独立技能省略 target。'),
+    'target': dict(REGISTRATION_TARGET, description='point 只填 id 或 position，region 只填 id，sequence 只填 checkpoints。reference、route 有标注对象时填 id。assisted_passage 只填 assisted_passages 列出的正式 id，其他独立技能省略 target。'),
     'table_id': GOAL['properties']['table_id'],
     'conditions': dict(REGISTRATION_CONDITIONS, description='用户明确提出的完成或执行约束，例如朝向、视觉要求或附近停车许可。floor_id 和 execution_notes 若有需要，放在该子任务上，与 conditions 同级。无此类约束时省略 conditions。'),
     'floor_id': GOAL['properties']['floor_id'],
     'to_floor': GOAL['properties']['to_floor'],
+    'exit_side': GOAL['properties']['exit_side'],
     'monitor': GOAL['properties']['monitor'],
     'execution_notes': GOAL['properties']['execution_notes'],
 }, ['goal_id','stage','description'])

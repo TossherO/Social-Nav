@@ -11,11 +11,13 @@ from .trajectory import Trajectory
 from .route import route_replacement_evidence
 from .monitor import TaskMonitor
 from .completion import elevator_departure_evidence, same_pose, stage_evidence
+from . import assisted_passage
 from .elevator_links import LIVE_ELEVATOR_DEPARTURES
 from .context import robot_context
 from .model_projection import ModelReferenceNames
 from .store import encode
 from ..adapters.shadow import observation_rgb_key
+from ..passage_site import passage_sites, passage_waiting_area, passage_waiting_pose
 from ..tools.framework import FOLLOW_RESTART_TOOLS, TOOL_SPECS, follow_supervision_active, validate_call
 from ..tools.navigation import NavigationSkill, spatial_context
 from ..tools.spatial import SpatialView, ReferenceMap, spatial_source_binding, layer_binding, static_sightline
@@ -62,7 +64,8 @@ class AgentSession:
             if navigation.scope not in ('manual','live'):raise ValueError('Cross-floor task catalogs require a live runtime')
             floor_catalogs=dict(floor_catalogs)
             floor_catalogs[self.catalog.value['floor_id']]=self.catalog
-        self.task_goals = TaskGoals(self.catalog,floor_catalogs=floor_catalogs,live_elevator=navigation.scope=='live')
+        self.task_goals = TaskGoals(self.catalog, floor_catalogs=floor_catalogs, live_elevator=navigation.scope=='live',
+                                    assisted_passage_enabled=navigation.scope in ('manual', 'live'))
         self.monitor = TaskMonitor(self.catalog)
         self.conversation = self._new_conversation(instruction)
         self.state = dict(task_id=task_id, revision=1, instruction=instruction, status='ready', reason=None,
@@ -513,6 +516,8 @@ class AgentSession:
                 self.monitor.configure(requirement['goal_id'],options.get('focus',focus),**triggers)
             else:
                 self.monitor.watch(requirement['goal_id'],options.get('focus',focus))
+            if requirement.get('stage_type') == 'assisted_passage':
+                assisted_passage.start(self, stage)
 
     def _sync_candidates(self, inputs):
         source = spatial_source_binding(inputs)
@@ -895,6 +900,19 @@ class AgentSession:
             return dict(status='refused',reason='historical_keyframe_not_causal_in_current_clock')
         return dict(status='available',keyframe=record)
 
+    def _passage_waiting_area(self, goal, feedback):
+        crossing_id = goal.get('assisted_passage_for')
+        if not crossing_id:
+            return None
+        crossing = next((g['requirement'] for g in self.task_goals.goals
+                         if g['requirement']['goal_id'] == crossing_id), {})
+        localized = (not feedback.get('input_stale') and feedback.get('localization_status') == 'valid' and
+                     (feedback.get('map_binding') or {}).get('valid') is True and
+                     feedback.get('origin_frame_id') == self.catalog.value['frame_id'])
+        site = passage_sites(self.catalog)[crossing['target_id']]
+        return passage_waiting_area(site, feedback.get('origin_pose') if localized else None,
+                                    crossing.get('exit_side'))
+
     def navigate(self, goal_id, view_id, orientation_source=None, pose=None, point_id=None, yaw=None,
                  point_ids=None):
         self.catalog.require_complete()
@@ -913,7 +931,8 @@ class AgentSession:
             view_id = self._revalidated_view[1]
         if requirement['kind'] in ('route','sequence'):
             return dict(status='refused',reason='task_requires_a_route')
-        now = self.navigation.snapshot()['stamp_s']
+        feedback = self.navigation.snapshot()
+        now = feedback['stamp_s']
         if self.spatial_view is None or self.spatial_view.record['view_id'] != view_id or not self.spatial_view.current(now):
             return dict(status='refused', reason='query_a_current_spatial_view_first')
         self.spatial_view.verify()
@@ -927,6 +946,12 @@ class AgentSession:
             point=self.catalog.destination(point_id,self.navigation.scope)
             pose=list(point['pose'][:2])
             if yaw is not None:pose.append(yaw)
+        area = self._passage_waiting_area(goal, feedback)
+        if area is not None:
+            site = passage_sites(self.catalog)[area['target_id']]
+            if not passage_waiting_pose(site, area, pose, getattr(self.navigation, 'geometry', None)):
+                return dict(status='refused', reason=area.get('reason', 'passage_wait_on_current_side'),
+                            waiting_area=area, explanation=f'{site.name}等候点需让整车停在当前一侧。请结合占据图检查建议位置附近的停车空间。')
         old_selection = goal.get('selected')
         adjustment = self.task_goals.visual_adjustment_state(goal)
         visual_adjustment = self._visual_adjustment_requires_review(goal)
@@ -1519,6 +1544,16 @@ class AgentSession:
     def fail_task(self, reason):
         return self.finish_task('failed',reason)
 
+    def _final_passage_proof(self):
+        if not self.task_goals.goals:
+            return None
+        goal = self.task_goals.goals[-1]
+        if goal['status'] == 'completed' and goal['requirement'].get('stage_type') == 'assisted_passage':
+            proof = (goal.get('completion') or {}).get('proof', {})
+            if proof.get('source') == 'localized_passage_stop':
+                return proof
+        return None
+
     def finish_task(self, status, evidence):
         r = self.skill.record
         if status == 'failed':
@@ -1538,15 +1573,22 @@ class AgentSession:
                               last_goal['status']=='completed' and
                               last_goal['requirement'].get('stage_type')=='observation' and
                               (last_goal.get('completion') or {}).get('proof',{}).get('scope')=='manual')
-        elevator_proof={} if last_goal is None else (last_goal.get('completion') or {}).get('proof',{})
+        last_proof={} if last_goal is None else (last_goal.get('completion') or {}).get('proof',{})
         manual_elevator=(self._confirmed_manual_idle(f) and last_goal is not None and last_goal['status']=='completed' and
-                         last_goal['requirement'].get('stage_type')=='elevator' and elevator_proof.get('status')=='completed' and
-                         elevator_proof.get('destination_map_id')==(f.get('map_binding') or {}).get('map_id'))
+                         last_goal['requirement'].get('stage_type')=='elevator' and last_proof.get('status')=='completed' and
+                         last_proof.get('destination_map_id')==(f.get('map_binding') or {}).get('map_id'))
         manual_follow=(self._confirmed_manual_idle(f) and last_goal is not None and
                        last_goal['requirement'].get('stage_type')=='follow' and f.get('stop_observation') and
-                       elevator_proof.get('handle')==f.get('handle') and elevator_proof.get('agent_decision'))
+                       last_proof.get('handle')==f.get('handle') and last_proof.get('agent_decision'))
+        passage_idle = (self._confirmed_manual_idle(f) or self.navigation.scope == 'live' and r['handle'] is None and
+                        f.get('goal_idle') is True and f.get('chassis_state') == 'disarmed' and
+                        f.get('chassis_status_fresh') is True and f.get('origin_pose') is not None and
+                        f.get('origin_frame_id') == self.catalog.value['frame_id'])
+        passage_proof = self._final_passage_proof()
+        passage_arrival = (passage_proof is not None and passage_idle and not f.get('environment_fault') and
+                           passage_proof['context'] == spatial_context(f))
         held = self.navigation.scope == 'live' and r['status'] == 'held'
-        if (not (simulation_arrival or live_arrival or manual_arrival or manual_observation or manual_elevator or manual_follow) or (r['handle'] is not None and not held) or r['context_lost'] or
+        if (not (simulation_arrival or live_arrival or manual_arrival or manual_observation or manual_elevator or manual_follow or passage_arrival) or (r['handle'] is not None and not held) or r['context_lost'] or
                 not r['connected'] or not self.task_goals.resolved() or
                 not f.get('stopped') or f.get('input_stale') or
                 f.get('localization_status', 'valid') != 'valid'):
@@ -1558,6 +1600,7 @@ class AgentSession:
         manual_source=(f.get('manual_arrival_evidence') or f.get('manual_confirmation') or {}).get('source') if manual_arrival else None
         return dict(status=result_status, scope=self.navigation.scope, real_robot_success=False,
                     evidence_kind=('follow_condition_and_manual_stop' if manual_follow else
+                                   'localized_passage_stop' if passage_arrival else
                                    'agent_elevator_judgment_and_destination_localization' if manual_elevator else
                                    'agent_visual_judgement_and_localization_stop_estimate' if manual_observation else
                                    ('automatic_localization_and_stop_estimate' if manual_source=='automatic_localization_and_stop_estimate'
@@ -1597,6 +1640,9 @@ class AgentSession:
         previous_revision = s['revision']
         if s['status'] in TERMINAL:
             raise ValueError('Task already terminal')
+        if s.get('assisted_passage') and name != 'cancel':
+            assisted_passage.event(self, name)
+            return
         if s.get('elevator_active') and name=='replace':
             raise ValueError('Finish or cancel the elevator stage before replacing the task')
         if s.get('elevator_active') and name=='arrived':
@@ -1634,6 +1680,8 @@ class AgentSession:
             if goal is None:raise ValueError('No current subtask to skip')
             if s.get('elevator_active') or goal['requirement'].get('stage_type')=='elevator':
                 raise ValueError('Cannot skip an elevator stage; floor transition must be reconciled')
+            if goal.get('assisted_passage_for'):
+                raise ValueError('人工通行前需要在当前一侧停稳，不能跳过等候子任务')
             if s['status']=='stopping' or self.skill.record['context_lost']:
                 raise ValueError('Cannot skip while navigation is stopping or its context is lost')
             s['pending_skip_goal']=goal['requirement']['goal_id']
@@ -1691,7 +1739,8 @@ class AgentSession:
             self.requested_static_crop = False
             self._clear_candidates()
             self.task_goals = TaskGoals(self.catalog,floor_catalogs=self.task_goals.floor_catalogs,
-                                        live_elevator=self.navigation.scope=='live')
+                                        live_elevator=self.navigation.scope=='live',
+                                        assisted_passage_enabled=self.navigation.scope in ('manual', 'live'))
             self.monitor = TaskMonitor(self.catalog)
             self.conversation = self._new_conversation(s['instruction'])
             s['assistant_text'] = None
@@ -1784,6 +1833,9 @@ class AgentSession:
 
     def tick(self):
         s = self.state
+        if s.get('assisted_passage') and s['status'] not in TERMINAL:
+            assisted_passage.tick(self)
+            return s
         if s.get('elevator_active'):
             if s['status'] in ('waiting_monitor','ready'):
                 sample=self.elevator.poll(self)
@@ -1825,7 +1877,7 @@ class AgentSession:
         pending_blockage=self.skill.record.get('blockage') or {}
         awaiting_blockage=(s['status'] in ('waiting_navigation','waiting_monitor','waiting_observation') and
                            pending_blockage.get('current') is False)
-        changed = self.skill.tick()
+        changed = self.skill.tick(allow_disarmed_idle=self._final_passage_proof() is not None)
         updated_blockage=self.skill.record.get('blockage') or {}
         changed=(changed or awaiting_blockage and updated_blockage.get('current') is True and
                  updated_blockage.get('episode')==pending_blockage.get('episode'))
@@ -2103,6 +2155,9 @@ class AgentSession:
         if stage:
             selected = stage['selected']
             requirement = stage['requirement']
+            area = self._passage_waiting_area(stage, now)
+            if area is not None:
+                current['passage_waiting_area'] = area
             adjustment = self.task_goals.visual_adjustment_state(stage)
             review = adjustment['review']
             after_initial = bool((selected and selected.get('initial_yaw_released')) or

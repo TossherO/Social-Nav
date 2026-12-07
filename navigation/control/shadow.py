@@ -97,7 +97,7 @@ class DwaShadowController(_ShadowOutput):
     def __init__(self,planning,motion,geometry,*,asset=None,settings=None,dwa_settings=None,device_batch=None,execution=False,commissioning=None):
         from .dwa import DwaController
         super().__init__(motion,geometry,asset,settings)
-        self.controller=DwaController(planning,motion,geometry,asset=asset,settings=dwa_settings,device_batch=device_batch,execution=execution)
+        self.controller=DwaController(planning,motion,geometry,asset=asset,settings=dwa_settings,device_batch=device_batch)
         self.goal_stop_hold = GoalStopHold(self.controller.goal_settings, motion, max_gap_s=self.settings['packet_timeout_s'])
         self.last_offered=None
         self.commissioning=None

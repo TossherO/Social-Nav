@@ -14,7 +14,7 @@ from navigation.control.tracking import load_config as tracking_config
 from navigation.safety.shadow import ShadowSafety
 from navigation.planning.planner import Planner
 from navigation.planning.continuity import reference_envelope
-from tests.navigation_fixtures import grid, request, shadow_inputs, shadow_packet_fixture
+from tests.navigation_fixtures import asset, grid, request, shadow_inputs, shadow_packet_fixture
 
 
 class ControlConfigTests(unittest.TestCase):
@@ -517,6 +517,25 @@ class ShadowTests(unittest.TestCase):
             result=self.safety.tick(10.,mono=.01,clock_now=lambda:10.)
         self.assertEqual(result['reason'],'association_expired_during_gate')
         self.assertEqual(result['velocity'],[0.,0.])
+
+    def test_fixed_passage_keepout_limits_authorization_on_a_local_scene(self):
+        mapped = asset()
+        mapped.passage_keepout_segments = ([[2.5, 4.], [2.5, 5.]],)
+        planning = dict(self.config, max_association_age_s=.12)
+        safety = ShadowSafety(planning, self.motion, self.geometry, clock_domain='synthetic', asset=mapped)
+        safety.command('goal', self.req)
+        safety.push_grid(self.scene.geometry, mono=0.)
+        safety.push_record(self.scene.record)
+        for row in self.rows:
+            safety.push_state(row)
+        safety.push_packet(self.packet, mono=0.)
+        result = safety.tick(10., mono=0., clock_now=lambda: 10.)
+        self.assertEqual(result['state'], 'allowed', result)
+        self.assertAlmostEqual(result['remaining_validity_s'], .02)
+        clock = iter([10., 10.03])
+        result = safety.tick(10., mono=.01, clock_now=lambda: next(clock))
+        self.assertEqual(result['reason'], 'association_expired_during_gate', result)
+        self.assertEqual(result['velocity'], [0., 0.])
 
     def test_scene_join_does_not_block_pose_callbacks_or_hide_new_observations(self):
         import threading

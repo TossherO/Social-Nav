@@ -101,8 +101,9 @@ def rs16_preprocess(fields,config,stamp):
         angle=np.arctan(z/xy)*180/np.pi
         ring=np.trunc((angle+15)/2+.5)
     ring[~np.isfinite(ring)]=-1
-    valid=np.isfinite(x)&np.isfinite(y)&np.isfinite(z)&np.isfinite(times)&(xy>=1e-6)&(ring>=0)&(ring<16)
-    valid&=(xy_squared+z*z)>pre['blind']**2
+    valid=np.isfinite(x)&np.isfinite(y)&np.isfinite(z)&np.isfinite(times)&(ring>=0)&(ring<16)
+    np.greater_equal(xy,1e-6,out=valid,where=valid)
+    np.greater(xy_squared+z*z,pre['blind']**2,out=valid,where=valid)
     points=np.column_stack([x[valid],y[valid],z[valid],fields['intensity'][sample][valid],times[valid]*1000]).astype(np.float32)
     if len(points)<2:raise ValueError('No usable RS16 points')
     duration=float(points[-1,4])/1000
@@ -118,7 +119,9 @@ class NativeRoll:
         roll_config=(yaml.safe_load(Path(config).read_text()) or {}).get('roll',{})
         required=(1 if roll_config.get('traceLoopClosure',False) else 0)|(2 if roll_config.get('robustLoopClosure',False) else 0)
         if roll_config.get('robustLoopMinGap',0) or roll_config.get('robustLoopAdaptiveNoise',False):required |= 4
-        if roll_config.get('localizationMode') and roll_config.get('localizationVerticalPriorTimeConstant',0):required |= 8
+        if roll_config.get('localizationMode') and roll_config.get('localizationVerticalPriorTimeConstant',0):
+            required |= 8
+            if roll_config.get('localizationSlopePatches'):required |= 16
         if required:
             if not hasattr(lib,'sn_roll_capabilities'):
                 raise RuntimeError('The ROLL library does not advertise the requested options; rebuild it or select an updated library')

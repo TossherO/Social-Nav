@@ -14,9 +14,14 @@ from .inputs import (
     PLANNING_CONFIG_PATH, association_status, navigation_grid, request_status, scene_status,
 )
 from .footprint import compact_poses,footprint_status,swept_check,wrap
+from .map_keepout import local_segments, map_segments, sweep_hits_segments
+from .mapped_footprint import FootprintView
+from perception.environment.footprint_evidence import prepare_footprint_evidence
+from perception.environment.person_objects import observed_objects
 from perception.environment.navigation import navigation_geometry
 from .overlay import (
-    add_unsupported_people_contact, mapped_people_background, reference_overlay_cells,
+    add_unsupported_people_contact, current_contact, flat_navigation, mapped_people_background,
+    native_reference_overlay_cells, projected_unresolved_obstacles, reference_overlay_cells,
 )
 from .rolling import (
     eligible, next_target, overlap_index, path_distance, released_cells, relevant_releases, reselection_anchor,
@@ -255,6 +260,12 @@ class ReferenceRuntime:
 
     def _new_geometry_issue(self,envelope,scene,asset,now,*,grid=None,poses=None,prefix=False):
         result=envelope['result']
+        try:
+            keepouts=map_segments(result['request'],asset)
+        except ValueError:
+            return 'reference_unconfirmed_by_new_observation'
+        if keepouts and association_status(scene,asset,self.planning,now=now):
+            return 'reference_unconfirmed_by_new_observation'
         if not prefix and scene.record['input_fingerprint']==result['input_binding']['scene']:
             return None
         frame=result.get('reference_search_frame',result['frame_id'])
@@ -266,6 +277,18 @@ class ReferenceRuntime:
                        scene.record['prior']['map_from_local'][2][2]<np.cos(.15)):
             return 'reference_unconfirmed_by_new_observation'
         poses=self._remaining_path(envelope,scene,frame) if poses is None else poses
+        # Recheck local-frame paths against the fixed lines after a new association.
+        if keepouts and result['frame_id']==scene.record['frame_id']:
+            from .motion import interpolate_se2
+            from .planner import transform_poses
+            mapped_poses=poses if mapped else transform_poses(poses,self._map_from_local(scene))
+            try:
+                dense,padding=interpolate_se2(mapped_poses,grid.metadata['resolution'],
+                                              self.planning['max_path_samples'])
+            except ValueError:
+                return 'reference_unconfirmed_by_new_observation'
+            if sweep_hits_segments(keepouts,self.geometry,dense,self.planning['safety_margin_m']+padding):
+                return 'reference_obstructed_by_map_keepout'
         if not mapped:
             local_approach=result['request'].get('use_local_approach') is True
             if not local_approach:
@@ -283,40 +306,57 @@ class ReferenceRuntime:
             return 'reference_unconfirmed_by_new_observation'
         return None
 
-    def _mapped_evidence_status(self,result,scene,asset,prior,poses,contact,*,prefix=False,people_background=True):
+    def _mapped_evidence_status(self,result,scene,asset,prior,poses,contact,*,prefix=False,person_objects=None):
         from perception.environment.free_memory import remembered_free
         from .people import PeopleModel
 
         transform=np.linalg.inv(self._map_from_local(scene))
         extent=self.geometry.radius+self.planning['safety_margin_m']+prior.metadata['resolution']
         bounds=(poses[:,:2].min(axis=0)-extent,poses[:,:2].max(axis=0)+extent)
-        raw=scene.geometry.layers['occupancy']
-        dates=remembered_free(scene,asset=asset)
-        if dates is not None:
-            raw=np.where((raw==-1)&np.isfinite(dates),0,raw)
         background=None
-        if (people_background and 'follow_last_evidence_binding' not in result['request'] and 'people_detour' not in result and
+        if (person_objects is None and 'follow_last_evidence_binding' not in result['request'] and 'people_detour' not in result and
                 scene.geometry.metadata.get('person_objects')):
             people=PeopleModel(scene,self.planning['people'])
             if people.delegated:
                 local,_,_=people.navigation_grid(scene,include_confirmed_free=True)
                 background=mapped_people_background(people,contact,local)
-        from .overlay import current_contact,flat_navigation,projected_unresolved_obstacles
-        local=current_contact(contact if background is None else background,scene.geometry)
-        y,x,points,hit,free,_=reference_overlay_cells(prior,local,raw,transform,bounds=bounds)
-        if background is not None and len(x):
-            add_unsupported_people_contact(prior,local,contact,raw,transform,y,x,points,hit,free)
+        local=contact if background is None else background
+        flat=flat_navigation(scene.geometry)
+        flat_prior=asset.flat_prior if flat else None
+        native=native_reference_overlay_cells(prior,local,scene.geometry,transform,
+            people_contact=contact if background is not None else None,flat_prior=flat_prior,bounds=bounds,
+            person_objects=person_objects)
+        if native is None:
+            raw=scene.geometry.layers['occupancy']
+            dates=remembered_free(scene,asset=asset)
+            if dates is not None:
+                raw=np.where((raw==-1)&np.isfinite(dates),0,raw)
+            local=current_contact(local,scene.geometry)
+            y,x,points,hit,free,_=reference_overlay_cells(prior,local,raw,transform,bounds=bounds)
+            if background is not None and len(x):
+                add_unsupported_people_contact(prior,local,contact,raw,transform,y,x,points,hit,free)
+            pending=projected_unresolved_obstacles(prior,local,transform,y,x,points,scene.geometry,
+                                                  flat_prior=flat_prior)
+        else:
+            y,x,hit,free,pending,_=native
+        old=prior.layers['occupancy'][y,x]
+        static_unknown=np.flatnonzero((old==-1)&~free&~hit)
         origin=np.asarray(local.metadata['origin_xy'])
         end=origin+np.asarray(local.metadata['shape'][::-1])*local.metadata['resolution']
-        half=prior.metadata['resolution']/2*np.abs(transform[:2,:2]).sum(axis=1)
-        covered=((points-half>=origin-1e-9)&(points+half<=end+1e-9)).all(axis=1)
-        # Static unknown cells inside the current window still need verified local support.
-        unknown=(prior.layers['occupancy'][y,x]==-1)&covered&~free
-        flat=flat_navigation(scene.geometry)
+        resolution=prior.metadata['resolution']
+        if native is None:
+            unknown_points=points[static_unknown]
+        else:
+            centres=np.c_[x[static_unknown]+.5,y[static_unknown]+.5]*resolution+prior.metadata['origin_xy']
+            unknown_points=centres@transform[:2,:2].T+transform[:2,2]
+        half=resolution/2*np.abs(transform[:2,:2]).sum(axis=1)
+        covered=((unknown_points-half>=origin-1e-9)&(unknown_points+half<=end+1e-9)).all(axis=1)
+        # The map evidence crop can extend beyond the local view. Only require
+        # renewed support for static unknown cells fully covered by the local view.
+        unknown=pending.copy()
+        unknown[static_unknown[covered]]=True
         if flat:
-            hit|=prior.layers['occupancy'][y,x]==100
-        unknown|=projected_unresolved_obstacles(prior,local,transform,y,x,points,scene.geometry,
-                                              flat_prior=asset.flat_prior if flat else None)
+            hit|=old==100
         affected=hit|unknown
         if not affected.any():
             return dict(status='free') if prefix else 'free'
@@ -434,7 +474,7 @@ class ReferenceRuntime:
         """Briefly defer replacing a safely clipped route during loss of one track."""
         if self.suspended_side_reference is None or self.reference is None or self.start_status!='free':
             return False
-        from perception.environment.person_objects import circle_view,observed_objects
+        from perception.environment.person_objects import circle_view
         original,guidance=self.suspended_side_reference
         scene,asset=item['scene'],item['asset']
         if now-guidance['as_of']>=min(self.settings['control_blockage_confirm_s'],self.planning['people']['max_track_age_s']):
@@ -455,7 +495,7 @@ class ReferenceRuntime:
         # Only the observed person's fallback contact can justify waiting.
         # The published stopping prefix and all control checks keep that contact.
         pending=self._mapped_evidence_status(result,scene,asset,navigation_grid(asset),poses,grid,
-                                             people_background=False)=='free'
+                                             person_objects=other_contacts)=='free'
         self.side_occlusion_check=key,pending
         return pending
 
@@ -564,7 +604,7 @@ class ReferenceRuntime:
         poses=np.asarray(active['path'])
         cursor=self._cursor(self.current)
         anchor=reselection_anchor(poses,cursor,self.settings['rolling_overlap_m']/2)
-        if anchor is None:
+        if anchor is None or anchor>=len(poses)-1:
             return None
         tail=poses[anchor:]
         stamp=None
@@ -637,6 +677,8 @@ class ReferenceRuntime:
         if end<=cursor or end>=len(source):
             return None
         pose=self.geometry.pose(scene.record['localization']['world_from_lidar'])
+        evidence=prepare_footprint_evidence(scene,asset)
+        contact=FootprintView(grid,scene.geometry,evidence,observed_objects(scene.geometry) if evidence else ())
         item=self.latest
         state=item['motion_source'](scene) if item['motion_source'] else item['state']
         measured=reference_start_motion(state,scene,self.motion)
@@ -659,6 +701,10 @@ class ReferenceRuntime:
         response=settings['braking_response_s']+settings['prediction_s']
         symmetric=_symmetric_motion(self.motion,(settings['reference_linear_rate_mps2'],
                                                  settings['reference_angular_rate_rps2']))
+        try:
+            keepouts=local_segments(result['request'],scene,asset,self.geometry,self.planning,now=now)
+        except ValueError:
+            return None
         for model in (self.motion,symmetric):
             for velocity in velocities:
                 for target in targets:
@@ -670,8 +716,10 @@ class ReferenceRuntime:
                     points,error=interpolate_se2(path[:,1:],grid.metadata['resolution'],settings['max_sweep_samples'])
                     travel=body_travel(points)
                     margin=self.planning['safety_margin_m']+error+motion_uncertainty_margin(state,self.geometry,path[-1,0])
-                    if travel+grid.metadata['resolution']>=distance or swept_check(
-                            grid,self.geometry,points,margin,self.planning['max_path_samples'],prefix=False)['status']!='free':
+                    if (travel+grid.metadata['resolution']>=distance or
+                            sweep_hits_segments(keepouts,self.geometry,points,margin) or
+                            swept_check(grid,self.geometry,points,margin,self.planning['max_path_samples'],
+                                        prefix=False,polygon_check=contact.check)['status']!='free'):
                         return None
                     map_points=transform_poses(points,self._map_from_local(scene))
                     if self._mapped_evidence_status(result,scene,asset,navigation_grid(asset),map_points,grid)!='free':
@@ -772,7 +820,9 @@ class ReferenceRuntime:
                 clock_rate=clock_rate,locked_follow_goal=locked_follow_goal,route_index=route_index,rolling=rolling)
             pose=self.geometry.pose(scene.record['localization']['world_from_lidar'])
             grid=navigation_geometry(scene,now=now,asset=asset,check_asset=True,include_confirmed_free=True)
-            start_status=footprint_status(grid,self.geometry,pose,self.planning['safety_margin_m'])
+            evidence=prepare_footprint_evidence(scene,asset)
+            contact=FootprintView(grid,scene.geometry,evidence,observed_objects(scene.geometry) if evidence else ())
+            start_status=footprint_status(grid,self.geometry,pose,self.planning['safety_margin_m'],polygon_check=contact.check)
             self.start_status=start_status
             if (rolling and 'rolling_reselect_interval_s' in self.settings and previous_scene is not None and
                     scene.record['as_of']>previous_scene.record['as_of'] and
@@ -845,7 +895,7 @@ class ReferenceRuntime:
                 self.reason=str(error)
             return False
 
-    def note_control(self,packet,*,monotonic_s=None):
+    def note_control(self,packet):
         """Only distinct, goal-matched source scans can establish sustained blockage."""
         if self.latest is None:return None
         observed=control_planning_observation(packet,self.latest['scene'],self.planning['max_geometry_age_s'])

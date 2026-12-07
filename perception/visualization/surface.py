@@ -4,6 +4,7 @@ from collections import OrderedDict
 import numpy as np
 
 from navigation.planning.inputs import navigation_grid as static_navigation_grid
+from perception.environment.layers import MAP_EVIDENCE_LAYER
 
 
 FREE_COLOR = 0x9EA9B4
@@ -29,7 +30,7 @@ class DisplayGrids:
         """The map producer supplies the immutable host fields of this exact device snapshot."""
         if host.metadata['snapshot_id']!=source.metadata['snapshot_id']:return
         fields=('occupancy','ground_z','ground_support','navigation_occupancy','navigation_source',
-                'observed','obstacle_expiry_unknown','ground_conflict')
+                'observed','obstacle_expiry_unknown','ground_conflict',MAP_EVIDENCE_LAYER)
         layers={name:host.layers[name] for name in fields if name in host.layers and not host.layers[name].flags.writeable}
         # One producer replaces the tuple. The display worker reads one consistent pair of entries.
         self.host_layers=((source.owner,layers),)+self.host_layers[:1]
@@ -46,12 +47,13 @@ class DisplayGrids:
         raw,views=self.cache.get(key,(None,{}))
         if ground:
             fields=('occupancy','ground_z','ground_support','navigation_occupancy','navigation_source',
-                    'observed','obstacle_expiry_unknown','ground_conflict')
+                    'observed','obstacle_expiry_unknown','ground_conflict',MAP_EVIDENCE_LAYER)
         else:
             fields=('occupancy','navigation_occupancy') if navigation else ('occupancy',)
-        missing=[name for name in fields if name in source._layers and (raw is None or name not in raw.layers)]
-        if missing and self.host_layers:
-            host=next((layers for owner,layers in self.host_layers if owner==key),{})
+        host=next((layers for owner,layers in self.host_layers if owner==key),{})
+        missing=[name for name in fields if (name in source._layers or name in host)
+                 and (raw is None or name not in raw.layers)]
+        if missing and host:
             shared={name:host[name] for name in missing if name in host}
             if shared:
                 raw=GridSnapshot(source.metadata,{**(raw.layers if raw is not None else {}),**shared})
@@ -163,7 +165,7 @@ class DisplaySurface:
                 self.grid=grid;self.resolution=meta['resolution']
 
     def sample(self,xy):
-        """Return Z and source (0 unknown, 1 local, 2 near fit, 3 plane, 4 static)."""
+        """Return Z and source (0 unknown, 1 supported, 2 near fit, 3 plane, 4 static, 5 estimated)."""
         xy=np.asarray(xy,float).reshape(-1,2);z=np.full(len(xy),np.nan);source=np.zeros(len(xy),np.uint8)
         if self.mode=='plane':return np.full(len(xy),self.offset),np.full(len(xy),3,np.uint8)
         if self.grid is None:return z,source
@@ -428,26 +430,32 @@ class NavigationGridSurface:
     def preview(self, raw, local, map_from_local, geometry):
         """Draw changed static cells and local unknown cells awaiting evidence."""
         from navigation.planning.overlay import (current_contact,flat_navigation,project_expiry_unknown,
-                                                 projected_unresolved_obstacles,reference_overlay_cells)
+            native_reference_overlay_cells,projected_unresolved_obstacles,reference_overlay_cells)
         from navigation.planning.planner import se2
 
         meta=self.static.metadata
         world=np.asarray(local.metadata['world_from_lidar'])
         local_from_map=se2(geometry.pose(world))@np.linalg.inv(se2(geometry.pose(map_from_local@world)))
-        y,x,local_xy,hit,free,_=reference_overlay_cells(
-            self.static,current_contact(local,raw),raw.layers['occupancy'],local_from_map)
-        prior=self.static.layers['occupancy'][y,x]
-        conditional=self.static.layers.get('conditional_obstacle')
-        soft=prior!=100
         flat=flat_navigation(raw)
-        if conditional is not None and not flat:
-            soft|=conditional[y,x]
-        unknown=projected_unresolved_obstacles(self.static,local,local_from_map,y,x,local_xy,raw,
-                                              flat_prior=self.asset.flat_prior if flat else None)&soft
-        conflict=raw.layers.get('ground_conflict')
-        if conflict is not None and conflict.any():
-            conflict=conflict&(local.layers['occupancy']==-1)
-            unknown|=project_expiry_unknown(self.static,local,local_from_map,local_xy,conflict)&(prior==-1)
+        flat_prior=self.asset.flat_prior if flat else None
+        native=native_reference_overlay_cells(self.static,local,raw,local_from_map,flat_prior=flat_prior)
+        if native is not None:
+            y,x,hit,free,unknown,_=native
+            soft=self.static.layers['occupancy'][y,x]!=100
+        else:
+            y,x,local_xy,hit,free,_=reference_overlay_cells(
+                self.static,current_contact(local,raw),raw.layers['occupancy'],local_from_map)
+            prior=self.static.layers['occupancy'][y,x]
+            conditional=self.static.layers.get('conditional_obstacle')
+            soft=prior!=100
+            if conditional is not None and not flat:
+                soft|=conditional[y,x]
+            unknown=projected_unresolved_obstacles(self.static,local,local_from_map,y,x,local_xy,raw,
+                                                  flat_prior=flat_prior)&soft
+            conflict=raw.layers.get('ground_conflict')
+            if conflict is not None and conflict.any():
+                conflict=conflict&(local.layers['occupancy']==-1)
+                unknown|=project_expiry_unknown(self.static,local,local_from_map,local_xy,conflict)&(prior==-1)
         unknown&=~hit
         free&=~unknown
         occupied=hit&soft
@@ -458,7 +466,7 @@ class NavigationGridSurface:
         height=self.visible_static_heights(xy)
         missing=~np.isfinite(height)
         if missing.any():
-            positions=local_xy[draw][missing]
+            positions=xy[missing]@local_from_map[:2,:2].T+local_from_map[:2,2]
             ground,support,fitted=_ground_layers(local)
             plane=_ground_plane(local,ground,(support|fitted)&np.isfinite(ground))
             local_z,_=sample_ground(local,positions)

@@ -21,7 +21,7 @@ def main(argv=None):
     people.add_argument('--compare-config',help='Explicit planning YAML for a same-record people-model comparison')
     plan = commands.add_parser('plan')
     plan.add_argument('--mode', required=True, choices=['static', 'mapped', 'local'])
-    plan.add_argument('--static-map'); plan.add_argument('--scene')
+    plan.add_argument('--static-map'); plan.add_argument('--scene'); plan.add_argument('--catalog')
     plan.add_argument('--frame')
     plan.add_argument('--endpoints', help='Explicit static points produced by pick')
     plan.add_argument('--start', type=float, nargs=3, metavar=('X', 'Y', 'YAW'))
@@ -35,7 +35,7 @@ def main(argv=None):
     online.add_argument('--config');online.add_argument('--motion-config')
     online.add_argument('--runtime-config', help='Explicit override for the planning reference settings')
     online.add_argument('--motion-profile')
-    online.add_argument('--environment-config');online.add_argument('--static-map')
+    online.add_argument('--environment-config');online.add_argument('--static-map');online.add_argument('--catalog')
     online.add_argument('--grid-topic',default='/perception/environment/grid')
     online.add_argument('--state-topic',default='/localization/state')
     online.add_argument('--people-topic',default='/perception/people/json')
@@ -45,7 +45,7 @@ def main(argv=None):
     online.add_argument('--dwa-config')
     route=commands.add_parser('route',help='Plan one explicitly selected mixed-route leg')
     route.add_argument('--route',required=True);route.add_argument('--segment',required=True)
-    route.add_argument('--scene');route.add_argument('--static-map');route.add_argument('--anchor-scene')
+    route.add_argument('--scene');route.add_argument('--static-map');route.add_argument('--catalog');route.add_argument('--anchor-scene')
     route.add_argument('--progress-m',type=float,default=0.);route.add_argument('--lookahead-m',type=float,default=2.)
     route.add_argument('--task-id',default='route_query');route.add_argument('--goal-revision',type=int,default=0)
     for command in (plan, run, route):
@@ -92,7 +92,8 @@ def main(argv=None):
         segment=reference.segments[args.segment]
         if segment['mode']!='transition' and not args.scene:parser.error('Route geometry requires --scene')
         if args.anchor_scene and segment['mode']!='local':parser.error('--anchor-scene is for local route legs')
-        scene,asset=load_input(scene=args.scene,static_map=args.static_map) if args.scene or args.static_map else (None,None)
+        scene,asset=(load_input(scene=args.scene,static_map=args.static_map,catalog=args.catalog)
+                     if args.scene or args.static_map or args.catalog else (None,None))
         anchor=None
         if args.anchor_scene:
             anchor_scene=load_input(scene=args.anchor_scene)[0]
@@ -107,11 +108,11 @@ def main(argv=None):
             rows=[dict(label=args.segment,event=selection['status'],status='unavailable',executable=False)]
         else:
             result=planner.query(selection['request'],scene=scene,asset=asset,now=scene.record['as_of'],clock_domain=scene.record['clock_domain'])
-            rows=[dict(label=args.segment,result=result,source=dict(scene=args.scene,static_map=args.static_map,
+            rows=[dict(label=args.segment,result=result,source=dict(scene=args.scene,static_map=args.static_map,catalog=args.catalog,
                 request=selection['request']),evaluation_mode='explicit_route_reference')]
         write_json(target/'results.json',dict(queries=rows))
     else:
-        scene, asset = load_input(scene=args.scene, static_map=args.static_map)
+        scene, asset = load_input(scene=args.scene, static_map=args.static_map, catalog=args.catalog)
         if args.endpoints:
             if args.mode != 'static' or args.start is not None or args.goal is not None or args.frame is not None:
                 parser.error('--endpoints is for static mode and cannot be mixed with explicit start/goal/frame')
@@ -129,7 +130,7 @@ def main(argv=None):
         result = planner.query(request, scene=scene, asset=asset,
             now=None if scene is None else scene.record['as_of'],
             clock_domain=None if scene is None else scene.record['clock_domain'])
-        source = dict(scene=args.scene, static_map=args.static_map, request=request)
+        source = dict(scene=args.scene, static_map=args.static_map, catalog=args.catalog, request=request)
         rows = [dict(label=args.request_id, result=result, source=source, evaluation_mode='recorded_observation_time')]
         target = Path(args.output); target.mkdir(parents=True, exist_ok=False)
         write_json(target/'results.json', dict(queries=rows))

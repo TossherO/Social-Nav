@@ -6,6 +6,7 @@ import math
 from pathlib import Path
 
 from .. import ROOT
+from ..passage_site import passage_sites
 
 
 class Catalog:
@@ -130,8 +131,13 @@ class Catalog:
 
     def prompt(self):
         metric = self.condition == 'complete'
-        return dict(scope=self.value['scope'], map_condition=self.condition, floor_id=self.value['floor_id'],
+        result = dict(scope=self.value['scope'], map_condition=self.condition, floor_id=self.value['floor_id'],
                     frame_id=self.value['frame_id'] if metric else None,
                     units=dict(position='metres' if metric else 'unspecified', angle='radians'),
                     execution_supported=metric, annotations=self.annotations(),
                     access=self.value['access'])
+        sites = passage_sites(self)
+        if sites:
+            result['assisted_passages'] = [dict(target_id=site.target_id, name=site.name, exit_sides=list(site.exit_sides))
+                                           for site in sites.values()]
+        return result

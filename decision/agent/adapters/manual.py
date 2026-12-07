@@ -96,6 +96,15 @@ class ManualNavigation(RuntimeShadowNavigation):
             raise ValueError('Manual target identity changed before stage completion')
         self.released_handle=copy.deepcopy(handle)
 
+    def clear_passage_target(self):
+        self.handle = self.request = self.released_handle = None
+        self.confirmation = self.automatic_evidence = self.arrival_invalidation = None
+        self.arrival_since = self.arrival_last_stamp = None
+        self.route = self.route_index = self.route_start_stamp_s = None
+        self.route_visits = []
+        self.cancel_requested = self.follow_active = False
+        self.status = 'idle'
+
     def drain_arrival_events(self):
         events=self.arrival_events
         self.arrival_events=[]

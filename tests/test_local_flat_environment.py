@@ -54,6 +54,8 @@ class LocalFlatEnvironmentTest(unittest.TestCase):
         self.assertTrue(self.cell(high_only, field='ground_support'))
         self.assertEqual(self.cell(high_only), -1)
         covered = self.update(1.2, heights=np.arange(.16, 1.71, .1))
+        self.assertNotIn('map_evidence', covered.layers)
+        self.assertNotIn('map_evidence_window', covered.metadata)
         self.assertEqual(self.cell(covered, field='navigation_source'), LOCAL_FREE)
         self.assertEqual(self.cell(covered, field='navigation_source_stamp'), 1.1)
         self.assertEqual(self.cell(covered, field='occupancy'), -1)

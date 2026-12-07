@@ -30,6 +30,9 @@ def replay(manifest, output, planner):
             continue
         scene_path = resolve(entry['scene']) if entry.get('scene') else None
         map_path = resolve(entry['static_map']) if entry.get('static_map') else None
+        catalog_path = resolve(entry['catalog']) if entry.get('catalog') else None
+        if catalog_path is not None and map_path is None:
+            raise ValueError('A replay catalog requires its static map')
         scene = asset = None
         if scene_path:
             key = ('scene', str(scene_path))
@@ -39,8 +42,8 @@ def replay(manifest, output, planner):
             scenes=[k for k in cache if k[0]=='scene']
             if len(scenes)>8:del cache[scenes[0]]
         if map_path:
-            key = ('map', str(map_path))
-            if key not in cache: cache[key] = load_input(static_map=map_path)[1]
+            key = ('map', map_path, catalog_path)
+            if key not in cache: cache[key] = load_input(static_map=map_path,catalog=catalog_path)[1]
             asset = cache[key]
         if entry.get('event')=='observe':
             session.invalidate('new_observation')

@@ -108,9 +108,13 @@ def navigation_grid(asset):
 def navigation_binding(asset):
     """Bind planning results to their working raster and keep the map identity separate."""
     if asset is None:return None
+    from .map_keepout import asset_segment_records
     metadata=navigation_grid(asset).metadata
-    return dict(window=getattr(asset,'navigation_window',None),frame_id=metadata['frame_id'],
-                resolution=metadata['resolution'],origin_xy=metadata['origin_xy'],shape=metadata['shape'])
+    binding=dict(window=getattr(asset,'navigation_window',None),frame_id=metadata['frame_id'],
+                 resolution=metadata['resolution'],origin_xy=metadata['origin_xy'],shape=metadata['shape'])
+    keepouts=asset_segment_records(asset)
+    if keepouts:binding['map_keepout_segments']=keepouts
+    return binding
 
 
 def outside(grid, xy, *, clearance=0.):
@@ -123,7 +127,7 @@ def outside(grid, xy, *, clearance=0.):
     return bool(((xy-clearance)<origin-tolerance).any() or ((xy+clearance)>=end-tolerance).any())
 
 
-def association_status(scene, asset, config):
+def association_status(scene, asset, config, *, now=None):
     r = scene.record; a = r['prior']; stamp = float(r['as_of'])
     if not a.get('valid'): return 'association_unavailable'
     if asset is None: return 'static_map_missing'
@@ -135,7 +139,8 @@ def association_status(scene, asset, config):
         return 'association_local_lifecycle_mismatch'
     measured = a.get('measurement_stamp_s')
     if (measured is None or not np.isfinite(measured) or a.get('stamp_s') != stamp or
-            not 0 <= stamp-measured <= config['max_association_age_s']):
+            not 0 <= stamp-measured <= config['max_association_age_s'] or
+            (now is not None and not 0 <= now-measured <= config['max_association_age_s'])):
         return 'association_future_or_stale'
     try: validate_transform(a['map_from_local'])
     except (KeyError, ValueError): return 'association_transform_invalid'
@@ -210,9 +215,19 @@ def request_status(request,scene,now,clock):
     return None
 
 
-def load_input(*, scene=None, static_map=None, navigation_window=None):
+def load_input(*, scene=None, static_map=None, catalog=None, navigation_window=None, raw_map=False):
     bundle = SceneInputs.load(scene) if scene else None
-    asset = StaticEnvironmentMap(static_map,navigation_window=navigation_window) if static_map else None
+    asset = None
+    if catalog is not None and static_map is None:
+        raise ValueError('A semantic catalog requires its static map')
+    if static_map:
+        if raw_map or navigation_window is not None:
+            if catalog is not None:
+                raise ValueError('Loading a recorded raster view cannot apply a semantic catalog')
+            asset = StaticEnvironmentMap(static_map,navigation_window=navigation_window)
+        else:
+            from runtime.static_map import load_static_map
+            asset = load_static_map(static_map,catalog)
     if bundle: validate_grid(bundle.geometry)
     if asset: validate_grid(navigation_grid(asset))
     if bundle is None and asset is None: raise ValueError('A static map or complete scene is required')

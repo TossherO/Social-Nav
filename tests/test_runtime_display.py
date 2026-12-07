@@ -481,6 +481,23 @@ class RuntimeDisplayTests(unittest.TestCase):
         self.assertTrue(json.loads(received['basemap_source'][-1].data)['replay_static_baseline'])
         np.testing.assert_array_equal(prior[0,:4],[0,-1,100,100])
 
+    def test_navigation_preview_draws_obstacle_in_original_map_cell(self):
+        from perception.visualization.surface import LOCAL_OCCUPIED_COLOR, NavigationGridSurface, navigation_grid
+        from tests.navigation_fixtures import mapped_scan, square_vehicle_geometry, surveyed_asset
+
+        asset = surveyed_asset()
+        evidence = np.full((60,60), -1, np.int8)
+        evidence[22,21] = 100
+        transform = np.eye(4)
+        transform[:2,3] = [.035,.047]
+        raw = mapped_scan(asset, cells=evidence, association=dict(map_from_local=transform.tolist()))
+        self.assertGreater((raw.layers['occupancy'] == 100).sum(), 1)
+        with patch('perception.visualization.surface.coloured_cloud', side_effect=lambda *fields:fields):
+            x,y,_,colors,_,_ = NavigationGridSurface(asset).preview(
+                raw, navigation_grid(raw,asset), transform, square_vehicle_geometry())
+        np.testing.assert_allclose(np.column_stack((x,y)), [[2.15,2.25]])
+        np.testing.assert_array_equal(colors, [LOCAL_OCCUPIED_COLOR])
+
     def test_navigation_preview_shows_conflict_only_where_static_is_unknown(self):
         from perception.visualization.surface import LOCAL_OCCUPIED_COLOR,LOCAL_UNKNOWN_COLOR
         from tests.test_environment_navigation import observation,prior_asset

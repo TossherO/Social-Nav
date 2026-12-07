@@ -169,7 +169,7 @@ class ControlLoop:
         host = scene.geometry
         observation_fields = ('snapshot_id', 'stamp_s', 'session_id', 'generation', 'frame_id',
                               'shape', 'resolution', 'origin_xy', 'geometry_status', 'world_from_lidar',
-                              'association', 'navigation_fusion')
+                              'association', 'navigation_fusion', 'map_evidence_window')
         if any(device.metadata.get(name) != host.metadata.get(name) for name in observation_fields):
             raise ValueError('Reference/device observation mismatch')
         fused = 'navigation_fusion' in host.metadata
@@ -305,6 +305,7 @@ class ControlLoop:
                         if self.rows and (row['stamp_s']<=self.rows[-1]['stamp_s'] or
                             (row['session_id'],row['generation'])!=(self.rows[-1]['session_id'],self.rows[-1]['generation'])):
                             self.rows.clear();self.reference.invalidate('localization_reset')
+                            self.controller.clear()
                             if self.direct_goal_evidence is not None:self.direct_goal_evidence.reset()
                         self.rows.append(row)
                     epoch=self.session_epoch
@@ -585,7 +586,7 @@ class ControlLoop:
                     if shadow_request is not None:
                         bag_shadow.note_result(shadow_request,status['status'],status['reason'],
                             proposal=packet.get('proposal'),control_reason=packet.get('reason'))
-                    control_observation=self.reference.note_control(packet,monotonic_s=mono)
+                    control_observation=self.reference.note_control(packet)
                     self.safety.packet(packet);self.record('control',packet);self.count+=1
                     if tracing:
                         r=None if self.scene is None else self.scene.record

@@ -6,6 +6,7 @@
 #include "MapStorage.h"
 #include "FixedMapSubmap.h"
 #include "LocalizationGate.h"
+#include "vertical_prior.h"
 #include <gtsam/geometry/Rot3.h>
 #include <gtsam/geometry/Pose3.h>
 #include <gtsam/slam/PriorFactor.h>
@@ -198,6 +199,7 @@ public:
     bool matchingValid = false;
     double localizationVerticalPriorTimeConstant = 0.;
     float localizationVerticalPriorWeight = 0.f;
+    std::vector<roll::SurveyedSlope> localizationSlopePatches;
     LocalizationGate localizationGate;
     Eigen::Affine3f gatePrediction = Eigen::Affine3f::Identity();
     bool waitForInitialPose = false, initialPoseReceived = false;
@@ -316,6 +318,19 @@ public:
             nh.param("roll/localizationVerticalPriorTimeConstant", localizationVerticalPriorTimeConstant, 0.);
             if (!std::isfinite(localizationVerticalPriorTimeConstant) || localizationVerticalPriorTimeConstant < 0.)
                 throw std::invalid_argument("ROLL localizationVerticalPriorTimeConstant must be finite and nonnegative");
+            for (const auto& patch : c["roll"]["localizationSlopePatches"]) {
+                roll::SurveyedSlope slope;
+                slope.gradient = Eigen::Vector2f(patch["gradient"][0].as<float>(), patch["gradient"][1].as<float>());
+                slope.measuredThrough = patch["measured_through_s"].as<double>();
+                for (const auto& xy : patch["polygon_xy"])
+                    slope.polygon.emplace_back(xy[0].as<float>(), xy[1].as<float>());
+                if (slope.polygon.size() < 3 || !slope.gradient.allFinite() || slope.gradient.norm() < .035f ||
+                    slope.gradient.norm() > .2f || !std::isfinite(slope.measuredThrough) ||
+                    std::any_of(slope.polygon.begin(), slope.polygon.end(),
+                                [](const auto& xy) { return !xy.allFinite(); }))
+                    throw std::invalid_argument("Invalid ROLL surveyed slope patch");
+                localizationSlopePatches.push_back(std::move(slope));
+            }
             roll_storage::load(saveKeyframeMapDirectory,*cloudKeyPoses6D,*cloudKeyPoses3D,cornerCloudKeyFrames,surfCloudKeyFrames,isIndoorKeyframe);
             mapLoaded=true;
             bool async=true;nh.param("roll/localizationAsyncSubmap",async,true);
@@ -379,6 +394,13 @@ public:
                 affine_imu_to_map=trans2Affine3f(first);}
             affine_odom_to_map=affine_imu_to_map*frontend.inverse();havePose=true;relocSuccess=true;
         }else affine_imu_to_map=affine_odom_to_map*frontend;
+        if (localizationVerticalPriorWeight > 0.f) {
+            const Eigen::Vector2f prediction = affine_imu_to_map.translation().head<2>();
+            float scale = 1.f;
+            for (const auto& slope : localizationSlopePatches)
+                scale = std::min(scale, slope.priorScale(prediction, stamp));
+            localizationVerticalPriorWeight *= scale;
+        }
         Affine3f2Trans(affine_imu_to_map,transformTobeMapped);std::copy(transformTobeMapped,transformTobeMapped+6,transformBeforeMapped);
         gatePrediction=affine_imu_to_map;matchingValid=false;lastInlierRatio=0;lastRegistrationError=-1;
         if(localizationGate.begin(gatePrediction)){
@@ -425,7 +447,8 @@ public:
 static thread_local string rollError;
 // Bits 0/1: tracing and robust closure; bit 2: loop quality options.
 // Bit 3: relative vertical pose prior in fixed-map localization.
-extern "C" int sn_roll_capabilities(){return 15;}
+// Bit 4: reduce that prior near surveyed slopes in the fixed map.
+extern "C" int sn_roll_capabilities(){return 31;}
 extern "C" const char* sn_roll_error(){return rollError.c_str();}
 extern "C" void* sn_roll_create(const char* path){try{return new NativeRoll(YAML::LoadFile(path));}catch(const exception& e){rollError=e.what();return nullptr;}}
 extern "C" void sn_roll_destroy(void* p){delete static_cast<NativeRoll*>(p);}

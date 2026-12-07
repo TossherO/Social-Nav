@@ -3,7 +3,7 @@ import numpy as np
 
 from perception.environment.context import fingerprint
 from perception.environment.geometry import square_overlaps
-from perception.environment.layers import GridSnapshot
+from perception.environment.layers import MAP_EVIDENCE_LAYER, GridSnapshot, map_evidence_window
 
 
 def flat_navigation(grid):
@@ -70,7 +70,7 @@ def projection(prior, local, transform, *, bounds=None):
 
 
 def apply_map_keepout(prior, blocked):
-    """Mark the cells selected by a request's map keepout circle."""
+    """Mark the cells selected by a request's map keepouts."""
     if not blocked:return prior
     cells=prior.layers['occupancy'].copy()
     layers=dict(prior.layers,occupancy=cells)
@@ -121,6 +121,11 @@ def project_expiry_unknown(prior, local, local_from_map, points, expiry):
 def projected_unresolved_obstacles(prior, local, transform, y, x, points, raw, *, flat_prior=None):
     """Preserve the static destination's own evidence across grid projection."""
     pending = project_expiry_unknown(prior,local,transform,points,unresolved_obstacles(raw))
+    _preserve_static_free(pending,prior,y,x,raw,flat_prior)
+    return pending
+
+
+def _preserve_static_free(pending, prior, y, x, raw, flat_prior):
     if flat_prior is not None:
         rows = np.flatnonzero(pending & (prior.layers['occupancy'][y,x] == 0))
         yy, xx = y[rows], x[rows]
@@ -128,9 +133,73 @@ def projected_unresolved_obstacles(prior, local, transform, y, x, points, raw, *
         if not raw.metadata['navigation_fusion'].get('replay_fixed_map',False):
             stamp = raw.metadata['stamp_s']
             measured &= flat_prior.dates[yy,xx] <= stamp
-            manual &= flat_prior.manual_support_stamp[yy,xx] <= stamp
+            manual &= flat_prior.manual_available_from[yy,xx] <= stamp
         pending[rows[measured | manual]] = False
-    return pending
+
+
+def native_reference_overlay_cells(prior, local, raw, local_from_map, *, people_contact=None,
+                                   flat_prior=None, bounds=None, person_objects=None):
+    """Read mapped flat evidence in the destination cells that originally received it."""
+    if not flat_navigation(raw):
+        return None
+    source_window = map_evidence_window(raw.metadata, raw.layers)
+    if source_window is None:
+        return None
+    from perception.environment.flat_map import CURRENT_HIT, GROUND_DROP, LOCAL_FREE, PENDING, RETAINED
+    from perception.environment.person_objects import observed_objects
+
+    evidence = raw.layers[MAP_EVIDENCE_LAYER]
+    m = prior.metadata
+    resolution = m['resolution']
+    origin = np.asarray(m['origin_xy'])
+    offset = np.asarray(m.get('source_window_xyxy', (0, 0))[:2])
+    start, end = np.asarray(source_window).reshape(2, 2)-offset
+    lower, upper = np.maximum(start, 0), np.minimum(end, m['shape'][::-1])
+    if bounds is not None:
+        lower = np.maximum(lower, np.floor((bounds[0]-origin)/resolution).astype(int))
+        upper = np.minimum(upper, np.ceil((bounds[1]-origin)/resolution).astype(int))
+    y, x = np.mgrid[lower[1]:max(lower[1], upper[1]), lower[0]:max(lower[0], upper[0])]
+    y, x = y.ravel(), x.ravel()
+    states = evidence[y-start[1], x-start[0]]
+    old = prior.layers['occupancy'][y, x]
+    hit = (states == CURRENT_HIT) | (states == RETAINED) | (states == GROUND_DROP)
+    free = (old == -1) & (states == LOCAL_FREE)
+    pending = (old != 100) & (states == PENDING)
+    _preserve_static_free(pending, prior, y, x, raw, flat_prior)
+    timed = 0
+    objects = observed_objects(raw) if person_objects is None else person_objects
+    if len(x) and objects:
+        centres = np.c_[x+.5, y+.5]*resolution + origin
+        points = centres @ local_from_map[:2,:2].T + local_from_map[:2,2]
+        timed = _add_native_people_contact(prior, local, objects, local_from_map, y, x, points,
+                                           hit, free, people_contact)
+        pending &= ~hit
+    return y, x, hit, free, pending, timed
+
+
+def _add_native_people_contact(prior, local, objects, transform, y, x, points, hit, free, people_contact):
+    """Project the independently observed person circles from the local frame."""
+    from perception.environment.person_objects import circle_indices
+
+    rotation = transform[:2,:2]
+    resolution = prior.metadata['resolution']
+    cells = local.layers['occupancy']
+    circles = np.zeros_like(cells, dtype=bool)
+    for obj in objects:
+        circles.flat[circle_indices(local, obj['xy'], obj['radius_m'])] = True
+    hard_cells = circles if people_contact is None else circles & (cells != 0)
+    rows = near_hits(points, rotation, resolution, local.metadata, circles)
+    rows = rows[~hit[rows]]
+    person_hit = np.zeros(len(rows), bool)
+    hard_contact = np.zeros(len(rows), bool)
+    for indices, yy, xx, _, _ in square_overlaps(points[rows], rotation.T, resolution, local,
+                                                  include_contacts=False):
+        person_hit[indices] |= circles[yy, xx]
+        hard_contact[indices] |= hard_cells[yy, xx]
+    supported = person_hit & ~hard_contact & (prior.layers['occupancy'][y[rows], x[rows]] == 0)
+    hit[rows[person_hit & ~supported]] = True
+    free[rows[person_hit]] = False
+    return int(supported.sum())
 
 
 def reference_overlay_cells(prior, local, raw, local_from_map, *, bounds=None):
@@ -199,18 +268,26 @@ def reference_overlay(prior, local, raw, local_from_map, scene, *, people_contac
     association=np.asarray(scene.record['prior']['map_from_local'])
     if np.arccos(np.clip(association[2,2],-1.,1.))>.15:
         return prior,dict(report,status='unavailable',reason='map_local_tilt_exceeds_planar_limit')
-    local=current_contact(local,scene.geometry)
-    y,x,points,hit,free,rejected=reference_overlay_cells(prior,local,raw,transform)
-    if people_contact is not None:
-        # Only verified free background can support a route behind a tracked person.
-        # Keep contact evidence over every unknown and conditional wall.
-        report['timed_people_cells']=add_unsupported_people_contact(
-            prior,local,people_contact,raw,transform,y,x,points,hit,free)
+    native=native_reference_overlay_cells(prior,local,scene.geometry,transform,
+                                          people_contact=people_contact,flat_prior=flat_prior)
+    if native is None:
+        local=current_contact(local,scene.geometry)
+        y,x,points,hit,free,rejected=reference_overlay_cells(prior,local,raw,transform)
+        if people_contact is not None:
+            # A tracked person stays in the reference over unsupported background.
+            report['timed_people_cells']=add_unsupported_people_contact(
+                prior,local,people_contact,raw,transform,y,x,points,hit,free)
+        pending=projected_unresolved_obstacles(prior,local,transform,y,x,points,scene.geometry,flat_prior=flat_prior)
+    else:
+        y,x,hit,free,pending,timed=native
+        rejected=0
+        report.update(projection='native_static_map_cells',free_source='verified_native_local_free')
+        if people_contact is not None:
+            report['timed_people_cells']=timed
     if not len(x):return prior,dict(report,status='outside_prior')
     old=prior.layers['occupancy'][y,x]
     conditional=prior.layers.get('conditional_obstacle')
     soft=conditional[y,x] if conditional is not None and not flat_navigation(scene.geometry) else np.zeros(len(x),bool)
-    pending=projected_unresolved_obstacles(prior,local,transform,y,x,points,scene.geometry,flat_prior=flat_prior)
     pending&=((old!=100)|soft)&~hit
     free&=~pending
     report['pending_reobservation']=int(pending.sum())

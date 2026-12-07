@@ -57,7 +57,7 @@ def _fixed_navigation_window(snapshot, annotations):
     if (occupancy.ndim != 2 or not occupancy.size or not np.isfinite(resolution) or resolution <= 0 or
             np.shape(snapshot.metadata['origin_xy']) != (2,) or not np.isfinite(snapshot.metadata['origin_xy']).all()):
         raise ValueError('Invalid static map geometry for navigation')
-    if not np.isin(occupancy, (-1, 0, 100)).all():
+    if not ((occupancy == -1) | (occupancy == 0) | (occupancy == 100)).all():
         raise ValueError('Invalid static map occupancy for navigation')
     bounds, asset, _, _ = fixed_map_extent(snapshot, annotations, upper_exclusive=True)
     if not np.isfinite(asset).all() or np.any(asset[2:] <= asset[:2]):
@@ -81,6 +81,8 @@ class StaticEnvironmentMap:
         if navigation_annotations is not None and navigation_window is not None:
             raise ValueError('Select navigation annotations or a preselected window')
         self.directory = Path(directory)
+        self.ramp_polygons = ()
+        self.passage_keepout_segments = ()
         self.manifest = yaml.safe_load((self.directory/'manifest.yaml').read_text())
         if (self.manifest.get('kind') != 'static_environment' or
                 self.manifest.get('time_scope') != 'offline_final_prior'):
@@ -101,7 +103,6 @@ class StaticEnvironmentMap:
         manual = self.snapshot.layers.get('manual_edit')
         self.manual_free_cells = (int(np.count_nonzero(manual & (self.snapshot.layers['occupancy'] == 0)))
                                   if manual is not None else 0)
-        # Older packages may contain extra assets. Geometry loading never opens them.
         self._navigation_window = None
         if navigation_annotations is not None:
             self._navigation_window = _fixed_navigation_window(self.snapshot, navigation_annotations)

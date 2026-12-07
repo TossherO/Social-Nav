@@ -9,6 +9,9 @@ from perception.environment.layers import GridSnapshot
 from perception.environment.navigation import navigation_geometry
 from .backend import GlobalPlanner
 from .footprint import footprint_status, footprint_details, goal_obstruction, path_poses, swept_check, wrap
+from .mapped_footprint import FootprintView
+from .map_keepout import SEGMENT_FIELDS, map_segments, segment_cells
+from perception.environment.footprint_evidence import prepare_footprint_evidence
 from .inputs import (association_status, scene_status, cell_of, validate_grid, request_status,
                      validate_map_keepout_circle, navigation_grid, navigation_binding, outside)
 from .curvature import motion_valid,reference_tails
@@ -293,7 +296,8 @@ class Planner:
                     raise ValueError('Reference start motion has a different source scene')
                 binding['start_motion']=copy.deepcopy(start_motion)
             if asset is not None and (request.get('mode') in ('static','mapped') or
-                                      request.get('completion_policy')=='continuous'):
+                                      request.get('completion_policy')=='continuous' or
+                                      getattr(asset,'passage_keepout_segments',None)):
                 binding['navigation_grid']=navigation_binding(asset)
             self._query(request, scene, asset, now, clock_domain, result, on_mapped_grid,
                         people_detour, verified_reference_cursor, rolling)
@@ -330,6 +334,7 @@ class Planner:
         circle = r.get('map_keepout_circle')
         if 'map_keepout_circle' in r:
             validate_map_keepout_circle(circle)
+        segments = map_segments(r, asset)
         follow_last_position='follow_last_evidence_binding' in r
         mapped_local=False;work_grid=None
         local_approach=r.get('use_local_approach') is True
@@ -376,15 +381,17 @@ class Planner:
             local_pose = self.geometry.pose(scene.record['localization']['world_from_lidar'])
             contact_grid=navigation_geometry(scene,now=now,asset=asset,check_asset=True,include_confirmed_free=True)
             out['navigation_geometry']=scene.geometry.metadata.get('navigation_fusion')
+            evidence=prepare_footprint_evidence(scene,asset)
+            contact=FootprintView(contact_grid,scene.geometry,evidence,people.observed_objects)
             out['local_start_footprint'] = footprint_status(contact_grid, self.geometry, local_pose,
-                                                           self.config['safety_margin_m'])
+                self.config['safety_margin_m'], polygon_check=contact.check)
             out['local_start_evidence']=footprint_details(contact_grid,self.geometry,local_pose,self.config['safety_margin_m'])
             if 'start' in r: raise ValueError('Scene start is derived from localization, not overridden')
             out['start_source'] = 'observation_localization_and_vehicle_reference'
             mapped_local=(mode=='local' and r.get('completion_policy')=='continuous' and
                           asset is not None and not association_status(scene,asset,self.config))
             if mode == 'mapped' or mapped_local:
-                reason = association_status(scene, asset, self.config)
+                reason = association_status(scene, asset, self.config, now=now if segments else None)
                 if reason:
                     out.update(status='unavailable', reason=reason, goal_state='paused'); return
                 grid = work_grid = navigation_grid(asset)
@@ -418,22 +425,27 @@ class Planner:
                 return
         if local_approach and has_work_extent:
             grid=limit_local_grid(grid,work_grid,map_from_local)
-        # This obstacle is fixed in the selected map even when the lidar sees free
-        # space under a tabletop. Insert it before search and swept-footprint checks.
+        # Request keepouts remain occupied even when the lidar sees free space there.
         keepout_cells = ()
-        if circle is not None:
+        if circle is not None or segments:
             from perception.environment.person_objects import circle_indices
             from .overlay import apply_map_keepout
-            centre = circle['center_xy_m']
+            centre = None if circle is None else circle['center_xy_m']
             if mode=='local':
-                reason = association_status(scene,asset,self.config)
+                reason = association_status(scene,asset,self.config,now=now if segments else None)
                 if reason:
                     out.update(status='unavailable',reason=reason);return
                 world = np.asarray(scene.record['localization']['world_from_lidar'])
                 mapped_pose = self.geometry.pose(np.asarray(scene.record['prior']['map_from_local'])@world)
                 local_from_map = se2(local_pose) @ np.linalg.inv(se2(mapped_pose))
-                centre = (local_from_map @ [*centre,1.])[:2]
-            keepout_cells = circle_indices(grid,centre,circle['radius_m']).tolist()
+                if centre is not None:
+                    centre = (local_from_map @ [*centre,1.])[:2]
+                segments = tuple(segment @ local_from_map[:2,:2].T + local_from_map[:2,2]
+                                 for segment in segments)
+            occupied = set() if circle is None else set(circle_indices(grid,centre,circle['radius_m']).tolist())
+            for segment in segments:
+                occupied.update(segment_cells(grid,segment))
+            keepout_cells = sorted(occupied)
             out['map_keepout_cells'] = len(keepout_cells)
             if mode!='mapped':
                 grid = apply_map_keepout(grid,keepout_cells)
@@ -612,6 +624,7 @@ class Planner:
                 distance=min(horizon,arc[-1])
                 distances=np.unique(np.minimum(arc[-1],np.array([horizon,horizon+0.5,horizon-0.5,horizon-1.0])))
                 for length in [distance]+[value for value in distances if value!=distance]:
+                    if length<=1e-6 and length<arc[-1]-1e-6:continue
                     reaches_target=length>=arc[-1]-1e-6
                     endpoint=semantic_goal if reaches_target else np.array([
                         np.interp(length,arc,guide[:,axis]) for axis in (0,1)])
@@ -647,7 +660,8 @@ class Planner:
                             endpoint=np.array([np.interp(horizon,live_arc,coordinate)
                                                for coordinate in live_guide.T])
                             yaw=guide_heading(live_guide,live_arc,horizon,lookahead)
-                            if yaw is not None and footprint_status(grid,self.geometry,[*endpoint,yaw],margin)=='free':
+                            if (yaw is not None
+                                    and footprint_status(grid,self.geometry,[*endpoint,yaw],margin)=='free'):
                                 guide,arc,goal,distance,preferred_yaw=live_guide,live_arc,endpoint,horizon,yaw
                                 out['rolling_guide_reused']=False
                 if preferred_yaw is not None:
@@ -730,7 +744,8 @@ class Planner:
         if poses is not None and not motion_valid(poses,self.config['motion_constraints']):
             check=dict(status='curvature_reference_required')
         out['search_backend']='revalidated_curvature_reference' if poses is not None and 'reference_continuity' in out else 'noetic_'+algorithm
-        if check['status']!='free' and self.config['search_geometry']=='footprint' and self.config['pose_search']['enabled']:
+        if (check['status']!='free' and
+                self.config['search_geometry']=='footprint' and self.config['pose_search']['enabled']):
             from .pose_grid import PoseGrid
             attempts.append(dict(backend=out['search_backend'],footprint_check=check))
             out.pop('reference_continuity',None)
@@ -800,10 +815,12 @@ class Planner:
             dense=[poses[0]]
             unchanged=0 if prefix is None else len(prefix)-1
             for index,(a,b) in enumerate(zip(poses[:-1],poses[1:])):
-                length=np.linalg.norm(b[:2]-a[:2])
-                if index>=unchanged and abs(wrap(b[2]-a[2]))<1e-10 and length>.25:
+                delta=b-a
+                delta[2]=wrap(delta[2])
+                length=np.linalg.norm(delta[:2])
+                if index>=unchanged and abs(delta[2])<1e-10 and length>.25:
                     count=int(np.ceil(length/.25))
-                    dense.extend(a+(b-a)*i/count for i in range(1,count))
+                    dense.extend(a+delta*i/count for i in range(1,count))
                 dense.append(b)
             poses=np.asarray(dense)
         if mode=='mapped' and people_detour is not None and people.delegated:
@@ -847,8 +864,9 @@ class Planner:
             local_from_map = se2(local_pose) @ np.linalg.inv(se2(physical_start))
             local_poses = transform_poses(poses, local_from_map)
             if mapped_local:out['path']=local_poses.tolist()
+            local_view=FootprintView(local_grid,scene.geometry,evidence,dynamic.get('fallback_circles', ()))
             local_check = swept_check(local_grid, self.geometry, local_poses,
-                self.config['safety_margin_m'], self.config['max_path_samples'])
+                self.config['safety_margin_m'], self.config['max_path_samples'], polygon_check=local_view.check)
             out['local_check'] = local_check
             out['local_check']['projection'] = 'SE2_at_current_base_pose'
             if local_check['status'] == 'free':
@@ -893,6 +911,9 @@ class Planner:
                         association_binding=fingerprint(scene.record['prior']))
                     if circle is not None:
                         child['map_keepout_circle'] = circle
+                    if any(field in r for field in SEGMENT_FIELDS):
+                        child.update({field:r[field] for field in SEGMENT_FIELDS if field in r},
+                                     map_snapshot_id=r['map_snapshot_id'])
                     local=self._local_planner.query(child,scene=scene,asset=asset,now=now,clock_domain=clock)
                     out['local_replan']=local
                     if local['status']=='path_found' and (not has_work_extent or path_within_work_extent(
@@ -926,8 +947,8 @@ class PlanningSession:
         key = (request['task_id'], request['goal_revision'])
         previous = self.goal_revisions.get(request['task_id'], -1)
         if key[1] < previous: raise ValueError('Goal revision is older than the latest accepted request')
-        goal = fingerprint(dict({k:request.get(k) for k in ('goal', 'frame_id', 'target_reference', 'mode', 'map_snapshot_id','motion_intent')},
-            goal_behavior=request.get('goal_behavior','pass_through')))
+        goal = fingerprint(dict({k:request.get(k) for k in ('goal', 'frame_id', 'target_reference', 'mode',
+            'map_snapshot_id','motion_intent',*SEGMENT_FIELDS)},goal_behavior=request.get('goal_behavior','pass_through')))
         if key in self.goals and self.goals[key] != goal: raise ValueError('Changed goal requires a new goal revision')
         if scene is not None:
             r = scene.record; identity = (r['session_id'], r['generation'], r['frame_id'])
@@ -943,7 +964,8 @@ class PlanningSession:
         self.goal_revisions[key[0]] = key[1]
         self.goals[key] = goal
         map_binding = None if asset is None else dict(snapshot_id=asset.manifest['snapshot_id'], layers_sha256=asset.manifest['layers_sha256'])
-        uses_work_grid=request.get('mode') in ('static','mapped') or request.get('completion_policy')=='continuous'
+        uses_work_grid=(request.get('mode') in ('static','mapped') or request.get('completion_policy')=='continuous' or
+                        getattr(asset,'passage_keepout_segments',None))
         self.latest = (self.epoch, fingerprint(request), None if scene is None else scene.record['input_fingerprint'],
                        fingerprint(map_binding), fingerprint(navigation_binding(asset) if uses_work_grid else None))
         return self.latest

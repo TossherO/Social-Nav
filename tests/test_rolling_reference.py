@@ -89,6 +89,21 @@ class RollingReferenceTests(unittest.TestCase):
         self.assertEqual(tail,self.tick()['result'])
         self.assertEqual(self.route['goal'],tail['result']['request']['goal'])
 
+    def test_prefetch_cannot_cross_fixed_map_barrier_to_next_waypoint(self):
+        self.asset.passage_keepout_segments=([[10.,0.],[10.,7.2]],[[16.,0.],[16.,7.2]])
+        self.route.update(route_waypoints=[[5.,3.],[19.,3.]])
+        self.update()
+        near,_=self.solve()
+        self.assertEqual(near['result']['status'],'path_found',near['result']['reason'])
+        self.assertTrue(near['result']['rolling_reaches_waypoint'])
+        self.assertEqual(near,self.tick()['result'])
+        extension,job=self.solve()
+        self.assertEqual(job['rolling']['target_index'],1)
+        self.assertIn(extension['result']['status'],('no_path','unavailable'))
+        self.assertFalse(extension['result']['path'])
+        active=self.tick()['result']
+        self.assertTrue(active is None or max(pose[0] for pose in active['result']['path'])<10.)
+
     def test_clear_final_reference_is_checked_without_generating_a_new_path(self):
         self.route['goal']=[4.,3.,0.]
         self.update()

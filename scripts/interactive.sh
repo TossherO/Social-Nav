@@ -52,7 +52,7 @@ while [[ $# -gt 0 ]]; do
     --agent-execution) SOCIAL_NAV_AGENT_EXECUTION=1 ;;
     --trace-timing) SOCIAL_NAV_TRACE_TIMING=1 ;;
     --floor)
-      if [[ $# -lt 2 || -n "$SOCIAL_NAV_AGENT_FLOOR" || ( "$2" != floor1 && "$2" != floor2 ) ]]; then echo '--floor 仅接受 floor1 或 floor2，且只能指定一次。' >&2; exit 2; fi
+      if [[ $# -lt 2 || -n "$SOCIAL_NAV_AGENT_FLOOR" || ( "$2" != floor1 && "$2" != floor2 && "$2" != floor1_outdoors ) ]]; then echo '--floor 仅接受 floor1、floor2 或 floor1_outdoors，且只能指定一次。' >&2; exit 2; fi
       SOCIAL_NAV_AGENT_FLOOR="$2"; shift ;;
     --initial-z)
       if [[ $# -lt 2 || "$SOCIAL_NAV_INITIAL_Z_SET" == 1 || -z "$2" ]]; then echo '--initial-z 需要一个高度值且只能指定一次。' >&2; exit 2; fi
@@ -71,7 +71,7 @@ case "$SOCIAL_NAV_LAUNCH_KIND" in
     SOCIAL_NAV_LAUNCH_MODE="${SOCIAL_NAV_MODE_ARG:---start}"
     case "$SOCIAL_NAV_LAUNCH_MODE" in
       --help)
-        printf '%s\n' '用法：bash scripts/interactive.sh observe [--dry-run] [--agent-observations] [--floor floor1|floor2] [--agent-follow-candidates] [--t2-raw-rgb] [--t2-backend dspark|hosted|reid] [--t2-reid-weights 路径] [--t2-image-format jpeg|png] [--t2-jpeg-quality 1..95] [--agent-seating] [--trace-timing] [--initial-z 米]' \
+        printf '%s\n' '用法：bash scripts/interactive.sh observe [--dry-run] [--agent-observations] [--floor floor1|floor2|floor1_outdoors] [--agent-follow-candidates] [--t2-raw-rgb] [--t2-backend dspark|hosted|reid] [--t2-reid-weights 路径] [--t2-image-format jpeg|png] [--t2-jpeg-quality 1..95] [--agent-seating] [--trace-timing] [--initial-z 米]' \
           '先运行传感器入口。本入口打开 RViz 进行在线观察与规划，不连接底盘。'
         exit 0;;
       --start|--dry-run) ;;
@@ -83,8 +83,8 @@ case "$SOCIAL_NAV_LAUNCH_KIND" in
     SOCIAL_NAV_LAUNCH_MODE="${SOCIAL_NAV_MODE_ARG:---dry-run}"
     case "$SOCIAL_NAV_LAUNCH_MODE" in
       --help)
-        printf '%s\n' '用法：bash scripts/interactive.sh execute [--dry-run|--check|--execute] [--floor floor1|floor2] [--agent-observations] [--agent-follow-candidates] [--t2-backend dspark|hosted|reid] [--t2-reid-weights 路径] [--t2-image-format jpeg|png] [--t2-jpeg-quality 1..95] [--agent-seating] [--agent-execution] [--trace-timing] [--initial-z 米]' \
-          '默认只打印命令；--check 只检查车辆档案；--execute 启动实机会话，仍需单独人工使能。' \
+        printf '%s\n' '用法：bash scripts/interactive.sh execute [--dry-run|--check|--execute] [--floor floor1|floor2|floor1_outdoors] [--agent-observations] [--agent-follow-candidates] [--t2-backend dspark|hosted|reid] [--t2-reid-weights 路径] [--t2-image-format jpeg|png] [--t2-jpeg-quality 1..95] [--agent-seating] [--agent-execution] [--trace-timing] [--initial-z 米]' \
+          '默认只打印命令。--check 检查车辆档案，室内外场景另核对坡道标注和地图。--execute 启动实机会话，仍需单独人工使能。' \
           '档案检查只验证字段和数值一致性，不验证实际制动或失联停车。'
         exit 0;;
       --dry-run|--check|--execute) ;;
@@ -106,6 +106,8 @@ esac
 
 if [[ "$SOCIAL_NAV_AGENT_FLOOR" == floor1 ]]; then
   SOCIAL_NAV_LAUNCH_CONFIG=navigation/commissioning/interactive_floor1.yaml
+elif [[ "$SOCIAL_NAV_AGENT_FLOOR" == floor1_outdoors ]]; then
+  SOCIAL_NAV_LAUNCH_CONFIG=outputs/perception/floor1_outdoors/official/scene.yaml
 fi
 
 # Keep the wheelchair's existing local activation when present. An explicitly
@@ -196,18 +198,28 @@ if [[ "$SOCIAL_NAV_LAUNCH_MODE" == --dry-run ]]; then
 fi
 
 if [[ "$SOCIAL_NAV_LAUNCH_KIND" == execute ]]; then
-  "$SOCIAL_NAV_LAUNCH_PYTHON" -B - "$SOCIAL_NAV_LAUNCH_CONFIG" <<'PY'
+  "$SOCIAL_NAV_LAUNCH_PYTHON" -B - "$SOCIAL_NAV_LAUNCH_CONFIG" "$SOCIAL_NAV_AGENT_FLOOR" <<'PY'
 import sys
 from pathlib import Path
 import yaml
-from runtime.interactive import motion_selection
+from runtime.interactive import motion_selection, session_inputs
 from navigation.control.vehicle import load_vehicle_profile
 from navigation.planning.motion import load_motion_config
 try:
-    path, profile = motion_selection(yaml.safe_load(Path(sys.argv[1]).read_text()))
+    if sys.argv[2] == 'floor1_outdoors':
+        from decision.agent.passage_site import PASSAGE_IDS
+        scene, asset, _ = session_inputs(sys.argv[1])
+        if not asset.ramp_polygons:
+            raise ValueError('室内外场景缺少坡道区域登记 ramp_regions')
+        if len(asset.passage_keepout_segments) != len(PASSAGE_IDS):
+            raise ValueError('室内外地图缺少北门或路口 1 凸起的人工通行标注')
+        print(f'室内外地图与标注核对通过，已加载 {len(asset.ramp_polygons)} 个坡道区域，北门和路口 1 凸起均由人工通行。')
+    else:
+        scene = yaml.safe_load(Path(sys.argv[1]).read_text())
+    path, profile = motion_selection(scene)
     load_vehicle_profile('configs/wheelchair_vehicle.yaml',
         load_motion_config(path, profile=profile, live=True), require_execution=True)
-except ValueError as error:
+except (ValueError, KeyError, OSError) as error:
     raise SystemExit('执行准备未通过：'+str(error)+'。未启动 ROS、GPU 计算或底盘串口。')
 print('车辆档案检查通过；实际执行仍需现场准备与单独人工使能。')
 PY

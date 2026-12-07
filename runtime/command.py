@@ -13,6 +13,7 @@ import threading
 import tempfile
 import time
 from navigation.planning.manual_goal import direct_rviz_goal
+from navigation.planning.map_keepout import SEGMENT_FIELDS, map_segments
 from .transport import Connection, exchange_request
 
 
@@ -317,12 +318,13 @@ def validate_agent_route(request, *, preview=False):
 
 
 class CommandInbox:
-    def __init__(self,path,safety,*,session=None,agent_execution=False,follow_enabled=False):
+    def __init__(self,path,safety,*,session=None,agent_execution=False,follow_enabled=False,asset=None):
         self.agent_state=AgentState()
         self.path=Path(path);self.safety=safety;self.session=session;self.pending=deque();self.lock=threading.Lock();self.done=False
         if agent_execution and (session is None or not session.live or not session.execute):
             raise ValueError('Agent execution requires an explicitly enabled live interactive session')
         self.agent_execution=agent_execution
+        self.asset=asset
         self.follow_enabled=follow_enabled
         self.agent_state.follow_enabled=follow_enabled
         self.agent_owner=None
@@ -353,6 +355,8 @@ class CommandInbox:
 
     def offer(self,kind,value,*,direct_rviz=True):
         value=validate(kind,value)
+        if kind=='goal':
+            value=self._bind_passage_keepouts(value)
         if kind=='goal' and 'route_waypoints' in value:
             raise ValueError('route_goal_requires_agent_owner')
         with self.lock:
@@ -361,7 +365,7 @@ class CommandInbox:
                 if self.session.submit_commissioning_intent(kind, value):
                     self.session.note_command(kind,value)
                     self.pending.append((kind,value))
-                return
+                return value
             direct=(direct_rviz and kind=='goal' and direct_rviz_goal(value) and
                     self.session is not None and self.session.live)
             if direct:
@@ -389,6 +393,17 @@ class CommandInbox:
                 if owner is not None and owner['task_id']==task and value['goal_revision']>=owner['goal_revision']:
                     self.direct_goal_owner=None
             self.pending.append((kind,value))
+        return value
+
+    def _bind_passage_keepouts(self, request):
+        asset=getattr(self,'asset',None)
+        if request['mode']!='mapped' or not getattr(asset,'passage_keepout_segments',()):
+            return request
+        if (request['map_snapshot_id'] != asset.manifest['snapshot_id'] or
+                request['frame_id'] != asset.manifest['frame_id']):
+            raise ValueError('map_keepout_segment_map_mismatch')
+        segments = map_segments(request, asset)
+        return dict(request, map_keepout_segments=[segment.tolist() for segment in segments])
 
     def operator_cancel(self, value):
         if (value != {} or self.session is None or not self.session.live or not self.session.execute or
@@ -476,6 +491,7 @@ class CommandInbox:
             validate_agent_route(request,preview=True)
             if (request.get('mode')!='mapped' or request['request_id'].split(':',1)[0]!=owner):
                 raise ValueError('Manual preview must be a bound mapped goal')
+            request=self._bind_passage_keepouts(request)
         now=time.monotonic()
         with self.lock:
             if (self.agent_owner or {}).get('manual') and request is not None:
@@ -518,6 +534,8 @@ class CommandInbox:
         if not self.agent_execution:
             raise ValueError('Agent execution is not enabled')
         value=validate('cancel' if kind=='hold' else kind,value)
+        if kind=='goal':
+            value=self._bind_passage_keepouts(value)
         with self.lock:
             if len(self.pending)>=64:raise RuntimeError('Command inbox is full')
             state=self.agent_state.snapshot()
@@ -576,13 +594,15 @@ class CommandInbox:
             self.session.note_command(command,value)
             self.safety.command('goal_hold' if kind=='hold' else command,value)
             self.pending.append((command,value))
-        return dict(accepted=True,scope='live_goal_intent',execution_feedback=False)
+        reply=dict(accepted=True,scope='live_goal_intent',execution_feedback=False)
+        reply.update({key:value[key] for key in SEGMENT_FIELDS if key in value})
+        return reply
 
     def agent_live_retarget(self, value):
         """Replace an owned active goal without acquiring or changing its owner."""
         if not self.agent_execution or not isinstance(value,dict) or set(value)!={'previous_revision','goal'}:
             raise ValueError('Invalid Agent retarget request')
-        request=validate('goal',value['goal'])
+        request=self._bind_passage_keepouts(validate('goal',value['goal']))
         previous=value['previous_revision']
         with self.lock:
             state=self.agent_state.snapshot();control=state.get('control') or {}
@@ -594,7 +614,8 @@ class CommandInbox:
                     active.get('request_id')!=owner['request_id'] or active.get('goal_revision')!=previous or
                     request['request_id']!=owner['request_id'] or request['task_id']!=owner['task_id'] or
                     request['goal_revision']!=previous+1 or request['mode']!='mapped' or
-                    any(request.get(k)!=active.get(k) for k in ('frame_id','target_reference','map_snapshot_id','goal_behavior','map_keepout_circle')) or
+                    any(request.get(k)!=active.get(k) for k in ('frame_id','target_reference','map_snapshot_id',
+                        'goal_behavior','map_keepout_circle',*SEGMENT_FIELDS)) or
                     chassis.get('state')!='armed' or not chassis.get('status_fresh') or
                     chassis.get('arm_revision')!=owner['arm_revision'] or
                     state.get('received_age_s') is None or state['received_age_s']>.5 or
@@ -720,6 +741,8 @@ class CommandInbox:
         return target
 
     def follow_goal(self, handle, request):
+        # Control and safety compare this exact issued request. Both have the
+        # map's fixed passage segments, including when the goal is in odom.
         request=validate('goal',request)
         with self.lock:
             owner=self.agent_owner
@@ -940,8 +963,10 @@ class CommandInbox:
                     if self.session is not None and self.session.execute:
                         raise ValueError('Agent shadow commands are disabled when hardware execution is enabled')
                     kind = 'goal' if request['kind']=='agent_shadow_goal' else 'cancel'
-                    self.offer(kind,request['value'],direct_rviz=False)
-                    connection.send(dict(accepted=True,executable=False,execution_feedback=False));continue
+                    accepted=self.offer(kind,request['value'],direct_rviz=False)
+                    reply=dict(accepted=True,executable=False,execution_feedback=False)
+                    reply.update({key:accepted[key] for key in SEGMENT_FIELDS if key in accepted})
+                    connection.send(reply);continue
                 self.offer(request['kind'],request['value'])
                 connection.send(dict(accepted=True,executable=False,execution_feedback=False))
             except Exception as error:

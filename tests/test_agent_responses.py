@@ -1,6 +1,7 @@
 """Offline coverage for the Agent's OpenAI Responses transport."""
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -10,7 +11,7 @@ import httpx
 from PIL import Image
 
 from decision.agent.core.media import png_part
-from decision.agent.core.model import ApiError, Model, ModelTemporarilyUnavailable, SessionTransport
+from decision.agent.core.model import ApiError, Model, ModelTemporarilyUnavailable, SessionTransport, http_client
 from decision.agent.core.model_settings import GPT_MODEL
 from decision.agent.core.store import Budget, Store
 
@@ -51,6 +52,24 @@ class ResponsesTests(unittest.TestCase):
     def events(self, kind):
         return [json.loads(row[0]) for row in self.store.db.execute(
             'SELECT value FROM events WHERE kind=? ORDER BY seq',(kind,))]
+
+    def test_https_proxy_selection_in_agent_environment(self):
+        desktop = dict(ALL_PROXY='socks://unused.test:1080', HTTPS_PROXY='http://proxy.test:8080')
+        cases = [
+            (desktop, True, ('proxy.test', 8080)),
+            (dict(desktop, https_proxy='http://local.test:3128'), True, ('local.test', 3128)),
+            (dict(desktop, NO_PROXY='agent.test'), True, ('agent.test', 443)),
+            (dict(desktop, NO_PROXY='*'), True, ('agent.test', 443)),
+            (dict(ALL_PROXY='http://fallback.test:8081'), True, ('fallback.test', 8081)),
+            (desktop, False, ('agent.test', 443)),
+        ]
+        for env, trust_env, address in cases:
+            with self.subTest(env=env, trust_env=trust_env), patch.dict(os.environ, env, clear=True):
+                with patch('socket.create_connection', side_effect=OSError('offline test')) as connect:
+                    with http_client(trust_env=trust_env) as client, self.assertRaises(httpx.ConnectError):
+                        client.get('https://agent.test/v1/responses')
+                    self.assertEqual(connect.call_args.args[0], address)
+                self.assertEqual(dict(os.environ), env)
 
     def test_histories_convert_tool_ids_and_images_without_duplicate_storage(self):
         picture = io.BytesIO()

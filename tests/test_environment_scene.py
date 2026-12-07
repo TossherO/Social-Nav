@@ -122,6 +122,8 @@ class SceneTests(unittest.TestCase):
         current.layers['ground_conflict'][0,0]=True
         current.layers['current_obstacle_hits']=np.zeros(current.layers['occupancy'].shape,bool)
         current.layers['current_obstacle_hits'][0,1]=True
+        current.metadata['map_evidence_window']=[10,21,13,23]
+        current.layers['map_evidence']=np.array([[0,1,2],[6,7,8]],dtype=np.uint8)
         current.metadata['dynamic_navigation']=dict(policy='exclusive_person_on_certified_historical_free')
         message=EnvironmentGrid();meta=current.metadata
         message.snapshot_id=meta['snapshot_id'];message.session_id=meta['session_id'];message.generation=meta['generation']
@@ -137,9 +139,14 @@ class SceneTests(unittest.TestCase):
             self.assertEqual(layer_binding(restored),layer_binding(current))
             self.assertEqual(restored.layers['last_observed'][1,1],1.)
             self.assertIn('person_background_free',restored.layers)
+            np.testing.assert_array_equal(restored.layers['map_evidence'], current.layers['map_evidence'])
             self.assertTrue(all(not a.flags.writeable for a in restored.layers.values()))
             encoded=io.BytesIO();received.serialize(encoded)
             self.assertEqual(stream.getvalue(),encoded.getvalue())
+        evidence=received.map_evidence
+        received.map_evidence=b''
+        with self.assertRaisesRegex(ValueError,'map evidence'):snapshot_from_message(received)
+        received.map_evidence=evidence
         received.person_background_free=b''
         with self.assertRaisesRegex(ValueError,'dynamic person provenance'):snapshot_from_message(received)
         received.person_background_free=bytes(current.layers['person_background_free'].size)

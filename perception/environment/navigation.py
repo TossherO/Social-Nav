@@ -4,13 +4,14 @@ import numpy as np
 from .obstacle_memory import EXPIRY_LAYER
 
 from .context import fingerprint
-from .layers import GridSnapshot
+from .layers import GridSnapshot, MAP_EVIDENCE_LAYER, MAP_EVIDENCE_WINDOW
 from perception.detection_tracking.inference.geometry import validate_transform
 
 
 NAVIGATION_DTYPES = dict(navigation_occupancy=np.int8, navigation_source=np.uint8,
                          navigation_source_stamp=np.float64)
-CAPSULE_FIELDS = ('occupancy', 'person_background_free', 'ground_conflict', EXPIRY_LAYER, *NAVIGATION_DTYPES)
+CAPSULE_FIELDS = ('occupancy', 'person_background_free', 'ground_conflict', 'current_obstacle_hits', EXPIRY_LAYER,
+                  MAP_EVIDENCE_LAYER, *NAVIGATION_DTYPES)
 STATIC_GROUND_TOLERANCE_M = .20
 
 
@@ -194,6 +195,13 @@ def navigation_geometry(scene, *, now=None, asset=None, check_asset=False, _laye
     return circle_view(grid,objects) if include_people else grid
 
 
+def collision_view(metadata, occupancy, view):
+    """Build an occupancy-only view of the checked navigation grid."""
+    metadata = dict(metadata, navigation_view=view, snapshot_id=metadata['snapshot_id']+':navigation')
+    metadata.pop(MAP_EVIDENCE_WINDOW, None)
+    return GridSnapshot(metadata, dict(occupancy=occupancy))
+
+
 def _background_geometry(scene, *, now=None, asset=None, check_asset=False, _layer_binding=None):
     """Reuse spatial checks only while actual source and asset bytes still match.
 
@@ -213,7 +221,8 @@ def _background_geometry(scene, *, now=None, asset=None, check_asset=False, _lay
     if check_asset and asset is not None:
         asset_binding = (fingerprint(asset.manifest), layer_binding(asset.snapshot))
     as_of = scene.record['as_of']
-    source_key = (binding, as_of, scene.record.get('clock_domain'), fingerprint(scene.record.get('prior')))
+    source_key = (binding, scene.record.get('input_fingerprint'), as_of,
+                  scene.record.get('clock_domain'), fingerprint(scene.record.get('prior')))
     key = (*source_key, check_asset, asset_binding)
     cache = getattr(scene, '_navigation_checks', None)
     if cache is None or key not in cache:
@@ -237,8 +246,7 @@ def _background_geometry(scene, *, now=None, asset=None, check_asset=False, _lay
         if measured is None or not np.isfinite(measured) or not 0 <= (stamp if now is None else now)-measured <= proof['max_association_age_s']:
             raise ValueError('navigation_prior_future_or_stale')
     view = 'flat_scan_only' if proof.get('method') == 'flat_local_scan' else 'historical_support_not_new_measurement'
-    return GridSnapshot(dict(raw.metadata, navigation_view=view,
-        snapshot_id=raw.metadata['snapshot_id']+':navigation'), dict(occupancy=raw.layers['navigation_occupancy']))
+    return collision_view(raw.metadata, raw.layers['navigation_occupancy'], view)
 
 
 def safety_capsule(snapshot, *, extra_fields=()):

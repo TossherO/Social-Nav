@@ -6,14 +6,13 @@ import math
 
 import numpy as np
 from numba import njit, types
-from scipy.ndimage import binary_propagation, distance_transform_edt, uniform_filter
 
 from perception.detection_tracking.inference.geometry import transform_boxes, validate_boxes, validate_transform
 from .context import fingerprint
 from .dynamic import people_boxes
 from .geometry import shift_array
-from .layers import GridSnapshot, load_config
-from .navigation import NAVIGATION_DTYPES, association_reason, manual_free_cells
+from .layers import MAP_EVIDENCE_LAYER, MAP_EVIDENCE_WINDOW, GridSnapshot, load_config, map_evidence_window
+from .navigation import NAVIGATION_DTYPES, STATIC_GROUND_TOLERANCE_M, association_reason, collision_view, manual_free_cells
 from .obstacle_memory import EXPIRY_LAYER, HIT_TIME_TOLERANCE_S, OBSTACLE_TIMING_DEFAULTS
 from .person_objects import ownership_record, point_owners
 
@@ -22,49 +21,10 @@ METHOD = 'flat_static_map'
 LOCAL_FREE, CURRENT_HIT, STATIC_FREE, MANUAL_FREE, HARD, RETAINED, PENDING = range(1, 8)
 MAX_ASSOCIATION_AGE_S = .5
 GROUND_DROP = 8
-FLOOR_SUPPORT_RADIUS_M = .55
+# Extra vertical half-extent of the projected collision column, in metres.
+COLLISION_COLUMN_PAD_M = .12
 # Maximum span between the ray observations used to release one obstacle cell.
 OBSTACLE_CLEAR_WINDOW_S = .5
-
-
-def _manual_floor(cells, requested, supported, floor, observed_height, dates, resolution):
-    """Use nearby surveyed ground reachable through known free cells."""
-    approved = requested & supported
-    reference_stamp = np.full(cells.shape,-np.inf)
-    samples = supported & ~requested & (cells == 0) & np.isfinite(dates)
-    if not samples.any():
-        return approved, reference_stamp
-    # A connected neighborhood excludes hard walls and unknown strips.
-    passable = cells == 0
-    radius = int(np.ceil(FLOOR_SUPPORT_RADIUS_M/resolution))
-    dy, dx = np.ogrid[-radius:radius+1,-radius:radius+1]
-    disk = (dx*dx+dy*dy)*resolution**2 <= FLOOR_SUPPORT_RADIUS_M**2
-    y_max, x_max = cells.shape
-    for y, x in zip(*np.nonzero(requested & ~supported)):
-        y0, y1 = max(0,y-radius), min(y+radius+1,y_max)
-        x0, x1 = max(0,x-radius), min(x+radius+1,x_max)
-        area = np.s_[y0:y1,x0:x1]
-        local_disk = disk[y0-y+radius:y1-y+radius,x0-x+radius:x1-x+radius]
-        available = samples[area] & local_disk
-        if np.count_nonzero(available) < 3:
-            continue
-        seed = np.zeros(available.shape,bool)
-        seed[y-y0,x-x0] = True
-        connected = binary_propagation(seed,mask=passable[area] & local_disk)
-        evidence = available & connected
-        yy, xx = np.nonzero(evidence)
-        if len(xx) < 3 or np.ptp(xx) < 1 or np.ptp(yy) < 1:
-            continue
-        heights = floor[area][evidence]
-        estimate = np.median(heights)
-        other_height = observed_height[y,x]
-        if (np.ptp(heights) > .12 or
-                (np.isfinite(other_height) and abs(other_height-estimate) > .15)):
-            continue
-        floor[y,x] = estimate
-        approved[y,x] = True
-        reference_stamp[y,x] = dates[area][evidence].max()
-    return approved, reference_stamp
 
 
 @dataclass(frozen=True)
@@ -77,11 +37,11 @@ class FlatPrior:
     measured: np.ndarray
     manual: np.ndarray
     dates: np.ndarray
-    manual_support_stamp: np.ndarray
+    manual_available_from: np.ndarray
 
     def __post_init__(self):
         for value in (self.occupancy,self.origin,self.floor,self.trusted,self.measured,self.manual,self.dates,
-                      self.manual_support_stamp):
+                      self.manual_available_from):
             value.flags.writeable = False
 
     @classmethod
@@ -89,35 +49,22 @@ class FlatPrior:
         layers = grid.layers
         cells = layers['occupancy']
         resolution = float(grid.metadata['resolution'])
-        empty = np.full(cells.shape, np.nan, np.float32)
-        z = layers.get('ground_z', empty)
-        sample = layers.get('ground_support', False) & np.isfinite(z)
-        sample &= ~layers.get('ground_scan_unreliable', np.zeros((), bool))
-        estimated = layers.get('ground_estimated', np.zeros((), bool))
-        sample &= ~estimated
-        measured = layers.get('last_observed', empty).astype(np.float64)
-        if not sample.any():
-            return cls(cells, np.asarray(grid.metadata['origin_xy']), resolution, empty, sample,
-                       sample, sample, measured,np.full(cells.shape,-np.inf))
-        # Detect local height outliers while retaining the measured floor.
-        window = max(3, 2*round(.20/resolution)+1)
-        weights = uniform_filter(sample.astype(np.float32), window, mode='constant')
-        sums = uniform_filter(np.where(sample, z, 0).astype(np.float32), window, mode='constant')
-        smooth = np.divide(sums, weights, out=empty.copy(), where=weights > .18)
-        trusted = sample & np.isfinite(smooth) & (np.abs(z-smooth) <= .12)
-        floor = np.where(trusted, z, np.nan).astype(np.float32)
-        if trusted.any():
-            distance, indices = distance_transform_edt(~trusted, return_indices=True)
-            # Nearby unmeasured cells get a classification datum, but only
-            # actual local ground/ray evidence may make these cells free.
-            use = ~sample & (distance*resolution <= FLOOR_SUPPORT_RADIUS_M)
-            floor[use] = z[indices[0][use], indices[1][use]]
-        requested = manual_free_cells(grid)
-        manual, manual_time = _manual_floor(cells,requested,trusted,floor,
-                                          np.where(estimated,np.nan,z),measured,resolution)
-        floor[requested & ~manual] = np.nan
-        return cls(cells, np.asarray(grid.metadata['origin_xy']), resolution, floor,
-                   trusted, trusted & (cells == 0) & np.isfinite(measured), manual, measured, manual_time)
+        floor = (np.asarray(layers['ground_z'], dtype=np.float32).view() if 'ground_z' in layers
+                 else np.full(cells.shape, np.nan, np.float32))
+        dates = (np.asarray(layers['last_observed'], dtype=np.float64).view() if 'last_observed' in layers
+                 else np.full(cells.shape, np.nan))
+        trusted = layers.get('ground_support', False) & np.isfinite(floor)
+        for flag in ('ground_scan_unreliable', 'ground_estimated'):
+            if flag in layers:
+                trusted &= ~layers[flag]
+        manual = manual_free_cells(grid) & np.isfinite(floor)
+        # A declared prior has no sensor observation time. Keep its map's
+        # source time as a lower bound for causal use of the declaration.
+        map_stamp = grid.metadata.get('stamp_s')
+        manual_time = np.full(cells.shape, -np.inf)
+        manual_time[manual] = np.fmax(dates[manual], map_stamp if map_stamp is not None else -np.inf)
+        return cls(cells, np.asarray(grid.metadata['origin_xy']), resolution, floor, trusted,
+                   trusted & (cells == 0) & np.isfinite(dates), manual, dates, manual_time)
 
 
 def static_binding(asset):
@@ -220,6 +167,16 @@ def _ray_columns(endpoints, origins, selected, floor, origin, resolution, lower,
     return coverage, crossed
 
 
+@njit(cache=True)
+def _floor_projection(transform, altitude):
+    """Project local XY onto the horizontal plane at a given map altitude."""
+    up = transform[:2, 2]
+    scale = transform[2, 2]
+    linear = transform[:2, :2] - np.outer(up, transform[2, :2])/scale
+    offset = transform[:2, 3] + up*((altitude-transform[2, 3])/scale)
+    return linear, offset
+
+
 @njit(nogil=True, cache=True)
 def _project(origin, size, resolution, transform, reference, prior_origin, prior_resolution,
              hard, measured, manual, dates, floor, floor_surveyed, dynamic, dynamic_time):
@@ -235,12 +192,11 @@ def _project(origin, size, resolution, transform, reference, prior_origin, prior
     # Ground reference sets the local Z used for the collision column.
     tx, ty = transform[0, 2], transform[1, 2]
     z_scale = transform[2, 2]
-    a = transform[:2, :2] - np.outer(transform[:2, 2], transform[2, :2])/z_scale
-    offset = transform[:2, 3]+transform[:2, 2]*(reference[0]-transform[2, 3])/z_scale
+    a, offset = _floor_projection(transform, reference[0])
     generators = np.empty((3, 2))
     generators[0] = a[:, 0]*resolution/2
     generators[1] = a[:, 1]*resolution/2
-    generators[2] = transform[:2, 2]*(reference[2]-reference[1]+.24)/2
+    generators[2] = transform[:2, 2]*(reference[2]-reference[1]+2*COLLISION_COLUMN_PAD_M)/2
     extent = np.abs(generators).sum(axis=0)
     axes = np.zeros((3, 2))
     radii = np.zeros(3)
@@ -299,7 +255,7 @@ def _project(origin, size, resolution, transform, reference, prior_origin, prior
                     elif flag == PENDING:
                         waiting = True
                     approved |= manual[yy, xx]
-                    free &= (measured[yy, xx] or manual[yy, xx]) and abs(floor[yy, xx]-z) <= .20
+                    free &= (measured[yy, xx] or manual[yy, xx]) and abs(floor[yy, xx]-z) <= STATIC_GROUND_TOLERANCE_M
                     local_free &= flag == LOCAL_FREE
                     if measured[yy, xx]:
                         oldest = min(oldest, dates[yy, xx])
@@ -339,7 +295,7 @@ def _reference(model, sensor, stamp, replay_fixed, band, *, measured_only=False)
     if not measured_only:
         manual = model.manual[area]
         if not replay_fixed:
-            manual = manual & (model.manual_support_stamp[area] <= stamp)
+            manual = manual & (model.manual_available_from[area] <= stamp)
         valid |= manual
     valid &= (sensor[2]-floor >= band[0]) & (sensor[2]-floor <= band[1])
     if valid.any():
@@ -369,7 +325,7 @@ def _project_window(meta, model, transform, altitude, config, replay_fixed, dyna
         warm_projection()
     stamp = meta['stamp_s']
     measured = model.measured if replay_fixed else model.measured & (model.dates <= stamp)
-    manual = model.manual if replay_fixed else model.manual & (model.manual_support_stamp <= stamp)
+    manual = model.manual if replay_fixed else model.manual & (model.manual_available_from <= stamp)
     floor = _available_floor(model,stamp,replay_fixed)
     return _project(np.asarray(meta['origin_xy']), meta['shape'][0], meta['resolution'],
                     transform, (altitude, config['min_obstacle_height_m'], config['max_height_m']),
@@ -380,7 +336,7 @@ def _project_window(meta, model, transform, altitude, config, replay_fixed, dyna
 def _available_floor(model,stamp,replay_fixed):
     if replay_fixed:
         return model.floor
-    future = model.manual_support_stamp > stamp
+    future = model.manual_available_from > stamp
     return np.where(future,np.nan,model.floor) if future.any() else model.floor
 
 
@@ -393,8 +349,16 @@ def _map_window(model, lidar, size, resolution, maximum_height):
     window = np.s_[lower[1]:upper[1], lower[0]:upper[0]]
     crop = FlatPrior(model.occupancy[window], model.origin+lower*model.resolution, model.resolution,
                     model.floor[window], model.trusted[window], model.measured[window],
-                    model.manual[window], model.dates[window], model.manual_support_stamp[window])
+                    model.manual[window], model.dates[window], model.manual_available_from[window])
     return crop, window
+
+
+def _source_map_window(asset, window):
+    """Convert a window in the prepared prior to full static raster indices."""
+    ys, xs = window
+    offset_x, offset_y, _, _ = getattr(asset, 'navigation_window', (0, 0, 0, 0))
+    return (int(xs.start+offset_x), int(ys.start+offset_y),
+            int(xs.stop+offset_x), int(ys.stop+offset_y))
 
 
 def _matched_detections(people, meta, config, clock_domain, observation_id, stamp_ns):
@@ -752,16 +716,28 @@ class FlatMapEnvironment:
                     ray_origin_model=('pose_interpolated_origins' if explicit_origins else
                                       'hits_only' if ray_origins is None else 'bounded_scan_end_approximation'))
         support = surveyed | (raw == 0)
-        return GridSnapshot(meta, dict(occupancy=raw, navigation_occupancy=navigation,
+        layers = dict(occupancy=raw, navigation_occupancy=navigation,
             navigation_source=source, navigation_source_stamp=seen, ground_z=floor, ground_support=support,
             observed=raw != -1, last_observed=np.where(navigation != -1,seen,-np.inf),
             coverage=(raw == 0).astype(np.float32), ground_conflict=conflict,
-            current_obstacle_hits=current, **{EXPIRY_LAYER: pending})).with_immutable_layers()
+            current_obstacle_hits=current, **{EXPIRY_LAYER: pending})
+        if self.asset is not None:
+            meta[MAP_EVIDENCE_WINDOW] = list(_source_map_window(self.asset, window))
+            layers[MAP_EVIDENCE_LAYER] = dynamic
+        return GridSnapshot(meta, layers).with_immutable_layers()
 
 
 def verify(scene, *, now=None, asset=None, check_asset=False):
     record = scene.record
-    return verify_mapped_grid(scene.geometry, stamp=record['as_of'], association=record['prior'],
+    raw = scene.geometry
+    if MAP_EVIDENCE_LAYER in raw.layers:
+        meta, geometry = raw.metadata, record['geometry']
+        if (geometry['status'] != 'valid' or geometry['geometry_status'] != 'OBSERVED'
+                or any(geometry[key] != meta[key] for key in ('snapshot_id', 'stamp_s', 'session_id',
+                                                            'generation', 'frame_id'))
+                or any(record[key] != meta[key] for key in ('session_id', 'generation', 'frame_id'))):
+            raise ValueError('Map evidence scene binding mismatch')
+    return verify_mapped_grid(raw, stamp=record['as_of'], association=record['prior'],
                               clock_domain=record['clock_domain'], now=now, asset=asset, check_asset=check_asset)
 
 
@@ -783,6 +759,15 @@ def verify_mapped_grid(raw, *, stamp, association, clock_domain, now=None, asset
             or measured is None or not np.isfinite(measured) or measured > stamp
             or not 0 <= (stamp if now is None else now)-measured <= age):
         raise ValueError('navigation_prior_future_or_stale')
+    evidence_window = map_evidence_window(meta, layers)
+    if evidence_window is not None:
+        evidence = layers[MAP_EVIDENCE_LAYER]
+        if (meta['geometry_status'] != 'OBSERVED' or assoc.get('stamp_s') != stamp
+                or (assoc.get('local_session_id'), assoc.get('local_generation'), assoc.get('local_frame')) !=
+                   (meta['session_id'], meta['generation'], meta['frame_id'])):
+            raise ValueError('Map evidence association binding mismatch')
+        if np.any((evidence > GROUND_DROP) | ((evidence >= STATIC_FREE) & (evidence <= HARD))):
+            raise ValueError('Invalid map evidence code')
     cells = layers['occupancy']
     size = cells.shape[0]
     if (cells.dtype != np.int8 or cells.shape != (size,size) or not 0 < size <= 600
@@ -831,20 +816,35 @@ def verify_mapped_grid(raw, *, stamp, association, clock_domain, now=None, asset
         transform, lidar, altitude = _expected_geometry(meta, model, config, replay_fixed)
         if altitude is None or altitude != proof['projected_floor_z']:
             raise ValueError('Flat navigation floor mismatch')
-        crop, _ = _map_window(model,lidar,size,meta['resolution'],config['max_height_m'])
-        empty = np.zeros(crop.floor.shape,np.uint8)
-        expected, dates, _, _, floor, surveyed, *_ = _project_window(
-            meta,crop,transform,altitude,config,replay_fixed,empty,np.zeros(crop.floor.shape))
+        crop, window = _map_window(model,lidar,size,meta['resolution'],config['max_height_m'])
+        if evidence_window is not None:
+            height, width = asset.snapshot.layers['occupancy'].shape
+            if (evidence_window[2] > width or evidence_window[3] > height
+                    or evidence_window != _source_map_window(asset, window)):
+                raise ValueError('Map evidence window does not match the static raster')
+        dynamic = layers.get(MAP_EVIDENCE_LAYER)
+        if dynamic is None:
+            dynamic = np.zeros(crop.floor.shape, np.uint8)
+        # The native layer stores state only. The previous source-policy checks
+        # cover dynamic timestamps, and static timestamps come from the asset.
+        dates_unused = np.broadcast_to(0., crop.floor.shape)
+        expected, dates, raw_expected, pending_expected, floor, surveyed, hit_expected, conflict_expected = (
+            _project_window(meta, crop, transform, altitude, config, replay_fixed, dynamic, dates_unused))
         if (not np.array_equal(hard, expected == HARD)
                 or np.any((cells == 0) & (expected == HARD))
                 or not np.array_equal(source[static], expected[static])
                 or not np.array_equal(times[static], dates[static], equal_nan=True)):
             raise ValueError('Flat navigation static projection mismatch')
+        if evidence_window is not None and (
+                not np.array_equal(source, expected) or not np.array_equal(cells, raw_expected)
+                or not np.array_equal(pending, pending_expected)
+                or not np.array_equal(layers['current_obstacle_hits'], hit_expected)
+                or not np.array_equal(layers['ground_conflict'], conflict_expected)):
+            raise ValueError('Map evidence disagrees with local navigation projection')
         if (('ground_z' in layers and not np.array_equal(layers['ground_z'], floor, equal_nan=True))
                 or ('ground_support' in layers and not np.array_equal(layers['ground_support'], surveyed | (cells == 0)))):
             raise ValueError('Flat navigation ground projection mismatch')
-    return GridSnapshot(dict(meta,navigation_view='flat_scan_and_static_map',
-                        snapshot_id=meta['snapshot_id']+':navigation'),dict(occupancy=nav))
+    return collision_view(meta, nav, 'flat_scan_and_static_map')
 
 
 @lru_cache(maxsize=1)
@@ -868,6 +868,8 @@ def _warm_rays():
 
 def warm_projection():
     """Load the projection kernel before receiving scenes on a new process."""
+    from .footprint_evidence import warm_footprint_evidence
+    warm_footprint_evidence()
     if _project.signatures:
         return
     f32, f64, i64 = types.float32, types.float64, types.int64

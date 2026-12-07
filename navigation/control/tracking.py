@@ -4,6 +4,7 @@ from perception.environment.context import fingerprint
 from navigation.planning.continuity import context_binding,local_goal
 from navigation.planning.footprint import wrap
 from navigation.planning.inputs import request_status
+from navigation.planning.map_keepout import local_segments,sweep_hits_segments
 from .config import load_control_section
 
 
@@ -47,12 +48,21 @@ def goal_feedback(request,scene,feedback,settings,*,now,clock_domain,active,geom
             scene.verify()
             if geometry is not None:
                 from navigation.planning.footprint import footprint_status
+                from navigation.planning.mapped_footprint import FootprintView
+                from perception.environment.footprint_evidence import prepare_footprint_evidence
                 from perception.environment.navigation import navigation_geometry
+                from perception.environment.person_objects import observed_objects
                 if planning is None:
                     from navigation.planning.inputs import load_config as load_planning
                     planning = load_planning()
-                if footprint_status(navigation_geometry(scene,now=now,asset=asset,check_asset=True),
-                                    geometry,pose,planning['safety_margin_m'])!='free':return result
+                grid = navigation_geometry(scene,now=now,asset=asset,check_asset=True)
+                evidence = prepare_footprint_evidence(scene,asset)
+                contact = FootprintView(grid,scene.geometry,evidence,observed_objects(scene.geometry) if evidence else ())
+                if footprint_status(grid,geometry,pose,planning['safety_margin_m'],polygon_check=contact.check)!='free':
+                    return result
+                keepout = local_segments(request,scene,asset,geometry,planning,now=now)
+                if sweep_hits_segments(keepout,geometry,pose[None],planning['safety_margin_m']):
+                    return result
         except (ValueError,KeyError,TypeError):return result
     return dict(result,status='criteria_met' if complete else 'running',criteria_met=complete,
         reached_xy=bool(reached),yaw_aligned=bool(aligned),stopped=bool(stopped),feedback_stamp_s=feedback['stamp_s'],

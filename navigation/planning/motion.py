@@ -354,6 +354,18 @@ def estimate_motion(rows,scene,geometry,config,*,continuation_evidence=False):
         else:
             poses=np.array([geometry.measured_pose(r) for r in selected])
             rates=twists(poses,dt)
+            # Reject an implausible adjacent pose before its rate can be hidden by the median.
+            ratio = config.get('max_initial_profile_ratio', 1.)
+            longitudinal = max(ratio * max(config['max_forward_mps'], config['max_reverse_mps']),
+                               config.get('execution_max_longitudinal_speed_mps', 0.),
+                               config.get('execution_max_reverse_speed_mps', 0.))
+            planar = np.hypot(longitudinal, config['max_initial_lateral_mps'])
+            angular = max(ratio * config['max_angular_rps'], config.get('execution_max_angular_rps', 0.))
+            if (np.any(np.linalg.norm(np.diff(poses[:, :2], axis=0), axis=1) >
+                       planar * dt + 2. * config['stationary_position_span_m']) or
+                    np.any(abs(rates[:, 2]) * dt > angular * dt + 2. * config['stationary_yaw_span_rad'])):
+                return dict(status='unavailable', reason='pose_history_jump', local_identity=key,
+                            clock_domain=scene.record['clock_domain'])
             velocity=np.median(rates,axis=0)
             result=dict(status='valid',source='causal_algorithm_pose_intervals',stamp_s=float(times[-1]),
                 local_identity=key,clock_domain=scene.record['clock_domain'],velocity=velocity.tolist(),
@@ -382,7 +394,7 @@ def estimate_motion(rows,scene,geometry,config,*,continuation_evidence=False):
 
 
 def motion_uncertainty_margin(state,geometry,horizon_s):
-    """Cover measured stationary scatter or a bounded opposing excursion."""
+    """Allow for stationary pose scatter or bounded longitudinal drift."""
     evidence=state.get('stationary_evidence')
     if evidence is None:
         drift=state.get('progress_before_bounded_drift')

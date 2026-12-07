@@ -147,7 +147,8 @@ class DeviceDwaBatch:
         return scores
 
     def evaluate(self, controller, scene, model, groups, grid, dynamic, choices,
-                 start, initial, path, prepared, progress, *, now=None, forecast_progress=0., risk_time=None):
+                 start, initial, path, prepared, progress, *, now=None, forecast_progress=0.,
+                 risk_time=None, screening_grid=None):
         import torch
 
         if (self.snapshot is None or
@@ -170,6 +171,16 @@ class DeviceDwaBatch:
             clearance=None
             if self.metrics is not None:self.metrics.transfer('h2d',values.nbytes,'dwa_person_fallback_grid')
         self.navigation_occupancy = occupancy
+        if screening_grid is not None:
+            # Ranking can reject only independent local exclusions. The
+            # original device view remains bound for selected sweep certificates.
+            cells = screening_grid.layers['occupancy']
+            if cells.any():
+                occupancy = torch.from_numpy(cells.copy()).to(occupancy.device)
+                if self.metrics is not None:self.metrics.transfer('h2d',cells.nbytes,'dwa_native_refinement_screen')
+            else:
+                occupancy = self._buffer('native_refinement_screen', occupancy.shape, torch.int8).zero_()
+            clearance = None
         if (occupancy.dtype != torch.int8 or
                 clearance is not None and clearance.dtype != torch.float32):
             raise ValueError('Unexpected device map dtypes')

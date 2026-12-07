@@ -92,7 +92,7 @@ class ReferenceOverlayTests(unittest.TestCase):
         measured = np.zeros_like(cells,dtype=bool)
         dates = np.full_like(cells,3.,dtype=float)
         flat_prior = SimpleNamespace(measured=measured,manual=np.zeros_like(measured),
-                                     dates=dates,manual_support_stamp=dates)
+                                     dates=dates,manual_available_from=dates)
         base = projected_unresolved_obstacles(self.prior,self.local,transform,y,x,points,raw,
                                               flat_prior=flat_prior)
         candidates = np.flatnonzero(base)
@@ -103,6 +103,120 @@ class ReferenceOverlayTests(unittest.TestCase):
         fixed = projected_unresolved_obstacles(self.prior,self.local,transform,y,x,points,raw,
                                                flat_prior=flat_prior)
         np.testing.assert_array_equal(np.flatnonzero(fixed),candidates[1:])
+
+    def test_native_flat_evidence_uses_full_asset_indices_and_preserves_static_support(self):
+        from perception.environment.flat_map import CURRENT_HIT, GROUND_DROP, LOCAL_FREE, PENDING, RETAINED, FlatPrior
+
+        cells = np.zeros((4, 8), np.int8)
+        cells[1, 1:4] = [-1, 100, -1]
+        dates = np.full(cells.shape, 1.)
+        dates[1, 5] = 12.
+        prior = GridSnapshot(dict(self.prior.metadata, shape=list(cells.shape), origin_xy=[1., 2.],
+                                  source_window_xyxy=[10, 20, 18, 24]),
+                             dict(occupancy=cells, ground_z=np.zeros_like(dates),
+                                  ground_support=np.ones(cells.shape, bool), last_observed=dates))
+        self.local.layers['occupancy'][:] = 100
+        self.local.metadata.update(navigation_fusion=dict(method='flat_static_map'),
+                                   map_evidence_window=[11, 21, 18, 22])
+        self.local.layers['map_evidence'] = np.array(
+            [[LOCAL_FREE, LOCAL_FREE, 0, PENDING, PENDING, RETAINED, GROUND_DROP]], np.uint8)
+        transform = np.array([[.8, -.6, .04], [.6, .8, -.05], [0., 0., 1.]])
+        result, report = reference_overlay(prior, self.local, self.local.layers['occupancy'], transform,
+                                           self.scene, flat_prior=FlatPrior.prepare(prior))
+        self.assertEqual(report['projection'], 'native_static_map_cells')
+        self.assertEqual(report['pending_reobservation'], 1)
+        self.assertEqual(result.layers['occupancy'][1].tolist(), [0, 0, 100, -1, 0, -1, 100, 100])
+        self.assertEqual(result.layers['occupancy'][0].tolist(), [0]*8)
+        self.local.layers['map_evidence'][0, 0] = CURRENT_HIT
+        taken, _ = reference_overlay(prior, self.local, self.local.layers['occupancy'], transform, self.scene)
+        self.assertEqual(taken.layers['occupancy'][1, 1], 100)
+
+    def test_fractional_flat_projection_does_not_widen_hits_in_search_or_recheck(self):
+        from navigation.planning.motion import load_motion_config
+        from navigation.planning.reference import ReferenceRuntime
+        from perception.environment.layers import load_config as environment_config
+        from perception.environment.scene import assemble_scene
+        from tests.navigation_fixtures import FakeWorker, mapped_scan, surveyed_asset
+
+        source = surveyed_asset()
+        measured = np.zeros((60, 60), np.int8)
+        measured[26, 32] = 100
+        association = np.eye(4)
+        association[:2, 3] = [.03, .04]
+        config = environment_config()
+        scan = mapped_scan(source, config=config, cells=measured,
+                           association={'map_from_local': association.tolist()})
+        scene = assemble_scene(scan, clock_domain='synthetic', settings=config['scene'])
+        contact = scene.verify_navigation(asset=source, check_asset=True)
+        tiny = VehicleGeometry([[-.02,-.02],[.02,-.02],[.02,.02],[-.02,.02]], np.eye(4), source='test')
+        planning = load_config()
+        planning['safety_margin_m'] = .01
+        planner = Planner(planning, tiny)
+        captured = []
+        req = request('mapped', goal=[3.6, 2.53], algorithm='astar')
+        output = planner.query(req, scene=scene, asset=source, now=10., clock_domain='synthetic',
+                               on_mapped_grid=lambda grid, _: captured.append(grid))
+        self.assertEqual(output['status'], 'path_found', output['reason'])
+        self.assertEqual(output['reference_overlay']['current_occupied_added'], 1)
+        np.testing.assert_array_equal(np.argwhere(captured[0].layers['occupancy'] == 100), [[26, 32]])
+        repeated = planner.query(req, scene=scene, asset=source, now=10., clock_domain='synthetic')
+        self.assertTrue(repeated['reference_work_reused'])
+        self.assertTrue(repeated['costmap_reused'])
+        legacy_scan = GridSnapshot({k:v for k,v in scan.metadata.items() if k != 'map_evidence_window'},
+                                   {k:v for k,v in scan.layers.items() if k != 'map_evidence'})
+        legacy_scene = assemble_scene(legacy_scan, clock_domain='synthetic', settings=config['scene'])
+        legacy = planner.query(req, scene=legacy_scene, asset=source, now=10., clock_domain='synthetic')
+        self.assertEqual(legacy['reference_overlay']['projection'], 'positive_area_SE2_overlap_at_current_base')
+        self.assertGreater(legacy['reference_overlay']['current_occupied_added'], 1)
+        with ReferenceRuntime(planning, load_motion_config(), tiny, worker_factory=FakeWorker) as runtime:
+            def check(y):
+                return runtime._mapped_evidence_status(dict(request=req), scene, source, source.snapshot,
+                    np.array([[3.15, y, 0.], [3.4, y, 0.]]), contact)
+            self.assertEqual(check(2.53), 'free')
+            self.assertEqual(check(2.65), 'occupied')
+
+    def test_native_flat_overlay_preserves_person_contact_without_verified_background(self):
+        from perception.environment.person_objects import circle_view
+
+        person = dict(identity=['tracker', 0, 'a'], xy=[2.05, 2.05], radius_m=.3)
+        self.local.metadata.update(navigation_fusion=dict(method='flat_static_map'),
+            map_evidence_window=[0, 0, 60, 60],
+            person_objects=dict(method='tracked_person_circles', stamp_s=10., people_source='test',
+                                local_identity=['test', 0, 'odom'], objects=[person]))
+        self.local.layers['map_evidence'] = np.zeros((60, 60), np.uint8)
+        contact = circle_view(self.local, [person])
+        hard, _ = self.apply(local=contact)
+        self.assertEqual(hard.layers['occupancy'][20, 21], 100)
+        timed, report = reference_overlay(self.prior, self.local, self.local.layers['occupancy'],
+                                          np.eye(3), self.scene, people_contact=contact)
+        self.assertGreater(report['timed_people_cells'], 0)
+        self.assertEqual(timed.layers['occupancy'][20, 21], 0)
+        self.assertEqual(timed.layers['occupancy'][20, 20], 100)
+
+    def test_native_occlusion_probe_preserves_other_people_and_current_hits(self):
+        from navigation.planning.overlay import native_reference_overlay_cells
+        from perception.environment.flat_map import CURRENT_HIT
+        from perception.environment.person_objects import circle_view
+
+        hidden = dict(identity=['tracker', 0, 'a'], xy=[2.05, 2.05], radius_m=.3, current_only=True)
+        other = dict(identity=['tracker', 0, 'b'], xy=[4.05, 2.05], radius_m=.3)
+        self.local.metadata.update(navigation_fusion=dict(method='flat_static_map'),
+            map_evidence_window=[0, 0, 60, 60],
+            person_objects=dict(method='tracked_person_circles', stamp_s=10., people_source='test',
+                                local_identity=['test', 0, 'odom'], objects=[hidden, other]))
+        native = self.local.layers['map_evidence'] = np.zeros((60, 60), np.uint8)
+        native[20, 22] = CURRENT_HIT
+
+        def hits(local, **kwargs):
+            y, x, hit, *_ = native_reference_overlay_cells(self.prior, local, self.local, np.eye(3), **kwargs)
+            return set(zip(y[hit], x[hit]))
+
+        normal = hits(circle_view(self.local, [hidden, other]))
+        probe = hits(circle_view(self.local, [other]), person_objects=[other])
+        self.assertIn((20, 21), normal)
+        self.assertNotIn((20, 21), probe)
+        self.assertIn((20, 22), probe)
+        self.assertIn((20, 40), probe)
 
     def test_static_derived_free_cannot_recursively_supply_prior_unknowns(self):
         self.local.layers['occupancy'][20,20]=-1

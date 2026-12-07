@@ -5,6 +5,7 @@ import time
 from time import perf_counter
 import jsonschema
 from .async_model import AsyncModel
+from .assisted_passage import operator_status
 from .model import ModelTemporarilyUnavailable
 from .session import TERMINAL
 from ..tools.framework import Reply
@@ -119,10 +120,12 @@ class AgentLoop:
                 if on_tick is not None:
                     on_tick(self)
                 state = self.state
+                passage = operator_status(self.session, self.session.navigation.snapshot()) if state.get('assisted_passage') else {}
                 key = (state['status'], state['revision'], self.session.skill.record['status'],
-                       state.get('assistant_text'),state.get('reason'))
+                       state.get('assistant_text'),state.get('reason'),passage)
                 if key != previous:
-                    emit(dict(status=key[0], revision=key[1], navigation=key[2], reason=state['reason'],assistant_text=key[3]))
+                    emit(dict(status=key[0], revision=key[1], navigation=key[2], reason=state['reason'],assistant_text=key[3],
+                              **passage))
                     previous = key
                 if state['status'] in TERMINAL:
                     self.exit_reason = 'task_terminal'
@@ -149,6 +152,7 @@ class AgentLoop:
                         self.session.skill.record['status']=='held')
             if (self.session.skill.record['handle'] is not None and not final_hold or self.state['status'] == 'ready' or held_follow
                     or self.session.seating_pending is not None or
+                    self.state.get('assisted_passage') and self.state['status'] not in TERMINAL or
                     self.state.get('elevator_active') and self.state['status'] not in TERMINAL):
                 self.stop(reason=self.exit_reason)
             self.session._save('agent_run_finished', dict(reason=self.exit_reason))
@@ -176,6 +180,11 @@ class AgentLoop:
 
     def tick(self):
         s = self.session.tick()
+        if s.get('assisted_passage'):
+            if self.model.busy:
+                self.model.invalidate()
+                self.model.poll()
+            return s
         if self.before_model is not None:self.before_model(self)
         if not s.get('elevator_active') and (self.session.skill.record['association_waiting'] or
                 self.session.navigation.snapshot().get('environment_fault')):

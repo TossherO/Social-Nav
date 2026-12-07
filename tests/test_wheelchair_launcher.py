@@ -71,6 +71,14 @@ with pathlib.Path(os.environ['TEST_LAUNCH_LOG']).open('a') as out: out.write('ta
             self.assertEqual(obs[obs.index(flag)+1],exe[exe.index(flag)+1])
         self.assertEqual(self.calls(),'')
 
+    def test_outdoor_preset_is_shared_by_observation_and_execution(self):
+        for mode in ('observe','execute'):
+            result=self.run_script('scripts/interactive.sh',mode,'--floor','floor1_outdoors','--dry-run')
+            self.assertEqual(result.returncode,0,result.stderr)
+            command=shlex.split(result.stdout)
+            self.assertEqual(command[command.index('--config')+1],'outputs/perception/floor1_outdoors/official/scene.yaml')
+        self.assertEqual(self.calls(),'')
+
     def test_agent_observation_selects_floor_without_enabling_execution(self):
         for floor_args,preset in (((),'interactive.yaml'),
                                   (('--floor','floor2'),'interactive.yaml'),

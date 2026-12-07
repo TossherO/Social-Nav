@@ -53,8 +53,9 @@ def dispatch_structured(command, actor, consumed):
     state=session.state
     current=next_unfinished_goal(session.task_goals.goals)
     goal_id=None if current is None else current['requirement']['goal_id']
+    name=value['name'];text=value['text']
     handle=session.skill.record.get('handle') or {}
-    if value['name']=='arrived' and not handle and current is not None:
+    if name=='arrived' and not handle and current is not None:
         selected=(current.get('selected') or {}).get('handle')
         completed=session.skill.record.get('completed') or []
         if (selected is not None and getattr(session.navigation,'handle',None)==selected and completed and
@@ -65,7 +66,6 @@ def dispatch_structured(command, actor, consumed):
             type(value['revision']) is not int or value['revision']!=state['revision'] or
             value['goal_id']!=goal_id or value['call_id']!=handle.get('call_id')):
         return dict(event='operator_command',command_id=command_id,accepted=False,reason='task_or_goal_changed')
-    name=value['name'];text=value['text']
     if scope!='manual' and name in ('arrived','skip'):
         return dict(event='operator_command',command_id=command_id,accepted=False,reason='unavailable_in_'+scope)
     if name not in ('continue','pause','resume','cancel','arrived','review','answer','replace','skip'):
@@ -90,4 +90,5 @@ def dispatch(command, actor):
         if command.startswith(prefix) and command[len(prefix):].strip():
             actor.event(name, command[len(prefix):].strip())
             return
-    raise ValueError('continue / pause / resume / cancel / review / arrived / skip（手动模式） / answer 补充说明 / replace 新指令')
+    raise ValueError('continue / pause / resume / cancel / review / arrived / skip（手动模式） / '
+                     'answer 补充说明 / replace 新指令')

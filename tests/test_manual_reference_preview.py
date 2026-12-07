@@ -57,6 +57,32 @@ class ManualReferenceTests(unittest.TestCase):
         self.assertEqual(reference_request(handle,[3.,4.,.4],route,1,catalog)['goal'],[3.,4.])
         self.assertEqual(reference_request(handle,[3.,4.,.4],None,None,catalog)['goal'],[3.,4.])
 
+    def test_stitched_map_preview_receives_both_passage_guards_at_the_runtime_lease(self):
+        from decision.agent import CONFIG_DIR
+        from decision.agent.passage_site import NORTH_DOOR_SEGMENT, passage_keepout_segments
+        from decision.agent.tools.places import Catalog
+        from tests.test_agent_goals import stitched_catalog
+
+        base = Catalog.load(CONFIG_DIR/'simulation.json')
+        catalog = stitched_catalog(base)
+        handle = dict(call_id='call', task_id='task', goal_revision=2)
+        request = reference_request(handle, [4., 5.], None, None, catalog)
+        inbox = self.inbox()
+        inbox.asset = SimpleNamespace(
+            manifest=dict(snapshot_id=catalog.value['map_snapshot_id'], frame_id='map'),
+            passage_keepout_segments=passage_keepout_segments(catalog))
+        self.assertNotIn('map_keepout_segments', request)
+        self.assertTrue(inbox.manual_preview(dict(owner='call',request=request))['accepted'])
+        bound = inbox.manual_preview_snapshot()['request']
+        self.assertEqual(bound['map_keepout_segments'][0], [list(point) for point in NORTH_DOOR_SEGMENT])
+        for actual, expected in zip(bound['map_keepout_segments'][1], ([6.1015, 50.65632], [7.80296, 51.4792])):
+            for coordinate, expected_coordinate in zip(actual, expected):
+                self.assertAlmostEqual(coordinate, expected_coordinate)
+        self.assertNotIn('map_keepout_segment', bound)
+        other_map = Catalog(dict(catalog.value, map_snapshot_id='other-map'))
+        with self.assertRaisesRegex(ValueError, 'map_mismatch'):
+            inbox.manual_preview(dict(owner='call',request=reference_request(handle, [4., 5.], None, None, other_map)))
+
     def test_table_exclusion_survives_manual_start_retarget_and_preview_lease(self):
         from decision.agent.adapters.manual import ManualNavigation
 
@@ -130,13 +156,14 @@ class ManualReferenceTests(unittest.TestCase):
             status='reference_ready',reason=None,waiting={},start_evidence=None)),current=dict(as_of=9.9),
             reference=object(),display_map=None,reason=None,blocked=False,note_control=MagicMock(),drain_events=lambda:[])
         packet=dict(request=None,stamp_s=10.,clock_domain='runtime_live',feedback={},sequence_id=1,reason='no_active_goal')
-        controller=SimpleNamespace(result=None,clear=lambda:None)
+        controller=SimpleNamespace(result=None,clear=MagicMock())
         loop.controller=SimpleNamespace(controller=controller,clear=controller.clear,geometry=object(),
                                       motion={'state_max_age_s':.1},step=MagicMock(return_value=packet))
         preview=dict(owner='call',request=goal(),expires_mono=time.monotonic()+3.)
         if recovered:loop.manual_preview_key=(preview['owner'],preview['request']['request_id'],0)
         order=MagicMock()
         order.attach_mock(loop.reference.invalidate,'invalidate')
+        order.attach_mock(controller.clear,'clear')
         order.attach_mock(loop.reference.update,'update')
         state=SimpleNamespace(goal_evidence=object(),publish_control=MagicMock())
         loop.commands=SimpleNamespace(drain=lambda:[],manual_preview_snapshot=lambda:preview,agent_state=state)
@@ -152,7 +179,7 @@ class ManualReferenceTests(unittest.TestCase):
         self.assertIsNone(loop.error)
         if recovered:
             self.assertEqual(order.mock_calls[0].args,('environment_changed',))
-            self.assertEqual(order.mock_calls[1][0],'update')
+            self.assertEqual([call[0] for call in order.mock_calls[:3]], ['invalidate', 'clear', 'update'])
         self.assertEqual(loop.reference.update.call_args.args[0],preview['request'])
         self.assertIsNone(loop.controller.step.call_args.args[0])
         self.assertIsNone(loop.controller.step.call_args.args[3])

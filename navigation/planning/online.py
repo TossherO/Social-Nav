@@ -10,6 +10,7 @@ from perception.environment.context import fingerprint
 from perception.environment.scene import assemble_scene,latest_past,local_identity,snapshot_from_message
 from .motion import estimate_motion
 from .continuity import goal_binding
+from .map_keepout import SEGMENT_FIELDS, request_segments
 
 
 def planning_scene(snapshot,*,clock_domain,settings,people=None):
@@ -38,6 +39,10 @@ def goal_request(value, *, allow_local_approach=False):
         if value.get('mode')!='mapped':
             raise ValueError('A map keepout circle requires a mapped goal')
         validate_map_keepout_circle(value['map_keepout_circle'])
+    if any(field in value for field in SEGMENT_FIELDS):
+        if value.get('mode')!='mapped':
+            raise ValueError('Map keepout segments require a mapped goal')
+        request_segments(value)
     for key in ('request_id','task_id','frame_id'):
         if not isinstance(value.get(key),str) or not value[key]:raise ValueError('Missing '+key)
     if type(value.get('goal_revision')) is not int or value['goal_revision']<0:raise ValueError('Invalid goal_revision')
@@ -192,14 +197,14 @@ def run(args,planning,motion,geometry,settings):
     from rospy.numpy_msg import numpy_msg
     from social_nav_localization.msg import LocalizationState
     from perception.environment.layers import load_config
-    from perception.environment.storage import StaticEnvironmentMap
     from perception.mapping_localization.ros.context_node import state_row
+    from .inputs import load_input
     from .reference import ReferenceRuntime
     if 'current_obstacle_hits' not in EnvironmentGrid.__slots__:
         raise RuntimeError('Rebuild ROS environment messages for current obstacle hit evidence')
     rospy.init_node('social_nav_planning',disable_signals=False)
     clock='ros_sim_time' if rospy.get_param('/use_sim_time',False) else 'ros_time'
-    asset=StaticEnvironmentMap(args.static_map) if args.static_map else None
+    asset=load_input(static_map=args.static_map,catalog=args.catalog)[1] if args.static_map or args.catalog else None
     environment=load_config(args.environment_config)
     with ReferenceRuntime(planning,motion,geometry,settings) as runtime:
         bridge=PlanningBridge(runtime,geometry,motion,environment['scene'],asset=asset,clock_domain=clock)
@@ -240,7 +245,7 @@ def run(args,planning,motion,geometry,settings):
                 if changed or pose_key!=last_pose or mono-last_shadow>=direct_control.settings['period_s']:
                     packet=direct_control.step(bridge.request,bridge.scene,rows,reference,now=now,clock_domain=clock,mono=mono)
                     last_shadow=mono;last_pose=pose_key
-                    runtime.note_control(packet,monotonic_s=mono)
+                    runtime.note_control(packet)
                 result=direct_control.controller.result
                 if bridge.request is None or bridge.scene is None or (result is not None and
                         not 0<=now-result['input_binding']['as_of']<=motion['state_max_age_s']):result=None

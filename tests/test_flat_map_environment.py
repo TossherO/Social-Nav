@@ -1,13 +1,19 @@
 """Regression cases for the ordinary mapped runtime's two-dimensional evidence."""
 
+from pathlib import Path
+import tempfile
 from types import SimpleNamespace
 import unittest
 
 import numpy as np
+import yaml
 
-from perception.environment.flat_map import FlatMapEnvironment, FlatPrior, HARD, MANUAL_FREE, PENDING, STATIC_FREE
+from perception.environment.flat_map import (
+    CURRENT_HIT, RETAINED, FlatMapEnvironment, FlatPrior, HARD, MANUAL_FREE, PENDING, STATIC_FREE,
+)
 from perception.environment.layers import GridSnapshot, load_config
-from perception.environment.scene import assemble_scene
+from perception.environment.scene import SceneInputs, assemble_scene
+from perception.environment.storage import StaticEnvironmentMap, content_hash
 
 
 def flat_asset(*, future=False, ramp=False, edit=None, width=40):
@@ -58,6 +64,76 @@ class FlatEnvironmentTest(unittest.TestCase):
     def setUp(self):
         self.config = load_config()
         self.config['window_m'] = 4.
+
+    def test_native_evidence_uses_full_asset_indices_and_survives_scene_recording(self):
+        static = flat_asset(width=44).snapshot
+        padding = ((16, 14), (23, 30))
+        exterior = dict(occupancy=-1, ground_z=np.nan, last_observed=np.nan)
+        layers = {name: np.pad(values, padding, constant_values=exterior.get(name, 0))
+                  for name, values in static.layers.items()}
+        metadata = dict(static.metadata, origin_xy=[-4.3, -3.6], shape=list(layers['occupancy'].shape))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root/'layers.npz'
+            GridSnapshot(metadata, layers).save(path)
+            (root/'manifest.yaml').write_text(yaml.safe_dump(dict(
+                kind='static_environment', time_scope='offline_final_prior', frame_id='map', snapshot_id='static',
+                layers_sha256=content_hash(path))))
+            asset = StaticEnvironmentMap(root)
+            self.assertEqual(asset.navigation_window, (13, 6, 77, 66))
+            engine = FlatMapEnvironment(asset, self.config)
+            before = update(engine, 2., [[.65, .15, -.7]])
+            after = update(engine, 2.1)
+            x0, y0, x1, y1 = before.metadata['map_evidence_window']
+            evidence = before.layers['map_evidence']
+            self.assertEqual((x0, y0, x1, y1), asset.navigation_window)
+            self.assertEqual(evidence.shape, (y1-y0, x1-x0))
+            self.assertEqual(evidence.dtype, np.uint8)
+            self.assertFalse(evidence.flags.writeable)
+            self.assertEqual(evidence[37-y0, 49-x0], CURRENT_HIT)
+            self.assertEqual(after.layers['map_evidence'][37-y0, 49-x0], RETAINED)
+            self.assertEqual(np.count_nonzero(evidence), 1)
+            from perception.environment.context import crop_map
+            with self.assertRaisesRegex(ValueError, 'local grid coordinates'):
+                crop_map(before, [0.,0.,.5,.5], frame='odom', layers=['map_evidence'])
+            scene = assemble_scene(before, clock_domain='runtime_live', settings=self.config['scene'])
+            scene.save(root/'scene')
+            loaded = SceneInputs.load(root/'scene')
+            np.testing.assert_array_equal(loaded.geometry.layers['map_evidence'], evidence)
+            for name in ('checked', 'cached'):
+                collision = loaded.verify_navigation(asset=asset, check_asset=True)
+                path = root/f'{name}.npz'
+                collision.save(path)
+                restored = GridSnapshot.load(path)
+                np.testing.assert_array_equal(restored.layers['occupancy'], before.layers['navigation_occupancy'])
+                self.assertNotIn('map_evidence_window', restored.metadata)
+
+    def test_native_evidence_validation_and_legacy_scene(self):
+        asset = flat_asset(width=44)
+        grid = update(FlatMapEnvironment(asset, self.config), 2., [[.65, .15, -.7]])
+
+        def scene(metadata, layers):
+            return assemble_scene(GridSnapshot(metadata, layers).with_immutable_layers(),
+                                  clock_domain='runtime_live', settings=self.config['scene'])
+
+        x0, y0, x1, y1 = grid.metadata['map_evidence_window']
+        shifted = dict(grid.metadata, map_evidence_window=[x0+1, y0, x1+1, y1])
+        with self.assertRaisesRegex(ValueError, 'static raster'):
+            scene(shifted, grid.layers).verify_navigation(asset=asset, check_asset=True)
+        native = grid.layers['map_evidence']
+        for evidence, reason in ((native.T, 'disagrees'), (native.astype(np.int8), 'disagrees'),
+                                 (np.full_like(native, STATIC_FREE), 'code')):
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                scene(grid.metadata, dict(grid.layers, map_evidence=evidence)).verify()
+        changed = dict(grid.layers, map_evidence=np.zeros_like(native))
+        with self.assertRaisesRegex(ValueError, 'local navigation projection'):
+            scene(grid.metadata, changed).verify_navigation(asset=asset, check_asset=True)
+        metadata, layers = grid.metadata.copy(), grid.layers.copy()
+        del layers['map_evidence']
+        with self.assertRaisesRegex(ValueError, 'disagrees'):
+            scene(metadata, layers).verify()
+        del metadata['map_evidence_window']
+        scene(metadata, layers).verify_navigation(asset=asset, check_asset=True)
 
     @staticmethod
     def people(stamp, x):
@@ -362,7 +438,11 @@ class FlatEnvironmentTest(unittest.TestCase):
             update(engine,t,[[.65,.05,-.7]])
         invalid = update(engine,2.3,valid=False)
         self.assertTrue((invalid.layers['occupancy'] == -1).all())
-        self.assertEqual(cell(update(engine,2.4,generation=1),.65), 0)
+        self.assertNotIn('map_evidence', invalid.layers)
+        self.assertNotIn('map_evidence_window', invalid.metadata)
+        reacquired = update(engine,2.4,generation=1)
+        self.assertEqual(cell(reacquired,.65), 0)
+        self.assertFalse(reacquired.layers['map_evidence'].any())
 
     def test_reset_does_not_carry_crossings_into_a_new_association(self):
         engine = self.confirmed_heights((.3,1.2))
@@ -402,19 +482,19 @@ class FlatEnvironmentTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             assemble_scene(grid,clock_domain='runtime_live',settings=self.config['scene']).verify()
 
-    def test_manual_floor_uses_connected_survey_not_display_estimate(self):
+    def test_explicit_manual_free_does_not_require_neighboring_ground(self):
         target = (20,32)
         def edit(layers):
             layers['manual_edit'][target] = True
             layers['ground_support'][target] = False
             layers['ground_estimated'][target] = True
-            layers['ground_z'][target] = 1.5
+            layers['ground_z'][target] = .075
             layers['last_observed'][target] = np.nan
 
         asset = flat_asset(edit=edit)
         self.assertFalse(asset.flat_prior.trusted[target])
         self.assertFalse(asset.flat_prior.measured[target])
-        self.assertEqual(asset.flat_prior.floor[target],0.)
+        self.assertEqual(asset.flat_prior.floor[target],asset.snapshot.layers['ground_z'][target])
         grid = update(FlatMapEnvironment(asset,self.config),2.)
         self.assertEqual(cell(grid,1.25,field='navigation_source'),MANUAL_FREE)
         self.assertTrue(np.isnan(cell(grid,1.25,field='navigation_source_stamp')))
@@ -426,11 +506,37 @@ class FlatEnvironmentTest(unittest.TestCase):
             edit(layers)
             layers['occupancy'][:,30] = 100
             layers['ground_support'][:,31:] = False
-        blocked = flat_asset(edit=separated)
-        self.assertFalse(blocked.flat_prior.manual[target])
-        self.assertEqual(cell(update(FlatMapEnvironment(blocked,self.config),2.),1.25),-1)
+        isolated = flat_asset(edit=separated)
+        engine = FlatMapEnvironment(isolated,self.config)
+        grid = update(engine,2.)
+        self.assertEqual(cell(grid,1.25,field='navigation_source'), MANUAL_FREE)
+        self.assertEqual(cell(grid,1.05,field='navigation_source'), HARD)
+        self.assertEqual(cell(grid,1.15), -1)
+        from perception.environment.footprint_evidence import prepare_footprint_evidence
+        body = np.array([[1.22,.02],[1.28,.02],[1.28,.08],[1.22,.08]])
+        for stamp,points,expected in ((2.1,[],'free'),(2.2,[[1.25,.05,-.5]],'occupied'),
+                                     (2.3,[[1.25,.05,-1.3],[1.26,.05,-1.3]],'occupied')):
+            grid = update(engine,stamp,points)
+            scene = assemble_scene(grid,clock_domain='runtime_live',settings=self.config['scene'])
+            evidence = prepare_footprint_evidence(scene,isolated)
+            self.assertEqual(evidence.status(body,0.),expected)
+        self.assertTrue(cell(grid,1.25,field='ground_conflict'))
 
-    def test_manual_floor_rejects_an_elevation_jump_and_future_neighbor(self):
+    def test_loading_preserves_saved_heights_and_missing_cells(self):
+        def edit(layers):
+            layers['ground_z'][10,10:13] = [.45,np.nan,-.35]
+            layers['ground_support'][10,11] = False
+            layers['ground_scan_unreliable'] = np.zeros_like(layers['ground_support'])
+            layers['ground_scan_unreliable'][10,12] = True
+        asset = flat_asset(edit=edit)
+        saved = asset.snapshot.layers['ground_z']
+        np.testing.assert_array_equal(asset.flat_prior.floor,saved)
+        self.assertTrue(np.shares_memory(saved,asset.flat_prior.floor))
+        self.assertFalse(asset.flat_prior.floor.flags.writeable)
+        self.assertFalse(asset.flat_prior.measured[10,11])
+        self.assertFalse(asset.flat_prior.measured[10,12])
+
+    def test_manual_free_uses_its_own_saved_height_and_respects_map_time(self):
         target = (20,32)
         def edit(layers):
             layers['manual_edit'][target] = True
@@ -438,15 +544,26 @@ class FlatEnvironmentTest(unittest.TestCase):
             layers['ground_z'][target] = .45
             layers['last_observed'][target] = np.nan
         stepped = flat_asset(edit=edit)
-        self.assertFalse(stepped.flat_prior.manual[target])
+        self.assertTrue(stepped.flat_prior.manual[target])
+        self.assertAlmostEqual(stepped.flat_prior.floor[target], .45)
 
         def future_floor(layers):
             edit(layers)
-            layers['ground_z'][target] = np.nan
+            layers['ground_z'][target] = .02
             layers['last_observed'][:,26:] = 3.
             layers['last_observed'][target] = np.nan
         newer = flat_asset(edit=future_floor)
         engine = FlatMapEnvironment(newer,self.config)
         self.assertTrue(newer.flat_prior.manual[target])
+        self.assertEqual(cell(update(engine,2.),1.25,field='navigation_source'),MANUAL_FREE)
+        newer.snapshot.metadata['stamp_s'] = 3.
+        newer.flat_prior = FlatPrior.prepare(newer.snapshot)
+        engine = FlatMapEnvironment(newer,self.config)
         self.assertEqual(cell(update(engine,2.),1.25),-1)
         self.assertEqual(cell(update(engine,3.),1.25,field='navigation_source'),MANUAL_FREE)
+
+        def missing_floor(layers):
+            edit(layers)
+            layers['ground_z'][target] = np.nan
+        no_height = flat_asset(edit=missing_floor)
+        self.assertEqual(cell(update(FlatMapEnvironment(no_height,self.config),2.),1.25),-1)

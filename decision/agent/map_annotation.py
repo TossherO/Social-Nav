@@ -137,7 +137,7 @@ def simplified_chinese_font():
         return _SIMPLIFIED_FONT
     from matplotlib import font_manager
     collection=Path('/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc')
-    if collection.is_file():
+    if collection.is_file() and hasattr(font_manager.fontManager, 'addfont'):
         directory=None
         try:
             from fontTools.ttLib import TTFont
@@ -159,9 +159,10 @@ def simplified_chinese_font():
             warnings.warn('无法加载 Noto 简体中文字体：'+str(error),RuntimeWarning)
     fallback=Path('/usr/share/fonts/truetype/arphic/ukai.ttc')
     if fallback.is_file():
-        font_manager.fontManager.addfont(str(fallback))
+        if hasattr(font_manager.fontManager, 'addfont'):
+            font_manager.fontManager.addfont(str(fallback))
         name=font_manager.FontProperties(fname=str(fallback)).get_name()
-        if name=='AR PL UKai CN':
+        if name=='AR PL UKai CN' and any(entry.name==name for entry in font_manager.fontManager.ttflist):
             _SIMPLIFIED_FONT=name
             return name
     warnings.warn('未找到简体中文字体，地图标注文字可能显示异常',RuntimeWarning)

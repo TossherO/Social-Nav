@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import time
 import numpy as np
-from .footprint import swept_check,wrap
+from .footprint import polygon_status,swept_check,wrap
 
 ROOT=Path(__file__).resolve().parents[2]
 DEFAULT_LIBRARY=ROOT/'outputs/navigation/build/libsocial_nav_collision_cuda.so'
@@ -141,13 +141,14 @@ class SweepChecker:
             roots,a,b=ids[pending],left[pending],right[pending]
         return batches,enclosures
 
-    def check(self,snapshot,geometry,poses,margin,max_samples,*,binding,budget=None):
+    def check(self,snapshot,geometry,poses,margin,max_samples,*,binding,budget=None,polygon_check=polygon_status):
         began=time.perf_counter()
         if budget is not None and not budget.check():
             return dict(status='budget_exceeded',checked_samples=0,timing_ms=dict(enclosures=0.,cpu_fallback=0.))
         poses=np.asarray(poses,float)
         if len(poses)<2 or len(poses)>max_samples:
-            return swept_check(snapshot,geometry,poses,margin,max_samples,prefix=False,budget=budget)
+            return swept_check(snapshot,geometry,poses,margin,max_samples,prefix=False,budget=budget,
+                               polygon_check=polygon_check)
         self._grid(snapshot,binding)
         turn=wrap(np.diff(poses[:,2]));delta=np.diff(poses[:,:2],axis=0)
         mids=np.c_[(poses[:-1,:2]+poses[1:,:2])/2,poses[:-1,2]+turn/2]
@@ -156,7 +157,8 @@ class SweepChecker:
         refinement_batches=refinement_enclosures=0
         if self.backend=='cuda':
             certified=self._cuda_batch(snapshot,polygons,margins)==0
-            refinement_batches,refinement_enclosures=self._refine(snapshot,geometry,poses,margin,certified,max_samples,budget)
+            if polygon_check is polygon_status:
+                refinement_batches,refinement_enclosures=self._refine(snapshot,geometry,poses,margin,certified,max_samples,budget)
         else:
             r=snapshot.metadata['resolution'];origin=np.asarray(snapshot.metadata['origin_xy'])
             low=np.floor((polygons.min(1)-margins[:,None]-origin)/r).astype(int)
@@ -177,7 +179,8 @@ class SweepChecker:
                 timing_ms=dict(enclosures=enclosure_ms,cpu_fallback=0.),reused_segments=int(certified[1:].sum()),**refinement)
         if self.metrics is not None:self.metrics.event('exact_cpu_adaptive_sweep_fallback')
         began=time.perf_counter()
-        result=swept_check(snapshot,geometry,poses,margin,max_samples,prefix=False,certified=certified,budget=budget)
+        result=swept_check(snapshot,geometry,poses,margin,max_samples,prefix=False,certified=certified,budget=budget,
+                           polygon_check=polygon_check)
         return dict(result,batch_certificate=self.backend,adaptive_fallback=True,
             timing_ms=dict(enclosures=enclosure_ms,cpu_fallback=(time.perf_counter()-began)*1000),
             reused_segments=int(certified[1:].sum()),**refinement)

@@ -423,7 +423,7 @@ class NavigationSkill:
         self._emit('navigation_association_recovered')
         return True
 
-    def tick(self):
+    def tick(self, *, allow_disarmed_idle=False):
         r = self.record
         try:
             feedback = self.navigation.tick()
@@ -448,9 +448,11 @@ class NavigationSkill:
                 r['status']!='stopping'):
             r.update(status='stopping',reason=follow.get('reason') or 'follow_failed',pending_completion=None)
             self._emit('follow_failed_stopping')
-        if (self.navigation.scope == 'live' and
-                (feedback.get('chassis_state') != 'armed' or feedback.get('chassis_status_fresh') is not True) and
-                not r['context_lost']):
+        idle_disarmed = (allow_disarmed_idle and r['handle'] is None and feedback.get('goal_idle') is True and
+                         feedback.get('chassis_state') == 'disarmed')
+        if (self.navigation.scope == 'live' and not r['context_lost'] and
+                (feedback.get('chassis_status_fresh') is not True or
+                 (feedback.get('chassis_state') != 'armed' and not idle_disarmed))):
             r.update(context_lost=True, reason='chassis_disarmed_or_status_unavailable')
             if r['handle'] is not None and r['status'] != 'stopping':
                 self.cancel(reason=r['reason'])

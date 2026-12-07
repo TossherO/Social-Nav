@@ -2,6 +2,7 @@
 import copy
 import math
 from interfaces.runtime import source_stamp_ns
+from navigation.planning.map_keepout import SEGMENT_FIELDS
 from perception.environment.context import fingerprint
 from .. import ROOT
 
@@ -403,6 +404,10 @@ class RuntimeShadowNavigation:
         self.handle, self.request, self.cancel_requested = copy.deepcopy(handle), request, False
         self.follow_active=False
         ack = self.client.exchange('goal', request)
+        if ack.get('accepted') is True:
+            for key in SEGMENT_FIELDS:
+                if key in ack:
+                    self.request[key] = copy.deepcopy(ack[key])
         return dict(accepted=ack.get('accepted') is True, handle=copy.deepcopy(handle), executable=False, execution_feedback=False)
 
     def cancel(self, handle):
@@ -471,6 +476,17 @@ class RuntimeLiveNavigation(RuntimeShadowNavigation):
         if ack.get('accepted') is not True:
             raise ValueError('Runtime hold was not accepted')
 
+    def release_passage_execution(self, handle, feedback):
+        if handle is None:
+            self.client.release_idle_execution(arm_revision=feedback['chassis_arm_revision'],
+                                               map_binding=feedback['map_binding'])
+        else:
+            self.cancel(handle)
+
+    def clear_passage_target(self):
+        self.handle = self.request = None
+        self.cancel_requested = self.follow_active = False
+
     def retarget(self,place,old_handle,new_handle):
         if self.handle!=old_handle or self.cancel_requested or self.follow_active or 'route_waypoints' in self.request:
             raise ValueError('Live target no longer active')
@@ -478,6 +494,9 @@ class RuntimeLiveNavigation(RuntimeShadowNavigation):
         request.update(goal_revision=new_handle['goal_revision'],goal=copy.deepcopy(place['pose']))
         ack=self.client.exchange('retarget',dict(previous_revision=old_handle['goal_revision'],goal=request))
         if ack.get('accepted') is not True:raise ValueError('Retarget was not accepted')
+        for key in SEGMENT_FIELDS:
+            if key in ack:
+                request[key] = copy.deepcopy(ack[key])
         self.handle,self.request=copy.deepcopy(new_handle),request
         return dict(accepted=True,handle=copy.deepcopy(new_handle),execution_feedback=False)
 
@@ -527,8 +546,9 @@ class RuntimeLiveNavigation(RuntimeShadowNavigation):
         cancellation=control.get('cancelled_request') or {}
         cancelled = bool(result.get('proposal_cancelled') or failed_follow and not active and
                          cancellation==follow.get('cancelled_request'))
-        idle = self.handle is None and not active and not owner
-        feedback = (control.get('idle_feedback') if cancelled or idle else control.get('feedback')) or {}
+        goal_idle = not active and not owner
+        idle = self.handle is None and goal_idle
+        feedback = (control.get('idle_feedback') if cancelled or goal_idle else control.get('feedback')) or {}
         velocity = feedback.get('velocity')
         settings = self.tracking
         stopped = (isinstance(velocity, list) and len(velocity) == 2 and
@@ -568,6 +588,7 @@ class RuntimeLiveNavigation(RuntimeShadowNavigation):
                       idle_stop_observation=bool(idle and stopped and enabled and not result['input_stale']),
                       stop_reason=follow.get('reason') if failed_follow else None,
                       chassis_state=chassis.get('state'),chassis_status_fresh=chassis.get('status_fresh') is True,
+                      chassis_arm_revision=chassis.get('arm_revision'),goal_idle=goal_idle,
                       planning_status=control.get('planning_status'),planning_reason=control.get('planning_reason'),
                       planning_observation=planning,
                       goal=dict(task_id=evidence.get('task_id'),goal_revision=evidence.get('goal_revision')) if arrival else None,

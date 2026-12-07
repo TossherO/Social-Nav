@@ -196,7 +196,7 @@ class VehicleExecutionConfigTests(unittest.TestCase):
         from navigation.safety.guard import LocalSafety
         geometry,motion,_=self.load(self.profile())
         planning=planning_config()
-        dwa=DwaController(planning,motion,geometry,execution=True)
+        dwa=DwaController(planning,motion,geometry)
         guard=LocalSafety(geometry,motion,planning['safety_margin_m'],execution=True)
         self.assertEqual(guard.settings['prediction_s'],0.3)
         self.assertEqual(dwa.settings['prediction_s'],0.5)

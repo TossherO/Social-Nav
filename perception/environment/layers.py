@@ -12,6 +12,8 @@ from .obstacle_memory import OBSTACLE_TIMING_DEFAULTS
 
 
 STATIC_FILTER_MODES = ('geometric', 'none')
+MAP_EVIDENCE_LAYER = 'map_evidence'
+MAP_EVIDENCE_WINDOW = 'map_evidence_window'
 
 
 def validate_current_policy(config):
@@ -114,6 +116,29 @@ def _immutable_layer(values):
     return np.frombuffer(values.tobytes(order='C'), values.dtype).reshape(values.shape)
 
 
+def map_evidence_shape(window):
+    """Return array dimensions for a half-open window in full static-map indices."""
+    if (not isinstance(window, (list, tuple)) or len(window) != 4
+            or any(type(index) is not int for index in window)):
+        raise ValueError('Invalid map evidence window')
+    x0, y0, x1, y1 = window
+    if not 0 <= x0 < x1 or not 0 <= y0 < y1:
+        raise ValueError('Invalid map evidence window')
+    return y1-y0, x1-x0
+
+
+def map_evidence_window(metadata, layers):
+    """Validate the row-major evidence layer and return its source raster indices."""
+    if MAP_EVIDENCE_WINDOW not in metadata and MAP_EVIDENCE_LAYER not in layers:
+        return None
+    window = metadata.get(MAP_EVIDENCE_WINDOW)
+    shape = map_evidence_shape(window)
+    evidence = layers.get(MAP_EVIDENCE_LAYER)
+    if evidence is None or evidence.shape != shape or evidence.dtype != np.uint8:
+        raise ValueError('Map evidence layer disagrees with its window')
+    return tuple(window)
+
+
 @dataclass(frozen=True)
 class GridSnapshot:
     """Array container shared by maps and views; metadata identifies the role."""
@@ -145,8 +170,9 @@ class GridSnapshot:
             # NpzFile materializes each array; closing it does not invalidate them.
             layers = {key: _immutable_layer(data[key]) for key in data.files if key != 'metadata'}
         shape = tuple(metadata['shape'])
-        if not layers or any(array.shape != shape for array in layers.values()):
+        if not layers or any(array.shape != shape for name, array in layers.items() if name != MAP_EVIDENCE_LAYER):
             raise ValueError('Map layer dimensions disagree with metadata')
+        map_evidence_window(metadata, layers)
         return cls(metadata, layers)
 
 

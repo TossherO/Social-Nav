@@ -1,6 +1,8 @@
 """Fixed navigation windows derived from immutable static map packages."""
 from pathlib import Path
+import json
 import tempfile
+import threading
 import unittest
 
 import numpy as np
@@ -85,11 +87,82 @@ class FixedNavigationExtentTests(unittest.TestCase):
             with self.subTest(window=window), self.assertRaises(ValueError):
                 StaticEnvironmentMap(self.path, navigation_window=window)
 
+    def test_registered_ramp_requires_matching_catalog_even_for_direct_runtime(self):
+        from runtime.static_map import load_static_map
+
+        scene = self.path/'scene.yaml'
+        catalog = self.path/'semantics.json'
+        self.path = self.path/'raster'
+        self.path.mkdir()
+        self.save_map()
+        polygon = [[-4., 7.6], [-2., 7.6], [-3., 9.]]
+        annotation = dict(frame_id='map', floor_id='test', map_snapshot_id='fixed:source',
+                          places=[], regions=[dict(region_id='r', name='斜坡', polygon=polygon)])
+        catalog.write_text(json.dumps(annotation))
+        preset = dict(static_map=str(self.path), catalog=str(catalog), ramp_regions=['r'])
+        scene.write_text(yaml.safe_dump(preset))
+        for selected in (None, catalog):
+            asset = load_static_map(self.path, selected)
+            np.testing.assert_array_equal(asset.ramp_polygons[0], polygon)
+            self.assertFalse(asset.ramp_polygons[0].flags.writeable)
+        with self.assertRaisesRegex(ValueError, 'differ from the deployed'):
+            load_static_map(self.path, catalog, ramp_regions=[])
+        with self.assertRaisesRegex(ValueError, 'catalog differs'):
+            load_static_map(self.path, self.path/'other.json')
+        scene.write_text(yaml.safe_dump(dict(preset, ramp_regions=['missing'])))
+        with self.assertRaisesRegex(ValueError, 'Missing registered ramp'):
+            load_static_map(self.path)
+        scene.write_text(yaml.safe_dump(preset))
+        catalog.write_text(json.dumps(dict(annotation, map_snapshot_id='different')))
+        with self.assertRaisesRegex(ValueError, 'map asset do not match'):
+            load_static_map(self.path)
+
     def test_unknown_map_keeps_its_extent_even_with_off_map_annotation(self):
         self.save_map(known=False, origin=(-4.7, -5.1), resolution=.1)
         asset = StaticEnvironmentMap(self.path, navigation_annotations=dict(points=[dict(pose=[20., 10.])]))
         self.assertEqual(asset.navigation_window, (0, 0, 36, 28))
         self.assertEqual(asset.navigation_snapshot.metadata['origin_xy'], asset.snapshot.metadata['origin_xy'])
+
+    def test_stitched_map_binds_both_passages_before_accepting_rviz_and_agent_goals(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        from runtime.static_map import load_static_map
+        from runtime.command import CommandInbox
+        from decision.agent.passage_site import NORTH_DOOR_ID, RIDGE_ID
+
+        self.save_map(origin=(0., 0.), resolution=2.)
+        door = dict(place_id=NORTH_DOOR_ID, name='北门', reference='base_link', pose=[8., 16.4])
+        strip = dict(region_id=RIDGE_ID, name='地面凸起', polygon=[[6., 50.], [8., 50.], [8., 50.3], [6., 50.3]])
+        catalog = self.path/'labels.json'
+        data = dict(scope='development_prior', floor_id='floor1', frame_id='map', map_snapshot_id='fixed:source',
+                    places=[door], regions=[strip])
+        with patch('decision.agent.passage_site.NORTH_DOOR_MAP_SNAPSHOT_ID', 'fixed:source'), \
+                patch('decision.agent.passage_site.NORTH_DOOR_LOCALIZATION_MAP_ID', None):
+            with self.assertRaisesRegex(ValueError, 'semantic catalog'):
+                load_static_map(self.path)
+            catalog.write_text(json.dumps(dict(data, regions=[])))
+            with self.assertRaisesRegex(ValueError, 'assisted passage annotations'):
+                load_static_map(self.path, catalog)
+            catalog.write_text(json.dumps(data))
+            asset = load_static_map(self.path, catalog)
+        self.assertEqual(len(asset.passage_keepout_segments), 2)
+        self.assertEqual(asset.passage_keepout_segments[1], ((6., 50.15), (8., 50.15)))
+        inbox = CommandInbox.__new__(CommandInbox)
+        inbox.asset = asset
+        inbox.lock = threading.Lock()
+        inbox.pending = []
+        inbox.session = inbox.agent_owner = inbox.direct_goal_owner = None
+        inbox.safety = SimpleNamespace(command=lambda *_: None)
+        for direct in (True, False):
+            incoming = dict(request_id='test', task_id='test', goal_revision=1, frame_id='map', mode='mapped',
+                            target_reference='base_link', goal=[8., 15.], map_snapshot_id='fixed:source',
+                            map_keepout_segment=[[0., 0.], [1., 0.]])
+            result = inbox.offer('goal', incoming, direct_rviz=direct)
+            self.assertEqual(len(result['map_keepout_segments']), 3)
+            self.assertNotIn('map_keepout_segments', incoming)
+            self.assertEqual(inbox._bind_passage_keepouts(result), result)
+        with self.assertRaisesRegex(ValueError, 'map_mismatch'):
+            inbox.offer('goal', dict(incoming, map_snapshot_id='other'))
 
     def test_decimal_grid_lines_do_not_add_a_cell_to_one_metre_padding(self):
         self.save_map(origin=(-.6, -.8), resolution=.1)

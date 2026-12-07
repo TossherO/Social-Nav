@@ -83,6 +83,8 @@ def algorithm_config(*,mode,source_run=None,map_directory=None,pose=None,pose_fi
     roll=config.setdefault('roll',{});roll['localizationMode']=mode=='localization'
     if mode!='localization':
         roll.pop('localization_coverage',None)
+    if mode != 'localization' or map_directory is not None:
+        roll.pop('localizationSlopePatches', None)
     if mode=='localization':
         if map_directory is not None and source_run is not None and pose is None and pose_file is None:
             raise ValueError('A map override requires an explicitly bound pose or pose file')

@@ -4,6 +4,7 @@ import math
 import numpy as np
 from navigation.control.tracking import load_config
 from perception.environment.context import fingerprint
+from ..passage_site import NORTH_DOOR_ID, RIDGE_ID, passage_sites
 from ..tools.framework import GOAL_VALIDATOR, REGISTRATION_GOAL_VALIDATOR
 from .elevator_links import LIVE_ELEVATOR_DEPARTURES
 
@@ -11,6 +12,37 @@ MAX_VISUAL_ADJUSTMENTS = 2
 DEFAULT_NEARBY_STOP_DISTANCE_M = .75
 EXACT_POINT_TOLERANCE_M = 1e-6
 ELEVATOR_WAITING_GOAL_ID = 'elevator-waiting-area'
+LEGACY_PASSAGE_WAITING_GOAL_IDS = {NORTH_DOOR_ID: 'north-door-waiting-area'}
+
+
+def _system_goal_id_matches(goal_id, base_id):
+    return goal_id == base_id or (goal_id.startswith(base_id+'-') and goal_id[len(base_id)+1:].isdigit())
+
+
+def _verify_dining_passage(goals, initial_floor):
+    """Check each explicitly registered north door–junction 1–cafeteria leg in either direction."""
+    previous = None
+    junction = ridge = False
+    for goal in goals:
+        requirement = goal['requirement']
+        stage = requirement.get('stage_type')
+        if requirement.get('floor_id', initial_floor) != 'floor1' or stage == 'elevator':
+            previous = None
+            junction = ridge = False
+            continue
+        target = requirement['target_id']
+        if stage == 'assisted_passage' and target == RIDGE_ID:
+            ridge = True
+        elif target in (NORTH_DOOR_ID, RIDGE_ID) and stage != 'assisted_passage':
+            continue
+        for site in (target, *requirement.get('checkpoints', [])):
+            if site == 'a-04-1':
+                junction = True
+            elif site in (NORTH_DOOR_ID, 'p-02-3'):
+                if previous is not None and site != previous and junction and not ridge:
+                    raise ValueError('经路口1连接北门与食堂的路线缺少地面凸起人工通行阶段')
+                previous = site
+                junction = ridge = False
 
 
 def user_quoted(quote, messages):
@@ -36,7 +68,7 @@ def normalize_registration(goal):
     stage=goal['stage']
     navigation=stage in ('point','region','reference','route','sequence')
     target=goal.get('target',{})
-    if not navigation and target:
+    if not navigation and stage != 'assisted_passage' and target:
         raise ValueError('A skill stage cannot supply a navigation target')
     if stage=='sequence':
         if set(target)!={'checkpoints'}:
@@ -50,12 +82,15 @@ def normalize_registration(goal):
     elif stage in ('reference','route'):
         if set(target)-{'id'}:
             raise ValueError('Reference or route target may contain only an annotation ID')
+    elif stage == 'assisted_passage':
+        if set(target) != {'id'}:
+            raise ValueError('Assisted passage requires only a registered passage target ID')
     result=dict(goal_id=goal['goal_id'],kind=stage if navigation else 'skill',
                 target_id=target.get('id',''),description=goal['description'])
     if not navigation:result['stage_type']=stage
     for key in ('position','checkpoints'):
         if key in target:result[key]=copy.deepcopy(target[key])
-    for key in ('floor_id','to_floor','table_id','monitor','execution_notes'):
+    for key in ('floor_id','to_floor','exit_side','table_id','monitor','execution_notes'):
         if key in goal:result[key]=copy.deepcopy(goal[key])
     conditions=goal.get('conditions',{})
     for key in ('initial_yaw','required_yaw','facing','max_distance_m','nearby_stop','robot_inside_region_id','wait_after'):
@@ -129,19 +164,25 @@ class TaskGoals:
                 tools=['observe_scene']
             elif stage=='follow':
                 tools=['select_follow_target','start_local_task']
+            elif stage=='assisted_passage':
+                tools=[]
             else:
                 tools=['start_local_task']
-            tools.append('complete_subtask')
+            if stage != 'assisted_passage':
+                tools.append('complete_subtask')
             plan=dict(req,stage_type=stage,execution_tools=tools,monitor=self.monitor_for(req))
             if goal.get('elevator_departure_for'):
                 plan['source']='system_elevator_waiting_area'
+            if goal.get('assisted_passage_for'):
+                plan['assisted_passage_for']=goal['assisted_passage_for']
             plans.append(plan)
         return plans
 
-    def __init__(self, catalog, *, floor_catalogs=None, live_elevator=False):
+    def __init__(self, catalog, *, floor_catalogs=None, live_elevator=False, assisted_passage_enabled=True):
         self.catalog = catalog
         self.floor_catalogs = dict(floor_catalogs or {catalog.value.get('floor_id'):catalog})
         self.live_elevator = live_elevator
+        self.assisted_passage_enabled = assisted_passage_enabled
         if self.floor_catalogs.get(catalog.value.get('floor_id')) is not catalog:
             raise ValueError('Current catalog must be registered under its floor identity')
         if any(floor!=item.value.get('floor_id') for floor,item in self.floor_catalogs.items()):
@@ -156,7 +197,7 @@ class TaskGoals:
         self.catalog.require_complete()
         if self.goals:
             raise ValueError('Task requirements already recorded; replace the instruction before changing them')
-        if not isinstance(goals, list) or not 1 <= len(goals) <= 17:
+        if not isinstance(goals, list) or not 1 <= len(goals) <= 32:
             raise ValueError('Use one to sixteen ordered requirements')
         normalized=[]
         for index,goal in enumerate(goals):
@@ -183,9 +224,7 @@ class TaskGoals:
                 approach = dict(kind='region',target_id=region,floor_id=source,description='乘梯前到来源楼层电梯等候区停稳')
                 previous = registered[-1]['requirement'] if registered else {}
                 previous_id = previous.get('goal_id','')
-                canonical_id = (previous_id == ELEVATOR_WAITING_GOAL_ID or
-                                previous_id.startswith(ELEVATOR_WAITING_GOAL_ID+'-') and
-                                previous_id[len(ELEVATOR_WAITING_GOAL_ID)+1:].isdigit())
+                canonical_id = _system_goal_id_matches(previous_id, ELEVATOR_WAITING_GOAL_ID)
                 if canonical_id and previous == dict(approach,goal_id=previous_id):
                     # Imported canonical plans already contain this system stage.
                     imported_approaches += 1
@@ -201,9 +240,35 @@ class TaskGoals:
                     ids.add(approach_id)
                     registered.append(dict(self._pending(dict(approach,goal_id=approach_id)),
                                            elevator_departure_for=goal['goal_id']))
+            if goal.get('stage_type') == 'assisted_passage':
+                floor = goal.get('floor_id', self.catalog.value.get('floor_id'))
+                site = passage_sites(self.floor_catalogs[floor])[goal['target_id']]
+                base_id = f'{site.target_id}-waiting-area'
+                legacy_id = LEGACY_PASSAGE_WAITING_GOAL_IDS.get(site.target_id)
+                approach = dict(kind='reference', target_id=site.target_id, floor_id=floor,
+                                description=f'在{site.name}当前一侧的安全等候位置停稳，准备人工通行')
+                previous = registered[-1]['requirement'] if registered else {}
+                previous_id = previous.get('goal_id', '')
+                canonical_id = (_system_goal_id_matches(previous_id, base_id) or
+                                legacy_id is not None and _system_goal_id_matches(previous_id, legacy_id))
+                if canonical_id and previous == dict(approach, goal_id=previous_id):
+                    imported_approaches += 1
+                    registered[-1]['assisted_passage_for'] = goal['goal_id']
+                else:
+                    approach_id = base_id
+                    suffix = 2
+                    while approach_id in ids:
+                        approach_id = f'{base_id}-{suffix}'
+                        suffix += 1
+                    ids.add(approach_id)
+                    registered.append(dict(self._pending(dict(approach, goal_id=approach_id)),
+                                           assisted_passage_for=goal['goal_id']))
             registered.append(self._pending(goal))
         if len(normalized) - imported_approaches > 16:
             raise ValueError('Use one to sixteen ordered requirements')
+        floor1 = self.floor_catalogs.get('floor1')
+        if floor1 is not None and RIDGE_ID in passage_sites(floor1):
+            _verify_dining_passage(registered, self.catalog.value.get('floor_id'))
         self.goals = registered
         return self.snapshot()
 
@@ -235,6 +300,7 @@ class TaskGoals:
         if goal.get('stage_type')=='elevator' and set(goal.get('monitor',{}))-{'focus','interval_s'}:
             raise ValueError('Elevator monitoring supports independent frame events and interval_s while localization is paused')
         target = goal['target_id']
+        sites = passage_sites(catalog)
         if 'table_id' in goal:
             if goal.get('stage_type') != 'seating':
                 raise ValueError('table_id is only available for a seating stage')
@@ -243,11 +309,20 @@ class TaskGoals:
         if goal['kind'] != 'skill' and goal.get('stage_type', 'navigation') != 'navigation':
             raise ValueError('Non-navigation stage types require kind=skill')
         if goal['kind'] == 'skill':
-            if (target or goal.get('stage_type') not in ('follow', 'observation', 'seating','elevator') or
+            stage = goal.get('stage_type')
+            if ((stage != 'assisted_passage' and target) or
+                    stage not in ('follow', 'observation', 'seating', 'elevator', 'assisted_passage') or
                     any(key in goal for key in ('position', 'required_yaw', 'facing',
                                                 'max_distance_m', 'checkpoints'))):
                 raise ValueError('A skill stage requires its stage_type and an empty target, without navigation geometry')
-            if goal.get('stage_type')=='elevator':
+            if stage == 'assisted_passage':
+                if not self.assisted_passage_enabled or target not in sites:
+                    raise ValueError('Assisted passage requires a registered site on the official stitched map and a live or manual session')
+                if goal.get('exit_side') is not None and goal['exit_side'] not in sites[target].exit_sides:
+                    raise ValueError('The requested exit side is not defined for this passage')
+                if any(key in goal for key in ('semantic_conditions', 'visual_preferences', 'robot_inside_region_id')):
+                    raise ValueError('Use a separate task stage for conditions after assisted passage')
+            if stage == 'elevator':
                 destination=goal.get('to_floor')
                 if len(self.floor_catalogs)<2 or destination not in self.floor_catalogs or destination==floor:
                     raise ValueError('Elevator transition requires a different registered destination floor')
@@ -296,6 +371,12 @@ class TaskGoals:
                 raise ValueError('Explicit position contradicts the named point')
         elif 'position' not in goal:
             raise ValueError('An unnamed point requires a user-specified position')
+        if goal['kind'] in ('point', 'region', 'route') and target in sites:
+            raise ValueError('Use reference for stopping near a passage and assisted_passage for crossing it')
+        if goal['kind'] == 'sequence' and any(
+                sites.keys() & set(checkpoint['any_of'] if isinstance(checkpoint, dict) else (checkpoint,))
+                for checkpoint in goal['checkpoints']):
+            raise ValueError('Split assisted passage from the navigation sequence and preserve the remaining ordered destinations')
         if 'position_rule' in goal:
             raise ValueError('The legacy position rule only applies to recorded region goals')
         if goal.get('checkpoints') and goal['kind'] != 'sequence':

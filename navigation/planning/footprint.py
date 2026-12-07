@@ -65,9 +65,9 @@ class VehicleGeometry:
         return self.footprint @ np.array([[c, s], [-s, c]])+np.array([x, y])
 
 
-def footprint_status(snapshot, geometry, pose, margin):
+def footprint_status(snapshot, geometry, pose, margin, *, polygon_check=None):
     """SAT intersection includes touched cells and a conservative square margin."""
-    return polygon_status(snapshot, geometry.polygon(pose), margin)
+    return (polygon_status if polygon_check is None else polygon_check)(snapshot, geometry.polygon(pose), margin)
 
 
 def goal_obstruction(snapshot, geometry, goal, margin):
@@ -219,7 +219,8 @@ def compact_poses(poses):
     return poses[np.r_[True,~(straight&same[:-1]&same[1:]),True]]
 
 
-def swept_check(snapshot, geometry, poses, margin, max_samples, *, prefix=True, certified=None, budget=None):
+def swept_check(snapshot, geometry, poses, margin, max_samples, *, prefix=True, certified=None, budget=None,
+                polygon_check=polygon_status):
     """Certify whole translation sweeps; subdivide only blocked or uncertain intervals."""
     from scipy.spatial import ConvexHull
     poses=np.asarray(poses,dtype=float)
@@ -227,9 +228,13 @@ def swept_check(snapshot, geometry, poses, margin, max_samples, *, prefix=True, 
     if budget is not None and not budget.check():
         return dict(status='budget_exceeded',checked_samples=0,valid_distance_m=0.,last_valid_pose=None)
     if certified is not None and np.shape(certified)!=(len(poses),):raise ValueError('Invalid sweep interval certificates')
+    def pose_status(pose, clearance):
+        if polygon_check is polygon_status:
+            return footprint_status(snapshot,geometry,pose,clearance)
+        return polygon_check(snapshot,geometry.polygon(pose),clearance)
     if certified is not None and certified[0]:status='free'
     elif budget is not None and not budget.check(1):status='budget_exceeded'
-    else:status=footprint_status(snapshot,geometry,poses[0],margin)
+    else:status=pose_status(poses[0],margin)
     if status!='free':return dict(status=status,checked_samples=checked,valid_distance_m=0.,failed_segment=0,
                                   failed_pose=poses[0].tolist(),last_valid_pose=None)
     last=poses[0].tolist()
@@ -258,9 +263,9 @@ def swept_check(snapshot, geometry, poses, margin, max_samples, *, prefix=True, 
                     endpoints[:,2]=a[2]
                     polygon_endpoints=np.vstack([geometry.polygon(endpoint) for endpoint in endpoints])
                     polygon=polygon_endpoints[ConvexHull(polygon_endpoints).vertices]
-                    status=polygon_status(snapshot,polygon,margin)
+                    status=polygon_check(snapshot,polygon,margin)
                 else:
-                    status=footprint_status(snapshot,geometry,pose,margin+enclosure)
+                    status=pose_status(pose,margin+enclosure)
                 checked+=1
                 if status=='free':
                     verified_t=high;last=(a+delta*high).tolist();continue
@@ -269,7 +274,7 @@ def swept_check(snapshot, geometry, poses, margin, max_samples, *, prefix=True, 
                         failed_segment=index,failed_pose=None,last_valid_pose=last,failure_location='convex_translation_sweep')
                 actual='free'
                 if checked<max_samples and (budget is None or budget.check(1)):
-                    actual=footprint_status(snapshot,geometry,pose,margin);checked+=1
+                    actual=pose_status(pose,margin);checked+=1
                     if actual!='free':known_failure=(actual,pose.copy())
                     if actual!='free' and not prefix:
                         return dict(status=actual,checked_samples=checked,valid_distance_m=distance,

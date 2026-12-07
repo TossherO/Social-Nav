@@ -11,6 +11,7 @@ from perception.environment.scene import SceneInputs,snapshot_from_message
 from navigation.control.shadow import ClockWatch,TOPICS,load_config,observed_feedback,publisher
 from navigation.planning.online import goal_request,planning_scene
 from navigation.planning.continuity import goal_binding,context_binding
+from .config import MAX_CHASSIS_AUTHORIZATION_S
 from .guard import LocalSafety
 
 
@@ -25,7 +26,7 @@ def chassis_authorization(result, *, arm, emergency, manual, active_goal, clock_
     completed=time.monotonic() if result is None else result['decision_complete_mono']
     mono=time.monotonic()
     freshness_mono=(result or {}).get('freshness_checked_mono',completed)
-    expiry=freshness_mono+min(.15,(result or {}).get('remaining_validity_s',0.))
+    expiry=freshness_mono+min(MAX_CHASSIS_AUTHORIZATION_S,(result or {}).get('remaining_validity_s',0.))
     if result is not None and 'commissioning_expiry_mono' in result:
         expiry=min(expiry,result['commissioning_expiry_mono'])
     reason=(result or {}).get('reason')
@@ -40,6 +41,7 @@ def chassis_authorization(result, *, arm, emergency, manual, active_goal, clock_
         scene_received_mono=(result or {}).get('scene_received_mono'),
         scene_stamp_s=(result or {}).get('as_of'),
         decision_stamp_s=(result or {}).get('stamp_s'),
+        request_binding=(result or {}).get('request_binding'),
         trajectory_binding=(result or {}).get('trajectory_binding'),
         trajectory_as_of=(result or {}).get('trajectory_as_of'),clock_domain=clock_domain,
         pose_velocity_estimate={key:feedback.get(key) for key in ('source','stamp_s','velocity')})
@@ -121,8 +123,10 @@ class ShadowSafety:
     def __init__(self,planning,motion,geometry,*,clock_domain,settings=None,asset=None,scene_settings=None,execution=False,commissioning=None):
         if execution and clock_domain!='runtime_live':raise ValueError('Hardware safety requires live measurements')
         self.execution=execution
+        self.planning=planning
         self.settings=settings or load_config();self.clock_domain=clock_domain;self.motion=motion;self.geometry=geometry
-        self.guard=LocalSafety(geometry,motion,planning['safety_margin_m'],people_settings=planning['people'],shadow=not execution,execution=execution,asset=asset,commissioning=commissioning)
+        self.guard=LocalSafety(geometry,motion,planning['safety_margin_m'],people_settings=planning['people'],
+            shadow=not execution,execution=execution,asset=asset,commissioning=commissioning,planning=planning)
         self.commissioning_window=None
         self.commissioning_last_wire=None
         self.commissioning_goal=None
@@ -246,7 +250,8 @@ class ShadowSafety:
             except OSError as error:
                 raise ValueError('commissioning_segment_unavailable') from error
             guard=LocalSafety(self.geometry,self.motion,self.guard.margin,settings=self.guard.settings,
-                people_settings=self.guard.people_settings,execution=True,asset=self.asset,commissioning=plan)
+                people_settings=self.guard.people_settings,execution=True,asset=self.asset,commissioning=plan,
+                planning=self.planning)
             self.guard=guard
             self.commissioning_previous_token=previous
             self.commissioning_tokens.add(token)
@@ -423,7 +428,7 @@ class ShadowSafety:
                     proposal['velocity']=[x/1000. for x in out['wire_velocity_units']]
                 proposal['gate_input_scene_binding']=proposal['scene_binding'];proposal['scene_binding']=scene.record['input_fingerprint']
                 t=time.perf_counter();feedback=observed_feedback(rows,scene,self.geometry,self.motion,now=check_now,
-                    continuation_evidence=self.guard.commissioning is None)
+                    continuation_evidence=window is None)
                 out['timing_ms']['feedback']=out['timing_ms'].get('feedback',0.)+(time.perf_counter()-t)*1000
                 out['scene_received_mono']=grid_received
                 if rows and feedback['stamp_s']==rows[-1]['stamp_s']:
@@ -438,12 +443,16 @@ class ShadowSafety:
                     trajectory_source_scene_binding=proposal.get('source_scene_binding'),
                     request=request,proposal_binding=packet['packet_binding'],trajectory_binding=proposal.get('trajectory_binding'),
                     trajectory_as_of=proposal.get('trajectory_as_of'),feedback=feedback,people_status=scene.record['people']['status'])
-                t=time.perf_counter();gate=guard.gate(proposal,request,scene,feedback,now=check_now,clock_domain=self.clock_domain,dt=self.settings['period_s'],pending=pending)
+                t=time.perf_counter();gate=guard.gate(proposal,request,scene,feedback,now=check_now,clock_domain=self.clock_domain,
+                    dt=self.settings['period_s'],pending=pending)
                 out['timing_ms']['independent_gate']=out['timing_ms'].get('independent_gate',0.)+(time.perf_counter()-t)*1000
                 out.update(velocity=gate['velocity'],state=gate['state'],reason=gate['reason'],
                     check=gate.get('check'),people_check=gate.get('people_check'),
                     motion_uncertainty_margin_m=gate.get('motion_uncertainty_margin_m'),motion_sweep=gate.get('motion_sweep'),
                     velocity_filter=gate.get('velocity_filter'),dynamic_geometry=gate.get('dynamic_geometry'))
+                out.pop('ramp_speed', None)
+                if 'ramp_speed' in gate:
+                    out['ramp_speed'] = gate['ramp_speed']
                 with self.lock:
                     if out['scene_epoch']!=self.scene_epoch:raise ValueError('scene_invalidated_during_gate')
                     if self.emergency:raise ValueError('emergency_stop')
@@ -473,6 +482,13 @@ class ShadowSafety:
                 reason=request_status(request,scene,final_now,self.clock_domain)
                 if reason:raise ValueError(reason+'_during_gate')
                 association_remaining=_association_remaining(scene,final_now,required=window is not None)
+                for expiry in (gate.get('map_keepout_valid_until_s'),
+                               gate.get('ramp_speed', {}).get('association_valid_until_s')):
+                    if expiry is None:continue
+                    remaining=expiry-final_now
+                    if remaining<=0:raise ValueError('association_expired_during_gate')
+                    if association_remaining is None or remaining<association_remaining:
+                        association_remaining=remaining
                 out['remaining_trajectory_validity_s']=guard.settings['max_input_age_s']-(final_now-proposal['trajectory_as_of'])
                 out['remaining_validity_s']=min(out['remaining_trajectory_validity_s'],
                     guard.settings['feedback_max_age_s']-(final_now-feedback['stamp_s']),
@@ -496,7 +512,8 @@ class ShadowSafety:
             if time.perf_counter()-began>self.settings['period_s']:raise ValueError('gate_deadline_exceeded')
             if out['state']=='allowed':self.checked_scene_selection=selection
         except (ValueError,KeyError,TypeError,RuntimeError) as error:
-            guard.last_target=np.zeros(2);out.update(velocity=[0.,0.],state='stop_request',reason=str(error))
+            guard.last_target=np.zeros(2)
+            out.update(velocity=[0.,0.],state='stop_request',reason=str(error))
         out['timing_ms']['total']=(time.perf_counter()-began)*1000
         return out
 

@@ -1,4 +1,4 @@
-# All arrays are row-major, with info.width * info.height entries.
+# Local layers are row-major, with info.width * info.height entries.
 # Missing scalar geometry is NaN; occupancy=-1 remains unknown.
 std_msgs/Header header
 string snapshot_id
@@ -39,3 +39,6 @@ bool rays_used
 string geometry_status
 string association_json
 string metadata_json
+# Optional uint8 states on the original static-map lattice. Its row-major shape
+# comes from metadata_json.map_evidence_window [x0, y0, x1, y1], upper exclusive.
+uint8[] map_evidence

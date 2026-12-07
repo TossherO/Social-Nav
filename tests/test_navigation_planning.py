@@ -10,6 +10,7 @@ from navigation.kinematics import advance
 from navigation.planning.continuity import context_binding
 from navigation.planning.inputs import load_config
 from navigation.planning.footprint import VehicleGeometry, footprint_status, swept_check, path_poses, compact_poses
+from navigation.planning.map_keepout import local_segments, sweep_hits_segments
 from navigation.planning.motion import twists
 from navigation.planning.planner import Planner, PlanningSession
 from navigation.planning.rollout import reference_actions
@@ -162,6 +163,42 @@ class PlanningTests(unittest.TestCase):
         wrong = asset(); wrong.snapshot.metadata['map_id'] = 'other'
         self.assertEqual(self.query(request('mapped'), scene=bundle(), asset=wrong, now=10., clock_domain='synthetic')['reason'], 'association_map_mismatch')
 
+    def test_map_keepout_segments_block_both_directions_with_live_free_evidence(self):
+        source=asset()
+        scene=bundle()
+        lines=[[[1.2,0.],[1.2,6.]],[[3.,0.],[3.,6.]]]
+        for goal,other_line in (([.6,2.],lines[1]),([4.,2.],lines[0])):
+            with self.subTest(goal=goal):
+                req=request('mapped',goal=goal,algorithm='hybrid_astar')
+                allowed=self.query(dict(req,map_keepout_segment=other_line),scene=scene,
+                                   asset=source,now=10.,clock_domain='synthetic')
+                self.assertEqual(allowed['status'],'path_found',allowed)
+                blocked=self.query(dict(req,map_keepout_segments=lines),scene=scene,
+                                   asset=source,now=10.,clock_domain='synthetic')
+                self.assertIn(blocked['status'],('no_path','unavailable'),blocked)
+                self.assertFalse(blocked['current_path_valid'])
+                self.assertFalse(blocked['path'])
+
+    def test_local_requests_enforce_fixed_map_segments_and_fresh_association(self):
+        source=asset()
+        source.passage_keepout_segments=([[3.5,0.],[3.5,6.]],[[4.6,0.],[4.6,6.]])
+        snapshot=bundle().geometry
+        snapshot.metadata['association']['map_from_local'][0][3]=1.
+        scene=assemble_scene(snapshot,clock_domain='synthetic',settings=environment_config()['scene'])
+        req=request('local',goal=[4.,2.],algorithm='hybrid_astar')
+        req.pop('map_snapshot_id')
+        segments=local_segments(req,scene,source,self.geometry,self.config,now=10.)
+        np.testing.assert_allclose(segments,[[[2.5,0.],[2.5,6.]],[[3.6,0.],[3.6,6.]]])
+        self.assertTrue(sweep_hits_segments(segments,self.geometry,[[3.,2.,0.],[4.,2.,0.]],0.))
+        result=self.query(req,scene=scene,asset=source,now=10.,clock_domain='synthetic')
+        self.assertIn(result['status'],('no_path','unavailable'),result)
+        self.assertFalse(result['path'])
+        with self.assertRaisesRegex(ValueError,'association_future_or_stale'):
+            local_segments(req,scene,source,self.geometry,self.config,now=10.41)
+        unavailable=self.query(req,scene=bundle(associated=False),asset=source,
+                               now=10.,clock_domain='synthetic')
+        self.assertEqual(unavailable['reason'],'association_unavailable')
+
     def test_metadata_tampering_and_nonfinite_goal_fail_closed(self):
         scene = bundle(); scene.record['as_of'] = 12.
         self.assertEqual(self.query(request('local'), scene=scene, now=12., clock_domain='synthetic')['status'], 'invalid_input')
@@ -250,7 +287,8 @@ class PlanningTests(unittest.TestCase):
 
         cells=np.zeros((60,60),np.int8);cells[18:23,35:38]=100
         self.planner.config['local_replanning']['lookahead_m']=4.
-        req=request('mapped',goal=[5.2,2.])
+        lines=[[[0.,.8],[6.,.8]],[[0.,3.2],[6.,3.2]]]
+        req=request('mapped',goal=[5.2,2.],map_keepout_segments=lines)
         scene=tilted_scene(cells)
         result=self.query(req,scene=scene,asset=asset(),now=10.,clock_domain='synthetic')
         self.assertEqual(result['status'],'path_found',result)
@@ -260,6 +298,7 @@ class PlanningTests(unittest.TestCase):
                                      self.config['safety_margin_m'],10000)['status'],'occupied')
         self.assertEqual(result['local_replan']['status'],'path_found',result)
         self.assertEqual(len(result['local_replan']['request']['goal']),2)
+        self.assertEqual(result['local_replan']['request']['map_keepout_segments'],lines)
         self.assertEqual(result['request']['goal'],req['goal'])
         current=result['current_local_path']
         self.assertEqual(current['source'],'local_replan')

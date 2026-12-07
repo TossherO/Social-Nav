@@ -4,13 +4,19 @@ import numpy as np
 from perception.environment.context import fingerprint
 from navigation.control.commissioning import expanded_commissioning_axes
 from navigation.control.vehicle import EXECUTION_REVERSE_SPEED_FIELD
+from navigation.control.speed_zones import ramp_limit
 from navigation.kinematics import DIRECTIONAL_RATE_AXES,motion_rates,ramp_path,stopping_time,turning_residual
 from navigation.planning.motion import interpolate_se2,motion_uncertainty_margin
 from navigation.planning.people import PeopleModel
-from navigation.planning.inputs import request_status
+from navigation.planning.inputs import association_status,load_config,request_status
+from navigation.planning.map_keepout import local_segments,sweep_hits_segments
 from navigation.planning.collision import CertificationBudget,SweepChecker
 from navigation.planning.footprint import footprint_status
+from navigation.planning.mapped_footprint import FootprintView
+from perception.environment.footprint_evidence import prepare_footprint_evidence
+from perception.environment.person_objects import observed_objects
 from perception.environment.navigation import navigation_geometry
+from .config import load_safety_config
 
 
 def _symmetric_motion(motion, rates):
@@ -64,7 +70,8 @@ def predicted_trajectory(feedback, desired, motion, settings, *, pending=None, o
 
 
 class LocalSafety:
-    def __init__(self,geometry,motion,margin,*,settings=None,people_settings=None,simulation=False,shadow=False,execution=False,asset=None,commissioning=None):
+    def __init__(self,geometry,motion,margin,*,settings=None,people_settings=None,simulation=False,shadow=False,
+                 execution=False,asset=None,commissioning=None,planning=None):
         if sum(map(bool,(simulation,shadow,execution)))!=1:raise ValueError('Choose one explicit safety mode')
         if commissioning is not None and not execution:raise ValueError('Commissioning requires live safety checks')
         if execution and (geometry.assumed or motion.get('parameters_assumed',True)):
@@ -102,7 +109,6 @@ class LocalSafety:
         self.model_speed_bounds=(-reverse*ratio,forward*ratio,angular*ratio)
         if execution:
             self.execution_speed_bounds=(low,high,angular_limit)
-        from .config import load_safety_config
         self.settings=load_safety_config(navigation_execution=navigation_execution)
         if settings is not None:self.settings.update(settings)
         if any(not np.isfinite(v) or v<=0 for v in self.settings.values()):raise ValueError('Invalid safety setting')
@@ -122,12 +128,9 @@ class LocalSafety:
                     max_reverse_deceleration_mps2=min(linear_reference,reverse_brake),
                     max_angular_deceleration_rps2=min(angular_reference,angular_brake))
         self.last_target=np.zeros(2)
-        if people_settings is None:
-            from navigation.planning.inputs import load_config
-            people_settings=load_config()['people']
-        self.people_settings=people_settings
+        self.planning=load_config() if planning is None else planning
+        self.people_settings=self.planning['people'] if people_settings is None else people_settings
         self._people_cache=None
-        self._search_planning=None
         self.sweep=SweepChecker(motion.get('collision_backend','cpu'),motion.get('collision_library'))
         if shadow:self.sweep.warmup()
 
@@ -214,21 +217,34 @@ class LocalSafety:
                     self.last_target=np.zeros(2)
                     return dict(result,reason=reason,state='stop_request')
             if 'follow_last_evidence_binding' in request:
-                from navigation.planning.inputs import association_status, load_config
-                if self._search_planning is None:self._search_planning=load_config()
-                if (association_status(scene,self.asset,self._search_planning) or
-                        not 0<=now-r['prior']['measurement_stamp_s']<=self._search_planning['max_association_age_s'] or
+                if (association_status(scene,self.asset,self.planning,now=now) or
                         request.get('map_snapshot_id')!=self.asset.manifest['snapshot_id'] or
                         request['frame_id']!=self.asset.snapshot.metadata['frame_id']):
                     self.last_target=np.zeros(2)
                     return dict(result,reason='follow_last_position_map_invalid',state='stop_request')
             if check_map_first:
                 contact_grid=navigation_geometry(scene,now=now,asset=self.asset,check_asset=True)
+            evidence=prepare_footprint_evidence(scene,self.asset)
         except (ValueError,KeyError,TypeError) as error:
             self.last_target=np.zeros(2)
             reason=str(error)
             if reason!='navigation_prior_future_or_stale':reason='scene_binding_invalid'
             return dict(result,reason=reason,state='stop_request')
+        if getattr(self.asset,'ramp_polygons',()):
+            try:
+                # Recheck the actual wire target against the newest pose. The
+                # authorization cannot outlive this feedback's freshness window.
+                cruise=self.settings['ramp_speed_mps']
+                distance,cap=ramp_limit(self.asset,scene,self.geometry,feedback['pose'],self.motion,
+                    self.planning,now,self.settings['feedback_max_age_s'],cruise)
+                result['ramp_speed']=dict(footprint_clearance_m=distance,command_limit_mps=cap,
+                    observed_linear_mps=float(velocity[0]),association_valid_until_s=
+                    scene.record['prior']['measurement_stamp_s']+self.planning['max_association_age_s'])
+                if abs(desired[0])>cap+1e-9:
+                    raise ValueError('ramp_command_speed_exceeded')
+            except (ValueError,KeyError,TypeError) as error:
+                self.last_target=np.zeros(2)
+                return dict(result,state='stop_request',reason=str(error))
         # Account for feedback age before predicting the selected target.
         # A shadow recommendation was never sent to an actuator; propagate
         # feedback age using observed velocity instead of an imagined command.
@@ -239,7 +255,8 @@ class LocalSafety:
         result['dynamic_geometry']=dict(dynamic)
         # Never erase current contact by moving a person into a predicted future.
         result['navigation_geometry']=scene.geometry.metadata.get('navigation_fusion')
-        current=footprint_status(contact_grid,self.geometry,feedback['pose'],self.margin)
+        contact=FootprintView(contact_grid,scene.geometry,evidence,observed_objects(scene.geometry) if evidence else ())
+        current=footprint_status(contact_grid,self.geometry,feedback['pose'],self.margin,polygon_check=contact.check)
         if current!='free':
             self.last_target=np.zeros(2)
             return dict(result,state='stop_request',reason='motion_sweep_'+current)
@@ -266,28 +283,39 @@ class LocalSafety:
             return dict(result,state='stop_request',reason=str(error))
         prediction_start=feedback['stamp_s']
         budget=CertificationBudget(began+dt,self.settings['max_sweep_samples'])
+        prediction_view=FootprintView(grid,scene.geometry,evidence,dynamic.get('fallback_circles', ()))
+        try:
+            keepout=local_segments(request,scene,self.asset,self.geometry,self.planning,now=now)
+            if keepout:
+                result['map_keepout_valid_until_s']=(r['prior']['measurement_stamp_s']+
+                    self.planning['max_association_age_s'])
+        except (ValueError,KeyError,TypeError) as error:
+            self.last_target=np.zeros(2)
+            return dict(result,state='stop_request',reason=str(error))
         for prediction_model,points in paths:
             result['motion_sweep']=dict(points=points.tolist(),frame_id=r['frame_id'],prediction_start_s=float(prediction_start),
                 feedback_stamp_s=feedback['stamp_s'],scope='hypothetical_not_executed',prediction_model=prediction_model)
-            uncertainty=motion_uncertainty_margin(feedback,self.geometry,float(points[-1,0]))
-            result['motion_uncertainty_margin_m']=uncertainty
             try:
+                uncertainty=motion_uncertainty_margin(feedback,self.geometry,float(points[-1,0]))
+                result['motion_uncertainty_margin_m']=uncertainty
                 dense,error=interpolate_se2(points[:,1:],scene.geometry.metadata['resolution'],self.settings['max_sweep_samples'])
-            except ValueError as error:
+            except (ValueError, KeyError, TypeError) as error:
                 self.last_target=np.zeros(2)
                 return dict(result,state='stop_request',reason=str(error))
+            if sweep_hits_segments(keepout,self.geometry,dense,self.margin+error+uncertainty):
+                self.last_target=np.zeros(2)
+                return dict(result,state='stop_request',reason='motion_sweep_map_keepout_segment')
             if request.get('search_bounds') is not None:
-                from navigation.planning.inputs import load_config
                 from navigation.search import bounds_status
                 try:
-                    if self._search_planning is None:self._search_planning=load_config()
-                    reason=bounds_status(request,scene,self.asset,self._search_planning,dense,
+                    reason=bounds_status(request,scene,self.asset,self.planning,dense,
                                          margin=error+uncertainty,geometry=self.geometry)
                 except (ValueError,KeyError,TypeError):reason='follow_search_bounds_invalid'
                 if reason:
                     self.last_target=np.zeros(2)
                     return dict(result,reason=reason,state='stop_request')
-            check=self.sweep.check(grid,self.geometry,dense,self.margin+error+uncertainty,self.settings['max_sweep_samples'],binding=grid_binding,budget=budget)
+            check=self.sweep.check(grid,self.geometry,dense,self.margin+error+uncertainty,self.settings['max_sweep_samples'],
+                binding=grid_binding,budget=budget,polygon_check=prediction_view.check)
             reason='motion_sweep_'+check['status'] if check['status']!='free' else None
             # A delegated track still covers the extended sweep until the model stops.
             # Otherwise the configured hard horizon starts at this check's now.

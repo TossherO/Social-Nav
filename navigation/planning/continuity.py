@@ -2,6 +2,7 @@
 import numpy as np
 from perception.environment.context import fingerprint
 from .inputs import association_status, load_config, navigation_binding, navigation_grid
+from .map_keepout import SEGMENT_FIELDS
 from .motion import identity
 
 
@@ -50,6 +51,8 @@ def goal_binding(request):
     if 'search_bounds' in request:value['search_bounds']=request['search_bounds']
     if request.get('use_local_approach') is True:value['use_local_approach']=True
     if 'map_keepout_circle' in request:value['map_keepout_circle']=request['map_keepout_circle']
+    for field in SEGMENT_FIELDS:
+        if field in request:value[field]=request[field]
     if 'follow_last_evidence_binding' in request:
         value['follow_last_evidence_binding']=request['follow_last_evidence_binding']
     for field in ('route_waypoints','route_checkpoint_indices','route_context','route_after_stamp_s'):
@@ -59,14 +62,15 @@ def goal_binding(request):
 
 def context_binding(request,scene,asset):
     r=scene.record;a=r['prior']
-    uses_association=request['mode']!='local' or (
+    fixed_keepouts=getattr(asset,'passage_keepout_segments',())
+    uses_association=bool(fixed_keepouts) or any(field in request for field in SEGMENT_FIELDS) or request['mode']!='local' or (
         asset is not None and request.get('completion_policy')=='continuous')
     lineage=None if not uses_association else {k:a.get(k) for k in (
         'valid','map_id','asset_fingerprint','map_frame','association_session',
         'association_generation','map_revision','coverage_fingerprint')}
     static=None if asset is None else {k:asset.manifest[k] for k in ('snapshot_id','layers_sha256')}
     context=[goal_binding(request),identity(scene),r['clock_domain'],static,lineage]
-    if uses_association and getattr(asset,'navigation_window',None) is not None:
+    if uses_association and (fixed_keepouts or getattr(asset,'navigation_window',None) is not None):
         context.append(navigation_binding(asset))
     return fingerprint(context)
 

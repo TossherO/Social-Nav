@@ -152,7 +152,7 @@ Agent 连接导航运行时时，优先从首份状态快照的 `vehicle_context
 | 模型 | 接口与网络 | 凭证 |
 | --- | --- | --- |
 | `qwen3.8-flash`（默认） | 直连私有配置的 HTTPS `base_url`，使用 Chat Completions | 环境变量 `SOCIAL_NAV_AGENT_API_KEY`，或私有配置的 `api_key` |
-| `gpt-6.1-terra` | 私有配置的 `openai_base_url`，默认 `https://api.openai.com/v1`。客户端使用 Responses 接口，支持系统 HTTPS 代理 | 在同一私有配置中填写 `openai_api_key`。省略时，官方地址可读取 `OPENAI_API_KEY`；也可通过 `openai_api_key_file` 引用本机密钥文件 |
+| `gpt-6.1-terra` | 私有配置的 `openai_base_url`，默认 `https://api.openai.com/v1`。Responses 接口优先使用系统 `HTTPS_PROXY`，遵循 `NO_PROXY`。未指定 HTTPS 代理时，沿用 HTTPX 的环境代理规则 | 在同一私有配置中填写 `openai_api_key`。省略时，官方地址可读取 `OPENAI_API_KEY`，也可通过 `openai_api_key_file` 引用本机密钥文件 |
 
 首次请求时创建 HTTPS 客户端，后续请求复用该会话的连接。每轮最多有一个模型请求在途，退出时关闭连接。OpenAI 请求使用 `store=false`，客户端根据本机消息重建上下文。请求事件按统一的消息和工具结构归档，标明实际接口、模型、阶段和强度，方便查看历史或复用登记。乘梯期间沿用临时观察的保留规则。
 
@@ -190,8 +190,9 @@ Qwen 另支持显式缓存策略，在系统规则、固定地图消息末尾和
 | 字段 | 含义 |
 |---|---|
 | `goal_id`、`description` | 本任务中的稳定子任务身份及原意说明。 |
-| `stage` | `point`、`region`、`reference`、`route` 和 `sequence` 指定导航要求；`follow`、`observation`、`seating` 和 `elevator` 指定相应技能。 |
-| `target` | `id` 引用正式标注；匿名点使用用户指定的 `position`；`sequence` 使用按要求排序的 `checkpoints`。技能阶段不填写导航目标。 |
+| `stage` | `point`、`region`、`reference`、`route` 和 `sequence` 指定导航要求。`follow`、`observation`、`seating`、`elevator` 和 `assisted_passage` 指定相应技能。 |
+| `target` | `id` 引用正式标注，匿名点使用用户指定的 `position`，`sequence` 使用有序的 `checkpoints`。`assisted_passage` 引用人工通行处，北门为 `p-02-2`，路口 1 地面凸起为 `a-06`。 |
+| `exit_side` | 人工通行目的侧可选。北门用 `inside` 或 `outside`，凸起用 `northwest` 或 `southeast`。省略时，系统按开始交接时轮椅所在的一侧判断是否到达对侧。[操作说明](../系统运行手册.md#北门与路口凸起人工通行) |
 | `floor_id`、`to_floor` | 普通阶段用 `floor_id` 标明所在楼层。乘梯阶段用 `floor_id` 标明来源楼层，用 `to_floor` 标明目标楼层。 |
 | `conditions` | 按需填写 `required_yaw`、`facing`、`max_distance_m`。用户明确要求轮椅在指定区域内结束时填写 `robot_inside_region_id`。乘梯时使用 `to_floor` 的区域 ID，直到目标楼层地图关联有效且取得新鲜位姿，才能判断是否在区域内。阶段完成后需等用户口令时，`wait_after` 填写用户等待条款的原话。`visual` 数组用 `required` 或 `preferred` 区分视觉硬条件和偏好。 |
 | `monitor`、`execution_notes` | 可选的监控触发，以及执行时需留意的证据、工具和异常；`execution_notes` 不代替硬条件。省略 `monitor` 使用阶段默认值，空对象表示只订阅状态事件。 |

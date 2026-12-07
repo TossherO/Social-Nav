@@ -25,7 +25,7 @@ def messages(row, geometry, scan=None):
     binding = result.get('input_binding',{}).get('navigation_grid',{})
     scene, asset = load_input(scene=resolve(source['scene']) if source.get('scene') else None,
                              static_map=resolve(source['static_map']) if source.get('static_map') else None,
-                             navigation_window=binding.get('window'))
+                             navigation_window=binding.get('window'),raw_map=True)
     local_pose = (geometry.pose(scene.record['localization']['world_from_lidar'])
                   if scene is not None and scene.record['localization']['status'] == 'valid' else None)
     has_global = asset is not None and 'start' in result and result['request']['mode'] in ('static', 'mapped')

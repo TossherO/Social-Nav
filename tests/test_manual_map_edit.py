@@ -1,4 +1,5 @@
 """Exercise manual edits without changing the source maps."""
+from copy import deepcopy
 import math
 from pathlib import Path
 import tempfile
@@ -8,9 +9,10 @@ import numpy as np
 import yaml
 
 from perception.environment.export import _save_package
-from perception.environment.layers import GridSnapshot, load_config
+from perception.environment.context import REGISTERED_GROUND_ESTIMATES, query_geometry
+from perception.environment.layers import GridSnapshot, finish_evidence, load_config
 from perception.environment.projection import docker_projection
-from perception.environment.storage import StaticEnvironmentMap
+from perception.environment.storage import StaticEnvironmentMap, content_hash
 from perception.environment import manual_edit as static_edit
 from perception.mapping_localization import manual_edit as roll_edit
 from perception.visualization.edit_geometry import grid_polygon_mask
@@ -184,6 +186,9 @@ class ManualMapEditTests(unittest.TestCase):
         filled=self.root/'filled_existing'
         static_edit.save_manual_map(existing,filled,edited,expected_binding=static_edit.source_binding(existing),fit_ground=True)
         self.assertEqual(int(StaticEnvironmentMap(filled).snapshot.layers['ground_estimated'].sum()),36)
+        with self.assertRaisesRegex(ValueError, '没有需要另存的变更'):
+            static_edit.save_manual_map(filled, self.root/'duplicate', edited,
+                                        expected_binding=static_edit.source_binding(filled), fit_ground=True)
 
     def test_plane_fit_requires_existing_supported_ground(self):
         layers=dict(occupancy=np.zeros((3,3),np.int8),ground_z=np.full((3,3),np.nan,np.float32),
@@ -191,6 +196,124 @@ class ManualMapEditTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'参考点不足'):
             static_edit.fit_manual_ground(layers,.1)
         self.assertTrue(np.isnan(layers['ground_z']).all())
+
+    def registered_ground_edit(self):
+        shape = (65, 65)
+        origin = np.array([-2., 1.])
+        resolution = .1
+        cells = np.full(shape, -1, np.int8)
+        cells[16:25, 16:25] = 0
+        support = cells == 0
+        targets = ((20, 20), (45, 48), (46, 48))
+        for target in targets:
+            cells[target] = 100
+            support[target] = False
+        ground = np.where(support, .2, np.nan)
+        nan = np.full(shape, np.nan)
+        layers = finish_evidence(cells, cells >= 0, np.where(cells >= 0, 9., np.nan),
+                                 (cells >= 0).astype(np.float32), nan, nan, ground, support, resolution)
+        binding = dict(snapshot_id='ground-source', map_id='map-a', frame_id='map')
+        metadata = dict(**binding, stamp_s=10., shape=list(shape), origin_xy=origin.tolist(),
+                        resolution=resolution, geometry_status='STATIC_SCAN_OBSERVED')
+        source = self.root/'registered_ground_source'
+        _save_package(GridSnapshot(metadata, layers), source, {'map_fingerprint': {}}, load_config(), 'map', 0, True, [])
+        artifact = self.root/'registered_points.txt'
+        edited = cells.copy()
+        estimates = []
+        for row, col in targets:
+            edited[row, col] = 0
+            xy = (origin + (np.array([col, row]) + .5) * resolution).tolist()
+            estimates.append(dict(xy=xy, ground_z=.61, point_count=5, nearest_distance_m=.01, rmse_m=.006))
+        estimates[2]['between_pass_rms_m'] = .085
+        estimates[2]['point_count'] = 10
+        offsets = np.array([[-.02, 0], [.02, 0], [0, -.02], [0, .02], [.01, 0]])
+        residual = .006 * np.sqrt(5 / 4) * np.array([1, 1, -1, -1, 0])
+        samples = [np.column_stack((offsets + entry['xy'], entry['ground_z'] + shift + residual))
+                   for entry, shifts in zip(estimates, ((0.,), (0.,), (-.085, .085))) for shift in shifts]
+        np.savetxt(artifact, np.concatenate(samples))
+        evidence = dict(**binding, source=dict(path=str(artifact), sha256=content_hash(artifact),
+                        method='Test registered ground patch', details=dict(input='registered test points')),
+                        cells=estimates)
+        return source, artifact, layers, edited, targets, evidence
+
+    def test_registered_ground_estimates_remain_fallbacks_on_reopen_and_refit(self):
+        source, artifact, original, edited, targets, evidence = self.registered_ground_edit()
+        output = self.root/'registered_ground_edited'
+        static_edit.save_manual_map(source, output, edited, expected_binding=static_edit.source_binding(source),
+                                    fit_ground=True, ground_evidence=evidence)
+        asset = StaticEnvironmentMap(output)
+        snapshot = asset.snapshot
+        queries = [entry['xy'] for entry in evidence['cells']]
+        result = asset.query_geometry(queries, frame='map')
+        self.assertEqual([row['ground_height_source'] for row in result],
+                         ['estimated_manual_plane', 'estimated_registered_point_cloud', 'estimated_registered_point_cloud'])
+        self.assertTrue(all(row['free_source'] == 'manual_edit' for row in result))
+        self.assertTrue(all(row['last_observed_s'] is None and row['coverage'] == 0 for row in result))
+        np.testing.assert_array_equal(snapshot.layers['ground_support'], original['ground_support'])
+        np.testing.assert_allclose([row['ground_z'] for row in result], [.2, .61, .61])
+        record = snapshot.metadata[REGISTERED_GROUND_ESTIMATES]
+        self.assertEqual(record['source']['sha256'], content_hash(artifact))
+        self.assertEqual(record['source']['details'], evidence['source']['details'])
+        self.assertEqual([entry['applied'] for entry in record['cells']], [False, True, True])
+        self.assertEqual(record['cells'][2]['rmse_m'], .006)
+        self.assertEqual(record['cells'][2]['between_pass_rms_m'], .085)
+        self.assertAlmostEqual(snapshot.layers['ground_estimate_rmse_m'][targets[1]], .006)
+        self.assertAlmostEqual(snapshot.layers['ground_estimate_rmse_m'][targets[2]], math.hypot(.006, .085))
+        self.assertEqual(asset.manifest['source']['manual_edit']['ground_estimation']['registered_point_cloud_cells'], 2)
+        self.assertGreater(asset.navigation_window[0], 0)
+        self.assertEqual(query_geometry(asset.navigation_snapshot, queries, frame='map')[1]['ground_height_source'],
+                         'estimated_registered_point_cloud')
+
+        artifact.unlink()
+        edited[targets[1]] = 100
+        second = self.root/'registered_ground_refit'
+        static_edit.save_manual_map(output, second, edited, expected_binding=static_edit.source_binding(output),
+                                    fit_ground=True)
+        twice = StaticEnvironmentMap(second)
+        result = twice.query_geometry(queries, frame='map')
+        self.assertIsNone(result[1]['ground_z'])
+        self.assertEqual(result[1]['ground_height_source'], 'unavailable')
+        self.assertEqual(result[2]['ground_height_source'], 'estimated_registered_point_cloud')
+        self.assertAlmostEqual(result[2]['ground_z'], .61)
+        self.assertAlmostEqual(twice.snapshot.layers['ground_estimate_rmse_m'][targets[2]], math.hypot(.006, .085))
+        self.assertEqual([entry['cell_yx'] for entry in twice.snapshot.metadata[REGISTERED_GROUND_ESTIMATES]['cells']],
+                         [list(targets[0]), list(targets[2])])
+
+        edited[targets[0]] = edited[targets[2]] = -1
+        third = self.root/'registered_ground_removed'
+        static_edit.save_manual_map(second, third, edited, expected_binding=static_edit.source_binding(second))
+        removed = StaticEnvironmentMap(third)
+        self.assertNotIn(REGISTERED_GROUND_ESTIMATES, removed.snapshot.metadata)
+        self.assertTrue(np.isnan(removed.snapshot.layers['ground_z'][targets[2]]))
+        self.assertFalse(removed.snapshot.layers['ground_estimated'][targets[2]])
+
+    def test_registered_ground_estimates_validate_binding_and_quality(self):
+        source, _, _, edited, _, evidence = self.registered_ground_edit()
+        output = self.root/'invalid_ground_evidence'
+        binding = static_edit.source_binding(source)
+        cases = (
+            ('root', 'snapshot_id', 'previous-snapshot', '不匹配'),
+            ('root', 'map_id', 'map-b', '不匹配'),
+            ('root', 'frame_id', 'odom', '不匹配'),
+            ('source', 'sha256', '0' * 64, 'SHA-256 不匹配'),
+            ('cell', 'xy', [2.851, 5.55], '地图格中心'),
+            ('cell', 'xy', evidence['cells'][1]['xy'], '互不重复'),
+            ('cell', 'xy', [.15, 3.05], '无实测地面'),
+            ('cell', 'point_count', 4, '点数'),
+            ('cell', 'ground_z', float('nan'), '拟合误差'),
+            ('cell', 'nearest_distance_m', .56, '拟合误差'),
+            ('cell', 'rmse_m', .041, '拟合误差'),
+            ('cell', 'between_pass_rms_m', -.085, '采集趟间偏差'),
+        )
+        for part, key, value, message in cases:
+            with self.subTest(part=part, key=key, value=value):
+                bad = deepcopy(evidence)
+                target = {'root': bad, 'source': bad['source'], 'cell': bad['cells'][0]}[part]
+                target[key] = value
+                with self.assertRaisesRegex(ValueError, message):
+                    static_edit.save_manual_map(source, output, edited, expected_binding=binding,
+                                                fit_ground=True, ground_evidence=bad)
+                self.assertFalse(output.exists())
 
     def test_plane_fit_clears_inconsistent_support_without_creating_evidence(self):
         layers=dict(occupancy=np.zeros((5,5),np.int8),ground_z=np.zeros((5,5),np.float32),
@@ -201,6 +324,136 @@ class ManualMapEditTests(unittest.TestCase):
         self.assertFalse(layers['ground_support'][2,2])
         self.assertTrue(layers['ground_estimated'][2,2])
         self.assertTrue(np.isfinite(layers['ground_z'][2,2]))
+
+    def test_plane_fit_uses_a_single_better_supported_height_at_a_step(self):
+        shape = (17, 17)
+        y, x = np.indices(shape)
+        surface = (1 + .025 * (x - 8) + .01 * (y - 8)).astype(np.float32)
+        surface[y < 8] += .18
+        cells = np.zeros(shape, np.int8)
+        supported = np.ones(shape, bool)
+        manual = np.zeros(shape, bool)
+        manual[8, 8] = True
+        supported[8, 8] = False
+        surface[8, 8] = np.nan
+        layers = dict(occupancy=cells, ground_z=surface, ground_support=supported, manual_edit=manual)
+
+        report = static_edit.fit_manual_ground(layers, .1)
+
+        self.assertEqual(report['estimated_cells'], 1)
+        self.assertAlmostEqual(float(surface[8, 8]), 1., places=4)
+        self.assertLess(float(layers['ground_estimate_rmse_m'][8, 8]), 1e-5)
+
+    def test_plane_fit_rejects_ambiguous_steps_and_isolated_height_patches(self):
+        shape = (17, 17)
+        cells = np.zeros(shape, np.int8)
+        supported = np.ones(shape, bool)
+        supported[8] = False
+        manual = np.zeros(shape, bool)
+        manual[8, 8] = True
+        surface = np.full(shape, np.nan, np.float32)
+        surface[:8] = 1.
+        surface[9:] = 0.
+        layers = dict(occupancy=cells, ground_z=surface, ground_support=supported, manual_edit=manual)
+
+        report = static_edit.fit_manual_ground(layers, .1)
+
+        self.assertEqual(report['unestimated_cells'], 1)
+        self.assertFalse(layers['ground_estimated'][8, 8])
+        self.assertTrue(np.isnan(surface[8, 8]))
+
+        supported[3:14, 6:11] = False
+        surface[supported] = 0.
+        supported[7:9, 9:11] = True
+        surface[7:9, 9:11] = -1.
+        report = static_edit.fit_manual_ground(layers, .1)
+
+        self.assertEqual(report['estimated_cells'], 1)
+        self.assertAlmostEqual(float(surface[8, 8]), 0., places=4)
+
+    def test_plane_fit_interpolates_across_a_wider_gap_from_reliable_surfaces(self):
+        shape = (19, 19)
+        cells = np.zeros(shape, np.int8)
+        supported = np.ones(shape, bool)
+        supported[7:12] = False
+        manual = np.zeros(shape, bool)
+        manual[9, 9] = True
+        surface = np.full(shape, np.nan, np.float32)
+        surface[:7] = 1.
+        surface[12:] = 1.2
+        unreliable = np.zeros(shape, bool)
+        layers = dict(occupancy=cells, ground_z=surface, ground_support=supported, manual_edit=manual,
+                      ground_scan_unreliable=unreliable)
+
+        report = static_edit.fit_manual_ground(layers, .1)
+
+        self.assertEqual(report['interpolated_cells'], 1)
+        self.assertAlmostEqual(float(surface[9, 9]), 1.1, places=4)
+        self.assertAlmostEqual(float(layers['ground_estimate_rmse_m'][9, 9]), .1, places=4)
+
+        third_patch = np.s_[7:12, 5:7]
+        supported[third_patch] = True
+        surface[third_patch] = 1.5
+        supported[7, 6] = False
+        surface[7, 6] = np.nan
+        report = static_edit.fit_manual_ground(layers, .1, refit=True)
+
+        self.assertEqual(report['interpolated_cells'], 0)
+        self.assertEqual(report['unestimated_cells'], 1)
+        self.assertTrue(np.isnan(surface[9, 9]))
+
+        supported[third_patch] = False
+        surface[third_patch] = np.nan
+        surface[12:] = 2.
+        report = static_edit.fit_manual_ground(layers, .1, refit=True)
+
+        self.assertEqual(report['interpolated_cells'], 0)
+        self.assertEqual(report['unestimated_cells'], 1)
+        self.assertTrue(np.isnan(surface[9, 9]))
+
+        surface[12:] = 1.2
+        unreliable[:7] = True
+        report = static_edit.fit_manual_ground(layers, .1, refit=True)
+
+        self.assertEqual(report['interpolated_cells'], 0)
+        self.assertAlmostEqual(float(surface[9, 9]), 1.2, places=4)
+        self.assertTrue(supported[:7].all())
+        self.assertTrue((surface[:7] == 1.).all())
+
+    def test_plane_refit_clears_unreachable_or_distant_estimates(self):
+        shape = (19, 19)
+        cells = np.zeros(shape, np.int8)
+        cells[:, 8] = 100
+        supported = np.zeros(shape, bool)
+        supported[:, 9:] = True
+        surface = np.full(shape, np.nan, np.float32)
+        surface[supported] = 0.
+        manual = np.zeros(shape, bool)
+        near, across_wall = (3, 10), (7, 7)
+        far = (16, 16)
+        supported[11:, 11:] = False
+        surface[11:, 11:] = np.nan
+        for cell in (near, across_wall, far):
+            manual[cell] = True
+            supported[cell] = False
+            surface[cell] = 10.
+        distance = np.full(shape, np.nan, np.float32)
+        distance[manual] = .1
+        layers = dict(occupancy=cells, ground_z=surface, ground_support=supported, manual_edit=manual,
+                      ground_estimated=manual.copy(), ground_estimate_distance_m=distance,
+                      ground_estimate_rmse_m=distance.copy())
+
+        self.assertIsNone(static_edit.fit_manual_ground(layers, .1))
+        report = static_edit.fit_manual_ground(layers, .1, refit=True)
+
+        self.assertEqual(report['refit_cells'], 3)
+        self.assertEqual(report['estimated_cells'], 1)
+        self.assertAlmostEqual(float(surface[near]), 0., places=4)
+        self.assertEqual(report['unestimated_cells'], 2)
+        for cell in (across_wall, far):
+            self.assertFalse(layers['ground_estimated'][cell])
+            for name in ('ground_z', 'ground_estimate_distance_m', 'ground_estimate_rmse_m'):
+                self.assertTrue(np.isnan(layers[name][cell]))
 
     def test_saved_manual_map_is_not_certified_as_observed_static_path(self):
         from perception.environment.layers import finish_evidence

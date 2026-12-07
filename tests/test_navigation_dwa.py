@@ -11,7 +11,7 @@ from navigation.planning.planner import Planner
 from navigation.planning.motion import load_motion_config
 from navigation.planning.continuity import reference_envelope
 from navigation.planning.reference import ReferenceRuntime
-from tests.navigation_fixtures import FakeWorker, bundle, dwa_fixture, dwa_inputs, request, scene_at
+from tests.navigation_fixtures import FakeWorker, asset, bundle, dwa_fixture, dwa_inputs, request, scene_at
 
 
 class TightArcTests(unittest.TestCase):
@@ -101,6 +101,36 @@ class DwaTests(unittest.TestCase):
         self.feedback = fixture.feedback
         self.reference = fixture.reference
         self.controller = fixture.controller
+
+    def test_local_command_checks_all_map_passage_keepouts(self):
+        mapped = asset()
+        controller = DwaController(self.cfg, self.motion, self.geometry, asset=mapped)
+        far = [[2.2, 4.], [2.2, 5.]]
+        contact = [[2.2, 1.], [2.2, 3.]]
+        for segments in ((far,), (far, contact)):
+            mapped.passage_keepout_segments = segments
+            reference = reference_envelope(self.reference['result'], self.req, self.scene, mapped)
+            command = controller.command(self.req, self.scene, self.feedback, reference,
+                                         now=10., clock_domain='synthetic')
+            self.assertEqual(command['status'], 'candidate', command)
+            if len(segments) == 1:
+                self.assertGreater(command['velocity'][0], 0.)
+            else:
+                self.assertEqual(command['velocity'], [0., 0.])
+                self.assertGreater(command['rejections']['sweep_occupied'], 0)
+
+    def test_goal_criteria_reject_body_overlap_with_a_passage_keepout(self):
+        from navigation.control.tracking import goal_feedback
+
+        mapped = asset()
+        goal = dict(self.req, goal=self.feedback['pose'])
+        args = dict(now=10., clock_domain='synthetic', active=True, geometry=self.geometry,
+                    asset=mapped, planning=self.cfg)
+        self.assertTrue(goal_feedback(goal, self.scene, self.feedback, self.controller.goal_settings,
+                                      **args)['criteria_met'])
+        mapped.passage_keepout_segments = ([[2.15, 1.], [2.15, 3.]],)
+        result = goal_feedback(goal, self.scene, self.feedback, self.controller.goal_settings, **args)
+        self.assertEqual(result['status'], 'unavailable', result)
 
     def test_replanning_prices_turn_continuity_against_current_nearby_path(self):
         motion = dict(self.motion, minimum_command_speeds=dict(forward_mps=.1, reverse_mps=.1, angular_rps=.2))

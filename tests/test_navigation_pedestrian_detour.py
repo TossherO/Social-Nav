@@ -1,6 +1,6 @@
 """Check the timed pedestrian corridor choice and its reference lifecycle."""
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -37,7 +37,8 @@ class PedestrianDetourTests(unittest.TestCase):
         return track(4.8, 4.65, stamp=stamp)
 
     def select(self, tracks, *, stamp=10., grid=None, prior=None, context=('goal', 0), source='original',
-               retained=False, path=None, now=None, stopping_prefix=False, initial_speed=.45):
+               retained=False, path=None, now=None, stopping_prefix=False, initial_speed=.45, map_transform=None,
+               **geometry_checks):
         model = PeopleModel(tracked_scene(tracks, stamp=stamp), self.config['people'])
         path = self.path if path is None else path
         # Keep operation-count budgets and control wall time explicitly in the deadline test.
@@ -45,8 +46,10 @@ class PedestrianDetourTests(unittest.TestCase):
                    side_effect=lambda _deadline, checks: CertificationBudget(np.inf, checks)):
             return self.detour.select(path, project_action(self.pose, path, 1), self.pose, np.array([initial_speed, 0.]),
                 model=model, grid=self.grid if grid is None else grid, binding='original' if grid is None else 'changed',
-                now=stamp if now is None else now, context=context, source=source, retained=retained, map_transform=np.eye(3),
-                prior=self.grid if prior is None else prior, margin=0., deadline=np.inf, stopping_prefix=stopping_prefix)
+                now=stamp if now is None else now, context=context, source=source, retained=retained,
+                map_transform=np.eye(3) if map_transform is None else map_transform,
+                prior=self.grid if prior is None else prior, margin=0., deadline=np.inf,
+                stopping_prefix=stopping_prefix, **geometry_checks)
 
     def test_nominally_clear_path_can_shift_to_reduce_timed_risk(self):
         person = track(5.55, 4.9)
@@ -87,6 +90,39 @@ class PedestrianDetourTests(unittest.TestCase):
                 path, _, decision = self.select([self.person()], prior=prior)
                 self.assertIsNone(path)
                 self.assertTrue(any(c.get('reason', '').startswith('static_') for c in decision['candidates']))
+
+    def test_side_shift_respects_each_keepout_and_rechecks_on_projection_change(self):
+        barrier = np.array([[3.5, 2.], [3.5, 6.]])
+        distant = barrier + [7., 0.]
+        path, _, decision = self.select([self.person()], map_keepout_segments=(distant, barrier))
+        self.assertIsNone(path)
+        self.assertTrue(any(candidate.get('reason')=='map_keepout_segment'
+                            for candidate in decision['candidates']))
+        path, _, decision = self.select([self.person()], map_keepout_segments=(distant,))
+        self.assertEqual(decision['status'], 'selected')
+        np.testing.assert_array_equal(path[-1], self.path[-1])
+
+        path, _, decision = self.select([self.person()], map_keepout_segments=(distant, barrier))
+        self.assertIsNone(path)
+        self.assertEqual(decision['status'], 'blocked')
+        self.assertEqual(decision['reason'], 'remaining_map_keepout_segment')
+
+    def test_side_shift_can_refine_a_projected_hit_on_the_full_local_grid(self):
+        cells = self.cells.copy()
+        cells[20:60, 40] = 100
+        local = self.snapshot(cells)
+        path, _, _ = self.select([self.person()], grid=local)
+        self.assertIsNone(path)
+
+        def native_check(snapshot, polygon, margin):
+            self.assertIs(snapshot, local)
+            return 'free'
+
+        checker = Mock(side_effect=native_check)
+        path, _, decision = self.select([self.person()], grid=local, polygon_check=checker)
+        self.assertEqual(decision['status'], 'selected')
+        self.assertIsNotNone(path)
+        checker.assert_called()
 
     def test_crossing_on_the_reference_slows_then_releases_the_speed_cap(self):
         cells = self.cells.copy()

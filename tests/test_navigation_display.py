@@ -498,7 +498,8 @@ class NavigationMapDisplayTests(unittest.TestCase):
         self.assertIs(raw,host);self.assertIs(cache.get(device),view)
         self.assertEqual(len(calls),1)
         self.assertEqual(calls[0]['fields'],['occupancy','ground_z','ground_support','navigation_occupancy',
-                                           'navigation_source','observed','obstacle_expiry_unknown','ground_conflict'])
+                                           'navigation_source','observed','obstacle_expiry_unknown','ground_conflict',
+                                           'map_evidence'])
         self.assertEqual(calls[0]['consumer'],'optional_ros_display')
         self.assertIs(cache.get(self.raw),self.raw)
         unbound=copy.deepcopy(self.derived);del unbound.metadata['navigation_fusion']

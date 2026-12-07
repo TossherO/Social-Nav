@@ -85,6 +85,38 @@ class BufferTests(unittest.TestCase):
 
 
 class SharedSceneTests(unittest.TestCase):
+    def test_native_map_evidence_survives_shared_scene_and_recording(self):
+        import tempfile
+        from perception.environment.layers import load_config
+        from perception.environment.scene import SceneInputs, assemble_scene
+        from perception.environment.navigation import navigation_geometry
+        from tests.navigation_fixtures import mapped_scan, surveyed_asset
+
+        asset = surveyed_asset()
+        config = dict(load_config(), window_m=2.)
+        grid = mapped_scan(asset, points=[[2.5,2.5,-.3]], config=config)
+        native = grid.layers['map_evidence']
+        self.assertNotEqual(native.shape, grid.layers['occupancy'].shape)
+        self.assertTrue(native.any())
+        scene = assemble_scene(grid, clock_domain='synthetic', settings=config['scene'])
+        pool = ScenePool(1, 1024*1024)
+        reader = pool.pool.reader()
+        description = pool.publish(scene, 'reference')
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                shared = read_scene(reader, description)
+                shared.save(directory)
+                del shared
+                recorded = SceneInputs.load(directory)
+                self.assertEqual(recorded.record, scene.record)
+                self.assertEqual(recorded.geometry.metadata['map_evidence_window'], grid.metadata['map_evidence_window'])
+                np.testing.assert_array_equal(recorded.geometry.layers['map_evidence'], native)
+                navigation_geometry(recorded, asset=asset, check_asset=True)
+        finally:
+            pool.release(description, 'reference')
+            reader.close()
+            pool.close()
+
     def test_safety_rejects_changed_shared_bytes_and_keeps_verified_scene(self):
         from perception.environment.scene import people_observation
         from tests.test_navigation_prediction import tracked_scene,track

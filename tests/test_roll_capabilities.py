@@ -26,6 +26,15 @@ class RollCapabilitiesTests(unittest.TestCase):
                 lib.sn_roll_create.assert_called_once()
                 instance.close()
 
+                config.write_text(config.read_text() + '  localizationSlopePatches: [{}]\n')
+                lib.sn_roll_create.reset_mock()
+                with self.assertRaisesRegex(RuntimeError, 'does not support'):
+                    NativeRoll(config, library='fixed-prior.so')
+                lib.sn_roll_create.assert_not_called()
+                lib.sn_roll_capabilities.return_value = 31
+                NativeRoll(config, library='surveyed-slope.so').close()
+                lib.sn_roll_create.assert_called_once()
+
     def test_requested_options_require_advertised_capabilities(self):
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory)/'config.yaml'

@@ -11,7 +11,8 @@ class DwaNavigationControl:
     def __init__(self,planning,motion,geometry,*,asset=None,simulation=False):
         from .dwa import DwaController
         self.controller=DwaController(planning,motion,geometry,asset=asset)
-        self.safety=LocalSafety(geometry,motion,planning['safety_margin_m'],people_settings=planning['people'],simulation=simulation)
+        self.safety=LocalSafety(geometry,motion,planning['safety_margin_m'],people_settings=planning['people'],
+                                simulation=simulation,asset=asset,planning=planning)
         self.monitor=GoalMonitor(self.controller.goal_settings,geometry=geometry,asset=asset,planning=planning)
 
     def step(self,request,scene,feedback,*,now,clock_domain,dt,result=None,active=True,manual_override=False,emergency_stop=False):
@@ -20,6 +21,7 @@ class DwaNavigationControl:
         command=self.safety.gate(proposal,request,scene,feedback,now=now,clock_domain=clock_domain,dt=dt,
             manual_override=manual_override,emergency_stop=emergency_stop)
         outcome=self.monitor.update(request,scene,feedback,now=now,clock_domain=clock_domain,
-            active=active and not (manual_override or emergency_stop) and command['reason'] in (None,'planner_unavailable'))
+            active=active and not (manual_override or emergency_stop)
+            and command['reason'] in (None,'planner_unavailable'))
         return dict(command=command,proposal=proposal,goal=outcome,result_accepted=self.controller.result is not None,
             result=self.controller.result,executable=False)

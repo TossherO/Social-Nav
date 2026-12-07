@@ -88,16 +88,22 @@ class ReferenceQuery:
 
 
 def _asset_packet(asset):
+    from .map_keepout import asset_segment_records
     return None if asset is None else dict(directory=str(asset.directory),manifest=asset.manifest,
-                                            navigation_window=asset.navigation_window)
+                                            navigation_window=asset.navigation_window,
+                                            passage_keepout_segments=asset_segment_records(asset))
 
 
 def _load_asset(packet,asset=None):
     from perception.environment.storage import StaticEnvironmentMap
+    from .map_keepout import asset_segment_records, validate_segment
     if packet is None:return None
+    segments=packet.get('passage_keepout_segments',[])
     if (asset is None or str(asset.directory)!=packet['directory'] or
-            asset.manifest!=packet['manifest'] or asset.navigation_window!=packet['navigation_window']):
+            asset.manifest!=packet['manifest'] or asset.navigation_window!=packet['navigation_window'] or
+            asset_segment_records(asset)!=segments):
         asset=StaticEnvironmentMap(packet['directory'],navigation_window=packet['navigation_window'])
+        asset.passage_keepout_segments=tuple(validate_segment(segment) for segment in segments)
     if asset.manifest!=packet['manifest']:raise ValueError('Static asset metadata changed')
     return asset
 

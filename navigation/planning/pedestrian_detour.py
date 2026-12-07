@@ -10,7 +10,8 @@ from navigation.kinematics import (
     advance, minimum_turning_radius, motion_rates, ramp_path, sample_trajectory, stopping_time, velocity_step,
 )
 from .collision import CertificationBudget, SweepChecker
-from .footprint import wrap
+from .footprint import polygon_status, wrap
+from .map_keepout import sweep_hits_segments
 from .motion import interpolate_se2
 from .people import footprint_risk
 from .rolling import cropped_occupancy
@@ -187,23 +188,29 @@ class PedestrianDetour:
             return None
         return cropped
 
-    def _map_check(self, path, grid, binding, margin, budget, *, sweep=None):
+    def _map_check(self, path, grid, binding, margin, budget, *, sweep=None, polygon_check=polygon_status,
+                   map_keepout_segments=()):
         limit = min(_MAX_MAP_SAMPLES, self.max_samples)
         try:
             dense, padding = interpolate_se2(path, grid.metadata['resolution'], limit)
         except ValueError:
             return 'geometry_sampling_budget'
+        if sweep_hits_segments(map_keepout_segments, self.geometry, dense, margin+padding):
+            return 'map_keepout_segment'
         checker = self.sweep if sweep is None else sweep
         status = checker.check(grid, self.geometry, dense, margin+padding, limit,
-                               binding=binding, budget=budget)['status']
+                               binding=binding, budget=budget, polygon_check=polygon_check)['status']
         return status if budget.check() else budget.reason
 
     def select(self, path, projection, start, initial, *, model, grid, binding, now, context,
-               source, retained, map_transform, prior, margin, deadline, stopping_prefix=False):
+               source, retained, map_transform, prior, margin, deadline, stopping_prefix=False,
+               polygon_check=None, map_keepout_segments=()):
         """Return guidance only, with its original forward action endpoint unchanged."""
         began = time.perf_counter()
         budget = CertificationBudget(min(deadline, began+_COMPARISON_BUDGET_S), _MAX_MAP_SAMPLES)
         details = dict(status='retain', reason=None, side=None, candidates=[])
+        check_key = (binding, map_transform.tobytes(), source,
+                     tuple(segment.tobytes() for segment in map_keepout_segments))
 
         def result(reason, guidance=None, projected=None, *, status='retain'):
             details.update(status=status, reason=reason, compute_ms=(time.perf_counter()-began)*1000)
@@ -221,6 +228,13 @@ class PedestrianDetour:
         def endpoint_tail(poses, position):
             i, ratio, _, pose = position
             return np.vstack([pose, poses[i+1+int(ratio>=1.-1e-8):]])
+
+        def local_polygon_check(_cropped, polygon, padding):
+            # The native footprint evidence is tied to the full local snapshot.
+            return polygon_check(grid, polygon, padding)
+
+        local_check = polygon_status if polygon_check is None else local_polygon_check
+        clearance = self.planning['safety_margin_m']+margin
 
         if self.active is None and not model.tracks:
             return result('no_people')
@@ -255,20 +269,19 @@ class PedestrianDetour:
             if np.linalg.norm(start[:2]-position[3][:2])>.27 or abs(wrap(start[2]-position[3][2]))>.50:
                 self.active = None
                 return result('tracking_error')
-            check_key = (binding, map_transform.tobytes())
-            guard_margin = self.planning['safety_margin_m']+margin
             if (active.validation is None or active.validation[0]!=check_key or
-                    active.validation[1]<guard_margin):
+                    active.validation[1]<clearance):
                 # Only revalidate the part we inserted. The live reference
                 # scheduler owns everything after the unchanged rejoin pose.
                 remaining_detour = endpoint_tail(detour, position) if position[0]<len(detour)-1 else detour[-1:]
                 if len(remaining_detour)>1:
-                    cropped = self._map_crop(grid, remaining_detour, guard_margin)
+                    cropped = self._map_crop(grid, remaining_detour, clearance)
                     state = ('geometry_extent' if cropped is None else
-                             self._map_check(remaining_detour, cropped, binding, guard_margin, budget))
+                             self._map_check(remaining_detour, cropped, binding, clearance, budget,
+                                             polygon_check=local_check, map_keepout_segments=map_keepout_segments))
                     if state!='free':
                         return blocked('remaining_'+state)
-                active.validation = check_key, guard_margin
+                active.validation = check_key, clearance
             # A missed track cannot make a committed pass immediately free.
             # After the back of the chair clears the last observed centre, the
             # checked rejoin remains useful even if the track has left view.
@@ -360,7 +373,6 @@ class PedestrianDetour:
             return result(budget.reason)
         ranked = self._rank(options, model, times, now)
         map_inverse = np.linalg.inv(map_transform)
-        clearance = self.planning['safety_margin_m']+margin
         held = full_model.stationary()
         geometry_checks = {}
         for option in ranked:
@@ -405,11 +417,13 @@ class PedestrianDetour:
                                                             conflicting_identity=entry['conflicting_identity'])
                     continue
             candidate_map = transform_poses(option.path, map_inverse)
-            for poses, cells, checker, label in ((option.path, grid, self.sweep, ''),
-                                                 (candidate_map, prior, self.static_sweep, 'static_')):
+            for poses, cells, checker, label, check_polygon, keepouts in (
+                    (option.path, grid, self.sweep, '', local_check, map_keepout_segments),
+                    (candidate_map, prior, self.static_sweep, 'static_', polygon_status, ())):
                 cropped = self._map_crop(cells, poses, clearance)
                 state = ('geometry_extent' if cropped is None else
-                         self._map_check(poses, cropped, binding, clearance, budget, sweep=checker))
+                         self._map_check(poses, cropped, binding, clearance, budget,
+                                         sweep=checker, polygon_check=check_polygon, map_keepout_segments=keepouts))
                 if state != 'free':
                     entry['reason'] = label+state
                     geometry_checks[id(option.path)] = dict(reason=entry['reason'])
@@ -418,7 +432,7 @@ class PedestrianDetour:
                 entry['valid'] = True
                 observed = model.tracks[index]['last_observed']
                 self.active = _ActiveDetour(context, source, tuple(critical), option.side, candidate_map,
-                    validation=((binding, map_transform.tobytes()), clearance),
+                    validation=(check_key, clearance),
                     last_person_xy=model.positions([observed])[0][0, index], last_person_observed_s=observed)
                 details.update(side=option.side, rejoin_progress_m=option.end, rejoin_pose=candidate_map[-1].tolist(),
                                track_checked_side=True)

@@ -205,6 +205,8 @@ def stage_evidence(session, goal):
             completion_catalog = None
         if not session.observation_stop(state):
             missing.append('destination_stop')
+    elif stage=='assisted_passage':
+        missing.append('awaiting_local_passage_handoff')
     elif stage=='observation':
         if not session.observation_stop(state):
             missing.append('confirmed_stop')

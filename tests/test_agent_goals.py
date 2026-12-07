@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 import httpx
 import numpy as np
 from PIL import Image
@@ -14,11 +15,29 @@ from decision.agent.core.model import Model
 from decision.agent.core.session import AgentSession
 from decision.agent.core.store import Budget, Store
 from decision.agent.core.tasks import inside
+from decision.agent.passage_site import NORTH_DOOR_ID, NORTH_DOOR_LOCALIZATION_MAP_ID, NORTH_DOOR_MAP_SNAPSHOT_ID, RIDGE_ID
 from decision.agent.tools.observations import Observation
 from decision.agent.tools.places import Catalog
 from perception.environment.context import fingerprint
 from tests.test_agent import ScriptedFeedback, point_goal, navigate, query_map
 from tests.test_agent_conversation import wire
+
+
+def stitched_catalog(base):
+    door = dict(place_id=NORTH_DOOR_ID, name='北门', reference='base_link',
+                status='manual_annotation', pose=[8.36, 16.37])
+    dining = dict(place_id='p-02-3', name='食堂门', reference='base_link',
+                  status='manual_annotation', pose=[-13.74, 64.21])
+    ridge = dict(region_id=RIDGE_ID, name='地面凸起',
+                 polygon=[[6.1581, 50.53929], [7.85956, 51.36217], [7.74636, 51.59623], [6.0449, 50.77335]])
+    junction = dict(region_id='a-04-1', name='路口1', polygon=[[5., 49.], [9., 49.], [9., 52.], [5., 52.]])
+    return Catalog(dict(base.value, places=[door, dining], regions=[ridge, junction], floor_id='floor1', frame_id='map',
+                        scope='development_prior', map_snapshot_id=NORTH_DOOR_MAP_SNAPSHOT_ID,
+                        localization_map_id=NORTH_DOOR_LOCALIZATION_MAP_ID))
+
+
+def passage(goal_id, target_id, **options):
+    return dict(goal_id=goal_id, stage='assisted_passage', description=goal_id, target=dict(id=target_id), **options)
 
 
 class IndoorGoalTests(unittest.TestCase):
@@ -75,6 +94,164 @@ class IndoorGoalTests(unittest.TestCase):
         self.assertEqual(self.session.task_goals.goals[0]['selected']['pose'],pose)
         self.arrived()
         self.assertEqual(self.session.call('check_goal',goal_id='r')['status'],'completed')
+
+    def test_only_the_linked_north_door_approach_has_a_waiting_area(self):
+        catalog = stitched_catalog(self.catalog)
+        self.nav.scope = 'live'
+        self.nav.state.update(localization_status='valid', origin_frame_id='map',
+                              origin_pose=[9., 19.17, 1.57], map_binding=dict(valid=True))
+        session = AgentSession('出北门，在门外约五米停留，再返回楼内', catalog, self.nav, self.store)
+        crossing = dict(goal_id='out', stage='assisted_passage', description='出门',
+                        target=dict(id=NORTH_DOOR_ID), exit_side='outside')
+        stop = dict(goal_id='stop', stage='reference', description='距门约五米停车', target=dict(id=NORTH_DOOR_ID))
+        back = dict(crossing, goal_id='back', description='进门', exit_side='inside')
+        stages = session.task_goals.record([crossing, stop, back])
+        self.assertEqual([g.get('assisted_passage_for') for g in stages], ['out', None, None, 'back', None])
+        feedback = self.nav.snapshot()
+        self.assertIsNone(session._passage_waiting_area(stages[2], feedback))
+        self.assertEqual(session._passage_waiting_area(stages[3], feedback)['current_side'], 'outside')
+
+    def test_ridge_handoff_waits_for_body_clearance_and_rearm_then_finishes_return_disarmed(self):
+        from decision.agent.core.assisted_passage import operator_status
+        from navigation.planning.footprint import VehicleGeometry
+
+        catalog = stitched_catalog(self.catalog)
+        self.nav.scope = 'live'
+        self.nav.geometry = VehicleGeometry([[-.5, -.3], [.5, -.3], [.5, .3], [-.5, .3]], np.eye(4),
+                                            source='unit_fixture', assumed=False)
+        self.nav.clear_passage_target = Mock()
+        self.nav.release_passage_execution = Mock()
+        self.nav.state.update(localization_status='valid', origin_frame_id='map', origin_pose=[8., 48.6, 0.],
+                              map_binding=dict(valid=True), goal_idle=True, chassis_state='armed',
+                              chassis_status_fresh=True, chassis_arm_revision=4, stop_measurement_stamp_s=10.,
+                              idle_stop_observation=True)
+        session = AgentSession('过地面凸起后返回', catalog, self.nav, self.store)
+        stages = session.task_goals.record([passage('out', RIDGE_ID), passage('back', RIDGE_ID)])
+        out_wait, _, back_wait, _ = stages
+        area = session._passage_waiting_area(out_wait, self.nav.snapshot())
+        self.assertEqual(area['current_side'], 'southeast')
+        session._complete_stage(out_wait['requirement']['goal_id'], {}, {}, {})
+        session.tick()
+        self.nav.release_passage_execution.assert_called_once()
+        self.assertEqual(session.state['assisted_passage']['phase'], 'releasing')
+        self.nav.state.update(chassis_state='disarmed', idle_stop_observation=False, stop_measurement_stamp_s=10.1)
+        session.tick()
+        self.assertEqual(session.state['assisted_passage']['phase'], 'waiting')
+        self.nav.state.update(origin_pose=[6.85, 51.28, 0.], stop_measurement_stamp_s=10.2)
+        session.tick()
+        self.assertIsNone(session.state['assisted_passage']['ready_arm_revision'])
+        self.nav.state.update(origin_pose=[5.8, 53.4, 0.], stopped=False, stop_measurement_stamp_s=10.3)
+        session.tick()
+        self.assertIsNone(session.state['assisted_passage']['ready_arm_revision'])
+        self.nav.state.update(stopped=True, stop_measurement_stamp_s=10.4)
+        session.tick()
+        self.assertEqual(session.state['assisted_passage']['ready_arm_revision'], 4)
+        self.assertEqual(session.state['status'], 'waiting_passage')
+        self.nav.state.update(chassis_state='armed', chassis_arm_revision=5, idle_stop_observation=True,
+                              stop_measurement_stamp_s=10.5)
+        self.assertIn('已重新使能', operator_status(session, self.nav.snapshot())['operator_instruction'])
+        session.tick()
+        self.assertEqual(session.state['status'], 'ready')
+        self.assertEqual(session.task_goals.goals[1]['completion']['proof']['resumed_arm_revision'], 5)
+        area = session._passage_waiting_area(back_wait, self.nav.snapshot())
+        self.assertEqual(area['current_side'], 'northwest')
+        session._complete_stage(back_wait['requirement']['goal_id'], {}, {}, {})
+        session.tick()
+        self.nav.state.update(chassis_state='disarmed', idle_stop_observation=False, stop_measurement_stamp_s=10.7)
+        session.tick()
+        self.nav.state.update(origin_pose=[8., 48.6, 0.], stop_measurement_stamp_s=10.8)
+        session.tick()
+        self.assertEqual(session.state['status'], 'succeeded')
+        self.assertEqual(session.task_goals.goals[-1]['completion']['proof']['target_id'], RIDGE_ID)
+        self.assertIsNone(session.task_goals.goals[-1]['completion']['proof']['resumed_arm_revision'])
+
+    def test_registered_dining_route_through_junction_one_requires_ridge_for_historical_reuse(self):
+        from decision.agent.core.reuse import verify_registered_task
+        from decision.agent.core.tasks import TaskGoals
+
+        catalog = stitched_catalog(self.catalog)
+        junction = dict(goal_id='junction', stage='region', description='过路口1', target=dict(id='a-04-1'))
+        dining = dict(goal_id='dining', stage='point', description='到食堂门', target=dict(id='p-02-3'))
+        assets = {'floor1': dict(frame_id='map', localization_map_id=NORTH_DOOR_LOCALIZATION_MAP_ID,
+                                 global_binding={'fixture': True}, annotations=catalog.annotations())}
+        plan = dict(initial_floor='floor1', assets=assets, instruction='出北门经路口1到食堂门', clarifications=[])
+        old = [passage('door', NORTH_DOOR_ID, exit_side='outside'), junction, dining]
+        current = [*old[:2], passage('ridge', RIDGE_ID), dining]
+        with self.assertRaisesRegex(ValueError, '缺少地面凸起人工通行'):
+            TaskGoals(catalog).record(old)
+        goals = TaskGoals(catalog).record(current)
+        self.assertEqual([goal['requirement']['goal_id'] for goal in goals],
+                         ['p-02-2-waiting-area', 'door', 'junction', 'a-06-waiting-area', 'ridge', 'dining'])
+        stored = [goal['requirement'] for goal in goals]
+        self.assertEqual(TaskGoals(catalog).record(stored), goals)
+        legacy = [dict(stored[0], goal_id='north-door-waiting-area-2'), *stored[1:]]
+        legacy_goals = TaskGoals(catalog).record(legacy)
+        self.assertEqual([goal['requirement'] for goal in legacy_goals], legacy)
+        self.assertEqual(legacy_goals[0]['assisted_passage_for'], 'door')
+        with patch('decision.agent.core.reuse.catalog_assets', return_value=assets):
+            with self.assertRaisesRegex(ValueError, '缺少地面凸起人工通行'):
+                verify_registered_task(dict(plan, goals=old), {'floor1': catalog}, 'floor1')
+            self.assertEqual(verify_registered_task(dict(plan, goals=stored), {'floor1': catalog}, 'floor1'), assets)
+            self.assertEqual(verify_registered_task(dict(plan, goals=legacy), {'floor1': catalog}, 'floor1'), assets)
+            self.assertEqual(verify_registered_task(dict(plan, goals=[dining]), {'floor1': catalog}, 'floor1'), assets)
+        for invalid in (dict(junction, target=dict(id=RIDGE_ID)), passage('ridge', RIDGE_ID, exit_side='outside')):
+            with self.assertRaises(ValueError):
+                TaskGoals(catalog).record([invalid])
+
+    def test_final_live_passage_can_wait_for_continue_while_disarmed(self):
+        from navigation.planning.footprint import VehicleGeometry
+
+        catalog = stitched_catalog(self.catalog)
+        self.nav.scope = 'live'
+        self.nav.geometry = VehicleGeometry([[-.5, -.3], [.5, -.3], [.5, .3], [-.5, .3]], np.eye(4),
+                                            source='unit_fixture', assumed=False)
+        self.nav.clear_passage_target = Mock()
+        self.nav.state.update(localization_status='valid', origin_frame_id='map', origin_pose=[8., 48.6, 0.],
+                              map_binding=dict(valid=True), goal_idle=True, chassis_state='disarmed',
+                              chassis_status_fresh=True, chassis_arm_revision=4, stop_measurement_stamp_s=10.)
+        quote = '停稳后等我说继续'
+        session = AgentSession(f'通过地面凸起，{quote}', catalog, self.nav, self.store)
+        waiting, _ = session.task_goals.record(
+            [passage('ridge', RIDGE_ID, conditions=dict(wait_after=quote))],
+            user_messages=[session.state['instruction']])
+        session._complete_stage(waiting['requirement']['goal_id'], {}, {}, {})
+        session.tick()
+        self.nav.state.update(origin_pose=[5.8, 53.4, 0.], stop_measurement_stamp_s=10.1)
+        session.tick()
+        self.assertEqual(session.state['status'], 'waiting_user')
+        session.tick()
+        self.assertEqual(session.state['status'], 'waiting_user')
+        self.assertFalse(session.skill.record['context_lost'])
+        session.event('continue')
+        self.assertEqual(session.state['status'], 'succeeded')
+
+    def test_manual_handoff_waits_for_preview_clear_before_finishing(self):
+        from navigation.planning.footprint import VehicleGeometry
+
+        catalog = stitched_catalog(self.catalog)
+        self.nav.scope = 'manual'
+        self.nav.geometry = VehicleGeometry([[-.5, -.3], [.5, -.3], [.5, .3], [-.5, .3]], np.eye(4),
+                                            source='unit_fixture', assumed=False)
+        self.nav.clear_passage_target = Mock()
+        control = dict(manual_preview={'owner': 'unit-preview'})
+        self.nav.value = {'control': control}
+        self.nav.state.update(localization_status='valid', origin_frame_id='map', origin_pose=[8., 48.6, 0.],
+                              map_binding=dict(valid=True), stop_measurement_stamp_s=10.)
+        session = AgentSession('通过地面凸起', catalog, self.nav, self.store)
+        waiting, _ = session.task_goals.record([passage('ridge', RIDGE_ID)])
+        session._complete_stage(waiting['requirement']['goal_id'], {}, {}, {})
+        session.tick()
+        self.assertEqual(session.state['assisted_passage']['phase'], 'releasing')
+        self.nav.clear_passage_target.assert_not_called()
+        control['manual_preview'] = None
+        session.tick()
+        self.assertEqual(session.state['assisted_passage']['phase'], 'waiting')
+        self.nav.state['origin_pose'] = [5.8, 53.4, 0.]
+        session.tick()
+        self.assertEqual(session.state['status'], 'waiting_passage')
+        self.nav.state['stop_measurement_stamp_s'] = 10.4
+        session.tick()
+        self.assertEqual(session.state['status'], 'succeeded')
 
     def test_semantic_reference_allows_a_free_pose_but_needs_post_arrival_evidence(self):
         goal=dict(goal_id='near',kind='reference',target_id='front_window',description='Stop by the window',

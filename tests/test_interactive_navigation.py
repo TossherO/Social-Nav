@@ -302,14 +302,15 @@ class PlaybackTests(unittest.TestCase):
                 time_scope='offline_final_prior', frame_id='map', snapshot_id='static',
                 layers_sha256=content_hash(layers), source=dict(map_fingerprint='map-fingerprint'))))
             catalog=dict(frame_id='map', floor_id='test-floor', localization_map_id='floor-map',
-                map_snapshot_id='static', places=[dict(place_id='far', reference='base_link', pose=[8., 8.])])
+                map_snapshot_id='static', places=[dict(place_id='far', reference='base_link', pose=[8., 8.])],
+                regions=[dict(region_id='r',name='坡道',polygon=[[2.,2.],[3.,2.],[3.,3.]])])
             catalog_path=root/'catalog.json'
             catalog_path.write_text(json.dumps(catalog))
             hint=root/'hint.json'
             hint.write_text(json.dumps(dict(map=dict(fingerprint='map-fingerprint'))))
             configuration=root/'interactive.yaml'
             configuration.write_text(yaml.safe_dump(dict(map=directory, static_map=directory,
-                catalog=str(catalog_path), initial_pose_hint=str(hint))))
+                catalog=str(catalog_path), ramp_regions=['r'], initial_pose_hint=str(hint))))
             with patch('perception.mapping_localization.results.map_fingerprint', return_value='map-fingerprint'), \
                     patch('perception.mapping_localization.coverage.full_map_coverage'):
                 config, interactive_asset, _=session_inputs(configuration)
@@ -318,7 +319,9 @@ class PlaybackTests(unittest.TestCase):
             command=runtime_command(args,config,[0.]*6)
             child=runtime_parser().parse_args(command[4:])
             self.assertEqual(child.catalog,str(catalog_path))
-            child_asset=load_static_map(child.static_map,child.catalog)
+            self.assertEqual(child.ramp_regions,['r'])
+            child_asset=load_static_map(child.static_map,child.catalog,ramp_regions=child.ramp_regions)
+            np.testing.assert_array_equal(child_asset.ramp_polygons[0],interactive_asset.ramp_polygons[0])
             self.assertEqual(interactive_asset.navigation_window,child_asset.navigation_window)
             self.assertEqual(interactive_asset.navigation_snapshot.metadata,child_asset.navigation_snapshot.metadata)
             original=load_static_map(child.static_map)

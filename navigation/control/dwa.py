@@ -9,7 +9,9 @@ from pathlib import Path
 import time
 import numpy as np
 from perception.environment.context import fingerprint
+from perception.environment.footprint_evidence import prepare_footprint_evidence
 from perception.environment.navigation import navigation_geometry
+from perception.environment.person_objects import observed_objects
 from navigation.kinematics import (advance,bound_target,minimum_turning_radius,motion_rates,velocity_step,
     turning_residual,ramp_path,stopping_time,stopping_travel,velocity_window,sample_trajectory)
 from navigation.planning.continuity import check_reference,local_goal,context_binding
@@ -17,12 +19,15 @@ from navigation.planning.collision import SweepChecker,CertificationBudget
 from navigation.planning.curvature import motion_valid,reconnect_paths
 from navigation.planning.footprint import footprint_status,wrap
 from navigation.planning.inputs import navigation_grid,scene_status,request_status,validate_grid
+from navigation.planning.map_keepout import local_segments,sweep_hits_segments
+from navigation.planning.mapped_footprint import FootprintView
 from navigation.planning.motion import interpolate_se2,motion_uncertainty_margin
 from navigation.planning.pedestrian_detour import PedestrianDetour,detour_curve_speed
 from navigation.planning.people import PeopleModel,footprint_risk,social_groups
 from navigation.planning.rollout import distinct_reference_indices,project_action,reference_actions,segments,project_progress,shared_suffix
 from navigation.planning.planner import se2,transform_poses
 from .config import load_control_section
+from .speed_zones import ramp_limit
 from .tracking import feedback_valid,load_config as tracking_config
 
 
@@ -242,7 +247,7 @@ def _rotation_continuation_cost(choices, error, tolerance, initial, motion, sett
 
 
 class DwaController:
-    def __init__(self,planning,motion,geometry,*,asset=None,settings=None,device_batch=None,execution=False):
+    def __init__(self,planning,motion,geometry,*,asset=None,settings=None,device_batch=None):
         self.device_batch=device_batch
         self.diagnostics=False
         self.planning=copy.deepcopy(planning);self.motion=copy.deepcopy(motion);self.geometry=geometry;self.asset=asset
@@ -258,8 +263,12 @@ class DwaController:
         self.sweep.metrics=None if device_batch is None else device_batch.metrics
         self._pedestrian_detour=PedestrianDetour(self.planning.get('pedestrian_detour',{}),self.planning,
             self.motion,geometry,self.safety_settings['max_sweep_samples'])
-        sources=[Path(__file__),Path(__file__).parents[1]/'kinematics.py',Path(__file__).parents[1]/'safety/guard.py',
+        sources=[Path(__file__),Path(__file__).with_name('speed_zones.py'),
+            Path(__file__).parents[1]/'kinematics.py',Path(__file__).parents[1]/'safety/guard.py',
+            Path(__file__).parents[1]/'planning/map_keepout.py',
             Path(__file__).parents[1]/'planning/collision.py',Path(__file__).parents[1]/'planning/footprint.py',
+            Path(__file__).parents[1]/'planning/mapped_footprint.py',
+            Path(__file__).parents[2]/'perception/environment/footprint_evidence.py',
             Path(__file__).parents[1]/'planning/curvature.py',Path(__file__).parents[1]/'planning/rollout.py',
             Path(__file__).parents[1]/'planning/people.py',Path(__file__).parents[1]/'planning/pedestrian_detour.py',
             Path(__file__).parents[1]/'planning/rolling.py']
@@ -267,7 +276,8 @@ class DwaController:
         if device_batch is not None:sources.extend([Path(__file__).with_name('device.py'),Path(device_batch.library)])
         self.backend_binding={str(p):hashlib.sha256(p.read_bytes()).hexdigest() for p in sources}
         self.configuration_binding=fingerprint([self.planning,self.motion,self.settings,self.goal_settings,self.safety_settings,
-            geometry.footprint.tolist(),geometry.base_from_lidar.tolist(),self.backend_binding])
+            geometry.footprint.tolist(),geometry.base_from_lidar.tolist(),self.backend_binding,
+            [np.asarray(p).tolist() for p in getattr(asset,'ramp_polygons',())]])
         self.sweep.warmup();self.clear()
 
     def clear(self):
@@ -336,6 +346,9 @@ class DwaController:
                     # refresh removes the translation already traversed.
                     prefix=max(0.,self._section_prefix+old_arc-new_arc)
                 elif abs(action)==2:progress=self._progress
+                adoption='retained_route'
+            elif context==old_context and old_as_of<=reference['as_of'] and np.array_equal(old,path):
+                section,progress,prefix=self._section,self._progress,self._section_prefix
                 adoption='retained_route'
             elif context!=old_context:
                 self.previous=None
@@ -573,18 +586,47 @@ class DwaController:
                 raise ValueError('feedback_outside_motion_model')
             contact_grid=navigation_geometry(scene,now=now,asset=self.asset,check_asset=True)
             out['navigation_geometry']=scene.geometry.metadata.get('navigation_fusion')
-            if footprint_status(contact_grid,self.geometry,feedback['pose'],self.planning['safety_margin_m'])!='free':
+            evidence=prepare_footprint_evidence(scene,self.asset)
+            contact=FootprintView(contact_grid,scene.geometry,evidence,observed_objects(scene.geometry) if evidence else ())
+            if footprint_status(contact_grid,self.geometry,feedback['pose'],self.planning['safety_margin_m'],
+                                polygon_check=contact.check)!='free':
                 raise ValueError('current_footprint_not_free')
             grid,binding,dynamic=model.navigation_grid(scene);groups,_=social_groups(request,scene,model)
+            prediction_view=FootprintView(grid,scene.geometry,evidence,dynamic.get('fallback_circles', ()))
+            keepout = local_segments(request,scene,self.asset,self.geometry,self.planning,now=now)
             timing['inputs_reference']=(time.perf_counter()-began)*1000;stage=time.perf_counter()
             actual_pending=measured if pending is None else np.asarray(pending,float)
             aged,initial=ramp_path(feedback['pose'],measured,actual_pending,self.motion,age,self.settings['sample_s'],timed=True)
+            if keepout:
+                margin=self.planning['safety_margin_m']+motion_uncertainty_margin(feedback,self.geometry,age)
+                if sweep_hits_segments(keepout,self.geometry,aged[:,1:],margin):
+                    raise ValueError('motion_sweep_map_keepout_segment')
             start=aged[-1,1:]
-            risk_time=self.risk_times()
-            speed_bound=max(abs(initial[0]),self.motion['max_forward_mps'],self.motion['max_reverse_mps'])
-            risk_reach=speed_bound*risk_time[-1]+self.settings['people_risk_join_distance_m']
-            ranking_people=model.near_path(start[None,:2],now,now+risk_time[-1],
-                risk_reach+self.geometry.radius,include_risk=True)
+            ramp=ramp_limit(self.asset,scene,self.geometry,feedback['pose'],self.motion,self.planning,now,
+                age+max(dt,self.safety_settings['feedback_max_age_s'])+self.safety_settings['braking_response_s'],
+                self.safety_settings['ramp_speed_mps'])
+            if ramp is not None:
+                out['ramp_speed']=dict(footprint_clearance_m=ramp[0],command_limit_mps=ramp[1],
+                                       observed_linear_mps=float(velocity[0]))
+
+            def ensure_budget():
+                nonlocal budget,certification_start
+                if budget is None:
+                    certification_start=time.perf_counter()
+                    budget=CertificationBudget(min(began+self.settings['max_compute_s'],
+                        certification_start+self.settings['certification_budget_s']),self.settings['certification_max_checks'])
+
+            def sweep(poses,margin,phase):
+                started=time.perf_counter()
+                if sweep_hits_segments(keepout,self.geometry,poses,margin):
+                    check=dict(status='occupied')
+                else:
+                    check=self.sweep.check(grid,self.geometry,poses,margin,self.safety_settings['max_sweep_samples'],
+                        binding=binding,budget=budget,polygon_check=prediction_view.check)
+                _record_sweep(certification, check, phase, time.perf_counter() - started)
+                if not budget.check():raise ValueError(budget.reason)
+                return check
+
             changed=(reference['context_binding'],reference['result']['result_binding'])!=self._path_key
             adoption=self._adopt_route(reference) if changed else 'same_reference'
             path,direction,cuts=self._route[-3:]
@@ -646,21 +688,6 @@ class DwaController:
             # action keeps the length it had before the verified prefix was cut.
             cusp_tolerance=min(stop_tolerance,(action_length+self._section_prefix)/2)
             short_cusp=cusp_stop and cusp_tolerance<stop_tolerance
-
-            def ensure_budget():
-                nonlocal budget,certification_start
-                if budget is None:
-                    certification_start=time.perf_counter()
-                    budget=CertificationBudget(min(began+self.settings['max_compute_s'],
-                        certification_start+self.settings['certification_budget_s']),self.settings['certification_max_checks'])
-
-            def sweep(poses,margin,phase):
-                started=time.perf_counter()
-                check=self.sweep.check(grid,self.geometry,poses,margin,self.safety_settings['max_sweep_samples'],binding=binding,budget=budget)
-                _record_sweep(certification, check, phase, time.perf_counter() - started)
-                if not budget.check():raise ValueError(budget.reason)
-                return check
-
             join_margin=self.planning['safety_margin_m']+motion_uncertainty_margin(feedback,self.geometry,self.settings['prediction_s'])
             base_projection=projection
             progress_weight=self.settings['progress_weight']
@@ -678,6 +705,8 @@ class DwaController:
                     context=(reference['context_binding'],request['request_id'],self._section),
                     source=reference['result']['result_binding'],retained=adoption=='retained_route',
                     map_transform=map_transform,prior=navigation_grid(self.asset),
+                    polygon_check=prediction_view.check if evidence is not None else None,
+                    map_keepout_segments=keepout,
                     margin=join_margin-self.planning['safety_margin_m'],
                     deadline=began+.4*self.settings['max_compute_s'],
                     stopping_prefix=reference['result'].get('rolling_stage')=='stopping_prefix')
@@ -715,7 +744,7 @@ class DwaController:
                     raise
 
             def join_pose_status(pose):
-                return footprint_status(grid,self.geometry,pose,join_margin)
+                return footprint_status(grid,self.geometry,pose,join_margin,polygon_check=prediction_view.check)
 
             separation=np.linalg.norm(start[:2]-projected[:2]);heading=abs(wrap(start[2]-projected[2]))
             joined='on_reference';drive_action=action;terminal_join=False
@@ -759,10 +788,10 @@ class DwaController:
             cusp_stop=cusp_stop or joined=='rotation_anchor_connection'
             verified_index=lo
             if abs(action)==1 and joined in ('on_reference','recertified_projection'):
-                measured=feedback['pose']
-                edge,_,_,foot=base_projection if age==0 else project_action(measured,section_path,action,
+                measured_pose=feedback['pose']
+                edge,_,_,foot=base_projection if age==0 else project_action(measured_pose,section_path,action,
                     lower=max(0.,self._progress-.2),upper=base_projection[2])
-                if np.linalg.norm(foot[:2]-measured[:2])<=.25 and abs(wrap(foot[2]-measured[2]))<=.4:
+                if np.linalg.norm(foot[:2]-measured_pose[:2])<=.25 and abs(wrap(foot[2]-measured_pose[2]))<=.4:
                     verified_index+=edge
             if joined!='rotation_anchor_connection':self._progress=max(self._progress,base_projection[2])
             out['reference_join']=joined
@@ -833,6 +862,11 @@ class DwaController:
                     (forward_evidence if gear>0 else reverse_evidence))
                 minimum_speed=minimum['forward_mps' if gear>0 else 'reverse_mps'] if minimum else 0.
                 speed_limit=self.motion['max_forward_mps'] if gear>0 else self.motion['max_reverse_mps']
+                if ramp is not None:
+                    speed_limit=min(speed_limit,ramp[1])
+                travel=np.diff(path[:,:2],axis=0)
+                signed_curve=wrap(np.diff(path[:,2]))/np.maximum(np.linalg.norm(travel,axis=1),1e-9)
+                curve=abs(signed_curve)
                 speed=min(speed_limit,self.motion['max_angular_rps']/max(abs(curvature),1e-9))
                 speed_limits=dict(pursuit=float(speed))
                 distance_left=max(arc[-1]-progress,np.linalg.norm(start[:2]-path[-1,:2]))
@@ -861,8 +895,6 @@ class DwaController:
                     speed_limits['goal_approach']=float(speed)
                 else:
                     self._linear_brake_key=None
-                signed_curve=wrap(np.diff(path[:,2]))/np.maximum(np.linalg.norm(np.diff(path[:,:2],axis=0),axis=1),1e-9)
-                curve=abs(signed_curve)
                 forward_rate,forward_brake,reverse_rate,reverse_brake,_,_=motion_rates(self.motion)
                 accel_rate,brake_rate=(forward_rate,forward_brake) if gear>0 else (reverse_rate,reverse_brake)
                 curved_reference=False
@@ -1045,9 +1077,9 @@ class DwaController:
                 if len(choices)>=self.settings['max_candidates']:break
                 choices=np.unique(np.vstack([choices,target]),axis=0)
             at_goal=(stop and not cusp_stop and joined!='recertified_terminal_rotation' and
-                     (rotation_mode or arc[-1]-progress<=self.goal_settings['goal_position_tolerance_m']) and
-                     np.linalg.norm(start[:2]-goal[:2])<=self.goal_settings['goal_position_tolerance_m'] and
-                     (len(goal)==2 or abs(wrap(start[2]-goal[2]))<=self.goal_settings['goal_yaw_tolerance_rad']))
+                     (rotation_mode or arc[-1]-progress<=pos_tol) and
+                     np.linalg.norm(start[:2]-goal[:2])<=pos_tol and
+                     (len(goal)==2 or abs(wrap(start[2]-goal[2]))<=yaw_tol))
             if at_goal or approach_brake:
                 # Keep zero as a target while the endpoint or nominal braking
                 # trigger applies; this does not assert physical arrival.
@@ -1067,6 +1099,12 @@ class DwaController:
                     for target in self._terminal_approach_targets(start,initial,choices,goal,gear,distance_left):
                         if len(choices)>=self.settings['max_candidates']:break
                         choices=np.unique(np.vstack([choices,np.round(target,12)]),axis=0)
+            if ramp is not None:
+                # Covers the extra turn/terminal samples appended after the ordinary window.
+                # The special terminal braking candidates all command zero longitudinal speed.
+                choices=choices[np.abs(choices[:,0])<=ramp[1]+1e-10]
+            if person_speed_limit is not None:
+                choices=choices[np.abs(choices[:,0])<=person_speed_limit+1e-10]
             if self.diagnostics:
                 out['sampling']=dict(initial=initial.tolist(),observation_velocity=velocity.tolist(),dt=dt,
                     speed_limits=speed_limits,speed=float(speed),low=low.tolist(),high=high.tolist(),
@@ -1081,6 +1119,11 @@ class DwaController:
             if minimum:
                 out['minimum_command_blocked']=bool(not at_goal and not approach_brake and not np.any(np.abs(choices)>1e-9))
             if len(choices)>self.settings['max_candidates']:raise ValueError('candidate_budget_exceeded')
+            risk_time=self.risk_times()
+            speed_bound=max(abs(initial[0]),self.motion['max_forward_mps'],self.motion['max_reverse_mps'])
+            risk_reach=speed_bound*risk_time[-1]+self.settings['people_risk_join_distance_m']
+            ranking_people=model.near_path(start[None,:2],now,now+risk_time[-1],
+                risk_reach+self.geometry.radius,include_risk=True)
             if terminal_section and not rotation_mode and speed>0.:
                 # Compare on the time required to finish this action, including
                 # its acceleration and braking. The shared soft time axis
@@ -1089,6 +1132,11 @@ class DwaController:
                 acceleration_lag=max(0.,speed-gear*initial[0])/(2.*accel_rate)
                 risk_time=self.risk_times(distance/speed+acceleration_lag+braking_lookahead+speed/brake_rate)
             if self.diagnostics:out['sampling']['people_risk_horizon_s']=float(risk_time[-1])
+            candidate_speed=max(abs(initial[0]),np.max(abs(choices[:,0]),initial=0.))
+            reach=candidate_speed*self.settings['prediction_s']
+            if ranking_people.tracks:
+                reach=candidate_speed*risk_time[-1]+self.settings['people_risk_join_distance_m']
+            screening_grid=prediction_view.coarse_grid(start[:2],self.geometry.radius+reach)
             baseline={}
             if self.device_batch is None:
                 # Shared current-state propagation; candidate arrays remain bounded.
@@ -1101,9 +1149,10 @@ class DwaController:
                 exit_rates=current
                 timing['candidate_generation']=(time.perf_counter()-stage)*1000;stage=time.perf_counter()
                 results=[];rejects={};forecasts=[];group_costs=[];continuation_progress=[]
+                clearance=screening_grid.layers.get('clearance')
                 for j,desired in enumerate(choices):
                     points=np.c_[np.arange(n+1)*step,poses[:,j]]
-                    reason=None if self._coarse_clear(points,grid) else 'coarse_obstacle_or_unknown'
+                    reason=None if self._coarse_clear(points,screening_grid) else 'coarse_obstacle_or_unknown'
                     if reason:
                         rejects[reason]=rejects.get(reason,0)+1;continue
                     if rotation_mode:
@@ -1116,13 +1165,14 @@ class DwaController:
                         progress_weight*float(projected[-1]-progress)+self.settings['heading_weight']*abs(heading_error)+
                         self.settings['change_weight']*float(np.linalg.norm(desired-(initial if self.previous is None else self.previous))))
                     # Use supplied clearance only as a soft preference, never a certificate.
-                    if 'clearance' in grid.layers:
+                    if clearance is not None:
                         ij=np.floor((end[:2]-grid.metadata['origin_xy'])/grid.metadata['resolution']).astype(int)
-                        if 0<=ij[1]<grid.layers['clearance'].shape[0] and 0<=ij[0]<grid.layers['clearance'].shape[1]:
-                            c=grid.layers['clearance'][ij[1],ij[0]]
+                        if 0<=ij[1]<clearance.shape[0] and 0<=ij[0]<clearance.shape[1]:
+                            c=clearance[ij[1],ij[0]]
                             if np.isfinite(c):score+=self.settings['clearance_weight']/max(.1,float(c))
                     if ranking_people.tracks:
-                        future,gain=self._risk_forecast(points,current[j],desired,path,arc,progress,projected[-1],grid,risk_time)
+                        future,gain=self._risk_forecast(points,current[j],desired,path,arc,progress,projected[-1],
+                            screening_grid,risk_time)
                         forecasts.append(future);continuation_progress.append(gain)
                         group_costs.append(ranking_people.group_cost(points,groups,start_time=now))
                     results.append((score,j,points))
@@ -1136,7 +1186,8 @@ class DwaController:
             else:
                 exit_rates=None
                 results,rejected,baseline=self.device_batch.evaluate(self,scene,ranking_people,groups,grid,dynamic,choices,start,initial,
-                    path,prepared,progress,now=now,forecast_progress=forecast_progress,risk_time=risk_time)
+                    path,prepared,progress,now=now,forecast_progress=forecast_progress,risk_time=risk_time,
+                    screening_grid=screening_grid if screening_grid is not grid else None)
                 rejects={'coarse_obstacle_or_unknown':rejected} if rejected else {}
                 timing['candidate_generation_and_ranking']=(time.perf_counter()-stage)*1000
                 stage=time.perf_counter()
@@ -1267,7 +1318,8 @@ class DwaController:
                 configuration_binding=self.configuration_binding,context_binding=context_binding(request,scene,self.asset),
                 input_binding=dict(scene=scene.record['input_fingerprint'],as_of=feedback['stamp_s'],geometry_as_of=scene.record['as_of'],
                     frame_id=scene.record['frame_id'],clock_domain=clock_domain,feedback_source_binding=feedback.get('source_binding',fingerprint(feedback))),
-                local_goal=dict(pose=goal.tolist(),actual_goal=final_section and not adjusted,goal_behavior=request.get('goal_behavior','pass_through')),
+                local_goal=dict(pose=goal.tolist(),actual_goal=final_section and not adjusted,
+                    goal_behavior=request.get('goal_behavior','pass_through')),
                 trajectory=dict(points=points.tolist(),frame_id=scene.record['frame_id'],initialization='dwa',people_check=prediction,
                     candidate_velocity=dict(linear_x_mps=float(desired[0]),angular_z_rps=float(desired[1]),executable=False)),
                 reference_binding=reference['binding'],

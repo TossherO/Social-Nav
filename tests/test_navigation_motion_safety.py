@@ -11,7 +11,7 @@ from navigation.planning.footprint import VehicleGeometry
 from navigation.safety.guard import LocalSafety, predicted_trajectory
 from navigation.safety.config import load_safety_config
 from perception.environment.context import fingerprint
-from tests.navigation_fixtures import bundle, request
+from tests.navigation_fixtures import asset, bundle, request
 
 
 class MotionSafetyTests(unittest.TestCase):
@@ -26,12 +26,38 @@ class MotionSafetyTests(unittest.TestCase):
             stamp_s=10.,clock_domain='synthetic',local_identity=['test',0,'odom'])
         self.req=request('local')
 
-    def gate(self,scene,*,desired=.2,angular=0.,pending=None):
-        guard=LocalSafety(self.geometry,self.motion,.05,execution=True)
+    def gate(self,scene,*,desired=.2,angular=0.,pending=None,asset=None):
+        guard=LocalSafety(self.geometry,self.motion,.05,execution=True,asset=asset)
         proposal=dict(status='candidate',control_mode='dwa',velocity=[desired,angular],
             request_binding=fingerprint(self.req),scene_binding=scene.record['input_fingerprint'],
             trajectory_as_of=10.,trajectory_binding='synthetic')
         return guard.gate(proposal,self.req,scene,self.feedback,now=10.,clock_domain='synthetic',dt=.1,pending=pending)
+
+    def test_ramp_rechecks_latest_footprint_and_wire_command(self):
+        from perception.environment.scene import assemble_scene
+        from perception.environment.layers import load_config
+        from tests.navigation_fixtures import mapped_scan, surveyed_asset
+
+        asset=surveyed_asset()
+        asset.ramp_polygons=(np.array([[1.,1.],[1.9,1.],[1.9,3.],[1.,3.]]),)
+        grid=mapped_scan(asset,position=(2.,2.,0.))
+        scene=assemble_scene(grid,clock_domain='synthetic',settings=load_config()['scene'])
+        # The vehicle centre has cleared the zone but the rear still overlaps.
+        limit=load_safety_config(navigation_execution=True)['ramp_speed_mps']
+        bad=self.gate(scene,desired=limit+.001,asset=asset)
+        self.assertEqual((bad['state'],bad['reason'],bad['velocity']),
+                         ('stop_request','ramp_command_speed_exceeded',[0.,0.]))
+        for speed in (limit,.2,0.):
+            allowed=self.gate(scene,desired=speed,asset=asset)
+            self.assertEqual(allowed['state'],'allowed',allowed)
+            self.assertEqual(allowed['velocity'][0],speed)
+        # At a positive clearance a stale flat-ground command can exceed the
+        # approach limit before the footprint reaches the constant-speed zone.
+        self.feedback['pose'][0]=2.4
+        approaching=self.gate(scene,desired=.8,asset=asset)
+        self.assertGreater(approaching['ramp_speed']['command_limit_mps'],limit)
+        self.assertLess(approaching['ramp_speed']['command_limit_mps'],.8)
+        self.assertEqual(approaching['reason'],'ramp_command_speed_exceeded')
 
     def test_free_prediction_is_allowed_and_obstacle_is_rejected(self):
         self.feedback['pose'][0]=2.03
@@ -42,6 +68,26 @@ class MotionSafetyTests(unittest.TestCase):
         blocked=self.gate(bundle(cells))
         self.assertEqual(blocked['reason'],'motion_sweep_occupied')
         self.assertEqual(blocked['velocity'],[0.,0.])
+
+    def test_independent_braking_sweep_checks_all_map_keepouts(self):
+        mapped = asset()
+        far = [[2.5, 4.], [2.5, 5.]]
+        across_path = [[2.5, 1.], [2.5, 3.]]
+        self.feedback['velocity'] = [.4, 0.]
+        scene = bundle()
+        self.req = request('mapped', map_keepout_segments=[far])
+        self.assertEqual(self.gate(scene, desired=.4, asset=mapped)['state'], 'allowed')
+        self.req['map_keepout_segments'].append(across_path)
+        result = self.gate(scene, desired=.4, asset=mapped)
+        self.assertEqual(result['reason'], 'motion_sweep_map_keepout_segment', result)
+        self.assertEqual(result['velocity'], [0., 0.])
+        self.assertEqual(self.gate(scene, desired=.4)['reason'], 'map_keepout_segment_map_mismatch')
+        self.req = request('local')
+        mapped.passage_keepout_segments = (far, across_path)
+        result = self.gate(scene, desired=.4, asset=mapped)
+        self.assertEqual(result['reason'], 'motion_sweep_map_keepout_segment', result)
+        self.assertEqual(self.gate(bundle(associated=False), desired=.4, asset=mapped)['reason'],
+                         'association_unavailable')
 
     def test_execution_requires_feedback_bounds(self):
         for key in ('execution_max_longitudinal_speed_mps','execution_max_angular_rps'):

@@ -5,6 +5,9 @@ import json
 import numpy as np
 
 
+REGISTERED_GROUND_ESTIMATES = 'registered_ground_estimates'
+
+
 def encoded(value):
     """Keep the original serialization of scan journals and source identities."""
     return json.dumps(value,ensure_ascii=False,allow_nan=False,sort_keys=True)
@@ -121,6 +124,9 @@ def query_geometry(snapshot, points, *, frame):
         raise ValueError('Expected finite Nx2 query coordinates in metres')
     cells = np.floor((points-np.asarray(meta['origin_xy']))/meta['resolution']).astype(int)
     height,width = meta['shape']
+    registered = {tuple(entry['cell_yx']) for entry in meta.get(REGISTERED_GROUND_ESTIMATES, {}).get('cells', ())
+                  if entry['applied']}
+    source_x, source_y = meta.get('source_window_xyxy', (0, 0))[:2]
     result = []
     for x,y in cells:
         row = dict(snapshot_id=meta['snapshot_id'],stamp_s=meta['stamp_s'],frame_id=frame)
@@ -138,8 +144,12 @@ def query_geometry(snapshot, points, *, frame):
                 row[name] = value if np.isfinite(value) else None
             if 'ground_estimated' in layers:
                 row['ground_estimated']=bool(layers['ground_estimated'][y,x])
-                row['ground_height_source']=('estimated_manual_plane' if row['ground_estimated'] else
-                    'supported' if layers['ground_support'][y,x] and row['ground_z'] is not None else 'unavailable')
+                if row['ground_estimated']:
+                    row['ground_height_source'] = ('estimated_registered_point_cloud'
+                        if (y + source_y, x + source_x) in registered else 'estimated_manual_plane')
+                else:
+                    row['ground_height_source'] = ('supported' if layers['ground_support'][y,x] and
+                                                   row['ground_z'] is not None else 'unavailable')
             row['coverage'] = float(layers['coverage'][y,x]) if 'coverage' in layers else None
             seen = float(layers['last_observed'][y,x]) if 'last_observed' in layers else np.nan
             row['last_observed_s'] = seen if np.isfinite(seen) else None
@@ -162,8 +172,11 @@ def query_geometry(snapshot, points, *, frame):
 
 
 def crop_map(snapshot, bounds, *, frame, layers=('occupancy',), max_cells=None):
+    from .layers import MAP_EVIDENCE_LAYER
     if frame != snapshot.metadata['frame_id']:
         raise ValueError('Crop bounds must be in the snapshot frame')
+    if MAP_EVIDENCE_LAYER in layers:
+        raise ValueError('Map-lattice evidence cannot be cropped with local grid coordinates')
     bounds = np.asarray(bounds,dtype=float)
     if bounds.shape != (4,) or not np.isfinite(bounds).all() or np.any(bounds[2:]<=bounds[:2]):
         raise ValueError('Expected [xmin,ymin,xmax,ymax] bounds')

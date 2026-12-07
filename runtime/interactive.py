@@ -35,10 +35,11 @@ def session_inputs(config_path):
               motion_config=str(resolve(config['motion_config'])) if config.get('motion_config') else None,
               coverage=str(resolve(config['coverage'])) if config.get('coverage') else None,
               catalog=str(resolve(config['catalog'])) if config.get('catalog') else None,
+              ramp_regions=config.get('ramp_regions'),
               motion_profile=config.get('motion_profile'))
     if not Path(config['map'], 'COMPLETE').is_file():
         raise ValueError('Select a complete localization map')
-    asset = load_static_map(config['static_map'], config['catalog'])
+    asset = load_static_map(config['static_map'], config['catalog'], ramp_regions=config['ramp_regions'])
     fingerprint = map_fingerprint(config['map'])
     if asset.manifest['source'].get('map_fingerprint') != fingerprint:
         raise ValueError('Static environment and localization map do not match')
@@ -278,6 +279,8 @@ def runtime_command(args, config, pose):
                '--output', str(Path(args.output)/'run'), '--display', '--interactive-session', '--record-planning']
     if config.get('coverage'):command += ['--coverage', config['coverage']]
     if config.get('catalog'):command += ['--catalog', config['catalog']]
+    for region in config.get('ramp_regions') or ():
+        command += ['--ramp-region', region]
     if profile is not None:command += ['--motion-profile', profile]
     if args.live:
         command += ['--live']

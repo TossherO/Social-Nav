@@ -18,12 +18,14 @@ from .ui_data import ContextTimeline,blockage_text,connect_readonly,display_valu
 
 STATUS={'ready':'准备决策','waiting_navigation':'等待人工驾驶和自动到达检查','waiting_observation':'等待新观察',
         'waiting_seating':'正在选择停靠位或补充观测点',
-        'waiting_monitor':'等待任务监控触发',
+        'waiting_monitor':'等待任务监控触发','waiting_passage':'人工通行交接',
         'waiting_user':'等待用户继续','needs_clarification':'等待用户答复','paused':'已暂停',
         'stopping':'正在结束任务','cancelled':'已取消','succeeded':'已完成','partial':'部分完成','failed':'未完成',
         'idle':'空闲','running':'进行中',
         'blocked':'受阻','refused':'未接收','pending':'待执行','completed':'已完成','skipped':'已跳过'}
 OPERATION_EVENTS={'manual_goal_evidence_wait_started':'等待到达证据',
+    'assisted_passage_ready_for_operator':'等待操作者通行',
+    'assisted_passage_completed':'人工通行子任务已完成',
     'manual_goal_evidence_wait_finished':'到达证据等待结果',
     'manual_goal_evidence_refresh_failed':'到达证据读取失败',
     'manual_goal_evidence_unproven':'到达证据不足',
@@ -391,7 +393,8 @@ class ManualWindow(QtWidgets.QMainWindow):
         self.notice=QtWidgets.QLabel('历史会话只读；Agent 不会因打开记录而恢复。');self.notice.setWordWrap(True);outer.addWidget(self.notice)
         controls=QtWidgets.QHBoxLayout();outer.addLayout(controls)
         self.buttons={}
-        for name,label in [('review','立即复核'),('arrived','人工确认（备用）'),('skip','跳过当前子任务'),('pause','暂停任务'),('resume','恢复'),('continue','继续'),('cancel','取消任务')]:
+        for name,label in [('review','立即复核'),('arrived','人工确认（备用）'),
+                           ('skip','跳过当前子任务'),('pause','暂停任务'),('resume','恢复'),('continue','继续'),('cancel','取消任务')]:
             button=QtWidgets.QPushButton(label);button.clicked.connect(lambda _=False,n=name:self.send_command(n))
             controls.addWidget(button);self.buttons[name]=button
             if self.execute and name in ('arrived','skip'):button.hide()
@@ -976,6 +979,9 @@ class ManualWindow(QtWidgets.QMainWindow):
                 ('\n判断依据：'+str(review['evidence']) if review.get('evidence') else ''))
             if s.get('reason')=='awaiting_destination_manual_arm':
                 summary='等待一楼重新使能。请确认定位与停稳，再在新 RViz 点击“轮椅使能”。\n'+summary
+            passage_hint = s.get('operator_instruction')
+            if passage_hint:
+                summary=passage_hint+'\n'+summary
             conditional=monitor.get('conditional_review') or {}
             if s.get('navigation_status')=='blocked' and s.get('blockage'):
                 summary+='\n当前规划反馈：'+blockage_text(s['blockage'])
@@ -1067,6 +1073,7 @@ class ManualWindow(QtWidgets.QMainWindow):
             update_readonly_text(self.task_monitor,'等待任务状态')
         busy=bool(self.pending);status=self.status.get('status') if fresh else None
         nav=self.status.get('navigation_status') if fresh else None
+        passage=fresh and (status=='waiting_passage' or self.status.get('reason')=='assisted_passage_paused')
         for name,button in self.buttons.items():
             enabled=fresh and not busy
             if name=='arrived':enabled=enabled and (self.status.get('manual_confirmation_available') or
@@ -1079,13 +1086,15 @@ class ManualWindow(QtWidgets.QMainWindow):
                     enabled=enabled and manual_picker and status=='waiting_monitor' and handoff_status in (None,'waiting_manual_pose')
                 else:
                     enabled=enabled and self.status.get('goal_id') is not None and status in ('ready','waiting_navigation','waiting_observation','waiting_monitor')
-            elif name=='skip':enabled=enabled and self.status.get('goal_id') is not None and status not in ('waiting_user','stopping','succeeded','partial','failed','cancelled') and not self.status.get('elevator_status')
+            elif name=='skip':enabled=enabled and self.status.get('goal_id') is not None and status not in ('waiting_user','stopping','succeeded','partial','failed','cancelled') and not (self.status.get('elevator_status') or self.status.get('assisted_passage_for'))
             elif name=='resume':enabled=enabled and status=='paused'
             elif name=='continue':enabled=enabled and status=='waiting_user'
             elif name=='answer':enabled=enabled and status=='needs_clarification'
             elif name=='pause':enabled=enabled and status not in ('paused','stopping','succeeded','partial','failed','cancelled')
             elif name in ('cancel','replace'):enabled=enabled and status not in ('stopping','succeeded','partial','failed','cancelled')
             if name=='replace' and (self.status or {}).get('elevator_status'):enabled=False
+            if passage and name in ('arrived','review','skip','replace'):
+                enabled=False
             if (self.replay or self.execute) and name in ('arrived','skip'):enabled=False
             button.setEnabled(bool(enabled))
         self.start_button.setEnabled(self.process.state()==QtCore.QProcess.NotRunning)

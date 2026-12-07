@@ -11,6 +11,7 @@ from contextlib import closing, contextmanager
 from email.utils import parsedate_to_datetime
 from threading import Lock, Timer
 import httpx
+from httpx._utils import get_environment_proxies
 import jsonschema
 from .. import ROOT
 from .store import Store, encode, shared_budget
@@ -37,8 +38,13 @@ class ModelTemporarilyUnavailable(ApiError):
 
 
 def http_client(transport=None, *, trust_env=False):
+    # Agent endpoints are HTTPS-only. When HTTPS_PROXY is explicit, keep HTTPX's
+    # NO_PROXY routes without initializing the unused desktop ALL_PROXY transport.
+    routes = get_environment_proxies() if trust_env and transport is None else {}
+    https_proxy = routes.get('https://')
+    bypass = {route: None for route, url in routes.items() if url is None} if https_proxy else None
     return httpx.Client(timeout=httpx.Timeout(120.,connect=10),transport=transport,
-                        follow_redirects=False,trust_env=trust_env)
+                        follow_redirects=False,trust_env=trust_env,proxy=https_proxy,mounts=bypass)
 
 
 SSE_TAIL_TIMEOUT_S = .05

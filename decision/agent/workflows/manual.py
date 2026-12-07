@@ -11,6 +11,7 @@ from ..adapters.manual import ManualNavigation
 from ..adapters.runtime import ManualRuntimeClient
 from ..core.session import AgentSession
 from ..core.tasks import next_unfinished_goal
+from ..core.assisted_passage import operator_status
 from ..core.store import Store, shared_budget
 from ..tools.places import Catalog
 from ..tools.navigation import spatial_context
@@ -289,6 +290,7 @@ def run(args):
                 emit(dict(event='manual_status',task_id=session.state['task_id'],revision=session.state['revision'],
                     goal_id=None if current is None else current['requirement']['goal_id'],
                     goal_description=None if current is None else current['requirement'].get('description'),
+                    assisted_passage_for=None if current is None else current.get('assisted_passage_for'),
                     completion_region_id=None if current is None else current['requirement'].get('robot_inside_region_id'),
                     floor_id=session.catalog.value.get('floor_id'),goal_distance_m=distance,
                     goal_tolerance_m=navigation.settings['goal_position_tolerance_m'],
@@ -311,7 +313,7 @@ def run(args):
                     route_index=feedback.get('route_index'),route_count=feedback.get('route_count'),
                     reference_preview={k:v for k,v in ((navigation.value.get('control') or {}).get('manual_preview') or {}).items()
                                        if k!='reference_path'},
-                    reference_preview_error=reference.status()))
+                    reference_preview_error=reference.status(), **operator_status(session, feedback)))
             if last is not None and navigation.route is not None:
                 save_trace(force=not active)
             if association_waiting:

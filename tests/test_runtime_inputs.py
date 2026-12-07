@@ -45,7 +45,7 @@ class Rs16ScanTests(unittest.TestCase):
                 cloud['timestamp'] = base + offset
                 scan.data = bytes(data)
                 config['preprocess']['stamp_at_scan_end'] = stamp_at_end
-                with np.errstate(invalid='ignore'):
+                with np.errstate(invalid='raise'):
                     batch, = bag_observations(None, config, messages=rows)
                 self.assertEqual(batch['raw'].tobytes(), raw.tobytes())
                 times = ((base + offset.reshape(-1)[[2, 10]] - base) * 1000).astype(np.float32)

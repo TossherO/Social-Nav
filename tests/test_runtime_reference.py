@@ -215,6 +215,32 @@ class SharedReferenceTests(unittest.TestCase):
         for rate in (.5,1.,2.):self.assertAlmostEqual(query_time(dict(now=100.,sent_mono=10.,clock_rate=rate),mono=10.4),100.+.4*rate)
         with self.assertRaises(ValueError):query_time(dict(now=100.,sent_mono=10.,clock_rate=0),mono=10.4)
 
+    def test_local_reference_is_withdrawn_when_map_update_moves_a_keepout_onto_it(self):
+        fixture = reference_fixture()
+        source = asset()
+        source.passage_keepout_segments = ([[4.5,0.],[4.5,6.]],[[5.3,0.],[5.3,6.]])
+        req = request('local', goal=[4.,2.,0.], goal_behavior='stop')
+        with ReferenceRuntime(fixture.cfg, fixture.motion, fixture.geometry,
+                              worker_factory=FakeWorker) as runtime:
+            runtime.update(req, fixture.scene, None, source, now=10.)
+            runtime.tick(now=10., clock_domain='synthetic')
+            query = ReferenceQuery(runtime.planning, fixture.geometry)
+            envelope = query.query(runtime.worker.job, fixture.scene, source)
+            self.assertEqual(envelope['result']['status'],'path_found',envelope['result']['reason'])
+            runtime.worker.reply(envelope)
+            self.assertEqual(runtime.tick(now=10., clock_domain='synthetic')['result'],envelope)
+
+            snapshot = bundle().geometry
+            snapshot.metadata['association']['map_from_local'][0][3] = .75
+            snapshot.metadata['stamp_s'] = 10.2
+            snapshot.metadata['association']['stamp_s'] = 10.2
+            snapshot.metadata['association']['measurement_stamp_s'] = 10.1
+            scene = assemble_scene(snapshot,clock_domain='synthetic',settings=environment_config()['scene'])
+            runtime.update(req, scene, None, source, now=10.2)
+            status = runtime.tick(now=10.2, clock_domain='synthetic')
+            self.assertIsNone(status['result'])
+            self.assertEqual(status['reason'],'reference_obstructed_by_map_keepout')
+
     def test_local_approach_rechecks_active_and_inflight_paths(self):
         fixture = reference_fixture()
         transform = np.array([[0., -1., 0., 5.], [1., 0., 0., .4], [0., 0., 1., 0.], [0., 0., 0., 1.]])

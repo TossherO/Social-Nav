@@ -41,6 +41,8 @@ def parser():
     p.add_argument('--replay-fixed-map', action='store_true',
                    help='Bag localization only: use the selected static map as a retrospective test fixture, including later survey observations')
     p.add_argument('--catalog',help='Fixed annotation catalog for the selected static map navigation window')
+    p.add_argument('--ramp-region', action='append', dest='ramp_regions',
+                   help='Semantic region ID with a ramp speed limit; repeat for more regions')
     p.add_argument('--goal-frame',default='odom');p.add_argument('--coverage');p.add_argument('--record-views',action='store_true')
     p.add_argument('--record-planning',action='store_true',help='Bounded asynchronous planning evidence: 2 Hz maps plus footprint/ground/budget failure snapshots; preserves normal map scheduling')
     p.add_argument('--trace-timing',action='store_true',help='Bounded scalar timing events, flushed at shutdown; no map/image recording or scheduling change')
@@ -107,6 +109,8 @@ def _runtime_inputs(args):
         raise ValueError('--replay-fixed-map requires nonexecuting bag playback and --static-map')
     if args.catalog and not args.static_map:
         raise ValueError('--catalog requires --static-map')
+    if args.ramp_regions and not args.static_map:
+        raise ValueError('--ramp-region requires --static-map')
     if args.execute and (not args.live or not args.interactive_session or not args.vehicle_profile or not args.chassis_port):
         raise ValueError('--execute requires --live --interactive-session --vehicle-profile and --chassis-port')
     if args.commissioning_request is not None:
@@ -262,7 +266,9 @@ def _run(args, resources, handles):
     is_commissioning = args.commissioning_request is not None
     schedule = load_command_schedule(args.commands)
     from .static_map import load_static_map
-    asset=load_static_map(args.static_map,args.catalog) if args.static_map else None
+    from perception.mapping_localization.surveyed_slope import bind_surveyed_slopes
+    asset=load_static_map(args.static_map,args.catalog,ramp_regions=args.ramp_regions) if args.static_map else None
+    bind_surveyed_slopes(config, asset)
     if is_commissioning:
         from navigation.control.commissioning import CommissioningPlan,check_map_asset
         roll=config['roll']
@@ -408,7 +414,7 @@ def _run(args, resources, handles):
         if display is not None and not args.live:
             display.on_review_displayed=interactive.confirm_review_display
     commands = resources['commands'] = CommandInbox(output/'commands.sock',safety,session=interactive,agent_execution=args.agent_execution,
-                          follow_enabled=args.agent_follow_candidates)
+                          follow_enabled=args.agent_follow_candidates,asset=asset)
     commands.agent_state.configure_vehicle(geometry,motion)
     agent_observer=None
     follow_decision=None
@@ -816,6 +822,10 @@ def _run(args, resources, handles):
             manifest['static_navigation']=dict(static_map=args.static_map,catalog=args.catalog,
                 snapshot_id=asset.manifest['snapshot_id'],navigation_window=asset.navigation_window,
                 time_policy=map_time_policy)
+            if asset.ramp_polygons:
+                manifest['static_navigation']['ramp_polygons_map_xy_m']=[p.tolist() for p in asset.ramp_polygons]
+            if asset.passage_keepout_segments:
+                manifest['static_navigation']['passage_keepout_segments_map_xy_m']=asset.passage_keepout_segments
         manifest['interactive']=dict(enabled=args.interactive_session,execution_requested=args.execute,
             vehicle_source=motion.get('vehicle_source'),geometry_source=geometry.source,chassis_port=args.chassis_port,
             physical_acceptance=False,task_completed=False)

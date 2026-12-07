@@ -74,7 +74,7 @@ def figure_for(row, geometry, *, scan=None):
     binding = result.get('input_binding',{}).get('navigation_grid',{})
     scene, asset = load_input(scene=resolve(source['scene']) if source.get('scene') else None,
                              static_map=resolve(source['static_map']) if source.get('static_map') else None,
-                             navigation_window=binding.get('window'))
+                             navigation_window=binding.get('window'),raw_map=True)
     count = (3 if scene.rgb is not None else 2) if scene is not None else 1
     figure, axes = plt.subplots(1, count, figsize=(7*count, 7), squeeze=False, constrained_layout=True)
     axes = axes[0]; global_ax = axes[0]
@@ -186,7 +186,7 @@ document.getElementById('save').onclick=()=>{const a=document.createElement('a')
 
 def pick_endpoints(static_map, output):
     import matplotlib.pyplot as plt
-    _, asset = load_input(static_map=static_map)
+    _, asset = load_input(static_map=static_map,raw_map=True)
     fig, ax = plt.subplots(figsize=(10, 9)); draw_grid(ax, navigation_grid(asset))
     ax.set_title('Pan/zoom first; close toolbar modes; click START then GOAL (yaw=0)')
     points = plt.ginput(2, timeout=0)
