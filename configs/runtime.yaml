@@ -47,6 +47,10 @@ route_replay:
   min_update_s: 2.0
   # 触发路线目标更新的目标位置变化距离，单位为米。
   goal_shift_m: 1.0
+# RViz 录包影子给点单独设置前视和换点距离。带标注的路线回放沿用上面的配置。
+bag_shadow:
+  lookahead_m: 5.0
+  renew_remaining_m: 2.0
 # 传感器输入超时，单位为秒。
 sensor_input_timeout_s: 2.0
 # 启动阶段允许的最长等待时间，单位为秒。

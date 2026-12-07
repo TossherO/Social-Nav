@@ -6,6 +6,7 @@ import time
 import numpy as np
 import yaml
 from perception.environment.context import fingerprint
+from perception.environment.free_memory import LAYER as CONFIRMED_FREE_LAYER
 from perception.environment.layers import GridSnapshot
 from perception.environment.obstacle_memory import EXPIRY_LAYER
 from .continuity import context_binding,check_reference,goal_binding,local_goal,reference_validation_stamp
@@ -154,6 +155,12 @@ class ReferenceRuntime:
         self.last_blockage_stamp=None
         self.force_new_route_after=None
         self.path_cursor=None
+        self.failed_blockage_search=None
+        self.inflight_blockage_search=None
+        self.blockage_comparison=None
+        self.side_guidance=None
+        self.suspended_side_reference=None
+        self.side_occlusion_check=None
         self.follow_key=None
         self.follow_revision=-1
         self.pending_motion=None
@@ -202,6 +209,12 @@ class ReferenceRuntime:
         self.last_blockage_stamp=None
         self.force_new_route_after=None
         self.path_cursor=None
+        self.failed_blockage_search=None
+        self.inflight_blockage_search=None
+        self.blockage_comparison=None
+        self.side_guidance=None
+        self.suspended_side_reference=None
+        self.side_occlusion_check=None
         self.pending_motion=None
         self.rolling_attempt=0
         self.rolling_release=None
@@ -270,7 +283,7 @@ class ReferenceRuntime:
             return 'reference_unconfirmed_by_new_observation'
         return None
 
-    def _mapped_evidence_status(self,result,scene,asset,prior,poses,contact,*,prefix=False):
+    def _mapped_evidence_status(self,result,scene,asset,prior,poses,contact,*,prefix=False,people_background=True):
         from perception.environment.free_memory import remembered_free
         from .people import PeopleModel
 
@@ -282,7 +295,7 @@ class ReferenceRuntime:
         if dates is not None:
             raw=np.where((raw==-1)&np.isfinite(dates),0,raw)
         background=None
-        if ('follow_last_evidence_binding' not in result['request'] and 'people_detour' not in result and
+        if (people_background and 'follow_last_evidence_binding' not in result['request'] and 'people_detour' not in result and
                 scene.geometry.metadata.get('person_objects')):
             people=PeopleModel(scene,self.planning['people'])
             if people.delegated:
@@ -367,6 +380,166 @@ class ReferenceRuntime:
 
     def _cursor(self,envelope):
         return self.path_cursor[1] if self.path_cursor and self.path_cursor[0]==envelope['binding'] else 0
+
+    def _side_guidance_active(self,scene):
+        guidance=self.side_guidance
+        return (guidance is not None and self.reference is not None and
+                guidance['result_binding']==self.reference['result']['result_binding'] and
+                0<=scene.record['as_of']-guidance['as_of']<=self.planning['max_geometry_age_s'])
+
+    def _restore_side_reference(self,scene,asset,now,grid):
+        """Restore a clipped corridor only after fresh evidence clears the old suffix."""
+        original,guidance=self.suspended_side_reference
+        active=self.reference
+        if (active is None or now-reference_validation_stamp(original)>self.settings['max_age_s'] or
+                scene.record['as_of']<=max(guidance['as_of'],reference_validation_stamp(original))):
+            self.suspended_side_reference=None
+            return False
+        if self.start_status!='free':
+            return False
+        cursor=self._cursor(active)
+        result=original['result']
+        try:
+            check_reference(original,self.latest['request'],scene,asset,self.settings['max_age_s'])
+        except ValueError:
+            self.suspended_side_reference=None
+            return False
+        # The controller saw the checked stopping prefix. Describe the
+        # exact shared poses so it can retain its previous action.
+        trimmed=active['result']
+        if trimmed.get('rolling_stage')!='stopping_prefix' or result['path'][:len(trimmed['path'])]!=trimmed['path']:
+            self.suspended_side_reference=None
+            return False
+        frame=result.get('reference_search_frame',result['frame_id'])
+        remaining=self._path_in_frame(result,scene,frame)[cursor:]
+        if (self._new_geometry_issue(original,scene,asset,now,grid=grid,poses=remaining) is not None or
+                not self._reference_inside_work_extent(original,scene,asset)):
+            return False
+        original=self._revise_rolling_envelope(original,rolling_splice=dict(
+            source_result=trimmed['result_binding'],source_path_start_index=0,shared_pose_count=len(trimmed['path'])))
+        record=scene.record
+        self.reference=self.current=self._update_envelope(original,
+            revalidation=dict(as_of=record['as_of'],scene=record['input_fingerprint']))
+        self.path_cursor=self.reference['binding'],cursor
+        self.suspended_side_reference=None
+        self.planning_observation=None
+        self.need_replan=False
+        self.rolling_attempt=0
+        self.failed_blockage_search=None
+        self.next_retry=-np.inf
+        self._event('side_reference_restored',as_of=record['as_of'],reference_binding=self.reference['binding'])
+        return True
+
+    def _side_occlusion_pending(self,item,now):
+        """Briefly defer replacing a safely clipped route during loss of one track."""
+        if self.suspended_side_reference is None or self.reference is None or self.start_status!='free':
+            return False
+        from perception.environment.person_objects import circle_view,observed_objects
+        original,guidance=self.suspended_side_reference
+        scene,asset=item['scene'],item['asset']
+        if now-guidance['as_of']>=min(self.settings['control_blockage_confirm_s'],self.planning['people']['max_track_age_s']):
+            return False
+        key=(scene.record['input_fingerprint'],self.reference['result']['result_binding'],self._cursor(self.reference))
+        if self.side_occlusion_check is not None and self.side_occlusion_check[0]==key:
+            return self.side_occlusion_check[1]
+        contacts=observed_objects(scene.geometry)
+        identity=guidance['identity']
+        if not any(tuple(obj['identity'])==identity and obj.get('current_only',False) for obj in contacts):
+            return False
+        background=navigation_geometry(scene,now=now,asset=asset,check_asset=True,
+            include_people=False,include_confirmed_free=True)
+        other_contacts=[obj for obj in contacts if tuple(obj['identity'])!=identity]
+        grid=circle_view(background,other_contacts)
+        result=original['result']
+        poses=np.asarray(result['path'][self._cursor(self.reference):])
+        # Only the observed person's fallback contact can justify waiting.
+        # The published stopping prefix and all control checks keep that contact.
+        pending=self._mapped_evidence_status(result,scene,asset,navigation_grid(asset),poses,grid,
+                                             people_background=False)=='free'
+        self.side_occlusion_check=key,pending
+        return pending
+
+    def _blockage_search_evidence(self,item,previous=None):
+        """Record nearby physical evidence without retaining a scene lease."""
+        from .people import PeopleModel
+        scene=item['scene']
+        grid=scene.geometry
+        pose=self.geometry.pose(scene.record['localization']['world_from_lidar'])
+        res=grid.metadata['resolution']
+        origin=np.asarray(grid.metadata['origin_xy'])
+        extent=self.settings.get('rolling_horizon_m',5.)+self.geometry.radius
+        if previous is None:
+            centre=np.floor((pose[:2]-origin)/res)
+            reach=int(np.ceil(extent/res))
+            lower=origin+(centre-reach)*res
+            upper=origin+(centre+reach+1)*res
+        else:
+            lower,upper=previous['bounds']
+        corner=np.rint((lower-origin)/res).astype(int)
+        finish=np.rint((upper-origin)/res).astype(int)
+        aligned=np.allclose(origin+np.array([corner,finish])*res,[lower,upper],atol=1e-7,rtol=0.)
+        source=grid.layers['occupancy']
+        lo=np.maximum(0,corner)
+        hi=np.minimum(source.shape[::-1],finish)
+        cells=None
+        if aligned and np.prod(finish-corner,dtype=np.float64)<=self.planning['max_cells']:
+            cells=np.full((finish-corner)[::-1],255,np.uint8)
+            if np.all(lo<hi):
+                x,y=(lo-corner)
+                w,h=hi-lo
+                region=np.s_[lo[1]:hi[1],lo[0]:hi[0]]
+                raw=source[region]
+                fused=grid.layers.get('navigation_occupancy',source)[region]
+                # Use the verified scene layers directly. Pack the evidence
+                # relevant to search without rebuilding the full contact grid.
+                evidence=((raw==0).astype(np.uint8) | ((raw==100)<<1) |
+                          ((fused==0)<<2) | ((fused==100)<<3)).astype(np.uint8)
+                pending=grid.layers.get(EXPIRY_LAYER)
+                if pending is not None:
+                    evidence|=(pending[region]<<4).astype(np.uint8)
+                confirmed=grid.layers.get(CONFIRMED_FREE_LAYER)
+                if confirmed is not None:
+                    evidence|=(np.isfinite(confirmed[region])<<5).astype(np.uint8)
+                cells[y:y+h,x:x+w]=evidence
+        people=PeopleModel(scene,self.planning['people'])
+        tracks={}
+        for track in people.tracks:
+            xy=track['xy']
+            if np.all((xy>=lower)&(xy<=upper)):
+                velocity=track['velocity']
+                tracks[track['identity']]=np.r_[xy,[np.nan,np.nan] if velocity is None else velocity]
+        for contact in people.observed_objects:
+            xy=np.asarray(contact['xy'])
+            if np.all((xy>=lower)&(xy<=upper)):
+                # Contact without owned motion still changes the search grid.
+                tracks[('contact',*contact['identity'])]=np.r_[xy,contact['radius_m'],contact.get('current_only',False)]
+        reference=self.reference
+        corridor=None if reference is None else reference['result']['result_binding']
+        return dict(pose=pose,bounds=(lower,upper),resolution=res,cells=cells,tracks=tracks,
+                    people_status=people.status,corridor=corridor,kind=self.blockage_key)
+
+    @staticmethod
+    def _same_blockage_search(previous,current):
+        moved=np.linalg.norm(previous['pose'][:2]-current['pose'][:2])>=max(.15,current['resolution'])
+        turned=abs(wrap(previous['pose'][2]-current['pose'][2]))>=.2
+        if (moved or turned or current['cells'] is None or
+                any(previous[key]!=current[key] for key in ('kind','corridor','people_status','resolution')) or
+                not np.array_equal(previous['cells'],current['cells'])):
+            return False
+        old,new=previous['tracks'],current['tracks']
+        return (old.keys()==new.keys() and all(np.allclose(old[key],new[key],rtol=0.,atol=.15,
+                equal_nan=True) for key in old))
+
+    def _blockage_search_changed(self,item):
+        previous=self.failed_blockage_search
+        current=self.reference
+        key=(item['scene'].record['input_fingerprint'],self.blockage_key,
+             None if current is None else current['result']['result_binding'])
+        if key!=self.blockage_comparison:
+            if not self._same_blockage_search(previous,self._blockage_search_evidence(item,previous)):
+                return True
+            self.blockage_comparison=key
+        return False
 
     def _reselection(self,item,mono,*,allow_clearance):
         interval=self.settings.get('rolling_reselect_interval_s')
@@ -575,6 +748,9 @@ class ReferenceRuntime:
                 if route_index<self.latest['route_index']:raise ValueError('route_progress_regressed')
                 self.planning_observation=None
                 self.failure=None
+                self.failed_blockage_search=None
+                self.side_guidance=None
+                self.suspended_side_reference=None
                 self.rolling_attempt=0
                 self.rolling_release=None
                 self.rolling_clearance_attempt=None
@@ -621,7 +797,9 @@ class ReferenceRuntime:
             elif self.reason not in ('reference_obstructed_by_new_observation',
                                      'reference_unconfirmed_by_new_observation'):
                 self.reason=None
-            if new_scene and self.reference is not None:
+            restored=(new_scene and self.suspended_side_reference is not None and
+                self._restore_side_reference(scene,asset,now,grid))
+            if new_scene and self.reference is not None and not restored:
                 previous_validation=reference_validation_stamp(self.reference)
                 validation_gap=scene.record['as_of']-previous_validation
                 issue=('reference_future_or_stale' if rolling and validation_gap>self.settings['max_age_s']
@@ -631,6 +809,11 @@ class ReferenceRuntime:
                 if issue is not None:
                     kept=None if self.blocked or not rolling or validation_gap>self.settings['max_age_s'] else (
                         self._trim_rolling(self.reference,scene,asset,now,grid))
+                    if (kept is not None and self._side_guidance_active(scene) and
+                            issue in ('reference_obstructed_by_new_observation','reference_unconfirmed_by_new_observation')):
+                        self.suspended_side_reference=self.reference,self.side_guidance
+                    elif kept is None:
+                        self.suspended_side_reference=None
                     self._event('reference_withdrawn' if kept is None else 'rolling_prefix_retained',
                                 reason=issue,as_of=scene.record['as_of'],
                                 reference_binding=self.reference['binding'])
@@ -681,11 +864,20 @@ class ReferenceRuntime:
             index=proposal.get('verified_path_index')
             if type(index) is int and 0<=index<len(self.reference['result']['path']):
                 self.path_cursor=self.reference['binding'],index
+            detour=proposal.get('pedestrian_detour') or {}
+            rejoin=detour.get('rejoin_pose')
+            identity=detour.get('person_identity')
+            self.side_guidance=None
+            if (detour.get('status') in ('selected','active') and isinstance(rejoin,list) and len(rejoin)==3 and
+                    all(type(value) in (int,float) and np.isfinite(value) for value in rejoin)):
+                self.side_guidance=dict(result_binding=self.reference['result']['result_binding'],
+                    as_of=observed['source_stamp_s'],identity=tuple(identity) if isinstance(identity,list) else None)
         kind=observed['kind']
         if kind=='reference_join_failed':
             if self.reference and proposal.get('reference_binding')==self.reference['binding']:
                 self.force_new_route_after=self.sequence
                 self.reference=self.current=self._display_reference_map=None
+                self.side_guidance=self.suspended_side_reference=None
                 self.need_replan=True
                 self.next_retry=-np.inf
                 self.reason=proposal.get('reason') or kind
@@ -715,6 +907,8 @@ class ReferenceRuntime:
         response=self.worker.poll()
         if response is not None:
             job,reply=response
+            submitted_blockage=self.inflight_blockage_search
+            self.inflight_blockage_search=None
             submitted_release=self.rolling_inflight_release
             self.rolling_inflight_release=None
             transient_input=False
@@ -753,6 +947,11 @@ class ReferenceRuntime:
                     self._display_failure_map=None
                 if reply['error']:raise ValueError(reply['error'])
                 if not same_context:raise ValueError('superseded_context')
+                if (rolling is not None and
+                        ((not job.get('urgent_rolling') and self._side_guidance_active(self.latest['scene'])) or
+                         self._side_occlusion_pending(self.latest,now))):
+                    self.planning_observation=previous_observation
+                    raise ValueError('side_reference_continuation_deferred')
                 if reselect is not None and (self.reference is None or self.need_replan or self.start_status!='free' or
                         now-reference_validation_stamp(self.reference)>self.settings['max_age_s']):
                     raise ValueError('rolling_reselection_source_unavailable')
@@ -933,6 +1132,8 @@ class ReferenceRuntime:
                         raise ValueError('pending_follow_goal_changed')
                     self.follow_revision=requested['goal_revision']
                 self.reference=self.current=reply['result'];self.need_replan=False;self.failure=None;self.retry_after_observation=None
+                self.failed_blockage_search=None
+                self.side_guidance=self.suspended_side_reference=None
                 if splice is not None:self.path_cursor=envelope['binding'],splice_cursor
                 if rolling is not None:self.rolling_attempt=0
                 if reselect is not None:self.rolling_clearance_attempt=result['result_binding']
@@ -963,6 +1164,13 @@ class ReferenceRuntime:
                     delay=self.settings['failure_retry_s']
                     if rolling is not None:
                         delay=self.settings['rolling_retry_s'] if self.reference is not None or self.rolling_attempt<=2 else delay
+                    if (same_context and submitted_blockage is not None and self.reference is not None and
+                            self.reason in ('waiting_for_person','rolling_splice_unconfirmed',
+                                            'rolling_overlap_progress_unconfirmed')):
+                        self.failed_blockage_search=submitted_blockage
+                        self.blockage_comparison=None
+                        delay=self.settings['failure_retry_s']
+                        transient_input=False
                     self.next_retry=mono if transient_input else mono+delay
                     self._event('discarded',reason=str(error),transient_input=transient_input,
                         retry_after_s=max(0.,max(self.next_retry,self.last_sent+self._retry_period())-mono),**fields)
@@ -970,6 +1178,7 @@ class ReferenceRuntime:
             optional=(self.worker.job.get('rolling') or {}).get('reselect') is not None
             self.worker.restart();self._event('timeout',role='reference',reselection=optional)
             self.rolling_inflight_release=None
+            self.inflight_blockage_search=None
             if not optional:
                 self.reason='reference_timeout'
                 self._display_failure_map=None
@@ -1015,6 +1224,10 @@ class ReferenceRuntime:
         rolling_due=False
         reselect=None
         released=None
+        side_active=self._side_guidance_active(scene)
+        if self.failed_blockage_search is not None and (mono>=self.next_retry or self._blockage_search_changed(item)):
+            self.failed_blockage_search=None
+            self.next_retry=-np.inf
         ready=(not self.blocked and self.worker.ready and self.worker.job is None and
                mono-self.last_sent>=self._retry_period() and mono>=self.next_retry and
                (self.retry_after_observation is None or r['as_of']>self.retry_after_observation))
@@ -1047,18 +1260,21 @@ class ReferenceRuntime:
                         # Wait for another usable join when the remaining path
                         # still provides room to move. Genuine blockage can replan.
                         rolling_due=False
-            if (ready and not expired and not self.need_replan and
+            if (ready and not expired and not self.need_replan and not side_active and
                     self.force_new_route_after is None and 'target_index' not in rolling):
                 opportunity=self._reselection(item,mono,allow_clearance=not rolling_due and self.blockage_key is None)
                 if opportunity is not None:
                     reselect,released=opportunity
-        if ready and (expired or self.need_replan or new_follow_goal or rolling_due or reselect is not None):
+        if (ready and (expired or self.need_replan or new_follow_goal or (rolling_due and not side_active) or reselect is not None)
+                and not self._side_occlusion_pending(item,now)):
             self.sequence+=1
             job=dict(job_id=self.sequence,epoch=self.epoch,context=self.context,request=item['request'],scene=scene,
                 asset=item['asset'],sent_mono=mono,now=now,clock_rate=item['clock_rate'])
             if reselect is not None:
                 rolling=reselect
-            if rolling is not None:job['rolling']=rolling
+            if rolling is not None:
+                job['rolling']=rolling
+                job['urgent_rolling']=expired or self.need_replan
             from .motion import reference_start_motion
             state=item['motion_source'](scene) if item.get('motion_source') else item.get('state')
             motion=reference_start_motion(state,scene,self.motion)
@@ -1081,6 +1297,8 @@ class ReferenceRuntime:
                     angular_rps=self.motion['max_angular_rps'])
             if self.display_enabled and (self.display_subscribed is None or self.display_subscribed()):
                 job['display_enabled']=True
+            if reselect is None and (job.get('people_detour') or (rolling is not None and 'prefix' in rolling)):
+                self.inflight_blockage_search=self._blockage_search_evidence(item)
             self.worker.send(job);self.last_sent=mono;self.retry_after_observation=None
             if reselect is not None:
                 self.rolling_release=None

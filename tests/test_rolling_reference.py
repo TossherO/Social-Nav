@@ -1,6 +1,8 @@
 """Mapped rolling planning through the actual native reference query."""
 import time
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 
@@ -420,6 +422,72 @@ class RollingReferenceTests(unittest.TestCase):
         self.stamp+=.1
         self.update(cells=hit,velocity=(.65,0.))
         self.assertIsNone(self.tick()['result'])
+
+    def note_control(self,reference,**proposal):
+        return self.reference.note_control(dict(request=self.route,scene_binding=self.scene.record['input_fingerprint'],
+            clock_domain=self.scene.record['clock_domain'],stamp_s=self.stamp,feedback=dict(status='valid'),
+            proposal=dict(reference_binding=reference['binding'],**proposal)))
+
+    def test_checked_side_retains_its_reference_through_temporary_shortening(self):
+        self.update()
+        original,_=self.solve()
+        self.reference.last_sent=float('inf')
+        self.tick()
+        self.note_control(original,status='candidate',velocity=[.2,0.],verified_path_index=0,
+                          pedestrian_detour=dict(status='active',rejoin_pose=[6.,3.,0.]))
+        self.reference.last_sent=-np.inf
+        self.assertEqual(original,self.tick()['result'])
+        self.assertIsNone(self.reference.worker.job)
+        hit=self.cells.copy()
+        hit[24:36,43]=100
+        self.stamp+=.1
+        self.update(pose=(2.,2.7,0.),cells=hit)
+        prefix=self.reference.reference
+        self.assertEqual('stopping_prefix',prefix['result']['rolling_stage'])
+        self.stamp+=.1
+        self.update(pose=(2.,2.7,0.),cells=hit)
+        self.assertEqual(prefix,self.reference.reference)
+        self.stamp+=.1
+        self.update(pose=(2.,2.7,0.))
+        restored=self.reference.reference
+        self.assertEqual(original['result']['path'],restored['result']['path'])
+        self.assertEqual(original['as_of'],restored['as_of'])
+        self.assertEqual(self.stamp,restored['revalidation']['as_of'])
+        self.assertEqual(prefix['result']['result_binding'],restored['result']['rolling_splice']['source_result'])
+        self.assertEqual((restored['binding'],0),self.reference.path_cursor)
+
+    def test_repeated_failed_search_waits_for_changed_blockage_evidence(self):
+        clock=SimpleNamespace(now=0.)
+        with (patch('navigation.planning.reference.time',SimpleNamespace(monotonic=lambda:clock.now)),
+              patch('navigation.planning.runtime.query_time',lambda job:job['now'])):
+            self.route['goal']=[6.,3.,0.]
+            self.update()
+            original,_=self.solve()
+            self.tick()
+            for step in range(5):
+                self.stamp=10.1+step*.25
+                clock.now=self.stamp-10.
+                self.update()
+                self.note_control(original,velocity=[0.,0.],yielding_to_person=True)
+            attempted,job=self.solve()
+            self.assertIn('people_detour',job)
+            self.replace_worker_result(attempted,status='no_path',reason='returned_path_no_curvature_route',path=[])
+            self.tick()
+            for _ in range(4):
+                self.stamp+=.25
+                clock.now+=.25
+                self.update()
+                self.note_control(original,velocity=[0.,0.],yielding_to_person=True)
+                self.tick()
+                self.assertIsNone(self.reference.worker.job)
+            self.stamp+=.25
+            clock.now+=.25
+            hit=self.cells.copy()
+            hit[40,44]=100
+            self.update(cells=hit)
+            self.note_control(original,velocity=[0.,0.],yielding_to_person=True)
+            self.assertEqual(original,self.tick()['result'])
+            self.assertIn('people_detour',self.reference.worker.job)
 
     def test_ordered_waypoint_is_not_replaced_by_final_goal(self):
         self.route['route_waypoints']=[[3.5,3.],[19.,3.]]

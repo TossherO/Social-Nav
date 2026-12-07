@@ -1,6 +1,9 @@
 """Explicit CUDA parity for the device output boundary, not repeated pipeline tests."""
+import ctypes as C
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 import numpy as np
 from perception.environment.layers import load_config
 from runtime.metrics import Metrics
@@ -8,6 +11,48 @@ from tests.navigation_fixtures import bundle, dwa_fixture, dwa_inputs, mapped_sc
 
 
 class DeviceBoundaryTests(unittest.TestCase):
+
+    def test_dwa_adapter_packs_risk_and_reads_baseline_for_tracked_people(self):
+        import torch
+        from navigation.control.device import DeviceDwaBatch
+        from navigation.control.dwa import DwaController
+        from navigation.planning.rollout import segments
+        from tests.test_navigation_prediction import track, tracked_scene
+
+        fixture=dwa_inputs()
+        controller=DwaController(fixture.cfg,fixture.motion,fixture.geometry)
+        batch=DeviceDwaBatch.__new__(DeviceDwaBatch)
+        batch.torch, batch.device, batch.metrics=torch,torch.device('cpu'),None
+        batch._buffer=lambda name,shape,dtype,host=False:torch.empty(shape,dtype=dtype)
+        batch._kernel_begin, batch._kernel_end, batch._result_ready=Mock(),Mock(),Mock()
+
+        def predict(*args):
+            fields, people_count, polygon, vertices, steps=args[16:21]
+            self.assertEqual(people_count, len(model.tracks))
+            self.assertEqual(bool(fields and polygon and vertices), bool(people_count))
+            self.assertEqual(steps,len(risk_time)-1)
+            self.assertEqual((C.c_double*32).from_address(args[5])[26],risk_time[-1])
+            output=np.ctypeslib.as_array((C.c_double*4).from_address(args[22]))
+            output[:]=[3.,1.,np.inf,0.]
+            return 0
+
+        batch._predict=predict
+        start=np.array([2.,2.,0.]);path=np.array([start,[4.,2.,0.]])
+        choices=np.array([[0.,0.],[.1,0.]])
+        stream=SimpleNamespace(cuda_stream=0)
+        with patch('torch.cuda.current_stream',return_value=stream):
+            for scene in (bundle(),tracked_scene([track()])):
+                model=controller._model(scene)
+                risk_time=controller.risk_times(1.7 if model.tracks else None)
+                grid,_,dynamic=model.navigation_grid(scene)
+                layers={key:torch.tensor(value) for key,value in grid.layers.items()}
+                batch.bind(SimpleNamespace(metadata=scene.geometry.metadata,consume=lambda:layers))
+                ranked,rejected,baseline=batch.evaluate(
+                    controller,scene,model,[],grid,dynamic,choices,start,np.zeros(2),path,segments(path),0.,
+                    risk_time=risk_time)
+                self.assertEqual(ranked,[(3.,0,None)])
+                self.assertEqual(rejected,1)
+                self.assertEqual(baseline,{0:1.} if model.tracks else {})
 
     def test_directional_dwa_device_integrates_both_speed_signs_and_reversals(self):
         import torch
@@ -168,18 +213,22 @@ class DeviceBoundaryTests(unittest.TestCase):
         reference=reference_envelope(Planner(fixture.cfg,fixture.geometry).query(request,scene=scene,now=10.,clock_domain='synthetic'),request,scene,None)
         snapshot=DeviceGridSnapshot.seal(scene.geometry.metadata,{k:torch.tensor(v,device='cuda') for k,v in scene.geometry.layers.items()})
         batch.bind(snapshot)
-        cpu=DwaController(fixture.cfg,fixture.motion,fixture.geometry)
-        gpu=DwaController(fixture.cfg,motion,fixture.geometry,device_batch=batch)
-        cpu.diagnostics=gpu.diagnostics=True
         feedback=dict(fixture.feedback,velocity=[.45,0.])
-        a=cpu.command(request,scene,feedback,reference,now=10.03,clock_domain='synthetic')
-        self.assertEqual(a['status'],'candidate',a)
-        with torch.cuda.stream(torch.cuda.Stream(priority=-1)):
-            b=gpu.command(request,scene,feedback,reference,now=10.03,clock_domain='synthetic')
-        self.assertEqual(a['status'],b['status']);np.testing.assert_allclose(a['velocity'],b['velocity'],atol=1e-10)
-        np.testing.assert_allclose(
-            [[row[key] for key in ('index','cost','without_people')] for row in a['sampling']['scores']],
-            [[row[key] for key in ('index','cost','without_people')] for row in b['sampling']['scores']],atol=1e-10,rtol=0.)
+        for comfort in (0.,.5,1.):
+            with self.subTest(comfort=comfort):
+                cfg=dict(fixture.cfg,people=dict(fixture.cfg['people'],comfort=comfort))
+                cpu=DwaController(cfg,fixture.motion,fixture.geometry)
+                gpu=DwaController(cfg,motion,fixture.geometry,device_batch=batch)
+                cpu.diagnostics=gpu.diagnostics=True
+                a=cpu.command(request,scene,feedback,reference,now=10.03,clock_domain='synthetic')
+                self.assertEqual(a['status'],'candidate',a)
+                with torch.cuda.stream(torch.cuda.Stream(priority=-1)):
+                    b=gpu.command(request,scene,feedback,reference,now=10.03,clock_domain='synthetic')
+                self.assertEqual(a['status'],b['status'])
+                np.testing.assert_allclose(a['velocity'],b['velocity'],atol=1e-10)
+                np.testing.assert_allclose(
+                    [[row[key] for key in ('index','cost','without_people')] for row in a['sampling']['scores']],
+                    [[row[key] for key in ('index','cost','without_people')] for row in b['sampling']['scores']],atol=1e-10,rtol=0.)
         self.assertGreater(metrics.summary()['transfer_bytes']['h2d:dwa_risk_fields'],0)
         self.assertGreater(metrics.summary()['transfer_bytes']['h2d:dwa_groups'],0)
         self.assertGreater(metrics.summary()['transfer_bytes']['d2h:dwa_candidate_summaries'],0)

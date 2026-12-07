@@ -64,7 +64,7 @@ class RecordedRoute:
         self.segments = segments
         self.starts = np.array([points[0, 0] for points, _ in segments])
 
-    def target(self, stamp, current, lookahead):
+    def target(self, stamp, current, lookahead, *, fixed=None, terminal_section=None):
         index = int(np.searchsorted(self.starts, stamp, side='right'))-1
         if index < 0 or stamp > self.segments[index][0][-1, 0]:
             return None, 'outside_recorded_route_section'
@@ -74,15 +74,20 @@ class RecordedRoute:
             return None, 'current_pose_away_from_recorded_route'
         progress = float(np.interp(stamp, points[:, 0], distance))
         remaining = distance[-1]-progress
-        if remaining < .35:
-            return None, 'no_forward_target_in_section'
-        target = min(progress+lookahead, distance[-1])
+        if fixed is not None:
+            section, target = fixed
+            if section != index or progress >= target:
+                return None, 'fixed_window_ended'
+        else:
+            if remaining < .35 and index != terminal_section:
+                return None, 'no_forward_target_in_section'
+            target = min(progress+lookahead, distance[-1])
         right = min(int(np.searchsorted(distance, target, side='left')), len(distance)-1)
         left = right-1
         alpha = (target-distance[left])/(distance[right]-distance[left])
         xy = points[left, 1:3] + alpha*(points[right, 1:3]-points[left, 1:3])
         yaw = float(points[left, 3] + alpha*math.remainder(points[right, 3]-points[left, 3], 2*math.pi))
-        if np.linalg.norm(current[:2]-xy) < .25:
+        if fixed is None and index != terminal_section and np.linalg.norm(current[:2]-xy) < .25:
             return None, 'no_forward_target_in_section'
         return (index, [*xy.tolist(), yaw], progress, target), None
 
@@ -93,10 +98,15 @@ class RecordedRoute:
 
 class BagShadow:
     """Route preparation runs independently of the playback and control clocks."""
-    def __init__(self, bag, config, settings, geometry, asset, *, start, duration, cache, route_run, output):
+    def __init__(self, bag, config, settings, geometry, asset, *, start, duration, cache, route_run, output,
+                 fixed_distance=None):
         self.bag, self.config, self.geometry, self.asset = bag, config, geometry, asset
         self.start, self.duration = start, duration
-        self.settings = settings['route_replay']
+        self.settings = {**settings['route_replay'], **settings.get('bag_shadow', {})}
+        if fixed_distance is not None and (not math.isfinite(fixed_distance) or fixed_distance <= 0):
+            raise ValueError('Fixed shadow goal distance must be finite and positive')
+        self.fixed_distance = fixed_distance
+        self.fixed_anchor = None
         self.python = settings['input_python']
         self.route_run, self.cache, self.output = route_run, Path(cache), output
         self.frame = asset.snapshot.metadata['frame_id']
@@ -117,6 +127,7 @@ class BagShadow:
             if enabled == self.enabled:
                 return
             self.enabled = enabled
+            self.fixed_anchor = None
             self.request = self.section = self.last_submit = self.target_progress = None
             self.planning_status = self.planning_reason = None
             self.dwa_status = self.dwa_reason = None
@@ -264,10 +275,20 @@ class BagShadow:
                 mapped = pose_matrix(row['map_position'], row['map_quaternion_xyzw'])
             except (KeyError, ValueError, TypeError):
                 return wait('waiting', 'current_localization_invalid')
-            target, reason = self.route.target(stamp, self.geometry.pose(mapped), self.settings['lookahead_m'])
+            identity = tuple(row[k] for k in fields) + (row.get('map_revision'),)
+            anchor = self.fixed_anchor
+            if anchor is not None and anchor[0] != identity:
+                return wait('waiting', 'fixed_window_localization_changed')
+            distance = self.fixed_distance or self.settings['lookahead_m']
+            terminal_section = self.section if self.request and self.request['goal_behavior']=='stop' else None
+            target, reason = self.route.target(stamp, self.geometry.pose(mapped), distance,
+                                              fixed=anchor[1:] if anchor is not None else None,
+                                              terminal_section=terminal_section)
             if target is None:
                 return wait('waiting', reason)
             section, goal, progress, target_progress = target
+            if self.fixed_distance is not None and anchor is None and target_progress - progress < distance - 1e-6:
+                return wait('waiting', 'fixed_distance_beyond_section')
             reason = scene_status(scene, now, clock_domain, planning) or association_status(scene, self.asset, planning)
             if reason:
                 if (self.request is not None and section == self.section and
@@ -276,9 +297,16 @@ class BagShadow:
                     return self.request
                 return wait('waiting', reason)
             self.state, self.reason = 'planning', None
-            if self.request is not None and section == self.section and progress < self.target_progress:
+            if self.fixed_distance is not None:
+                if anchor is None:
+                    self.fixed_anchor = (identity, section, target_progress)
+                elif self.request is not None:
+                    return self.request
+            elif self.request is not None and section == self.section and target_progress == self.target_progress:
+                return self.request
+            elif self.request is not None and section == self.section and progress < self.target_progress:
                 delta = np.linalg.norm(np.asarray(self.request['goal'][:2])-goal[:2])
-                advance = min(self.settings['goal_shift_m'],self.settings['lookahead_m']/2)
+                advance = self.settings.get('renew_remaining_m', min(self.settings['goal_shift_m'], distance/2))
                 if (self.target_progress-progress>advance or stamp-self.last_submit < self.settings['min_update_s']
                         or delta < self.settings['goal_shift_m']):
                     return self.request
@@ -286,9 +314,11 @@ class BagShadow:
             self.section, self.last_submit, self.target_progress = section, stamp, target_progress
             self.planning_status, self.planning_reason = 'pending', None
             self.dwa_status = self.dwa_reason = None
+            terminal = self.fixed_distance is not None or target_progress >= self.route.segments[section][1][-1]
             self.request = dict(request_id=f'bag-shadow:{self.revision}', task_id='bag-shadow', goal_revision=self.revision,
                                 mode='mapped', goal=goal, frame_id=self.frame, target_reference='base_link',
-                                algorithm='hybrid_astar', goal_behavior='stop', motion_intent='forward_preferred',
+                                algorithm='hybrid_astar', goal_behavior='stop' if terminal else 'pass_through',
+                                motion_intent='forward_preferred',
                                 map_snapshot_id=self.asset.manifest['snapshot_id'], source=SCOPE)
             return self.request
 

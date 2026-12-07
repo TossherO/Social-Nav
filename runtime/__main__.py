@@ -68,6 +68,8 @@ def parser():
     p.add_argument('--pause-at',type=float,help='Pause an interactive bag after this many source seconds; hold at bag end')
     p.add_argument('--bag-shadow',action='store_true',help='Offer recorded-route planning review in an interactive bag')
     p.add_argument('--shadow-route-run',help='Reuse a successful fixed-map localization run for the same bag and map')
+    p.add_argument('--shadow-fixed-distance',type=float,
+                   help='Hold one recorded-route goal this many metres ahead per shadow activation')
     p.add_argument('--vehicle-profile',help='Explicit measured vehicle geometry, limits and protocol')
     p.add_argument('--test-person-extraction',action='store_true',
                    help='Bag only: accept all confidence scores for tracked person point extraction')
@@ -167,6 +169,9 @@ def _runtime_inputs(args):
         raise ValueError('--bag-shadow requires an interactive fixed-map bag without hardware output or an initial goal')
     if args.shadow_route_run and not args.bag_shadow:
         raise ValueError('--shadow-route-run requires --bag-shadow')
+    if args.shadow_fixed_distance is not None and (not args.bag_shadow or
+            not np.isfinite(args.shadow_fixed_distance) or args.shadow_fixed_distance <= 0):
+        raise ValueError('--shadow-fixed-distance requires --bag-shadow and a positive finite distance')
     if not args.live and not args.bag and not run.get('bag'):raise ValueError('Select --bag, --live or a source run with an original bag')
     if args.route and (args.live or not args.route_floor or args.goal is not None or args.commands):
         raise ValueError('--route needs a bag and --route-floor, without --goal or --commands')
@@ -394,7 +399,7 @@ def _run(args, resources, handles):
             from .bag_shadow import BagShadow
             bag_shadow = resources['bag_shadow'] = BagShadow(bag, config, settings, geometry, asset,
                 start=args.start, duration=args.duration, cache=ROOT/'outputs/runtime/shadow_routes',
-                route_run=args.shadow_route_run, output=output)
+                route_run=args.shadow_route_run, output=output, fixed_distance=args.shadow_fixed_distance)
         start_check=None if commissioning is None else CommissioningStartCheck(commissioning,asset,geometry,motion,planning)
         interactive = resources['interactive_session'] = InteractiveSession(live=args.live,safety=safety,output=output,
             execute=args.execute,bag_shadow=bag_shadow,commissioning=start_check,

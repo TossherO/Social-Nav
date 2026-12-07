@@ -6,6 +6,7 @@ from perception.environment.scene import SceneInputs
 from perception.environment.storage import StaticEnvironmentMap
 from perception.detection_tracking.inference.geometry import validate_transform
 from .backend import DEFAULT_COMFORT_CLEARANCE_M, DEFAULT_COMFORT_CLEARANCE_WEIGHT, ROOT
+from .people import DEFAULT_COMFORT
 
 
 PLANNING_CONFIG_PATH = Path(__file__).with_name('configs') / 'planning.yaml'
@@ -62,16 +63,22 @@ def load_config(path=None):
     for key in ('max_cells', 'max_path_samples'):
         if type(cfg[key]) is not int or cfg[key] <= 0: raise ValueError('Invalid '+key)
     if cfg['max_cells'] > 4000000: raise ValueError('Native grid budget is four million cells')
-    people=cfg['people']
     if path is not None:
-        defaults=yaml.safe_load(PLANNING_CONFIG_PATH.read_text())['people']
-        for key,value in defaults.items():
-            if key.startswith('risk_'):people.setdefault(key,value)
+        defaults=yaml.safe_load(PLANNING_CONFIG_PATH.read_text())
+        for section in ('people','pedestrian_detour'):
+            overrides=cfg.get(section,{})
+            if not isinstance(overrides,dict):raise ValueError('Invalid '+section+' configuration')
+            cfg[section]={key:overrides.get(key,value) for key,value in defaults[section].items()}
+    people=cfg['people']
     if people.get('prediction_model')!='deterministic':
         raise ValueError('Unknown people prediction model')
+    comfort=people.setdefault('comfort',DEFAULT_COMFORT)
+    if type(comfort) not in (int,float) or not 0.<=comfort<=1.:
+        raise ValueError('People comfort must be in [0,1]')
     if type(people['required']) is not bool or type(people['max_tracks']) is not int or not 1<=people['max_tracks']<=128:
         raise ValueError('Invalid people prediction requirement or budget')
-    if any(not np.isfinite(v) or v<=0 for k,v in people.items() if k not in ('required','max_tracks','prediction_model')):
+    if any(type(v) not in (int,float) or not np.isfinite(v) or v<=0
+           for k,v in people.items() if k not in ('required','max_tracks','prediction_model','comfort')):
         raise ValueError('People prediction parameters must be positive and finite')
     if people.get('hard_horizon_s',people['horizon_s'])>people['horizon_s']:
         raise ValueError('People hard horizon exceeds the prediction horizon')

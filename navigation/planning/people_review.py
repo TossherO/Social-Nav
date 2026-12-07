@@ -78,7 +78,8 @@ def inspect_people(run,output,samples=5,assets=True,compare_config=None):
         if not check or check.get('source') not in people:continue
         data=people[check['source']];identity=s['feedback']['local_identity']
         # A diagnostic people-only context, not a reconstructed navigation scene.
-        context=SimpleNamespace(record=dict(as_of=s['as_of'],frame_id=identity[2],session_id=identity[0],generation=identity[1],
+        context=SimpleNamespace(geometry=SimpleNamespace(metadata={}),record=dict(
+            as_of=s['as_of'],frame_id=identity[2],session_id=identity[0],generation=identity[1],
             people=dict(status='valid',data=data)))
         model=PeopleModel(context,comparison['people']);old=PeopleModel(context,planning['people'])
         if model.status!='valid':raise ValueError(model.reason)

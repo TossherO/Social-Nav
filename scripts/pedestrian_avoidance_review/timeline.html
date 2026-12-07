@@ -1,0 +1,474 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>行人风险规划评测</title>
+<style>
+:root{color-scheme:light;font-family:system-ui,"Noto Sans CJK SC","Microsoft YaHei",sans-serif;color:#172d32;background:#edf2ef;--teal:#007668;--amber:#9a4c15;--line:#cddad4;--muted:#52696a}
+*{box-sizing:border-box}body{margin:0}main{max-width:1490px;margin:auto;padding:32px clamp(16px,4vw,65px) 54px}
+header{display:flex;align-items:flex-end;justify-content:space-between;gap:24px;margin-bottom:22px}
+h1{font-size:clamp(29px,4vw,48px);margin:0;line-height:1.14;letter-spacing:-.055em}
+h2{font-size:19px;margin:0}header p,.source p{color:var(--muted);margin:.5em 0 0;line-height:1.65;font-size:14px}
+.picker{display:grid;gap:5px;min-width:min(320px,100%);font-size:13px;font-weight:650}
+select,button{font:inherit;color:inherit;background:white;border:1px solid #aebfba;border-radius:7px;padding:.52em .75em}
+button{cursor:pointer;font-size:14px}button:focus-visible,select:focus-visible,input:focus-visible,summary:focus-visible{outline:3px solid #ae632a;outline-offset:2px}
+.transport{display:flex;align-items:center;gap:9px;flex-wrap:wrap;padding:12px 15px;background:#daebe3;border:1px solid var(--line);border-radius:12px 12px 0 0}
+.transport button:first-child{background:#14695c;color:white;border-color:#14695c;min-width:65px}
+input[type=range]{flex:1;min-width:105px;accent-color:#157d70}.stamp{font-variant-numeric:tabular-nums;font-size:13px;min-width:110px;text-align:right}
+.pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1px;border:1px solid var(--line);background:var(--line)}
+.panel{background:white;min-width:0}.panel h2{padding:12px 16px;border-bottom:1px solid var(--line)}
+.panel:first-child h2{border-top:3px solid var(--amber)}.panel:nth-child(2) h2{border-top:3px solid var(--teal)}
+canvas{width:100%;height:clamp(270px,36vw,540px);display:block;background:#dae1e4}
+.status{display:grid;gap:4px;min-height:96px;padding:12px 16px;color:var(--muted);font-size:13px}
+.status strong{color:#233f42;font-size:14px}.status p{margin:0;overflow-wrap:anywhere}
+.legend{display:flex;gap:12px 20px;flex-wrap:wrap;padding:11px 15px;border:1px solid var(--line);border-top:0;border-radius:0 0 12px 12px;background:#f7faf7;color:var(--muted);font-size:12px}
+.legend span{display:inline-flex;align-items:center;gap:6px}.dot{width:10px;height:10px;border-radius:50%;display:inline-block;background:#205977}
+.line,.dash{width:19px;border-top:3px solid #007668;display:inline-block}.dash{border-color:#585a6c;border-top-style:dashed}.ellipse{border:1px solid #276490;background:#82abc858;border-radius:50%;height:12px;width:18px;display:inline-block}
+.tile{width:11px;height:11px;border:1px solid #8fa3a8;display:inline-block}.obstacle{background:#4f6571}.unknown{background:#dae1e4}.free{background:#f5f8f8}
+.lower{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.05fr);gap:22px;margin-top:22px;align-items:start}
+.source,.metrics{padding:17px 19px;background:#fafcf9;border:1px solid var(--line);border-radius:10px}
+.overview,.speed{margin:18px 0;padding:14px 16px;background:#fafcf9;border:1px solid var(--line);border-radius:10px}
+.overview p,.speed p{color:var(--muted);font-size:13px;line-height:1.65;margin:.5em 0 0}
+.speed canvas{height:132px;margin-top:8px;background:#fff}
+table{width:100%;border-collapse:collapse;font-size:13px;margin-top:10px}th,td{text-align:left;padding:7px 9px;border-bottom:1px solid #e1e9e5;vertical-align:top}thead th{color:var(--muted)}td{font-variant-numeric:tabular-nums}
+details{font-size:13px;line-height:1.55;margin-top:14px}summary{cursor:pointer;font-weight:650}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:.5em 0 0;background:#eaf0ed;padding:12px}
+@media(max-width:720px){header{display:grid;align-items:start}.lower{grid-template-columns:1fr}.pair{grid-template-columns:1fr}.panel:first-child h2{border-top-width:1px}canvas{height:360px}.stamp{min-width:0}}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div><h1>行人风险规划评测</h1><p id="mode"></p></div>
+    <label class="picker">场景<select id="scenario"></select></label>
+  </header>
+  <div class="transport" aria-label="播放控制">
+    <button id="play" type="button">播放</button>
+    <button id="prev" type="button" aria-label="上一帧">‹ 上一帧</button>
+    <button id="next" type="button" aria-label="下一帧">下一帧 ›</button>
+    <input id="timeline" type="range" min="0" max="0" value="0" aria-label="帧位置">
+    <output id="time" class="stamp" for="timeline"></output>
+    <label class="stamp">预测
+      <select id="horizon" aria-label="行人预测时间">
+        <option value="0">关闭</option><option value=".5">0.5 秒</option>
+        <option value="1" selected>1 秒</option><option value="2">2 秒</option><option value="3">3 秒</option>
+      </select>
+    </label>
+  </div>
+  <section class="pair" aria-label="改造前后地图对照">
+    <article class="panel"><h2>改造前</h2><canvas id="baseline" aria-label="改造前地图"></canvas><div class="status" id="baseline-status"></div></article>
+    <article class="panel"><h2>改造后</h2><canvas id="updated" aria-label="改造后地图"></canvas><div class="status" id="updated-status"></div></article>
+  </section>
+  <div class="legend">
+    <span><i class="dot"></i>行人及近 2.5 秒轨迹</span><span><i class="ellipse"></i>选定时距的 90% 模型预测区域，仅供显示</span>
+    <span><i class="dash"></i>参考路径</span>
+    <span><i class="line"></i>速度建议对应的轨迹</span>
+    <span><i class="tile obstacle"></i>占据</span><span><i class="tile free"></i>自由</span><span><i class="tile unknown"></i>未知</span>
+  </div>
+  <section id="overview" class="overview" hidden><h2>整体结果</h2><p id="overview-text"></p></section>
+  <section id="speed-panel" class="speed" hidden><h2>纵向速度</h2>
+    <p>橙色为改造前，绿色为改造后。实线为仿真反馈，虚线为安全复核后的指令。</p>
+    <canvas id="speed" aria-label="改造前后的仿真反馈和指令速度"></canvas>
+  </section>
+  <div class="lower">
+    <section class="metrics">
+      <h2>对照指标</h2>
+      <table><thead><tr><th scope="col">指标</th><th scope="col">改造前</th><th scope="col">改造后</th></tr></thead><tbody id="metrics"></tbody></table>
+      <details><summary>速度候选和时间口径</summary>
+        <p>实际速度候选按进入速度评估的轨迹计数。耗时为本机 CPU 墙钟。候选评估 P95 仅使用实际进入速度评估的控制周期，提前退出周期单独计数。</p>
+      </details>
+    </section>
+    <section class="source">
+      <h2>输入与范围</h2><p id="source"></p>
+      <p id="limits"></p>
+      <p id="counts"></p>
+      <details><summary>当前帧记录</summary><pre id="evidence"></pre></details>
+      <details id="audit-details"><summary>来源摘要和统计</summary><pre id="audit"></pre></details>
+    </section>
+  </div>
+</main>
+<script id="replay" type="application/json">{{REPLAY_JSON}}</script>
+<script>
+'use strict';
+const scenarios = JSON.parse(document.getElementById('replay').textContent);
+const get = id => document.getElementById(id);
+const controls = ['baseline', 'updated'];
+const colors = {baseline:'#a3541d', updated:'#007668'};
+const reasonLabels = {
+  candidate:'已生成速度建议', allowed:'通过影子安全复核',
+  current_footprint_not_free:'当前车体足迹未通过地图检查',
+  waiting_for_background_reference:'等待后台参考', reference_has_no_path:'参考路径不可用',
+  feedback_invalid:'位姿或运动反馈无效', feedback_missing:'缺少有效反馈',
+  no_active_goal:'无活动目标', planner_unavailable:'无候选可供安全复核',
+  no_admissible_velocity:'没有通过检查的速度', stopping_sweep_occupied:'制动扫掠遇到占据',
+  reference_context_mismatch:'历史参考与当前上下文不匹配',
+  geometry_future_or_stale:'地图与控制周期时效不符',
+  reference_join_opposite_measured_motion:'记录运动方向与参考接入相反',
+  reference_join_outside_short_connection:'参考超出短距接入范围',
+  retain:'继续沿当前参考', selected:'已选侧向引导', active:'正在沿侧向引导前进',
+  completed:'已回到原参考', blocked:'局部引导受阻',
+  direct_clear:'直行可用', validated:'已重新检查引导',
+  yield_to_stop:'让行并停稳', yield_at_lower_speed:'沿当前参考降速让行',
+  crossing_wait:'等待横穿行人通过', awaiting_side_comparison:'等待侧向可行性比较',
+  people_outside_corridor:'行人在通行走廊外', insufficient_reference:'参考长度不足',
+  person_coasting:'行人观测处于短时外推', person_velocity_unknown:'缺少行人速度',
+  no_feasible_corridor:'未找到可行的局部通行走廊', no_feasible_side:'未找到可行的侧向引导',
+  no_people:'本帧无需行人引导', rejoined:'已接回参考',
+  person_conflict_on_selected_side:'当前侧向引导存在行人冲突',
+  person_observation_missing:'缺少当前行人观测',
+  outside_entry_tolerance:'车姿超出侧向引导的接入范围',
+  tracking_error:'车体偏离侧向引导', reference_changed:'上游参考已变化'
+};
+let scenario, index = 0, timer = null, view;
+const pictureCache = new Map();
+const translate = reason => reasonLabels[reason] || reason || '—';
+const numeric = (value, digits=2) => Number.isFinite(value) ? value.toFixed(digits) : '—';
+const textValue = value => value == null ? '—' : typeof value === 'number' && !Number.isInteger(value)
+  ? value.toFixed(3) : String(value);
+const groups = new Map();
+const groupLabel = {bag:'录包固定反馈', recorded:'录包半闭环', representative:'代表场景',
+  comfort:'舒适度扫描', regression:'开发回归'};
+for (const item of scenarios) {
+  const name = item.group || item.kind;
+  if (!groups.has(name)) {
+    const group = document.createElement('optgroup');
+    group.label = groupLabel[name];
+    groups.set(name, group);
+    get('scenario').append(group);
+  }
+  const choice = document.createElement('option');
+  choice.textContent = item.title || item.label || item.id;
+  choice.value = item.id;
+  groups.get(name).append(choice);
+}
+
+function bounds() {
+  if (scenario.bounds) return scenario.bounds;
+  const poses = scenario.frames.flatMap(frame => controls.map(key => frame[key]?.pose)).filter(Boolean);
+  if (!poses.length) return scenario.frames[0].map.bounds;
+  const x = poses.map(position => position[0]);
+  const y = poses.map(position => position[1]);
+  return [Math.min(...x)-4, Math.min(...y)-4, Math.max(...x)+4, Math.max(...y)+4];
+}
+
+function selectScenario() {
+  stop();
+  scenario = scenarios.find(s => s.id === get('scenario').value) || scenarios[0];
+  const representative = scenario.kind === 'bag'
+    ? scenario.frames.findIndex(frame => frame.nearby_people >= 4) : 0;
+  index = Math.max(0, representative);
+  view = bounds();
+  const isBag = scenario.kind === 'bag';
+  get('mode').textContent = isBag ? '真实录包 · 同一记录车姿下重算生产局部控制'
+    : scenario.kind === 'recorded' ? '真实道路与行人 · 仿真反馈半闭环'
+    : '闭环仿真 · 分别应用各自的安全输出';
+  get('source').textContent = scenario.source;
+  get('limits').textContent = isBag
+    ? '录包车姿和行人继续按源时间前进。两侧轨迹是各自的建议，无法据此测得改造后实际最小人距或抵达情况。90% 椭圆来自当前帧的高斯分布，表示位置模型分散程度。'
+    : scenario.kind === 'recorded' ? '两侧车体随各自控制指令变化。灰色虚线框是原录包车姿。底图显示录包栅格，控制器按已验证的导航几何检查。输入仍来自原录包视角，遮挡和探测范围沿用录制证据。'
+    : '轨迹和间距取决于仿真车辆及行人模型。90% 椭圆表示模型分散程度。缺少协方差时，仅绘制预测中心或占据位置。';
+  const inventory = scenario.inventory;
+  const densityText = inventory ? Object.entries(inventory).filter(([k]) => k.startsWith('density_'))
+    .map(([k,v]) => `${k.slice(8)} ${v} 帧`).join('　') +
+    `。目标、运动反馈及参考均可对应 ${inventory.with_goal_valid_feedback_reference} 帧。`
+    : '';
+  get('counts').textContent = densityText +
+    (Number.isInteger(scenario.audit?.velocity_changed_cycles) ?
+      `速度建议变化 ${scenario.audit.velocity_changed_cycles} 帧。影子安全输出变化 ${scenario.audit.safety_velocity_changed_cycles} 帧，` +
+      `共比较 ${scenario.audit.comparable_safety_velocity_cycles} 帧安全输出。` : '');
+  get('overview').hidden = !scenario.overview;
+  get('overview-text').textContent = scenario.overview || '';
+  get('speed-panel').hidden = isBag;
+  get('audit-details').hidden = !scenario.audit;
+  get('audit').textContent = scenario.audit ? JSON.stringify(scenario.audit, null, 2) : '';
+  const table = get('metrics');
+  table.replaceChildren();
+  for (const item of scenario.metrics || []) {
+    const row = document.createElement('tr');
+    const head = document.createElement('th');
+    head.scope = 'row';
+    head.textContent = item.label;
+    row.append(head);
+    for (const key of controls) {
+      const value = document.createElement('td');
+      value.textContent = textValue(item[key]);
+      row.append(value);
+    }
+    table.append(row);
+  }
+  get('timeline').max = scenario.frames.length - 1;
+  render();
+}
+
+function path(context, project, points, color, width, dash=[], closed=false, fill=null) {
+  if (!points || points.length < 2) return;
+  context.beginPath();
+  context.moveTo(...project(points[0]));
+  for (const point of points.slice(1)) context.lineTo(...project(point));
+  if (closed) context.closePath();
+  if (fill) { context.fillStyle = fill; context.fill(); }
+  context.strokeStyle = color;
+  context.lineWidth = width;
+  context.setLineDash(dash);
+  context.stroke();
+  context.setLineDash([]);
+}
+
+function circle(context, xy, radius, fill, stroke=null) {
+  context.beginPath();
+  context.arc(...xy, radius, 0, Math.PI * 2);
+  context.fillStyle = fill;
+  context.fill();
+  if (stroke) { context.strokeStyle = stroke; context.lineWidth = 1; context.stroke(); }
+}
+
+function appearance(context, project, scale, person, horizon) {
+  const xy = person.xy;
+  const predict = (person.forecasts || []).find(f => Math.abs(f.h - horizon) < .02);
+  if (horizon && predict) {
+    if (predict.cov) {
+      const [[xx, xyCov], [, yy]] = predict.cov;
+      const delta = Math.hypot(xx - yy, 2 * xyCov);
+      const theta = Math.atan2(2 * xyCov, xx - yy) / 2;
+      const a = scale * Math.sqrt(4.60517 * Math.max(0, (xx + yy + delta) / 2));
+      const b = scale * Math.sqrt(4.60517 * Math.max(0, (xx + yy - delta) / 2));
+      const location = project(predict.xy);
+      context.beginPath();
+      context.ellipse(...location, a, b, -theta, 0, Math.PI * 2);
+      context.fillStyle = '#7ca9ca3e';
+      context.fill();
+      context.strokeStyle = '#447ca3a8';
+      context.lineWidth = 1;
+      context.stroke();
+    }
+    path(context, project, [xy, predict.xy], '#37769a', 1, [3, 3]);
+    circle(context, project(predict.xy), 2.5, '#286691');
+  }
+  circle(context, project(xy), Math.max(3, (person.radius || .22)*scale), '#205977cf', '#ebf4f7');
+  const x = project(xy);
+  context.fillStyle = '#153d52';
+  context.font = '11px system-ui';
+  context.fillText(String(person.id), x[0]+7, x[1]-7);
+}
+
+function paintMap(context, project, frame, scale) {
+  if (frame.map) {
+    const record = frame.map;
+    let png = pictureCache.get(record.image);
+    if (!png) {
+      png = new Image();
+      png.onload = render;
+      png.src = record.image;
+      pictureCache.set(record.image, png);
+    }
+    if (png.complete && png.naturalWidth) {
+      const [x0,y0,x1,y1] = record.bounds;
+      const upper = project([x0,y1]);
+      const lower = project([x1,y0]);
+      context.imageSmoothingEnabled = false;
+      context.drawImage(png, ...upper, lower[0] - upper[0], lower[1] - upper[1]);
+    }
+  } else {
+    const start = project([view[0],view[3]]);
+    context.fillStyle = '#f6f9f8';
+    context.fillRect(...start, (view[2]-view[0])*scale, (view[3]-view[1])*scale);
+  }
+  for (const [x0,y0,x1,y1] of scenario.walls || []) {
+    const corner = project([x0, y1]);
+    context.fillStyle = '#4f6571';
+    context.fillRect(...corner, (x1-x0)*scale, (y1-y0)*scale);
+  }
+}
+
+function vehicle(points, pose) {
+  const [x,y,yaw] = pose;
+  const c = Math.cos(yaw), s = Math.sin(yaw);
+  return points.map(([dx,dy]) => [x+c*dx-s*dy, y+s*dx+c*dy]);
+}
+
+function drawMap(key, frame) {
+  const canvas = get(key), context = canvas.getContext('2d');
+  const width = canvas.clientWidth, height = canvas.clientHeight;
+  const ratio = window.devicePixelRatio || 1;
+  if (canvas.width !== Math.round(width*ratio) || canvas.height !== Math.round(height*ratio)) {
+    canvas.width = Math.round(width*ratio);
+    canvas.height = Math.round(height*ratio);
+  }
+  context.setTransform(ratio,0,0,ratio,0,0);
+  context.fillStyle = '#dae1e4';
+  context.fillRect(0,0,width,height);
+  const padding = 19;
+  const [x0,y0,x1,y1] = view;
+  const scale = Math.min((width-padding*2)/(x1-x0), (height-padding*2)/(y1-y0));
+  const project = point => [width/2 + (point[0]-(x0+x1)/2)*scale, height/2 - (point[1]-(y0+y1)/2)*scale];
+  paintMap(context, project, frame, scale);
+  const current = frame[key];
+  const people = current?.people || frame.people || [];
+  const start = Math.max(0, index - 100);
+  const history = scenario.frames.slice(start,index+1).filter(item => frame.t-item.t <= 2.5);
+  const vehicleTrail = [];
+  const personTrails = new Map(people.map(person => [JSON.stringify(person.identity || person.id), []]));
+  for (const past of history) {
+    const variant = past[key];
+    if (variant?.pose) vehicleTrail.push(variant.pose);
+    for (const person of variant?.people || past.people || []) {
+      personTrails.get(JSON.stringify(person.identity || person.id))?.push(person.xy);
+    }
+  }
+  for (const trail of personTrails.values()) path(context, project, trail, '#5c8197aa', 1.5);
+  path(context, project, current?.reference, '#585a6c', 1.8, [6, 4]);
+  path(context, project, vehicleTrail, colors[key]+'70', 3);
+  path(context, project, current?.proposal, colors[key], 3.3);
+  if (frame.recorded_pose) {
+    path(context, project, vehicle(scenario.footprint, frame.recorded_pose), '#526467', 1.4, [4,3], true);
+  }
+  const horizon = Number(get('horizon').value);
+  for (const person of people) appearance(context, project, scale, person, horizon);
+  if (current?.pose) {
+    const polygon = current.footprint_world || vehicle(scenario.footprint, current.pose);
+    path(context, project, polygon, colors[key], 2.3, [], true, colors[key] + '40');
+    const heading = vehicle([[0,0],[.55,0]], current.pose);
+    path(context, project, heading, colors[key], 2.3);
+  }
+  const goal = frame.goal || scenario.goal;
+  if (goal) circle(context, project(goal), 5, '#fff9db', '#b86723');
+  context.font = '12px system-ui';
+  context.fillStyle = '#24484c';
+  const metres = scale < 24 ? 2 : 1;
+  context.fillText(metres + ' m', 13, height-18);
+  context.strokeStyle = '#294c50';
+  context.lineWidth = 2;
+  context.beginPath();
+  context.moveTo(13,height-12);
+  context.lineTo(13+metres*scale,height-12);
+  context.stroke();
+}
+
+function status(key, frame) {
+  const card = get(key+'-status');
+  card.replaceChildren();
+  const current = frame[key];
+  const title = document.createElement('strong');
+  title.textContent = current ? [...(current.markers || []), translate(current.reason || current.decision || current.status)]
+    .join(' · ') : '该运行已结束';
+  card.append(title);
+  if (!current) return;
+  const velocity = current.command || current.velocity || [];
+  const work = `速度候选 ${textValue(current.candidates)}　`;
+  const performance = document.createElement('p');
+  const output = current.command ? '安全指令' : '控制建议';
+  performance.textContent = `${output} ${numeric(velocity[0])} m/s · ${numeric(velocity[1])} rad/s　${work}耗时 ${numeric(current.ms)} ms`;
+  if (current.command && current.velocity) performance.textContent += `　反馈 ${numeric(current.velocity[0])} m/s`;
+  card.append(performance);
+  const guidance = current.guidance;
+  if (guidance) {
+    const details = document.createElement('p');
+    const reasons = new Set([guidance.status, guidance.reason].filter(Boolean).map(translate));
+    if (guidance.side) reasons.add(guidance.side > 0 ? '左侧' : '右侧');
+    if (Number.isFinite(guidance.speed_limit_mps)) reasons.add(`限速 ${numeric(guidance.speed_limit_mps)} m/s`);
+    details.textContent = [...reasons].join(' · ');
+    card.append(details);
+  }
+  const safety = document.createElement('p');
+  const clearance = current.clearance;
+  safety.textContent = [current.safety_reason && '安全复核 ' + translate(current.safety_reason),
+    Number.isFinite(clearance) && `检查间距 ${numeric(clearance)} m`,
+    Number.isFinite(current.observation_age_s ?? frame.observation_age_s) &&
+      `场景年龄 ${numeric(current.observation_age_s ?? frame.observation_age_s)} s`,
+    Number.isFinite(clearance?.person_m) && `人车净距 ${numeric(clearance.person_m)} m`,
+    Number.isFinite(clearance?.wall_m) && `墙距 ${numeric(clearance.wall_m)} m`].filter(Boolean).join('　');
+  card.append(safety);
+}
+
+function drawSpeed(frame) {
+  if (get('speed-panel').hidden) return;
+  const canvas = get('speed');
+  const width = canvas.clientWidth, height = canvas.clientHeight, ratio = window.devicePixelRatio || 1;
+  canvas.width = Math.round(width * ratio);
+  canvas.height = Math.round(height * ratio);
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+  const t0 = scenario.frames[0].t, t1 = scenario.frames.at(-1).t;
+  const samples = (key, field) => scenario.frames.flatMap(row => Number.isFinite(row[key]?.[field]?.[0]) ?
+    [[row.t, row[key][field][0]]] : []);
+  const series = controls.flatMap(key => ['velocity', 'command'].map(field => ({
+    values:samples(key, field), color:colors[key], dash:field === 'command' ? [4,3] : []
+  })));
+  const all = series.flatMap(line => line.values.map(point => point[1]));
+  const low = Math.min(0, ...all), high = Math.max(.1, ...all);
+  const pt = ([t, v]) => [
+    41 + (width-54)*(t-t0)/Math.max(.1,t1-t0), 10+(height-31)*(high-v)/(high-low)
+  ];
+  ctx.font = '11px system-ui';
+  ctx.fillStyle = '#52696a';
+  for (const v of [high, 0, ...(low < 0 ? [low] : [])]) {
+    path(ctx,pt,[[t0,v],[t1,v]],'#dce6e1',1);
+    ctx.fillText(numeric(v), 5, pt([t0,v])[1]+4);
+  }
+  ctx.fillText(`${numeric(t0, 1)} s`, 42, height-5);
+  ctx.fillText(`${numeric(t1, 1)} s`, width-49, height-5);
+  for (const line of series) path(ctx,pt,line.values,line.color,1.6,line.dash);
+  path(ctx,pt,[[frame.t,low],[frame.t,high]],'#233f42',1);
+}
+
+function render() {
+  if (!scenario) return;
+  const frame = scenario.frames[index];
+  get('timeline').value = index;
+  get('time').textContent = `${numeric(frame.t)} s · ${index+1}/${scenario.frames.length}`;
+  for (const key of controls) {
+    drawMap(key, frame);
+    status(key, frame);
+  }
+  drawSpeed(frame);
+  get('evidence').textContent = JSON.stringify({
+    source_stamp_s:frame.source_stamp_s, scene_stamp_s:frame.scene_stamp_s,
+    scene_binding:frame.scene_binding, packet_binding:frame.packet_binding,
+    reference_binding:frame.reference_binding, reference_stamp_s:frame.reference_stamp_s,
+    current_reference_reason:frame.current_reference_reason,
+    feedback_stamp_s:frame.feedback_stamp_s, nearby_people:frame.nearby_people,
+    evidence_distance_m:frame.evidence_distance_m,
+    forecast_source:frame.people_state?.source, forecast_source_stamp_s:frame.people_state?.source_stamp_s,
+    controller_timing_ms:Object.fromEntries(controls.map(key => [key, frame[key]?.timing_ms])),
+    guidance:Object.fromEntries(controls.map(key => [key, frame[key]?.guidance]))
+  }, null, 2);
+}
+
+function jump(position) {
+  index = Math.min(scenario.frames.length-1, Math.max(0, position));
+  render();
+}
+function stop() {
+  clearTimeout(timer);
+  timer = null;
+  get('play').textContent = '播放';
+}
+function play() {
+  if (timer !== null) { stop(); return; }
+  if (index === scenario.frames.length-1) jump(0);
+  get('play').textContent = '暂停';
+  function schedule() {
+    if (index === scenario.frames.length-1) { stop(); return; }
+    const delay = (scenario.frames[index+1].t - scenario.frames[index].t) * 1000;
+    timer = setTimeout(() => { jump(index+1); schedule(); }, Math.max(32, delay));
+  }
+  schedule();
+}
+get('scenario').addEventListener('change', selectScenario);
+get('play').addEventListener('click', play);
+get('prev').addEventListener('click', () => { stop(); jump(index-1); });
+get('next').addEventListener('click', () => { stop(); jump(index+1); });
+get('timeline').addEventListener('input', event => { stop(); jump(Number(event.target.value)); });
+get('horizon').addEventListener('change', render);
+document.addEventListener('keydown', event => {
+  if (['BUTTON','SELECT','INPUT'].includes(event.target.tagName)) return;
+  if (event.code === 'Space') { event.preventDefault(); play(); }
+  if (event.code === 'ArrowRight') { event.preventDefault(); stop(); jump(index+1); }
+  if (event.code === 'ArrowLeft') { event.preventDefault(); stop(); jump(index-1); }
+});
+window.addEventListener('resize', render);
+selectScenario();
+</script>
+</body>
+</html>

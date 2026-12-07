@@ -202,13 +202,15 @@ class MappedGuide:
         return route,lengths,reused
 
 
-def cropped_occupancy(grid, points, padding):
+def cropped_occupancy(grid, points, padding, *, max_cells=None):
     resolution=grid.metadata['resolution']
     origin=np.asarray(grid.metadata['origin_xy'])
     lower=np.floor((points.min(axis=0)-padding-origin)/resolution).astype(int)
     upper=np.ceil((points.max(axis=0)+padding-origin)/resolution).astype(int)+1
     lower=np.maximum(lower,0)
     upper=np.minimum(upper,grid.metadata['shape'][::-1])
+    if max_cells is not None and (np.any(upper<=lower) or int(np.prod(upper-lower))>max_cells):
+        raise ValueError('occupancy_crop_empty_or_over_budget')
     x,y=lower
     w,h=upper
     window=np.s_[y:h,x:w]

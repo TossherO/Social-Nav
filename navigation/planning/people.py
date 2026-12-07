@@ -1,9 +1,16 @@
 """Causal world-frame CV prediction and soft risk around a fixed physical body."""
+from copy import copy
+
 import numpy as np
 from scipy.sparse.csgraph import minimum_spanning_tree
 from perception.environment.context import fingerprint
 from navigation.kinematics import sample_trajectory
 from .footprint import wrap
+
+
+DEFAULT_COMFORT = .5
+# At this support radius even the wider kernel is below 2e-9.
+_RISK_SUPPORT_SIGMA = 9.
 
 
 def stable_identity(data,track):
@@ -14,6 +21,9 @@ class PeopleModel:
     def __init__(self,scene,config):
         self.config=config;self.as_of=scene.record['as_of'];self.status='missing';self.reason='people_unavailable'
         if config.get('prediction_model')!='deterministic':raise ValueError('Unsupported people prediction model')
+        self.comfort=config.get('comfort',DEFAULT_COMFORT)
+        if type(self.comfort) not in (int,float) or not 0.<=self.comfort<=1.:
+            raise ValueError('People comfort must be in [0,1]')
         self.tracks=[];self.ids=[];self.origin=self.as_of;self.source=None
         self._navigation_grid=None
         self._risk_polygons=None
@@ -95,6 +105,42 @@ class PeopleModel:
             return centre,radius,dict(covariance=zeros,acceleration=zeros,unknown_velocity=zeros)
         return centre,radius
 
+    def near_path(self,xy,start_time,end_time,padding,*,include_risk=False):
+        """Restrict optional ranking to tracks whose swept bounds can reach a corridor."""
+        if not self.tracks:
+            return self
+        times=[start_time,end_time]
+        reach=self.radii
+        if include_risk:
+            centres,covariance,_=self.gaussians(times)
+            # Position variance is convex in nonnegative elapsed time. The
+            # endpoint maximum bounds every covariance radius in the interval.
+            reach=reach/np.cos(np.pi/12)+_RISK_SUPPORT_SIGMA*np.sqrt(np.linalg.eigvalsh(covariance)[...,1].max(axis=0))
+        else:
+            centres,_=self.positions(times)
+        lower=np.min(xy,axis=0)-padding-reach[:,None]
+        upper=np.max(xy,axis=0)+padding+reach[:,None]
+        keep=np.all((centres.min(axis=0)<=upper)&(centres.max(axis=0)>=lower),axis=1)
+        return self._subset(keep)
+
+    def stationary(self):
+        """Occupancy held for comparing the shape of a possible detour."""
+        if not self.tracks:
+            return self
+        return self._subset(np.all(self.velocity==0.,axis=1))
+
+    def _subset(self,keep):
+        if keep.all():
+            return self
+        nearby=copy(self)
+        nearby.ids=[key for key,selected in zip(self.ids,keep) if selected]
+        nearby.tracks=[track for track,selected in zip(self.tracks,keep) if selected]
+        nearby.xy,nearby.known,nearby.velocity,nearby.radii=(
+            values[keep] for values in (self.xy,self.known,self.velocity,self.radii))
+        nearby.group_cache=None
+        nearby._risk_polygons=None
+        return nearby
+
     def gaussians(self,times):
         """Return centres, 2D covariance and body radii at absolute source-clock times."""
         times=np.atleast_1d(np.asarray(times,float))
@@ -131,18 +177,18 @@ class PeopleModel:
         """Pack immutable scene parameters for CPU and CUDA candidate scoring."""
         centres,covariance,radii=self.gaussians(times)
         if not self.tracks:
-            return np.empty((len(centres),0,6)),np.empty((0,0,2))
+            return np.empty((len(centres),0,7)),np.empty((0,0,2))
         inverse=np.linalg.inv(covariance)
-        # Beyond six principal standard deviations from the expanded footprint
-        # the largest kernel value is below 1.6e-8.
-        cutoff=6*np.sqrt(np.linalg.eigvalsh(covariance)[...,1])
+        cutoff=_RISK_SUPPORT_SIGMA*np.sqrt(np.linalg.eigvalsh(covariance)[...,1])
         key=geometry.footprint.tobytes()
         if self._risk_polygons is None or self._risk_polygons[0]!=key:
             vertices=_expanded_footprints(geometry.footprint,radii[0])
             self._risk_polygons=key,vertices
         polygons=self._risk_polygons[1]
         extent=np.linalg.norm(polygons,axis=-1).max(axis=-1)
-        fields=np.concatenate((centres,inverse[...,0,:],inverse[...,1,1,None],(cutoff+extent)[...,None]),axis=-1)
+        comfort=np.full_like(cutoff,self.comfort)
+        fields=np.concatenate((centres,inverse[...,0,:],inverse[...,1,1,None],
+                               (cutoff+extent)[...,None],comfort[...,None]),axis=-1)
         return fields,polygons
 
     def risk(self,poses,times,geometry,*,start_time=None):
@@ -253,30 +299,21 @@ class PeopleModel:
                 clearance=clearance.tolist(),nominal_clearance=nominal.tolist())
         return result
 
-    def social_cost(self,points,groups=None,*,start_time=None):
-        if not self.tracks:return 0.
+    def group_cost(self,points,groups,*,start_time=None):
+        pairs=self.group_pairs(groups)
+        if not pairs:return 0.
         points=np.asarray(points);times=(points[1:,0]+points[:-1,0])/2;dt=np.diff(points[:,0])
         start_time=self.as_of if start_time is None else start_time
         poses,_=sample_trajectory(points,times);people,_=self.positions(start_time+times)
-        delta=poses[:,None,:2]-people
-        velocity=self.velocity.copy()
-        moving=np.linalg.norm(velocity,axis=1)>.15
-        velocity[~moving]=[1.,0.]
-        direction=velocity/np.maximum(np.linalg.norm(velocity,axis=1)[:,None],1e-9)
-        along=np.sum(delta*direction[None],axis=-1);across=delta[:,:,0]*direction[None,:,1]-delta[:,:,1]*direction[None,:,0]
-        front=np.where(along>=0,self.config['personal_front_m'],self.config['personal_back_m'])
-        front[:,~moving]=self.config['personal_side_m']
-        value=np.exp(-.5*((along/front)**2+(across/self.config['personal_side_m'])**2)).sum(axis=1)*self.config['individual_cost']
-        pairs=self.group_pairs(groups)
-        if pairs:
-            a,b=np.asarray(pairs).T
-            v=people[:,b]-people[:,a];u=poses[:,None,:2]-people[:,a]
-            t=np.clip(np.sum(u*v,axis=-1)/np.maximum(np.sum(v*v,axis=-1),1e-9),0,1)
-            d=np.linalg.norm(u-t[...,None]*v,axis=-1)
-            value+=self.config['group_cost']*np.exp(-.5*(d/self.config['group_distance_m'])**2).sum(axis=1)
+        a,b=np.asarray(pairs).T
+        v=people[:,b]-people[:,a];u=poses[:,None,:2]-people[:,a]
+        t=np.clip(np.sum(u*v,axis=-1)/np.maximum(np.sum(v*v,axis=-1),1e-9),0,1)
+        d=np.linalg.norm(u-t[...,None]*v,axis=-1)
+        value=self.config['group_cost']*np.exp(-.5*(d/self.config['group_distance_m'])**2).sum(axis=1)
         return float(np.sum(value*dt))
 
     def group_pairs(self,groups):
+        if not groups or not self.tracks:return []
         # A short spanning tree connects a group without an O(N^2) clique or
         # quadratic cost inflation for larger groups. Cache its topology once
         # per observation; evaluate links at the predicted positions in time.
@@ -341,7 +378,8 @@ def footprint_risk(poses,times,fields,polygons):
         ratio=np.clip(np.sum(metric_edge*rel,axis=-1)/np.maximum(norm,1e-30),0,1)
         residual=rel-ratio[...,None]*edge
         squared=np.sum((residual@local_inverse)*residual,axis=-1).min(axis=-1)
-        kernels=np.exp(-.5*np.where(inside,0.,np.maximum(squared,0.)))
+        wide=np.exp(-.25*np.where(inside,0.,np.maximum(squared,0.)))
+        kernels=wide*((1.-p[:,6])*wide+p[:,6])
         np.maximum.at(value,(candidate,sample),kernels)
     peak=value.max(axis=-1)
     mean=peak if len(times)==1 else ((value[:,:-1]+value[:,1:])@np.diff(times))*.5/(times[-1]-times[0])

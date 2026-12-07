@@ -70,7 +70,10 @@ class PredictionTests(unittest.TestCase):
         pose=[[2.55,2.,0.]]
         peak,mean=model.risk(pose,[1.],self.geometry)
         self.assertEqual((peak,mean),(1.,1.))
-        self.assertLess(model.risk(pose,[0.],self.geometry)[0],.06)
+        base=PeopleModel(tracked_scene([target]),dict(self.cfg,comfort=0.))
+        early=base.risk(pose,[0.],self.geometry)[0]
+        self.assertLess(early,.06)
+        self.assertAlmostEqual(model.risk(pose,[0.],self.geometry)[0],.5*(early+np.sqrt(early)))
         # The same poses include a longer dwell at the conflict in the second trajectory.
         timed_poses=[[2.,2.,0.],[2.55,2.,0.],[2.55,2.,0.],[2.,2.,0.]]
         self.assertGreater(model.risk(timed_poses,[0.,.75,1.25,2.],self.geometry)[1],
@@ -104,11 +107,27 @@ class PredictionTests(unittest.TestCase):
         model=PeopleModel(tracked_scene([track()]),self.cfg)
         self.assertEqual(model.check([[0,2,2,0],[7,2,2,0]],self.geometry)['reason'],'people_prediction_horizon_exceeded')
 
-    def test_social_cost_penalizes_cutting_group_without_changing_occupancy(self):
+    def test_people_comfort_expands_the_soft_kernel_and_keeps_the_hard_body(self):
+        scene=tracked_scene([track(3.,2.,None)])
+        values=[];checks=[]
+        poses=[[2.3,2.,0.],[2.3,2.,0.]]
+        points=[[0.,*poses[0]],[1.,*poses[1]]]
+        for comfort in (0.,.5,1.):
+            model=PeopleModel(scene,dict(self.cfg,comfort=comfort))
+            values.append(model.risk(poses,[0.,1.],self.geometry)[0])
+            checks.append(model.check(points,self.geometry))
+        base=np.exp(-.5*(.2/self.cfg['risk_sigma_min_m'])**2)
+        np.testing.assert_allclose(values,[base,(base+np.sqrt(base))*.5,np.sqrt(base)])
+        self.assertTrue(checks[0]['valid'])
+        self.assertEqual(checks[0],checks[1])
+        self.assertEqual(checks[0],checks[2])
+
+    def test_group_cost_penalizes_cutting_group_without_changing_occupancy(self):
         scene=tracked_scene([track(3,1.,id='a'),track(3,3.,id='b')]);model=PeopleModel(scene,self.cfg)
         path=[[0,2,2,0],[2,4,2,0]];before=scene.geometry.layers['occupancy'].copy()
-        individual=model.social_cost(path);grouped=model.social_cost(path,[model.ids])
-        self.assertGreater(grouped,individual);np.testing.assert_array_equal(before,scene.geometry.layers['occupancy'])
+        self.assertEqual(model.group_cost(path,[]),0.)
+        self.assertGreater(model.group_cost(path,[model.ids]),0.)
+        np.testing.assert_array_equal(before,scene.geometry.layers['occupancy'])
 
     def test_independent_safety_rejects_future_crossing_even_for_a_bound_proposal(self):
         scene=tracked_scene([track(2.65,3.,(0.,-1.5,0.))]);motion=load_motion_config();req=request('local')

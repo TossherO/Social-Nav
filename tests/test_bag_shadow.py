@@ -37,8 +37,43 @@ class BagShadowTests(unittest.TestCase):
         with patch('navigation.planning.inputs.scene_status',return_value=None), \
                 patch('navigation.planning.inputs.association_status',return_value=None):
             first=select(10.,2.)
+            self.assertEqual(first['goal_behavior'],'pass_through')
             self.assertIs(first,select(12.4,3.2))
             self.assertGreater(select(14.2,4.1)['goal_revision'],first['goal_revision'])
+            end=select(25.8,9.9)
+            self.assertEqual(end['goal_behavior'],'stop')
+            self.assertIs(end,select(29.6,11.8))
+            self.assertIs(end,select(29.8,11.9))
+
+    def test_fixed_encounter_goal_survives_pause_and_does_not_roll_past_the_window(self):
+        geometry = square_vehicle_geometry()
+        settings = dict(route_replay=dict(lookahead_m=3., min_update_s=2., goal_shift_m=1.),
+                        bag_shadow=dict(lookahead_m=5., renew_remaining_m=2.), input_python='/usr/bin/python3')
+        shadow = BagShadow(None, None, settings, geometry, asset(), start=0., duration=None,
+                           cache='/tmp', route_run=None, output=Path('/tmp'), fixed_distance=8.)
+        shadow.route = RecordedRoute([mapped_row(10.+k*.2, 2.+k*.2) for k in range(70)], geometry, 'map')
+        shadow.toggle(True)
+        def select(x):
+            row = mapped_row(8.+x, x)
+            return shadow.select(SimpleNamespace(record=dict(row, as_of=row['stamp_s'])), row,
+                                 now=row['stamp_s'], clock_domain='runtime_bag', planning={'max_geometry_age_s':.5})
+        with patch('navigation.planning.inputs.scene_status', return_value=None), \
+                patch('navigation.planning.inputs.association_status', return_value=None):
+            first = select(2.)
+            self.assertEqual(first['goal'], [10., 2., 0.])
+            self.assertEqual(first['goal_behavior'], 'stop')
+            self.assertIs(first, select(7.))
+            shadow.suspend()
+            resumed = select(8.2)
+            self.assertEqual(resumed['goal'], first['goal'])
+            self.assertGreater(resumed['goal_revision'], first['goal_revision'])
+            self.assertIs(resumed, select(9.9))
+            self.assertIsNone(select(10.2))
+            self.assertEqual(shadow.reason, 'fixed_window_ended')
+            shadow.toggle(False)
+            shadow.toggle(True)
+            self.assertIsNone(select(10.6))
+            self.assertEqual(shadow.reason, 'fixed_distance_beyond_section')
 
     def test_route_breaks_on_loss_and_does_not_bridge_untrusted_samples(self):
         track=RecordedRoute([mapped_row(10.,2.),mapped_row(10.2,2.4),mapped_row(10.4,2.8),
@@ -144,13 +179,17 @@ class BagShadowTests(unittest.TestCase):
         self.assertEqual(session.goal_intent['request_id'],'unrelated')
 
     def test_operator_cancel_preserves_manual_revision_and_live_disarming(self):
-        bridge=Mock(last_submitted={'goal_revision':1})
+        bridge=Mock(last_submitted={'goal_revision':1},lock=threading.RLock())
         send=Mock()
         self.assertIs(cancel_operator_goal(bridge,send,bag_ready=True,execute=False),bridge.cancel.return_value)
         bridge.cancel.assert_called_once_with()
         send.assert_not_called()
 
-        bridge.cancel.side_effect=RuntimeError('manual cancel failed')
-        with self.assertRaisesRegex(RuntimeError,'manual cancel failed'):
-            cancel_operator_goal(bridge,send,bag_ready=False,execute=True)
-        send.assert_called_once_with('arm',{'enabled':False})
+        send.return_value={'accepted':False}
+        cancel_operator_goal(bridge,send,bag_ready=False,execute=True)
+        send.assert_called_once_with('operator_cancel',{})
+        self.assertEqual(bridge.last_submitted,{'goal_revision':1})
+        send.return_value={'accepted':True}
+        cancel_operator_goal(bridge,send,bag_ready=False,execute=True)
+        self.assertIsNone(bridge.last_submitted)
+        bridge.cancel.assert_called_once_with()

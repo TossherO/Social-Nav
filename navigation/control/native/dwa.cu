@@ -5,6 +5,7 @@
 
 namespace {
 struct Pose {double x,y,a;};struct Vel {double v,w;};
+constexpr int person_risk_fields = 7;
 __device__ double clip(double x,double a,double b){return fmin(b,fmax(a,x));}
 __device__ double wrap(double a){return atan2(sin(a),cos(a));}
 __device__ Vel response(Vel v, Vel t, const double* q, double dt) {
@@ -49,7 +50,7 @@ __device__ Pose sample_pose(const double* points,int n,double step,double time){
 __device__ double person_risk(Pose p,const double* fields,const double* polygons,int people,int vertices){
     double peak=0.,c=cos(p.a),s=sin(p.a);
     for(int j=0;j<people && peak<1.;++j){
-        const double* g=fields+6*j;
+        const double* g=fields+person_risk_fields*j;
         double dx=g[0]-p.x,dy=g[1]-p.y;
         if(dx*dx+dy*dy>g[5]*g[5])continue;
         double x=c*dx+s*dy,y=-s*dx+c*dy;
@@ -69,21 +70,22 @@ __device__ double person_risk(Pose p,const double* fields,const double* polygons
             rx-=f*ex;ry-=f*ey;
             minimum=fmin(minimum,fmax(0.,(rx*a+ry*b)*rx+(rx*b+ry*d)*ry));
         }
-        peak=fmax(peak,inside?1.:exp(-.5*minimum));
+        double wide=inside?1.:exp(-.25*minimum);
+        peak=fmax(peak,wide*((1.-g[6])*wide+g[6]));
     }
     return peak;
 }
 __global__ void evaluate(const double* targets,int count,const double* path,const double* arc,int paths,
     const double* q,const signed char* grid,const float* clearance,int h,int w,const double* fp,int vertices,
-    const double* people,int people_count,const int* pairs,int pair_count,const double* social,
-    const double* fields,const double* polygons,int risk_vertices,int risk_steps,
+    const double* group_motion,const int* pairs,int pair_count,const double* group_settings,
+    const double* fields,int people_count,const double* polygons,int risk_vertices,int risk_steps,
     double* poses,double* scores,int n){
     int j=blockIdx.x*blockDim.x+threadIdx.x;if(j>=count)return;
     // q: start3, initial2, forward_acceleration, angular_acceleration, horizon,
     // sample_dt, origin2, resolution, progress, previous2, weights5, people_tau,
     // forward_deceleration, reverse_acceleration, reverse_deceleration,
-    // angular_deceleration, directional_rates, risk horizon, peak/mean/wait weights,
-    // join distance/yaw, position tolerance, lookahead.
+    // angular_deceleration, directional_rates, risk horizon,
+    // join distance/yaw, position tolerance, lookahead, supported forecast progress.
     Pose start{q[0],q[1],q[2]},p=start;Vel v{q[3],q[4]},target{targets[2*j],targets[2*j+1]};
     double* prediction=poses+j*(n+1)*4;
     double step=q[7]/n,travel=0.;save(prediction,0,0,p);
@@ -108,42 +110,37 @@ __global__ void evaluate(const double* targets,int count,const double* path,cons
         q[18]*hypot(target.v-q[13],target.w-q[14]);
     if(clearance){int x=floor((end.x-q[9])/q[11]),y=floor((end.y-q[10])/q[11]);
         if(x>=0&&y>=0&&x<w&&y<h&&isfinite(clearance[y*w+x]))score+=q[19]/fmax(.1,double(clearance[y*w+x]));}
-    double walking_cost=0.;
-    for(int i=0;i<n&&people_count;++i){Pose a=load(prediction,i),b=load(prediction,i+1);
+    double people_cost=0.;
+    for(int i=0;i<n&&pair_count;++i){Pose a=load(prediction,i),b=load(prediction,i+1);
         double angle=b.a-a.a,dx=b.x-a.x,dy=b.y-a.y;
         double x=(a.x+b.x)/2+dy*tan(angle/4)/2,y=(a.y+b.y)/2-dx*tan(angle/4)/2;
         double tau=q[20]+(i+.5)*step,value=0;
-        for(int t=0;t<people_count;++t){const double* p=people+4*t;double vx=p[2],vy=p[3],speed=hypot(vx,vy);
-            bool moving=speed>.15;if(!moving){vx=1;vy=0;speed=1;}vx/=speed;vy/=speed;
-            double ex=x-p[0]-tau*p[2],ey=y-p[1]-tau*p[3],along=ex*vx+ey*vy,across=ex*vy-ey*vx;
-            double front=!moving?social[2]:along>=0?social[0]:social[1];
-            value+=social[3]*exp(-.5*(along*along/(front*front)+across*across/(social[2]*social[2])));}
-        for(int t=0;t<pair_count;++t){const double* a=people+4*pairs[2*t];const double* b=people+4*pairs[2*t+1];
+        for(int t=0;t<pair_count;++t){const double* a=group_motion+4*pairs[2*t];const double* b=group_motion+4*pairs[2*t+1];
             double ax=a[0]+tau*a[2],ay=a[1]+tau*a[3],dx=b[0]+tau*b[2]-ax,dy=b[1]+tau*b[3]-ay;
             double f=clip(((x-ax)*dx+(y-ay)*dy)/fmax(dx*dx+dy*dy,1e-9),0.,1.);
-            double d=hypot(x-ax-f*dx,y-ay-f*dy);value+=social[4]*exp(-.5*d*d/(social[5]*social[5]));}
-        walking_cost+=value*step;}
+            double d=hypot(x-ax-f*dx,y-ay-f*dy);value+=group_settings[0]*exp(-.5*d*d/(group_settings[1]*group_settings[1]));}
+        people_cost+=value*step;}
     if(people_count){
         double remaining=arc[paths-1]-end_progress;
-        bool connected=remaining>q[32] && fabs(target.v)>1e-8 && v.v*target.v>0. &&
-                       end_progress-q[12]>=-.2 && end_progress-q[12]<=travel+q[30];
+        bool connected=remaining>q[29] && fabs(target.v)>1e-8 && v.v*target.v>0. &&
+                       end_progress-q[12]>=-.2 && end_progress-q[12]<=travel+q[27];
         Pose tail[33];
         double risk_dt=q[26]/risk_steps,near=n*step;
         int first_tail=0;
         while(first_tail<=risk_steps && first_tail*risk_dt<=near)++first_tail;
         if(connected){
             Pose ref=reference_pose(path,arc,paths,end_progress),error{end.x-ref.x,end.y-ref.y,wrap(end.a-ref.a)};
-            connected=hypot(error.x,error.y)<=q[30] && fabs(error.a)<=q[31];
+            connected=hypot(error.x,error.y)<=q[27] && fabs(error.a)<=q[28];
             for(int i=first_tail;i<=risk_steps && connected;++i){
                 double arc_at=fmin(arc[paths-1],end_progress+fabs(v.v)*(i*risk_dt-near));
                 ref=reference_pose(path,arc,paths,arc_at);
-                double f=fmax(0.,1.-(arc_at-end_progress)/q[33]);
+                double f=fmax(0.,1.-(arc_at-end_progress)/q[30]);
                 tail[i]={ref.x+f*error.x,ref.y+f*error.y,ref.a+f*error.a};
                 connected=coarse(tail[i],grid,h,w,q[9],q[10],q[11],fp,vertices);
             }
         }
         double brake_time=fmax(fabs(v.v)/q[v.v<0.?23:21],fabs(v.w)/q[24]);
-        if(!connected && remaining>q[32])score+=q[29]*fmax(0.,q[26]-near-brake_time);
+        if(connected)score-=q[16]*q[31]*fmin(remaining,fabs(v.v)*fmax(0.,q[26]-near));
         double peak=0.,integrated=0.;
         for(int i=0;i<=risk_steps;++i){
             double time=i*risk_dt;
@@ -154,24 +151,24 @@ __global__ void evaluate(const double* targets,int count,const double* path,cons
                 double moving=fmin(time-near,brake_time);
                 pose=move(end,v,moving*(1.-.5*moving/fmax(brake_time,1e-15)));
             }
-            double risk=person_risk(pose,fields+6*people_count*i,polygons,people_count,risk_vertices);
+            double risk=person_risk(pose,fields+person_risk_fields*people_count*i,polygons,people_count,risk_vertices);
             peak=fmax(peak,risk);
             integrated+=(i==0 || i==risk_steps)?.5*risk:risk;
         }
-        walking_cost+=q[27]*peak+q[28]*integrated/risk_steps;
+        people_cost+=2.*(peak+integrated/risk_steps);
     }
-    scores[2*j]=score+walking_cost;
+    scores[2*j]=score+people_cost;
     scores[2*j+1]=score;
 }
 }
-extern "C" int sn_dwa_predict_people_risk(const double* targets,int count,const double* path,const double* arc,int paths,
+extern "C" int sn_dwa_predict_gaussian_people_risk(const double* targets,int count,const double* path,const double* arc,int paths,
     const double* parameters,const signed char* grid,const float* clearance,int height,int width,const double* footprint,int vertices,
-    const double* people,int people_count,const int* pairs,int pair_count,const double* social,
-    const double* fields,const double* polygons,int risk_vertices,int risk_steps,
+    const double* group_motion,const int* pairs,int pair_count,const double* group_settings,
+    const double* fields,int people_count,const double* polygons,int risk_vertices,int risk_steps,
     double* poses,double* scores,int steps,void* stream){
     if(count<1||count>64||paths<2||steps<2||steps>128||vertices<3||vertices>16||risk_steps<1||risk_steps>32||
        (people_count&&(risk_vertices<3||risk_vertices>28)))return -1;
     evaluate<<<(count+31)/32,32,0,static_cast<cudaStream_t>(stream)>>>(targets,count,path,arc,paths,parameters,grid,clearance,height,width,footprint,vertices,
-        people,people_count,pairs,pair_count,social,fields,polygons,risk_vertices,risk_steps,poses,scores,steps);
+        group_motion,pairs,pair_count,group_settings,fields,people_count,polygons,risk_vertices,risk_steps,poses,scores,steps);
     return int(cudaGetLastError());
 }

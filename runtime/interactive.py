@@ -287,6 +287,8 @@ def runtime_command(args, config, pose):
             command.append('--replay-fixed-map')
         if getattr(args,'shadow_route_run',None):
             command += ['--shadow-route-run', str(resolve(args.shadow_route_run))]
+        if getattr(args, 'shadow_fixed_distance', None) is not None:
+            command += ['--shadow-fixed-distance', str(args.shadow_fixed_distance)]
         if args.pause_at is not None:
             command += ['--pause-at', str(args.pause_at)]
     if args.gpu is not None:
@@ -344,6 +346,8 @@ def parser():
     p.add_argument('--rate', type=float, default=1.)
     p.add_argument('--pause-at', type=float)
     p.add_argument('--shadow-route-run', help='Reuse fixed-map localization recorded for this bag and map')
+    p.add_argument('--shadow-fixed-distance', type=float,
+                   help='Hold one goal at this recorded-route distance for each shadow activation')
     p.add_argument('--replay-fixed-map', action='store_true',
                    help='Bag only: use the selected static map as a retrospective test fixture')
     p.add_argument('--initial-z', type=float, help='LiDAR map Z initial guess, overriding the selected map hint')
@@ -392,6 +396,9 @@ def main(argv=None):
         p.error('--roll-gravity-deg requires a finite value in (0,15] degrees')
     if args.live and (args.start != 0 or args.rate != 1 or args.pause_at is not None or args.shadow_route_run):
         p.error('Live input does not accept bag playback options')
+    if args.shadow_fixed_distance is not None and (not args.bag or not math.isfinite(args.shadow_fixed_distance)
+                                                   or args.shadow_fixed_distance <= 0):
+        p.error('--shadow-fixed-distance requires a bag and a positive finite distance')
     if args.handoff_seed and (not args.live or not args.agent_observations or
             args.execute and not args.agent_execution or args.pose_file or args.initial_z is not None):
         p.error('--handoff-seed requires live Agent observations and, for execution, --agent-execution')

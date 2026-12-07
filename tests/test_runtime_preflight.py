@@ -201,7 +201,9 @@ class TrialConfigTests(unittest.TestCase):
 
 
 class PreflightTests(unittest.TestCase):
-    def test_preflight_requires_directional_dwa_kernel(self):
+    def test_preflight_requires_current_people_risk_kernel(self):
+        from navigation.control.device import DWA_PREDICTION_SYMBOL
+
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             library = root/'libdwa.so'
@@ -215,7 +217,7 @@ class PreflightTests(unittest.TestCase):
                 return 'outside this test'
 
             with patch.object(preflight, 'probe', side_effect=probe), patch.object(preflight.shutil, 'which', return_value=None):
-                for symbol, status in (('sn_dwa_predict_directional', 'error'), ('sn_dwa_predict_people_risk', 'ok')):
+                for symbol, status in (('sn_dwa_predict_people_risk', 'error'), (DWA_PREDICTION_SYMBOL, 'ok')):
                     with self.subTest(symbol=symbol):
                         subprocess.run(['gcc', '-x', 'c', '-', '-shared', '-fPIC', '-o', str(library)],
                                        input=f'int {symbol}(void) {{ return 0; }}', text=True, check=True)
@@ -223,7 +225,7 @@ class PreflightTests(unittest.TestCase):
                         check = next(c for c in report['checks'] if c['name'] == 'library_abi:'+library.name)
                         self.assertEqual(check['status'], status)
                         if status == 'error':
-                            self.assertIn('sn_dwa_predict_people_risk', check['detail'])
+                            self.assertIn(DWA_PREDICTION_SYMBOL, check['detail'])
 
     def test_preflight_rejects_missing_collision_kernel_before_use(self):
         with tempfile.TemporaryDirectory() as folder:

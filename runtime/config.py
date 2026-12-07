@@ -41,4 +41,9 @@ def runtime_settings(path):
         raise ValueError('Display floor-fit radius must be nonnegative and finite')
     if any(type(v) not in (int,float) or not math.isfinite(v) or v<=0 for v in route.values()):
         raise ValueError('Route replay bounds must be positive and finite')
+    shadow = settings['bag_shadow']
+    distances = (shadow['renew_remaining_m'], shadow['lookahead_m'])
+    if (not all(type(v) in (int, float) and math.isfinite(v) for v in distances)
+            or not 0 < distances[0] < distances[1]):
+        raise ValueError('Bag shadow renewal distance must be positive and shorter than its lookahead')
     return settings

@@ -54,20 +54,20 @@ pose_search:
   comfort_clearance_weight: 3.2
   # 转向和切换动作的代价权重。
   turn_weight: 0.3
-# 行人预测及社交代价设置。
+# 行人预测和风险设置。
 people:
   # 行人运动预测模型。
   prediction_model: deterministic
   # 用于规划的行人身体半径假设，单位为米。
   body_radius_m: 0.30 # Development geometry; not a measured body-size guarantee.
-  # DWA 与独立安全从当前检查时刻起检查人物硬碰撞的时长，单位为秒。
-  # 独立安全仍在完整预测时域内检查静态占据和未知。
+  # 常规 DWA 候选和影子安全从当前时刻起检查人物硬碰撞的时长，单位为秒。
+  # 执行模式的独立安全检查到预测停车点。静态占据和未知始终按完整轨迹检查。
   hard_horizon_s: 1.0
   # 是否要求该输入有效。
   required: false
   # 同时处理的轨迹数上限。
   max_tracks: 128
-  # 行人观察允许的最大年龄，单位为秒。
+  # 场景截止时刻与整包跟踪数据源时间的最大间隔，单位为秒。
   max_observation_age_s: 0.5
   # 单条行人轨迹距最后一次三维观测允许的最大年龄，单位为秒；规划和安全共用。
   max_track_age_s: 1.2
@@ -81,20 +81,19 @@ people:
   risk_fallback_velocity_sigma_mps: 0.25
   # 用于已有速度轨迹的过程噪声，单位为 m/s²。
   risk_acceleration_sigma_mps2: 0.08
-  # 行人前方个人空间距离，单位为米。
-  personal_front_m: 0.8
-  # 行人后方个人空间距离，单位为米。
-  personal_back_m: 0.4
-  # 行人侧向个人空间距离，单位为米。
-  personal_side_m: 0.45
-  # 个体个人空间的代价权重。
-  individual_cost: 0.2
-  # 群体空间的代价权重。
+  # 舒适偏好取值为 [0,1]。取 0 时仍计算预测风险。
+  comfort: 0.5
+  # 收到有效 T1 关系时，穿过群体连接线的代价权重。
   group_cost: 1.0
-  # 判定群体邻近关系的距离，单位为米。
+  # 群体连接线代价的距离尺度，单位为米。
   group_distance_m: 0.75
   # 决策信息允许的最大年龄，单位为秒。
   decision_max_age_s: 2.0
+pedestrian_detour:
+  # 比较原路、减速和绕行时的最长交会预测时长，单位为秒。
+  interaction_horizon_s: 4.8
+  # 从控制时刻回溯至最后一次实际观测，选择依赖行人运动的绕行时允许的最大年龄，单位为秒。
+  max_evidence_age_s: 0.65
 # 处理的地图栅格数上限。
 max_cells: 4000000
 # 路径采样点数上限。

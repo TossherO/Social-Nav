@@ -409,6 +409,74 @@ class DwaTests(unittest.TestCase):
                     self.assertEqual(result['velocity'],[0.,0.])
                     self.assertTrue(result['yielding_to_person'])
 
+    def test_far_person_does_not_change_velocity_or_candidate_ranking(self):
+        from perception.environment.layers import load_config as environment_config
+        from perception.environment.scene import assemble_scene,people_observation
+        from tests.navigation_fixtures import asset
+        from tests.test_navigation_prediction import tracked_scene,track
+
+        path=np.c_[np.linspace(2.,5.,16),np.full(16,2.),np.zeros(16)]
+        req=request('mapped',goal=path[-1].tolist(),goal_behavior='stop')
+        prior=asset()
+        settings=dict(self.controller.settings,max_compute_s=1.,certification_budget_s=.5)
+        feedback=dict(self.feedback,velocity=[.45,0.])
+        observed=people_observation(tracked_scene([track(3.3,3.5,None)]))
+        outputs=[]
+        for people in (None,observed):
+            scene=assemble_scene(bundle().geometry,clock_domain='synthetic',
+                                 settings=environment_config()['scene'],people=people)
+            result=dict(status='path_found',request=req,path=path.tolist(),frame_id=req['frame_id'],
+                        input_binding=dict(as_of=scene.record['as_of'],clock_domain=scene.record['clock_domain']))
+            result['result_binding']=fingerprint(result)
+            reference=reference_envelope(result,req,scene,prior)
+            controller=DwaController(self.cfg,self.motion,self.geometry,asset=prior,settings=settings)
+            controller.diagnostics=True
+            control=controller.command(req,scene,feedback,reference,now=10.,clock_domain='synthetic')
+            self.assertEqual(control['status'],'candidate',control)
+            outputs.append(control)
+        clear,person=outputs
+        self.assertEqual(person['pedestrian_detour']['reason'],'direct_clear')
+        self.assertEqual(clear['velocity'],person['velocity'])
+        self.assertEqual(clear['sampling']['choices'],person['sampling']['choices'])
+        def ranked(control):
+            return sorted(control['sampling']['scores'],key=lambda row:(round(row['cost'],6),row['index']))
+
+        for left,right in zip(ranked(clear),ranked(person),strict=True):
+            self.assertEqual(left['index'],right['index'])
+            self.assertAlmostEqual(left['cost'],right['cost'],places=6)
+
+    def test_terminal_approach_moves_toward_clear_goal_and_yields_if_occupied(self):
+        from perception.environment.layers import load_config as environment_config
+        from perception.environment.scene import assemble_scene,people_observation
+        from tests.navigation_fixtures import asset
+        from tests.test_navigation_prediction import tracked_scene,track
+
+        req=request('mapped',goal=[4.,2.,0.],goal_behavior='stop')
+        path=[[3.5,2.,0.],req['goal']]
+        prior=asset()
+        motion=dict(self.motion,minimum_command_speeds=dict(forward_mps=.1,reverse_mps=.1,angular_rps=.2))
+        settings=dict(self.controller.settings,max_compute_s=1.,certification_budget_s=.5)
+        feedback=dict(self.feedback,pose=[3.825,2.,0.],velocity=[0.,0.],stamp_s=10.4,
+                      stationary_evidence=dict(position_span_m=0.,yaw_span_rad=0.,linear_bound_mps=0.,angular_bound_rps=0.))
+        covariance=np.diag([.02**2]*3+[0.]*4+[.03**2]*3).ravel().tolist()
+        for position,expected in ((5.18,.1),(4.41,0.)):
+            with self.subTest(position=position):
+                person=dict(track(position,2.),covariance=covariance)
+                scene=assemble_scene(bundle().geometry,clock_domain='synthetic',
+                    settings=environment_config()['scene'],people=people_observation(tracked_scene([person])))
+                result=dict(status='path_found',request=req,path=path,frame_id=req['frame_id'],
+                            input_binding=dict(as_of=scene.record['as_of'],clock_domain=scene.record['clock_domain']))
+                result['result_binding']=fingerprint(result)
+                reference=reference_envelope(result,req,scene,prior)
+                controller=DwaController(self.cfg,motion,self.geometry,asset=prior,settings=settings)
+                controller.diagnostics=True
+                proposal=controller.command(req,scene,feedback,reference,now=10.4,clock_domain='synthetic')
+                self.assertEqual(proposal['status'],'candidate',proposal)
+                self.assertEqual(proposal['velocity'],[expected,0.],proposal)
+                self.assertEqual(bool(proposal.get('yielding_to_person')),expected==0.)
+                if expected:
+                    self.assertLess(proposal['sampling']['people_risk_horizon_s'],settings['people_risk_horizon_s'])
+
     def test_late_people_check_cannot_publish_a_previously_free_candidate(self):
         model=self.controller._model(self.scene);original=model.check;clock=[0.]
         def late(*args,**kwargs):
