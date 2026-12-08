@@ -33,6 +33,22 @@ class MotionSafetyTests(unittest.TestCase):
             trajectory_as_of=10.,trajectory_binding='synthetic')
         return guard.gate(proposal,self.req,scene,self.feedback,now=10.,clock_domain='synthetic',dt=.1,pending=pending)
 
+    def test_environment_map_and_trajectory_use_distinct_age_limits(self):
+        scene=bundle()
+        guard=LocalSafety(self.geometry,self.motion,.05,execution=True)
+        for now,trajectory_stamp,expected in (
+                (10.55,10.55,None),
+                (10.55,10.,'proposal_binding_or_age_invalid'),
+                (10.61,10.61,'observation_invalid_or_stale')):
+            with self.subTest(now=now,trajectory_stamp=trajectory_stamp):
+                proposal=dict(status='candidate',control_mode='dwa',velocity=[.1,0.],
+                    request_binding=fingerprint(self.req),scene_binding=scene.record['input_fingerprint'],
+                    trajectory_as_of=trajectory_stamp,trajectory_binding='synthetic')
+                feedback=dict(self.feedback,stamp_s=now)
+                result=guard.gate(proposal,self.req,scene,feedback,now=now,clock_domain='synthetic',dt=.1)
+                self.assertEqual((result['state'],result['reason']),
+                                 ('allowed' if expected is None else 'stop_request',expected),result)
+
     def test_ramp_rechecks_latest_footprint_and_wire_command(self):
         from perception.environment.scene import assemble_scene
         from perception.environment.layers import load_config

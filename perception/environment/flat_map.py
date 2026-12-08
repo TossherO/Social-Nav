@@ -19,7 +19,7 @@ from .person_objects import ownership_record, point_owners
 
 METHOD = 'flat_static_map'
 LOCAL_FREE, CURRENT_HIT, STATIC_FREE, MANUAL_FREE, HARD, RETAINED, PENDING = range(1, 8)
-MAX_ASSOCIATION_AGE_S = .5
+MAX_ASSOCIATION_AGE_S = .6
 GROUND_DROP = 8
 # Extra vertical half-extent of the projected collision column, in metres.
 COLLISION_COLUMN_PAD_M = .12

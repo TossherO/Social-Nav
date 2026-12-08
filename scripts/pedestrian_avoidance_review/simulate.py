@@ -215,11 +215,7 @@ def array(value):
 
 
 def guidance_action(proposal):
-    action = proposal.get('pedestrian_detour')
-    if not action:
-        return None
-    return {key: action[key] for key in ('status', 'reason', 'side', 'speed_limit_mps', 'track_checked_side')
-            if key in action and action[key] is not None}
+    return dict(reason='waiting_for_person') if proposal.get('yielding_to_person') else None
 
 
 def truth(scenario, body, start_velocity, end_velocity, time, geometry, radius):

@@ -10,7 +10,7 @@ from navigation.kinematics import DIRECTIONAL_RATE_AXES, motion_rates
 
 
 _SCORE_BYTES = 2 * np.dtype(np.float64).itemsize
-DWA_PREDICTION_SYMBOL = 'sn_dwa_predict_gaussian_people_risk'
+DWA_PREDICTION_SYMBOL = 'sn_dwa_predict_timed_trajectory_risk'
 
 
 def _pointer(tensor):

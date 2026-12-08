@@ -42,7 +42,7 @@ dwa:
 # 跟踪反馈和目标到达判定。
 tracking:
   # 观察数据允许的最大年龄，单位为秒。
-  observation_max_age_s: 0.5
+  observation_max_age_s: 0.6
   # 运动反馈允许的最大年龄，单位为秒。
   feedback_max_age_s: 0.15
   # 目标位置到达容差，单位为米。
@@ -63,7 +63,7 @@ shadow:
   # 源时钟停滞的判定时长，单位为秒。
   clock_stall_s: 0.3
   # 地图数据超时时间，单位为秒。
-  grid_timeout_s: 0.5
+  grid_timeout_s: 0.6
   # 输入队列容量。
   inbox_size: 12
 

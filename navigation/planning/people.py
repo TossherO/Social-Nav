@@ -95,6 +95,11 @@ class PeopleModel:
             unknown_velocity_policy='current_occupancy_hold_not_measured_motion',
             uncertainty_applied=False,unknown_velocity_uncertainty='disabled',current_map_unchanged=True)
 
+    @property
+    def planning_clearance_m(self):
+        """Extra separation for pacing and optional reference search."""
+        return self.config['risk_fallback_position_sigma_m']*(1.+self.config['comfort'])
+
     def positions(self,times,*,components=False):
         tau=np.atleast_1d(times)-self.origin
         # The zero displacement for unknown motion is an occupancy proxy only.
@@ -122,12 +127,6 @@ class PeopleModel:
         upper=np.max(xy,axis=0)+padding+reach[:,None]
         keep=np.all((centres.min(axis=0)<=upper)&(centres.max(axis=0)>=lower),axis=1)
         return self._subset(keep)
-
-    def stationary(self):
-        """Occupancy held for comparing the shape of a possible detour."""
-        if not self.tracks:
-            return self
-        return self._subset(np.all(self.velocity==0.,axis=1))
 
     def _subset(self,keep):
         if keep.all():

@@ -369,6 +369,19 @@ class ReferenceOverlayTests(unittest.TestCase):
             self.assertEqual(labels[0][0],'a')
             self.assertLess(np.linalg.norm(xy[field.argmax()]-[3.8,2.+velocity[1]]),.2)
 
+    def test_rolling_person_detour_compares_up_to_the_same_corridor_station(self):
+        from navigation.planning.people import PeopleModel
+        from navigation.planning.planner import compare_person_detour
+        from tests.navigation_fixtures import square_vehicle_geometry
+        from tests.test_navigation_prediction import track,tracked_scene
+        original=np.array([[2.,2.,0.],[4.,2.,0.],[9.,2.,0.]])
+        alternative=np.array([[2.,2.,0.],[3.,2.5,0.],[5.,2.,0.]])
+        model=PeopleModel(tracked_scene([track(3.,2.)]),load_config()['people'])
+        settings=dict(wait_s=1.5,linear_mps=.8,reverse_mps=.3,angular_rps=.8)
+        comparison=compare_person_detour(model,square_vehicle_geometry(),original[0],original,
+                                        alternative,settings,rolling_segment=True)
+        self.assertAlmostEqual(comparison['wait']['travel_s'],1.5+3./.8)
+
     @unittest.skipUnless(POSE_LIBRARY.exists(),'native planner unavailable')
     def test_pedestrian_passage_reuses_short_route_until_detour_is_requested(self):
         from perception.environment.scene import assemble_scene

@@ -14,7 +14,7 @@ shared_safety_slot_bytes: 2097152
 # 控制周期，单位为秒。
 control_period_s: 0.1
 # 有图在线导航及原速实机调度回放的检测跟踪目标频率，单位为赫兹。
-live_detector_hz: 7.5
+live_detector_hz: 5.0
 # 场景导出的目标频率，单位为赫兹。
 scene_export_hz: 1.0
 # 可视化发布设置。
@@ -23,7 +23,7 @@ display:
   scan_hz: 10.0
   # 行人显示发布频率，单位为赫兹。
   people_hz: 10.0
-  # 地图显示发布上限，为异步调度的到达抖动留余量。常规环境图目标仍为 7.5 Hz。
+  # 地图显示发布上限，为异步调度的到达抖动留余量。环境图目标为 5 Hz。
   map_hz: 15.0
   # RGB 图像显示发布频率，单位为赫兹。
   rgb_hz: 2.0

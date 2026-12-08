@@ -15,7 +15,7 @@ from perception.environment.footprint_evidence import prepare_footprint_evidence
 from .inputs import (association_status, scene_status, cell_of, validate_grid, request_status,
                      validate_map_keepout_circle, navigation_grid, navigation_binding, outside)
 from .curvature import motion_valid,reference_tails
-from .rollout import distinct_reference_indices,project_action,reference_actions,shared_suffix,verified_translation_tail
+from .rollout import distinct_reference_indices,project_action,project_progress,reference_actions,shared_suffix,verified_translation_tail
 from .rolling import (MappedGuide, cropped_occupancy, cropped_search_grid, eligible, guide_heading,
                       next_target, required_score_gain, splice_matches)
 
@@ -32,11 +32,26 @@ def transform_poses(poses, transform):
     return result
 
 
-def compare_person_detour(people, geometry, start, original, alternative, settings):
+def compare_person_detour(people, geometry, start, original, alternative, settings, *, rolling_segment=False):
     """Compare travel time and footprint exposure on the same source-clock horizon."""
     remaining=people.config['horizon_s']-(people.as_of-people.origin)
     horizon=min(remaining,people.config['horizon_s'])
     if horizon<=0 or not people.tracks:return None
+    if np.array_equal(original,alternative):return None
+    if rolling_segment:
+        # Compare progress to the same corridor station. A short rolling result
+        # must not gain credit for simply omitting the rest of the old route.
+        projection=project_progress(alternative[-1:,:2],original)
+        if projection is not None and projection[1][0]<=geometry.radius:
+            arc=np.r_[0.,np.cumsum(np.linalg.norm(np.diff(original[:,:2],axis=0),axis=1))]
+            station=projection[0][0]
+            index=int(np.searchsorted(arc,station,side='right'))
+            if 0<index<len(original) and station>0.:
+                pose=original[index-1].copy()
+                edge=original[index]-pose
+                edge[2]=wrap(edge[2])
+                pose+=edge*((station-arc[index-1])/(arc[index]-arc[index-1]))
+                original=np.vstack((original[:index],pose))
     times=np.linspace(0,horizon,max(2,int(np.ceil(horizon/people.config['sample_s']))+1))
     # Elapsed blockage provides an estimate of additional waiting. Keep the
     # exposure comparison inside the forecast even when arrival takes longer.
@@ -61,8 +76,9 @@ def compare_person_detour(people, geometry, start, original, alternative, settin
                     cost_s=float(eta[-1]+mean*horizon))
     hold=cost(original,wait)
     bypass=cost(alternative,0.)
+    minimum_gain=settings.get('minimum_gain_s',0.)
     return dict(wait=hold,detour=bypass,wait_assumed_s=wait,horizon_s=horizon,
-                prefer_detour=bypass['cost_s']<hold['cost_s'] and
+                minimum_gain_s=minimum_gain,prefer_detour=hold['cost_s']-bypass['cost_s']>minimum_gain and
                 (bypass['peak']<hold['peak'] or bypass['mean']<hold['mean']))
 
 
@@ -451,6 +467,8 @@ class Planner:
                 grid = apply_map_keepout(grid,keepout_cells)
         validate_grid(grid)
         measured_grid=grid
+        person_on_route=False
+        person_search_clearance=None
         if mode=='mapped':
             reference_begin=time.perf_counter()
             local_from_map=se2(local_pose)@np.linalg.inv(se2(start))
@@ -460,6 +478,42 @@ class Planner:
                 background=mapped_people_background(people,contact_grid,local_grid)
             (measured_grid,grid,overlay),reused=self._mapped_reference(
                 scene,asset,contact_grid,local_from_map,keepout_cells,follow_last_position,timing,background)
+            if people_detour is not None:
+                if not people.tracks:
+                    out.update(status='unavailable',reason='waiting_for_person')
+                    return
+                from perception.environment.person_objects import circle_view
+                positions,radii=people.positions([now])
+                map_from_local=np.linalg.inv(local_from_map)
+                centres=positions[0]@map_from_local[:2,:2].T+map_from_local[:2,2]
+                old_path=np.asarray(people_detour['path'])
+                if people_detour['frame_id']==scene.record['frame_id']:
+                    old_path=transform_poses(old_path,map_from_local)
+                projection=project_progress(centres,old_path)
+                widths=np.max(np.abs(self.geometry.footprint[:,1]))+radii[0]
+                clearance=people.planning_clearance_m
+                close=(projection[1]<widths+clearance if projection is not None
+                       else np.zeros(len(centres),bool))
+                person_on_route=bool(close.any())
+                padding=clearance*close
+                if person_on_route:
+                    # Use tighter geometric guidance only when the measured motion
+                    # indicates that the person is clearing the route.
+                    horizon=min(people.config['hard_horizon_s'],
+                                people.origin+people.config['horizon_s']-now)
+                    if horizon>0.:
+                        future=centres+horizon*(people.velocity@map_from_local[:2,:2].T)
+                        clearance_gain=project_progress(future,old_path)[1]-projection[1]
+                        fresh=np.array([now-track['last_observed']<=people.config['max_observation_age_s']
+                                        for track in people.tracks])
+                        clearing=close & people.known & fresh & (clearance_gain>clearance/2.)
+                        compact=max(people.config['risk_sigma_min_m'],clearance*people.comfort)
+                        padding[clearing]=min(clearance,compact)
+                if close.all():
+                    band=self.config['pose_search']['comfort_clearance_m']
+                    person_search_clearance=min(band,max(people.config['risk_sigma_min_m'],band*people.comfort))
+                grid=circle_view(grid,[dict(xy=centre,radius_m=radius)
+                                      for centre,radius in zip(centres,radii[0]+padding)])
             out['prior_revision']=copy.deepcopy(measured_grid.metadata['prior_revision'])
             out['reference_overlay']=copy.deepcopy(overlay)
             out['reference_work_reused']=reused
@@ -603,8 +657,21 @@ class Planner:
             key=(context_binding(r,scene,asset),plan_index)
             guide_goal=semantic_goal if reselect is None else finish
             guide_grid=apply_map_keepout(work_grid,keepout_cells)
+            # A person can temporarily divert the near path without moving the
+            # forward anchor away from the underlying route.
+            live_guide_requested=rolling.get('detour',False) and not person_on_route
             guide,arc,reused=self._rolling_guide.target(guide_grid,costs,
-                start,guide_goal,key,horizon,timing,detour=rolling.get('detour',False),reselect=reselect is not None)
+                start,guide_goal,key,horizon,timing,detour=live_guide_requested,reselect=reselect is not None)
+            if person_on_route and guide is not None and arc[-1]>horizon:
+                point=[np.interp(horizon,arc,axis) for axis in guide.T]
+                yaw=guide_heading(guide,arc,horizon,rolling_settings['rolling_overlap_m'])
+                if yaw is not None and footprint_status(grid,self.geometry,[*point,yaw],
+                                                        self.config['safety_margin_m'])!='free':
+                    live_guide_requested=True
+                    live_guide,live_arc,live_reused=self._rolling_guide.target(
+                        guide_grid,costs,start,guide_goal,key,horizon,timing,detour=True)
+                    if live_guide is not None:
+                        guide,arc,reused=live_guide,live_arc,live_reused
             if guide is None:
                 live=rolling.get('detour') or reselect is not None
                 out.update(status='unavailable' if live else 'no_path',
@@ -652,7 +719,7 @@ class Planner:
                     # The static guide can end beside a live obstacle where
                     # the base centre fits but the body cannot face along the
                     # corridor. Prefer a confirmed endpoint on the live guide.
-                    if (not rolling.get('detour') and preferred_yaw is not None and
+                    if (not live_guide_requested and preferred_yaw is not None and
                             footprint_status(grid,self.geometry,[*goal,preferred_yaw],margin)!='free'):
                         live_guide,live_arc,_=self._rolling_guide.target(guide_grid,costs,
                             start,guide_goal,key,horizon,timing,detour=True)
@@ -750,9 +817,13 @@ class Planner:
             attempts.append(dict(backend=out['search_backend'],footprint_check=check))
             out.pop('reference_continuity',None)
             pose_settings=self.config
+            if person_search_clearance is not None:
+                # Keep a comfort-dependent soft band around padded person circles.
+                pose_settings=dict(self.config,pose_search=dict(self.config['pose_search'],
+                                   comfort_clearance_m=person_search_clearance))
             if rolling is not None and not (out['rolling_final'] or out['rolling_final_pending']):
-                pose_settings=dict(self.config,pose_search=dict(self.config['pose_search'],goal_approach_straight_m=0.))
-            pose_binding=(cost_binding,mode,None if rolling is None else
+                pose_settings=dict(pose_settings,pose_search=dict(pose_settings['pose_search'],goal_approach_straight_m=0.))
+            pose_binding=(cost_binding,mode,person_search_clearance,None if rolling is None else
                 (tuple(search_grid.metadata['origin_xy']),tuple(search_costs.shape),final_target))
             began=time.perf_counter()
             reused=pose_binding==self._pose_binding
@@ -808,6 +879,8 @@ class Planner:
                 out.update(status='unavailable',reason='rolling_splice_unconfirmed');return
             out['rolling_splice']=dict(source_result=rolling['source_result'],
                 source_path_start_index=rolling['prefix_start'],shared_pose_count=len(prefix))
+            if plan_index == rolling['route_index'] + 1:
+                out['rolling_prefetched_waypoint_index'] = len(prefix) - 1
             out['footprint_check']=check
         if rolling is not None:
             # Native direct connections compact long straight edges. Retain
@@ -823,16 +896,17 @@ class Planner:
                     dense.extend(a+delta*i/count for i in range(1,count))
                 dense.append(b)
             poses=np.asarray(dense)
-        if mode=='mapped' and people_detour is not None and people.delegated:
+        if mode=='mapped' and people_detour is not None:
             old=np.asarray(people_detour['path'],float)
             if people_detour['frame_id']==grid.metadata['frame_id']:
                 old=transform_poses(old,local_from_map)
             elif people_detour['frame_id']!=scene.record['frame_id']:
                 raise ValueError('Unexpected frame for people detour')
             comparison=compare_person_detour(people,self.geometry,local_pose,old,
-                transform_poses(poses,local_from_map),people_detour)
+                transform_poses(poses,local_from_map),people_detour,
+                rolling_segment=rolling is not None and not out['rolling_reaches_waypoint'])
             out['people_detour']=comparison
-            if comparison and not comparison['prefer_detour']:
+            if not comparison or not comparison['prefer_detour']:
                 out.update(status='unavailable',reason='waiting_for_person');return
         if local_approach and has_work_extent and not path_within_work_extent(
                 work_grid,self.geometry,transform_poses(poses,map_from_local),self.config['safety_margin_m'],

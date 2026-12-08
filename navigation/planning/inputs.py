@@ -65,10 +65,9 @@ def load_config(path=None):
     if cfg['max_cells'] > 4000000: raise ValueError('Native grid budget is four million cells')
     if path is not None:
         defaults=yaml.safe_load(PLANNING_CONFIG_PATH.read_text())
-        for section in ('people','pedestrian_detour'):
-            overrides=cfg.get(section,{})
-            if not isinstance(overrides,dict):raise ValueError('Invalid '+section+' configuration')
-            cfg[section]={key:overrides.get(key,value) for key,value in defaults[section].items()}
+        overrides=cfg.get('people',{})
+        if not isinstance(overrides,dict):raise ValueError('Invalid people configuration')
+        cfg['people']={key:overrides.get(key,value) for key,value in defaults['people'].items()}
     people=cfg['people']
     if people.get('prediction_model')!='deterministic':
         raise ValueError('Unknown people prediction model')

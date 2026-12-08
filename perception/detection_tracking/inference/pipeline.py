@@ -71,7 +71,7 @@ class PerceptionPipeline:
         self.pose_identity = pose_identity
         self.last_stamp = frame.stamp_s
 
-    def step(self, frame):
+    def step(self, frame, *, detection_mask=None):
         start = time.perf_counter()
         self._begin(frame)
         localized = (frame.world_from_lidar is not None and frame.pose_health == 'valid'
@@ -102,6 +102,12 @@ class PerceptionPipeline:
         else:
             boxes, fingerprint = predict_with_fingerprint(detection_frame)
         boxes = validate_boxes(boxes)
+        if localized and detection_mask is not None:
+            keep = detection_mask(boxes, transform)
+            filtered_count = len(boxes) - int(keep.sum())
+            boxes = boxes[keep]
+        else:
+            filtered_count = 0
         detector_done = time.perf_counter()
         detection_input = getattr(self.detector, 'last_input_context', None)
         if not localized:
@@ -126,6 +132,7 @@ class PerceptionPipeline:
             'pose_stamp_s': (frame.pose_stamp_s if frame.pose_stamp_s is not None else frame.stamp_s) if localized else None,
             'world_from_lidar': transform.tolist() if localized else None,
             'detections': boxes.tolist(), 'tracks': tracks,
+            'ramp_rail_rejections': filtered_count,
             'input_fingerprint': frame.input_fingerprint() if fingerprint is None else fingerprint,
             'detection_input': detection_input,
             'tracking_policy': self.tracker.association.metadata,

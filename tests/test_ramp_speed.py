@@ -7,6 +7,7 @@ from navigation.control.dwa import DwaController, load_config
 from navigation.kinematics import advance, ramp_path, velocity_step
 from navigation.planning.continuity import reference_envelope
 from navigation.safety.config import load_safety_config
+from perception.detection_tracking.inference.ramp_rails import RampRailFilter
 from perception.environment.context import fingerprint
 from perception.environment.layers import load_config as environment_config
 from perception.environment.scene import assemble_scene
@@ -28,6 +29,7 @@ class RampSpeedTests(unittest.TestCase):
                              reference_max_age_s=10.)
         self.asset = asset()
         self.asset.ramp_polygons = (RAMP + MAP_OFFSET,)
+        self.asset.surveyed_slopes = (dict(polygon_xy=(RAMP + MAP_OFFSET).tolist(), gradient=[.06, 0.]),)
         self.flat = asset()
 
     def scene(self, pose, stamp, *, associated=True, association_age=.1):
@@ -95,6 +97,46 @@ class RampSpeedTests(unittest.TestCase):
                 _, near_ramp = self.command(near, gear, .65, source=self.asset)
                 self.assertGreater(self.speed(near_flat, gear), LIMIT)
                 self.assertLess(self.speed(near_ramp, gear), self.speed(near_flat, gear))
+
+    def test_forward_restart_on_ramp_uses_minimum_command(self):
+        _, packet = self.command(3., 1, 0., source=self.asset)
+        self.assertGreaterEqual(self.speed(packet, 1), .30)
+        self.assertEqual(packet['ramp_speed']['start_minimum_mps'], .30)
+        _, flat = self.command(3., 1, 0., source=self.flat)
+        self.assertLess(self.speed(flat, 1), .30)
+        self.asset.surveyed_slopes[0]['gradient'] = [-.06, 0.]
+        _, downhill = self.command(3., 1, 0., source=self.asset)
+        self.assertLess(self.speed(downhill, 1), .30)
+        self.assertNotIn('start_minimum_mps', downhill['ramp_speed'])
+
+    def test_ramp_restart_respects_lower_vehicle_limit(self):
+        _, packet = self.command(3., 1, 0., source=self.asset,
+                                 motion=dict(self.motion, max_forward_mps=.2))
+        self.assertLessEqual(self.speed(packet, 1), .2)
+        self.assertNotIn('start_minimum_mps', packet['ramp_speed'])
+
+    def test_ramp_side_detection_requires_static_occupancy_and_clearance(self):
+        self.asset.ramp_polygons = (np.array([[1., 2.], [5., 2.], [5., 3.], [1., 3.]]),)
+        snapshot = self.asset.snapshot
+        snapshot.metadata.update(origin_xy=[0., 0.], resolution=.1)
+        cells = snapshot.layers['occupancy']
+        cells[15, 20] = cells[18, 25] = 100
+        filter_ = RampRailFilter(self.asset, .5)
+        association = dict(valid=True, map_id=snapshot.metadata['map_id'],
+                           map_frame=snapshot.metadata['frame_id'], local_session_id='test',
+                           local_generation=0, local_frame='odom', stamp_s=10., measurement_stamp_s=9.9,
+                           map_from_local=np.eye(4).tolist())
+        row = dict(session_id='test', generation=0, frame_id='odom')
+        boxes = np.array([
+            [2.05, 1.55, .8, .3, .3, 1.6, 0., .8],  # entirely outside and on static occupancy
+            [2.55, 1.85, .8, .3, .5, 1.6, 0., .8],  # protrudes into the ramp
+            [3.05, 1.55, .8, .3, .3, 1.6, 0., .8],  # outside on free ground
+            [3.05, 2.55, .8, .3, .3, 1.6, 0., .8],  # inside the ramp
+        ])
+        np.testing.assert_array_equal(filter_.mask(boxes, np.eye(4), association, row, 10.),
+                                      [False, True, True, True])
+        stale = dict(association, measurement_stamp_s=9.)
+        self.assertTrue(filter_.mask(boxes, np.eye(4), stale, row, 10.).all())
 
     def test_contact_limits_both_gears_until_the_entire_footprint_leaves(self):
         for gear, entry, rear_overlap, clear in ((1, 2.45, 3.65, 4.25), (-1, 3.65, 2.45, 1.85)):

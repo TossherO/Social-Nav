@@ -180,7 +180,7 @@ class LocalSafety:
         elif manual_override:reason='manual_override'
         elif request_status(request,scene,now,clock_domain):reason=request_status(request,scene,now,clock_domain)
         elif (clock_domain!=r['clock_domain'] or r['localization']['status']!='valid' or r['geometry']['status']!='valid' or
-                not 0<=now-r['as_of']<=self.settings['max_input_age_s']):reason='observation_invalid_or_stale'
+                not 0<=now-r['as_of']<=self.planning['max_geometry_age_s']):reason='observation_invalid_or_stale'
         elif proposal is None or proposal.get('status')!='candidate':reason='planner_unavailable'
         elif self.commissioning is None and proposal.get('control_mode')!='dwa':reason='unsupported_control_mode'
         elif self.commissioning is not None:
@@ -235,7 +235,7 @@ class LocalSafety:
                 # Recheck the actual wire target against the newest pose. The
                 # authorization cannot outlive this feedback's freshness window.
                 cruise=self.settings['ramp_speed_mps']
-                distance,cap=ramp_limit(self.asset,scene,self.geometry,feedback['pose'],self.motion,
+                distance,cap,_=ramp_limit(self.asset,scene,self.geometry,feedback['pose'],self.motion,
                     self.planning,now,self.settings['feedback_max_age_s'],cruise)
                 result['ramp_speed']=dict(footprint_clearance_m=distance,command_limit_mps=cap,
                     observed_linear_mps=float(velocity[0]),association_valid_until_s=

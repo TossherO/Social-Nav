@@ -18,7 +18,7 @@ def _clearance(body, region):
 
 
 def ramp_limit(asset, scene, geometry, pose, motion, planning, now, hold_s, cruise_mps):
-    """Return footprint clearance and the approach speed ceiling, in either direction."""
+    """Return footprint clearance, the approach ceiling, and whether forward is uphill."""
     regions = getattr(asset, 'ramp_polygons', ())
     if not regions:
         return None
@@ -30,13 +30,22 @@ def ramp_limit(asset, scene, geometry, pose, motion, planning, now, hold_s, crui
     local = geometry.pose(world)
     mapped = geometry.pose(np.asarray(prior['map_from_local']) @ world)
     map_from_local = se2(mapped) @ np.linalg.inv(se2(local))
-    body = geometry.polygon(transform_poses([np.asarray(pose, dtype=float)], map_from_local)[0])
+    mapped_pose = transform_poses([np.asarray(pose, dtype=float)], map_from_local)[0]
+    body = geometry.polygon(mapped_pose)
     distance = min(_clearance(body, poly) for poly in regions)
+    uphill = False
+    if distance <= 1e-9:
+        heading = np.array([np.cos(mapped_pose[2]), np.sin(mapped_pose[2])])
+        uphill = any(
+            np.dot(heading, patch['gradient']) > 1e-9
+            and _clearance(body, np.asarray(patch['polygon_xy'])) <= 1e-9
+            for patch in getattr(asset, 'surveyed_slopes', ())
+        )
     forward = motion['max_forward_mps']
     reverse = motion['max_reverse_mps'] if motion['allow_reverse'] else 0.
     vmax = max(forward, reverse)
     if vmax <= cruise_mps:
-        return distance, vmax
+        return distance, vmax, uphill
     _, forward_brake, _, reverse_brake, _, _ = motion_rates(motion)
     brake = min(b for limit, b in ((forward, forward_brake), (reverse, reverse_brake)) if limit > cruise_mps)
     # The nearest corner can approach the region faster than the base origin
@@ -45,6 +54,6 @@ def ramp_limit(asset, scene, geometry, pose, motion, planning, now, hold_s, crui
     corner_speed = geometry.radius * motion['max_angular_rps']
     remaining = max(0., distance - (vmax + corner_speed) * hold_s)
     if remaining == 0.:
-        return distance, cruise_mps
+        return distance, cruise_mps, uphill
     limit = np.sqrt((cruise_mps + corner_speed)**2 + 2. * brake * remaining) - corner_speed
-    return distance, min(vmax, float(limit))
+    return distance, min(vmax, float(limit)), uphill

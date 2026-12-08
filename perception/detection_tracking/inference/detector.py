@@ -10,6 +10,7 @@ import math
 from pathlib import Path
 import sys
 import sysconfig
+from time import perf_counter
 from collections import deque
 
 import numpy as np
@@ -254,15 +255,19 @@ class SimpleDet3dDetector:
 
     def _predict_device_with_labels(self, frame):
         """Filter final model predictions on the device before exporting any boxes."""
+        began = perf_counter()
         points = self.prepare_frame(frame)
         data = self.dataset.prepare_data({'points': points, 'frame_id': frame.observation_id})
         if not len(data['points']):
+            if self.metrics is not None:self.metrics.add('detector_prepare',perf_counter()-began)
             device=next(self.model.parameters()).device
             return self.torch.empty((0,8),device=device),self.torch.empty((0,),device=device,dtype=self.torch.int64)
         batch = self.dataset.collate_batch([data])
         if self.metrics is not None:
+            self.metrics.add('detector_prepare',perf_counter()-began)
             excluded={'frame_id','metadata','calib','image_paths','ori_shape','img_process_infos','images'}
             self.metrics.transfer('h2d',sum(v.size*4 for k,v in batch.items() if isinstance(v,np.ndarray) and k not in excluded),'detector_batch')
+        began = perf_counter()
         self.load_data_to_gpu(batch)
         # Match the existing extension-compatible test.py behavior, not inference_mode.
         with self.torch.no_grad(), self.autocast(self.precision):
@@ -271,7 +276,9 @@ class SimpleDet3dDetector:
         boxes = prediction['pred_boxes'].detach().float()[:, :7]
         scores = prediction['pred_scores'].detach().float()
         labels = prediction['pred_labels'].detach()
-        return self.torch.cat((boxes, scores[:, None]), dim=1), labels
+        boxes = self.torch.cat((boxes, scores[:, None]), dim=1)
+        if self.metrics is not None:self.metrics.add('detector_device_wall',perf_counter()-began)
+        return boxes, labels
 
     def predict_device(self, frame):
         """Keep detections on the selected device; host export is an explicit boundary."""
@@ -285,7 +292,9 @@ class SimpleDet3dDetector:
         # The online tracker immediately consumes host boxes. Copy the class
         # guard in the same transfer instead of synchronizing the device once
         # for a scalar class check and again for the boxes.
+        began = perf_counter()
         combined=self.torch.cat((boxes,(labels != 1)[:,None]),dim=1).cpu().numpy()
+        if self.metrics is not None:self.metrics.add('detector_host_result',perf_counter()-began)
         if self.metrics is not None:self.metrics.transfer('d2h',combined.nbytes,'detection_boxes_and_class_guard')
         if combined[:,8].any():raise RuntimeError('Unexpected detector class ID')
         result=combined[:,:8]

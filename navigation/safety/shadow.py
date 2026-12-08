@@ -416,7 +416,8 @@ class ShadowSafety:
                             association_identity(scene.record['prior'])!=association):
                         raise ValueError('commissioning_association_changed')
                 out['timing_ms']['observation_join']=out['timing_ms'].get('observation_join',0.)+(time.perf_counter()-t)*1000
-                proposal=copy.deepcopy(original)
+                # push_packet owns a deep copy. Revalidation replaces only top-level fields.
+                proposal=original.copy()
                 if self.execution and proposal.get('status')=='candidate':
                     # Check the exact quantized wire target, retaining original packet provenance.
                     if window is None:
@@ -476,7 +477,8 @@ class ShadowSafety:
                 if not 0<=final_now-packet['stamp_s']<=self.settings['packet_timeout_s']:raise ValueError('proposal_clock_or_age_invalid')
                 if not 0<=final_now-feedback['stamp_s']<=guard.settings['feedback_max_age_s']:
                     raise ValueError('feedback_expired_during_gate')
-                if not 0<=final_now-scene.record['as_of']<=guard.settings['max_input_age_s']:
+                geometry_age_limit=self.planning['max_geometry_age_s']
+                if not 0<=final_now-scene.record['as_of']<=geometry_age_limit:
                     raise ValueError('geometry_expired_during_gate')
                 from navigation.planning.inputs import request_status
                 reason=request_status(request,scene,final_now,self.clock_domain)
@@ -492,7 +494,7 @@ class ShadowSafety:
                 out['remaining_trajectory_validity_s']=guard.settings['max_input_age_s']-(final_now-proposal['trajectory_as_of'])
                 out['remaining_validity_s']=min(out['remaining_trajectory_validity_s'],
                     guard.settings['feedback_max_age_s']-(final_now-feedback['stamp_s']),
-                    guard.settings['max_input_age_s']-(final_now-scene.record['as_of']),
+                    geometry_age_limit-(final_now-scene.record['as_of']),
                     self.settings['packet_timeout_s']-(final_now-packet['stamp_s']))
                 if association_remaining is not None:
                     out['remaining_association_validity_s']=association_remaining

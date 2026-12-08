@@ -120,27 +120,58 @@ __global__ void evaluate(const double* targets,int count,const double* path,cons
             double f=clip(((x-ax)*dx+(y-ay)*dy)/fmax(dx*dx+dy*dy,1e-9),0.,1.);
             double d=hypot(x-ax-f*dx,y-ay-f*dy);value+=group_settings[0]*exp(-.5*d*d/(group_settings[1]*group_settings[1]));}
         people_cost+=value*step;}
+    double progress_credit=0.;
     if(people_count){
         double remaining=arc[paths-1]-end_progress;
         bool connected=remaining>q[29] && fabs(target.v)>1e-8 && v.v*target.v>0. &&
                        end_progress-q[12]>=-.2 && end_progress-q[12]<=travel+q[27];
         Pose tail[33];
         double risk_dt=q[26]/risk_steps,near=n*step;
+        double continuation_progress=0.;
         int first_tail=0;
         while(first_tail<=risk_steps && first_tail*risk_dt<=near)++first_tail;
         if(connected){
-            Pose ref=reference_pose(path,arc,paths,end_progress),error{end.x-ref.x,end.y-ref.y,wrap(end.a-ref.a)};
+            Pose ref=reference_pose(path,arc,paths,end_progress);
+            Pose error{end.x-ref.x,end.y-ref.y,wrap(end.a-ref.a)};
             connected=hypot(error.x,error.y)<=q[27] && fabs(error.a)<=q[28];
+            const double duration=fabs(target.w)>1e-8?fmin(1.,fmax(0.,(q[26]-near)/2.)):0.;
+            Pose carried=end;
+            Vel rates=v;
+            double last=0.;
+            int join=first_tail;
             for(int i=first_tail;i<=risk_steps && connected;++i){
-                double arc_at=fmin(arc[paths-1],end_progress+fabs(v.v)*(i*risk_dt-near));
+                const double elapsed=i*risk_dt-near;
+                const double until=fmin(elapsed,duration),dt=until-last;
+                if(dt>1e-9){
+                    const Vel after=response(rates,target,q,dt);
+                    carried=move(carried,{(rates.v+after.v)/2.,(rates.w+after.w)/2.},dt);
+                    rates=after;last=until;
+                }
+                if(elapsed>duration)break;
+                tail[i]=carried;join=i+1;
+                connected=coarse(carried,grid,h,w,q[9],q[10],q[11],fp,vertices);
+            }
+            const double join_progress=end_progress+fmin(remaining,fabs(v.v)*last);
+            ref=reference_pose(path,arc,paths,join_progress);
+            error={carried.x-ref.x,carried.y-ref.y,wrap(carried.a-ref.a)};
+            connected=connected && fabs(error.a)<1.0471975511965976;
+            const double gear=target.v>0.?1.:-1.;
+            const double tangent=gear*tan(error.a);
+            const double run=fmin(fmax(1e-9,arc[paths-1]-join_progress),fmax(q[30],fabs(rates.v)*(q[26]-near-last)));
+            for(int i=join;i<=risk_steps && connected;++i){
+                double arc_at=fmin(arc[paths-1],join_progress+fabs(rates.v)*(i*risk_dt-near-last));
                 ref=reference_pose(path,arc,paths,arc_at);
-                double f=fmax(0.,1.-(arc_at-end_progress)/q[30]);
-                tail[i]={ref.x+f*error.x,ref.y+f*error.y,ref.a+f*error.a};
+                double u=clip((arc_at-join_progress)/run,0.,1.),left=1.-u;
+                double fade=left*left*(1.+2.*u),ramp=u*left*left;
+                double nx=-sin(ref.a),ny=cos(ref.a),offset=run*ramp*tangent;
+                double slope=tangent*left*(1.-3.*u)+6.*u*(u-1.)*(nx*error.x+ny*error.y)/run;
+                tail[i]={ref.x+fade*error.x+offset*nx,ref.y+fade*error.y+offset*ny,ref.a+atan(gear*slope)};
                 connected=coarse(tail[i],grid,h,w,q[9],q[10],q[11],fp,vertices);
             }
+            continuation_progress=fmin(remaining,join_progress-end_progress+fabs(rates.v)*fmax(0.,q[26]-near-last));
         }
         double brake_time=fmax(fabs(v.v)/q[v.v<0.?23:21],fabs(v.w)/q[24]);
-        if(connected)score-=q[16]*q[31]*fmin(remaining,fabs(v.v)*fmax(0.,q[26]-near));
+        if(connected)progress_credit=q[16]*q[31]*continuation_progress;
         double peak=0.,integrated=0.;
         for(int i=0;i<=risk_steps;++i){
             double time=i*risk_dt;
@@ -155,13 +186,13 @@ __global__ void evaluate(const double* targets,int count,const double* path,cons
             peak=fmax(peak,risk);
             integrated+=(i==0 || i==risk_steps)?.5*risk:risk;
         }
-        people_cost+=2.*(peak+integrated/risk_steps);
+        people_cost+=2.*(peak+integrated/risk_steps)+progress_credit*peak;
     }
-    scores[2*j]=score+people_cost;
-    scores[2*j+1]=score;
+    scores[2*j]=score-progress_credit+people_cost;
+    scores[2*j+1]=score-progress_credit;
 }
 }
-extern "C" int sn_dwa_predict_gaussian_people_risk(const double* targets,int count,const double* path,const double* arc,int paths,
+extern "C" int sn_dwa_predict_timed_trajectory_risk(const double* targets,int count,const double* path,const double* arc,int paths,
     const double* parameters,const signed char* grid,const float* clearance,int height,int width,const double* footprint,int vertices,
     const double* group_motion,const int* pairs,int pair_count,const double* group_settings,
     const double* fields,int people_count,const double* polygons,int risk_vertices,int risk_steps,

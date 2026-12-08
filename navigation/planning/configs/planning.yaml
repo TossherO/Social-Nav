@@ -89,19 +89,14 @@ people:
   group_distance_m: 0.75
   # 决策信息允许的最大年龄，单位为秒。
   decision_max_age_s: 2.0
-pedestrian_detour:
-  # 比较原路、减速和绕行时的最长交会预测时长，单位为秒。
-  interaction_horizon_s: 4.8
-  # 从控制时刻回溯至最后一次实际观测，选择依赖行人运动的绕行时允许的最大年龄，单位为秒。
-  max_evidence_age_s: 0.65
 # 处理的地图栅格数上限。
 max_cells: 4000000
 # 路径采样点数上限。
 max_path_samples: 200000
 # 局部几何数据允许的最大年龄，单位为秒。
-max_geometry_age_s: 0.5
+max_geometry_age_s: 0.6
 # 地图关联结果允许的最大年龄，单位为秒。
-max_association_age_s: 0.5
+max_association_age_s: 0.6
 # 规划原生库路径。
 native_library: outputs/navigation/build/libsocial_nav_global_planner.so
 # Explicitly selected historical geometry, never current hardware confirmation.

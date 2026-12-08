@@ -94,8 +94,8 @@ class MappedCommissioningTests(unittest.TestCase):
             (self.scene(occupied=True), row, 10., 'motion_sweep_occupied'),
             (scene, dict(row, has_map_pose=False), 10., 'commissioning_localization_unavailable'),
             (scene, dict(row, map_revision=1), 10., 'commissioning_localization_unavailable'),
-            (scene, row, 10.41, 'commissioning_map_association_unavailable'),
-            (scene, row, 10.51, 'commissioning_scene_invalid_or_stale'),
+            (scene, row, 10.51, 'commissioning_map_association_unavailable'),
+            (scene, row, 10.61, 'commissioning_scene_invalid_or_stale'),
         ):
             with self.subTest(reason=reason):
                 session.publish_observation(grid, state, commissioning_clock=(source, time.monotonic()))
@@ -166,11 +166,11 @@ class MappedCommissioningTests(unittest.TestCase):
         valid = safety.tick(10.01, clock_now=lambda: 10.01)
         self.assertEqual(valid['state'], 'allowed', valid)
         self.assertTrue(valid['completion_freshness_checked'])
-        self.assertAlmostEqual(valid['remaining_association_validity_s'], .39)
+        self.assertAlmostEqual(valid['remaining_association_validity_s'], .49)
         with self.assertRaisesRegex(ValueError, 'association_expired'):
-            _association_remaining(scene, 10.41)
+            _association_remaining(scene, 10.51)
         with self.assertRaisesRegex(ValueError, 'association_expired'):
-            _association_remaining(scene, 10.41, required=True)
+            _association_remaining(scene, 10.51, required=True)
 
         loss = dict(self.rows[-1], stamp_s=10.01, status='LOCAL_ONLY', has_map_pose=False)
         safety.push_state(loss)

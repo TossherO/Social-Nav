@@ -17,7 +17,7 @@ class CommissioningStartCheck:
         self.plan, self.asset, self.geometry, self.motion = plan, asset, geometry, motion
         self.margin = planning['safety_margin_m']
         settings = load_safety_config()
-        self.max_scene_age = min(settings['max_input_age_s'], planning['max_geometry_age_s'])
+        self.max_scene_age = planning['max_geometry_age_s']
         self.max_pose_age = min(settings['feedback_max_age_s'], motion['state_max_age_s'])
         self._cache = None
         self._lock = threading.Lock()

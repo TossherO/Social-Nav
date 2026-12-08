@@ -269,6 +269,8 @@ def _run(args, resources, handles):
     from perception.mapping_localization.surveyed_slope import bind_surveyed_slopes
     asset=load_static_map(args.static_map,args.catalog,ramp_regions=args.ramp_regions) if args.static_map else None
     bind_surveyed_slopes(config, asset)
+    if asset is not None:
+        asset.surveyed_slopes = tuple(config['roll'].get('localizationSlopePatches', ()))
     if is_commissioning:
         from navigation.control.commissioning import CommissioningPlan,check_map_asset
         roll=config['roll']
@@ -311,6 +313,7 @@ def _run(args, resources, handles):
     from perception.detection_tracking.inference.config import load_config as detection_config
     from perception.detection_tracking.inference.detector import SimpleDet3dDetector
     from perception.detection_tracking.inference.pipeline import PerceptionPipeline,Frame
+    from perception.detection_tracking.inference.ramp_rails import RampRailFilter
     from .environment import LatestMapWorker
     from perception.environment.scene import assemble_scene
     from perception.mapping_localization.context import pose_matrix
@@ -326,6 +329,8 @@ def _run(args, resources, handles):
     output=Path(args.output).resolve();output.mkdir(parents=True,exist_ok=False)
     metrics=Metrics(trace_path=output/'timing.jsonl' if args.trace_timing else None);startup=time.perf_counter();device=torch.device('cuda:0')
     det_cfg=detection_config();detector=SimpleDet3dDetector(det_cfg['detector'],metrics=metrics);pipeline=PerceptionPipeline(detector,det_cfg['tracking'])
+    ramp_rails = (RampRailFilter(asset, planning['max_association_age_s'])
+                  if asset is not None and asset.ramp_polygons else None)
     camera_record=None
     if args.camera_calibration:
         from decision.vlm.image_inputs import camera_calibration
@@ -693,7 +698,12 @@ def _run(args, resources, handles):
                         world_from_lidar=pose,world_frame=row['frame_id'],pose_source='localization',pose_health='valid' if pose is not None else 'invalid',
                         pose_stamp_s=stamp,pose_identity=(row['session_id'],row['generation']),rgb_stamp_s=packet['rgb_stamp'])
                     metrics.trace('detector_start',measurement_stamp_s=stamp)
-                    with metrics.span('detector_tracking'):people=pipeline.step(frame)
+                    with metrics.span('detector_tracking'):
+                        detection_mask = None
+                        if ramp_rails is not None and pose is not None:
+                            association = packet['association']
+                            detection_mask = lambda boxes, transform: ramp_rails.mask(boxes, transform, association, row, stamp)
+                        people=pipeline.step(frame,detection_mask=detection_mask)
                     metrics.trace('detector_done',measurement_stamp_s=stamp)
                     people['stamp_ns']=row['stamp_ns']
                     people['localization_binding']=dict(session_id=row['session_id'],generation=row['generation'],frame_id=row['frame_id'],source=row['source'])

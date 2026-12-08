@@ -49,14 +49,20 @@ def project_action(pose,path,direction,*,lower=0.,upper=np.inf):
         length=np.linalg.norm(delta,axis=1)
         arc=np.r_[0.,np.cumsum(length)]
         lower=np.clip(lower,0.,arc[-1]);upper=np.clip(upper,lower,arc[-1])
-        minimum=np.clip((lower-arc[:-1])/length,0.,1.)
-        maximum=np.clip((upper-arc[:-1])/length,0.,1.)
-        fractions=np.clip(np.sum((pose[:2]-path[:-1,:2])*delta,axis=1)/length**2,minimum,maximum)
-        distance=np.linalg.norm(path[:-1,:2]+fractions[:,None]*delta-pose[:2],axis=1)
-        yaw=path[:-1,2]+fractions*turns
-        valid=(arc[:-1]<=upper)&(arc[1:]>=lower)
-        i=int(np.argmin(np.where(valid,distance+.05*abs(wrap(yaw-pose[2])),np.inf)))
-        fraction=fractions[i]
+        # Keep the edges touching either bound, including at an exact vertex.
+        first=max(0,int(np.searchsorted(arc,lower,side='left'))-1)
+        end=min(len(length),int(np.searchsorted(arc,upper,side='right')))
+        edges=slice(first,end)
+        origins=path[first:end];lengths=length[edges];starts=arc[first:end]
+        minimum=np.clip((lower-starts)/lengths,0.,1.)
+        maximum=np.clip((upper-starts)/lengths,0.,1.)
+        offsets=pose[:2]-origins[:,:2]
+        fractions=np.clip(np.sum(offsets*delta[edges],axis=1)/lengths**2,minimum,maximum)
+        distance=np.linalg.norm(origins[:,:2]+fractions[:,None]*delta[edges]-pose[:2],axis=1)
+        yaw=origins[:,2]+fractions*turns[edges]
+        nearest=int(np.argmin(distance+.05*abs(wrap(yaw-pose[2]))))
+        i=first+nearest
+        fraction=fractions[nearest]
         progress=arc[i]+fraction*length[i]
     target=path[i]+fraction*np.r_[delta[i],turns[i]]
     return i,float(fraction),float(progress),target

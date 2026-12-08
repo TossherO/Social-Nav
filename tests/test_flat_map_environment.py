@@ -257,8 +257,9 @@ class FlatEnvironmentTest(unittest.TestCase):
         scene = assemble_scene(grid,clock_domain='runtime_live',settings=self.config['scene'])
         checked = scene.verify_navigation(asset=asset,check_asset=True)
         self.assertEqual(cell(checked,.55,field='occupancy'), 100)
+        scene.verify_navigation(now=2.50,asset=asset,check_asset=True)
         with self.assertRaisesRegex(ValueError,'future_or_stale'):
-            scene.verify_navigation(now=2.5,asset=asset,check_asset=True)
+            scene.verify_navigation(now=2.56,asset=asset,check_asset=True)
         other = flat_asset()
         other.manifest['layers_sha256'] = 'different_map'
         with self.assertRaisesRegex(ValueError,'binding'):

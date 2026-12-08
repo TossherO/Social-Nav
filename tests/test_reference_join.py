@@ -1,6 +1,6 @@
 """DWA keeps ordered reference actions while replacing their source envelope."""
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -32,6 +32,20 @@ class ReferenceJoinTests(unittest.TestCase):
         feedback=dict(self.inputs.feedback,pose=pose,velocity=velocity,stamp_s=now)
         return self.controller.command(self.req if request is None else request,
             self.scene if scene is None else scene,feedback,reference,now=now,clock_domain='synthetic')
+
+    def test_blocked_handoff_does_not_consume_route_section(self):
+        self.req=dict(self.req,goal=[2.,4.,np.pi/2])
+        reference=self.reference([[2.4,2.,0.],[2.,2.,0.],[2.,2.,np.pi/2],self.req['goal']])
+        self.step(reference,[2.3,2.,0.],[-.1,0.])
+        with patch.object(self.controller,'_reference_join',side_effect=ValueError('reference_join_rotation_occupied')):
+            blocked=self.step(reference,[2.1,2.,0.])
+        self.assertTrue(blocked['reference_replan_required'])
+        self.assertEqual(blocked['velocity'],[0.,0.])
+        self.assertEqual(self.controller._section,0)
+        recovered=self.step(reference,[2.1,2.,0.])
+        self.assertEqual(recovered['section_handoff']['status'],'joined')
+        self.assertEqual(recovered['reference_motion']['section'],1)
+        self.assertGreater(recovered['velocity'][1],0.)
 
     def test_revalidated_route_keeps_completed_cusp_on_overlapping_reverse(self):
         self.req=dict(self.req,goal=[2.1,2.,0.])
@@ -347,12 +361,13 @@ class ReferenceJoinTests(unittest.TestCase):
                     self.assertEqual(first['reference_join'],'rotation_anchor_connection')
                     self.assertFalse(first['approach_brake'])
                     self.assertGreater(first['candidate_count'],1)
-                second=self.step(reference,pose,velocity,now=10.1)
+                updated=self.reference(reference['result']['path'],prior=reference)
+                second=self.step(updated,pose,velocity,now=10.1)
                 self.assertEqual(second['velocity'],[0.,0.])
                 self.assertEqual(second['reason'],reason,second)
                 self.assertEqual(second['status'],'unavailable' if reason else 'candidate',second)
                 self.assertEqual(second.get('reference_replan_required',False),reason is not None)
-                self.assertEqual(second['reference_binding'],reference['binding'])
+                self.assertEqual(second['reference_binding'],updated['binding'])
 
     def test_diagnostics_serialize_device_candidate_indices(self):
         self.controller.diagnostics=True

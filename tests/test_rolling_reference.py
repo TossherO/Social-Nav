@@ -443,34 +443,6 @@ class RollingReferenceTests(unittest.TestCase):
             clock_domain=self.scene.record['clock_domain'],stamp_s=self.stamp,feedback=dict(status='valid'),
             proposal=dict(reference_binding=reference['binding'],**proposal)))
 
-    def test_checked_side_retains_its_reference_through_temporary_shortening(self):
-        self.update()
-        original,_=self.solve()
-        self.reference.last_sent=float('inf')
-        self.tick()
-        self.note_control(original,status='candidate',velocity=[.2,0.],verified_path_index=0,
-                          pedestrian_detour=dict(status='active',rejoin_pose=[6.,3.,0.]))
-        self.reference.last_sent=-np.inf
-        self.assertEqual(original,self.tick()['result'])
-        self.assertIsNone(self.reference.worker.job)
-        hit=self.cells.copy()
-        hit[24:36,43]=100
-        self.stamp+=.1
-        self.update(pose=(2.,2.7,0.),cells=hit)
-        prefix=self.reference.reference
-        self.assertEqual('stopping_prefix',prefix['result']['rolling_stage'])
-        self.stamp+=.1
-        self.update(pose=(2.,2.7,0.),cells=hit)
-        self.assertEqual(prefix,self.reference.reference)
-        self.stamp+=.1
-        self.update(pose=(2.,2.7,0.))
-        restored=self.reference.reference
-        self.assertEqual(original['result']['path'],restored['result']['path'])
-        self.assertEqual(original['as_of'],restored['as_of'])
-        self.assertEqual(self.stamp,restored['revalidation']['as_of'])
-        self.assertEqual(prefix['result']['result_binding'],restored['result']['rolling_splice']['source_result'])
-        self.assertEqual((restored['binding'],0),self.reference.path_cursor)
-
     def test_repeated_failed_search_waits_for_changed_blockage_evidence(self):
         clock=SimpleNamespace(now=0.)
         with (patch('navigation.planning.reference.time',SimpleNamespace(monotonic=lambda:clock.now)),
@@ -569,6 +541,8 @@ class RollingReferenceTests(unittest.TestCase):
         result=combined['result']
         self.assertEqual('path_found',result['status'],result['reason'])
         self.assertEqual(first['result']['path'],result['path'][:len(first['result']['path'])])
+        self.assertEqual(result['rolling_prefetched_waypoint_index'],len(first['result']['path'])-1)
+        self.assertEqual(result['path'][result['rolling_prefetched_waypoint_index']][:2],[3.5,3.])
         self.assertTrue(result['rolling_final_pending'])
         self.assertFalse(result['rolling_final'])
         self.assertEqual(combined,self.tick()['result'])
@@ -578,4 +552,5 @@ class RollingReferenceTests(unittest.TestCase):
         self.assertTrue(promoted['result']['rolling_final'])
         self.assertFalse(promoted['result']['rolling_final_pending'])
         self.assertEqual(result['path'],promoted['result']['path'])
+        self.assertIsNone(promoted['result']['rolling_prefetched_waypoint_index'])
         self.assertEqual(combined['as_of'],promoted['as_of'])
