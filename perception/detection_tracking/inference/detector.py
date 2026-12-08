@@ -6,6 +6,7 @@ import importlib
 import importlib.util
 import logging
 import json
+import math
 from pathlib import Path
 import sys
 import sysconfig
@@ -31,6 +32,32 @@ def file_sha256(path):
         for block in iter(lambda: stream.read(1024*1024), b''):
             digest.update(block)
     return digest.hexdigest()
+
+
+def validate_output_filter(value):
+    """Missing policy preserves the behavior of saved legacy detector settings."""
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) != {'min_score', 'min_box_height_m'}:
+        raise ValueError('Detector output_filter requires min_score and min_box_height_m')
+    score, height = value['min_score'], value['min_box_height_m']
+    if type(score) not in (int, float) or not 0 <= score <= 1:
+        raise ValueError('Detector output_filter.min_score must be in [0, 1]')
+    if type(height) not in (int, float) or not math.isfinite(height) or height < 0:
+        raise ValueError('Detector output_filter.min_box_height_m must be finite and nonnegative')
+    return {'min_score': float(score), 'min_box_height_m': float(height)}
+
+
+def filter_final_predictions(prediction, policy):
+    """Select final boxes, scores, and labels in model order after NMS."""
+    if policy is None or not len(prediction['pred_boxes']):
+        return prediction
+    # LiDAR boxes are [x, y, z, dx, dy, dz, yaw].
+    keep = ((prediction['pred_scores'].float() >= policy['min_score'])
+            & (prediction['pred_boxes'][:, 5].float() >= policy['min_box_height_m']))
+    selected = keep.nonzero(as_tuple=True)[0]
+    return {field: prediction[field].index_select(0, selected)
+            for field in ('pred_boxes', 'pred_scores', 'pred_labels')}
 
 
 def prepare_single_frame(points, intensity_scale=255.0, zero_intensity=False):
@@ -150,6 +177,7 @@ def _load_extensions(extension_root):
 class SimpleDet3dDetector:
     def __init__(self, config, *, metrics=None):
         self.metrics=metrics
+        self.output_filter = validate_output_filter(config.get('output_filter'))
         import torch
         self.torch = torch
         if not torch.cuda.is_available():
@@ -211,6 +239,8 @@ class SimpleDet3dDetector:
             'point_cloud_range': list(cfg.DATA_CONFIG.POINT_CLOUD_RANGE),
             'extensions': extension_records,
         }
+        if self.output_filter is not None:
+            self.metadata['output_filter'] = dict(self.output_filter)
 
     def reset_history(self):
         self.sweeps.reset()
@@ -223,7 +253,7 @@ class SimpleDet3dDetector:
         return points
 
     def _predict_device_with_labels(self, frame):
-        """Return device boxes and their class labels without a host synchronization."""
+        """Filter final model predictions on the device before exporting any boxes."""
         points = self.prepare_frame(frame)
         data = self.dataset.prepare_data({'points': points, 'frame_id': frame.observation_id})
         if not len(data['points']):
@@ -237,10 +267,11 @@ class SimpleDet3dDetector:
         # Match the existing extension-compatible test.py behavior, not inference_mode.
         with self.torch.no_grad(), self.autocast(self.precision):
             predictions, _ = self.model(batch)
-        prediction = predictions[0]
-        boxes = prediction['pred_boxes'].detach().float()
+        prediction = filter_final_predictions(predictions[0], self.output_filter)
+        boxes = prediction['pred_boxes'].detach().float()[:, :7]
         scores = prediction['pred_scores'].detach().float()
-        return self.torch.cat((boxes[:,:7],scores[:,None]),dim=1),prediction['pred_labels'].detach()
+        labels = prediction['pred_labels'].detach()
+        return self.torch.cat((boxes, scores[:, None]), dim=1), labels
 
     def predict_device(self, frame):
         """Keep detections on the selected device; host export is an explicit boundary."""

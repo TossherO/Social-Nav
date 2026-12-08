@@ -1,9 +1,13 @@
 {
   "detector": {
     "config": "perception/detection_tracking/configs/detector.yaml",
-    "checkpoint": "models/wheelchair_detector/3frame/task_scene/detector.pth",
+    "checkpoint": "models/wheelchair_detector/3frame/mapping_task_scene/detector.pth",
     "extension_root": null,
-    "precision": "fp32"
+    "precision": "fp32",
+    "output_filter": {
+      "min_score": 0.3,
+      "min_box_height_m": 1.3
+    }
   },
   "tracking": {
     "association": "giou",

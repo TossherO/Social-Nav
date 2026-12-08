@@ -22,7 +22,14 @@ import numpy as np
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+REPOSITORY = PROJECT_ROOT.parents[3]
 sys.path.insert(0, str(PROJECT_ROOT))
+sys.path.insert(0, str(REPOSITORY))
+
+from perception.detection_tracking.inference.detector import (  # noqa: E402
+    filter_final_predictions,
+    validate_output_filter,
+)
 
 from simple_det3d.datasets.weak_label_utils import (  # noqa: E402
     PedestrianBoxFilterConfig,
@@ -34,7 +41,6 @@ from simple_det3d.datasets.weak_label_utils import (  # noqa: E402
 
 
 DEFAULT_CFG = 'configs/voxelrcnn_wheelchair_weak_stage3.yaml'
-REPOSITORY = PROJECT_ROOT.parents[3]
 CURRENT_DETECTOR = json.loads((REPOSITORY / 'perception/detection_tracking/configs/inference.json').read_text())['detector']
 DEFAULT_CKPT = str(REPOSITORY / CURRENT_DETECTOR['checkpoint'])
 SELECTION_MODES = (
@@ -83,7 +89,7 @@ def parse_args():
         help='Restrict to an exact token such as indoor1/sequence2_001/0001; repeatable',
     )
     parser.add_argument('--score_thresh', type=float, default=None,
-                        help='Display/matching threshold; model inference is unchanged')
+                        help='Explicit display/matching threshold for inspecting the model NMS output')
     parser.add_argument(
         '--final_nms_thresh', type=float, default=None,
         help='Override MODEL.POST_PROCESSING.NMS_CONFIG.NMS_THRESH for an inference ablation',
@@ -612,6 +618,13 @@ def _resolve_project_path(path):
     return path if path.is_absolute() else PROJECT_ROOT / path
 
 
+def _deployment_output_filter(args, checkpoint_path):
+    if (args.cfg_file is not None or args.score_thresh is not None or args.final_nms_thresh is not None
+            or checkpoint_path.resolve() != Path(DEFAULT_CKPT).resolve()):
+        return None
+    return validate_output_filter(CURRENT_DETECTOR.get('output_filter'))
+
+
 def _validate_args(args):
     if args.score_thresh is not None and not 0 <= args.score_thresh <= 1:
         raise ValueError('--score_thresh must be in [0, 1]')
@@ -668,6 +681,7 @@ def main():
     if not checkpoint_path.is_file():
         raise FileNotFoundError(checkpoint_path)
 
+    output_filter = _deployment_output_filter(args, checkpoint_path)
     cfg = load_config(cfg_path)
     if args.cfg_file is None:
         current = load_config(REPOSITORY / CURRENT_DETECTOR['config'])
@@ -676,7 +690,8 @@ def main():
             if key not in ('DATA_PATH', 'INFO_PATH'):
                 cfg.DATA_CONFIG[key] = value
     if args.score_thresh is None:
-        args.score_thresh = float(cfg.MODEL.POST_PROCESSING.SCORE_THRESH)
+        args.score_thresh = (output_filter['min_score'] if output_filter is not None
+                             else float(cfg.MODEL.POST_PROCESSING.SCORE_THRESH))
     cfg.TAG = cfg_path.stem
     cfg.LOCAL_RANK = 0
     cfg.ROOT_DIR = PROJECT_ROOT
@@ -748,6 +763,8 @@ def main():
                 len(dataset), len(candidate_indices))
     logger.info('Selection=%s score_thresh=%.3f match_radius=%.3f',
                 args.selection, args.score_thresh, args.match_radius)
+    if output_filter is not None:
+        logger.info('Final box height >= %.3f m', output_filter['min_box_height_m'])
     logger.info('Input sweeps (including current frame): %d',
                 int(cfg.DATA_CONFIG.MAX_SWEEPS))
     logger.info(
@@ -785,6 +802,8 @@ def main():
             load_data_to_gpu(batch_dict)
             with autocast_context(args.precision):
                 pred_dicts, _ = model(batch_dict)
+            if output_filter is not None:
+                pred_dicts = [filter_final_predictions(prediction, output_filter) for prediction in pred_dicts]
             batch_annos = dataset.generate_prediction_dicts(
                 batch_dict, pred_dicts, cfg.CLASS_NAMES,
             )
@@ -863,6 +882,7 @@ def main():
         'precision': args.precision,
         'selection': args.selection,
         'score_thresh': args.score_thresh,
+        'output_filter': output_filter,
         'final_nms_thresh': float(cfg.MODEL.POST_PROCESSING.NMS_CONFIG.NMS_THRESH),
         'point_support_filter_enabled': args.filter_by_point_support,
         'point_support_rejected': int(sum(

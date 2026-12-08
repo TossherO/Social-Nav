@@ -9,6 +9,7 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image
+import yaml
 
 from navigation.control.dwa import DwaController
 from navigation.planning.footprint import VehicleGeometry
@@ -22,7 +23,7 @@ from perception.mapping_localization.results import file_fingerprint
 
 from .simulate import ROOT, guidance_action
 
-ARCHIVED_MAP = ROOT / 'outputs/perception/floor1_map_update_20261122/static_candidate'
+FROZEN_MAPS = ROOT / 'data/maps/wheelchair/replay_inputs'
 RUNS = (
     ('11-19-34', '一楼 · 11时19分（开发复核）',
      'outputs/navigation/gpu_map_fix_20261125/final'),
@@ -50,6 +51,38 @@ def load(path):
 def rows(path):
     with path.open() as stream:
         return [json.loads(line) for line in stream]
+
+
+def recorded_static_map(journal, saved):
+    bindings = set()
+    for reference in (journal / 'references').glob('*.json'):
+        static = load(reference)['result']['input_binding'].get('static_map')
+        if static:
+            bindings.add((static.get('snapshot_id'), static.get('layers_sha256')))
+    if len(bindings) != 1:
+        raise ValueError(f'Expected one complete recorded static map binding in {journal}')
+    binding, = bindings
+    expected_snapshot, expected_layers = binding
+    if not expected_snapshot or not expected_layers:
+        raise ValueError(f'Incomplete recorded static map binding in {journal}')
+    recorded_path = ROOT / saved['static_map']
+    candidates = (recorded_path, *(p.parent for p in sorted(FROZEN_MAPS.glob('*/manifest.yaml'))))
+    errors = []
+    for path in candidates:
+        try:
+            manifest = yaml.safe_load((path / 'manifest.yaml').read_text())
+            if not isinstance(manifest, dict):
+                raise ValueError('Expected a static map manifest')
+            if (manifest.get('snapshot_id'), manifest.get('layers_sha256')) != binding:
+                continue
+            asset = StaticEnvironmentMap(path, navigation_window=saved.get('navigation_window'))
+            if (asset.manifest['snapshot_id'], asset.manifest['layers_sha256']) == binding:
+                return path, asset
+        except (OSError, ValueError, KeyError, yaml.YAMLError) as error:
+            errors.append(f'{path}: {error}')
+    problems = '\n' + '\n'.join(errors) if errors else ''
+    raise ValueError(f'No matching static map for {journal}: {expected_snapshot}, layers SHA-256 '
+                     f'{expected_layers}. Checked {recorded_path} and {FROZEN_MAPS}{problems}')
 
 
 def digest(path):
@@ -156,10 +189,7 @@ def replay(name, title, folder):
     assert file_fingerprint(bag) == source['playback']['bag_fingerprint']
     journal = run / 'planning'
     saved = load(journal / 'config.json')
-    map_path = ROOT / saved['static_map']
-    if not map_path.is_dir():
-        map_path = ARCHIVED_MAP
-    asset = StaticEnvironmentMap(map_path, navigation_window=saved.get('navigation_window'))
+    map_path, asset = recorded_static_map(journal, saved)
     profile = saved['geometry']
     geometry = VehicleGeometry(profile['footprint'], profile['base_from_lidar'],
                                source=profile['source'], assumed=not profile['source'].get('geometry_confirmed', False))

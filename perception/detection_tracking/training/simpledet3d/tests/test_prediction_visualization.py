@@ -3,10 +3,13 @@ import math
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 
 from tools.visualize_wheelchair_predictions import (
+    DEFAULT_CKPT,
+    _deployment_output_filter,
     _plot_point_subsets,
     _write_csv,
     filter_prediction_anno_by_point_support,
@@ -20,6 +23,17 @@ from simple_det3d.datasets.weak_label_utils import PedestrianBoxFilterConfig
 
 
 class PredictionVisualizationTest(unittest.TestCase):
+    def test_deployment_filter_defaults_and_experiment_overrides(self):
+        defaults = {'cfg_file': None, 'score_thresh': None, 'final_nms_thresh': None}
+        default_checkpoint = Path(DEFAULT_CKPT)
+        self.assertEqual(_deployment_output_filter(SimpleNamespace(**defaults), default_checkpoint),
+                         {'min_score': 0.3, 'min_box_height_m': 1.3})
+        for override in ({'cfg_file': 'experiment.yaml'}, {'score_thresh': 0.25}, {'final_nms_thresh': 0.25}):
+            with self.subTest(override=override):
+                self.assertIsNone(_deployment_output_filter(SimpleNamespace(**dict(defaults, **override)),
+                                                            default_checkpoint))
+        self.assertIsNone(_deployment_output_filter(SimpleNamespace(**defaults), Path('historical.pth')))
+
     def test_oriented_bev_corners_rotate_with_yaw(self):
         box = np.array([1, 2, 0, 4, 2, 1, 0], dtype=np.float32)
         corners = oriented_bev_corners(box)

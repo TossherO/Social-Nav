@@ -17,13 +17,12 @@ from navigation.planning.planner import transform_poses
 from navigation.planning.reference import ReferenceRuntime
 from navigation.safety.guard import LocalSafety
 from perception.environment.scene import SceneInputs
-from perception.environment.storage import StaticEnvironmentMap
 from perception.mapping_localization.results import file_fingerprint
 
 from navigation.control.vehicle import load_vehicle_profile
 from navigation.planning.motion import load_motion_config, planning_motion_constraints
 
-from .replay_bags import ARCHIVED_MAP, ROOT, digest, get_people, load, raster, rows
+from .replay_bags import ROOT, digest, get_people, load, raster, recorded_static_map, rows
 from .simulate import DT, PROFILE, InProcessWorker, array, distribution, guidance_action
 
 
@@ -40,17 +39,7 @@ def source_records(folder):
     bag = ROOT / 'data/datasets/wheelchair_rosbag/2026-10-23' / Path(manifest['bag']).name
     if file_fingerprint(bag) != manifest['playback']['bag_fingerprint']:
         raise ValueError(f'Original bag fingerprint differs for {bag}')
-    map_path = ROOT / saved['static_map']
-    if not map_path.is_dir():
-        map_path = ARCHIVED_MAP
-    asset = StaticEnvironmentMap(map_path, navigation_window=saved.get('navigation_window'))
-    bindings = [
-        load(path)['result']['input_binding'].get('static_map')
-        for path in (run / 'planning/references').glob('*.json')
-    ]
-    if not any(binding and binding.get('layers_sha256') == asset.manifest['layers_sha256']
-               and binding.get('snapshot_id') == asset.manifest['snapshot_id'] for binding in bindings):
-        raise ValueError(f'Static asset does not match a bound recorded reference in {run}')
+    map_path, asset = recorded_static_map(run / 'planning', saved)
     profile = saved['geometry']
     geometry = VehicleGeometry(profile['footprint'], profile['base_from_lidar'], source=profile['source'],
                                assumed=not profile['source'].get('geometry_confirmed', False))

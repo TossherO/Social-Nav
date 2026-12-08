@@ -1,4 +1,5 @@
 """CPU regressions for causal perception/ROS transport; no models, API or robot motion."""
+from contextlib import nullcontext
 import copy
 import json
 from pathlib import Path
@@ -17,7 +18,9 @@ from perception.detection_tracking.inference.config import DEFAULT, load_config,
 from perception.detection_tracking.inference.geometry import (
     corners_xyz, similarity, transform_boxes, validate_boxes, validate_transform,
 )
-from perception.detection_tracking.inference.detector import CausalSweeps, SimpleDet3dDetector, prepare_single_frame
+from perception.detection_tracking.inference.detector import (
+    CausalSweeps, SimpleDet3dDetector, prepare_single_frame, validate_output_filter,
+)
 from perception.detection_tracking.inference.dataset import WheelchairSource, ManifestSource, CachedDetector
 from perception.detection_tracking.inference.pipeline import Frame, PerceptionPipeline, to_snapshot
 from perception.detection_tracking.inference.tracker import SimpleTrack
@@ -39,6 +42,52 @@ class Detector:
 
 
 class DetectorExportTests(unittest.TestCase):
+    def test_final_box_limits_use_score_and_lidar_dz_in_both_exports(self):
+        import torch
+
+        detector = SimpleDet3dDetector.__new__(SimpleDet3dDetector)
+        detector.torch, detector.metrics = torch, None
+        detector.output_filter = validate_output_filter(CONFIG['detector']['output_filter'])
+        detector.precision = 'fp32'
+        detector.sweeps = CausalSweeps(1)
+
+        def prepare_frame(observed):
+            points, detector.last_input_context = detector.sweeps.prepare(observed)
+            return points
+
+        detector.prepare_frame = prepare_frame
+        detector.dataset = NS(prepare_data=lambda entry: entry, collate_batch=lambda entries: entries)
+        detector.load_data_to_gpu = lambda batch: None
+        detector.autocast = lambda precision: nullcontext()
+        heights = torch.tensor([1.3, 1.29, 1.8, 1.6])
+        scores = torch.tensor([0.3, 0.9, 0.299, 0.8])
+        raw_boxes = torch.tensor(np.stack([box(x=idx + 3)[:7] for idx in range(4)]), dtype=torch.float32)
+        raw_boxes[:, 2] = 2.0
+        raw_boxes[:, 5] = heights
+        detector.model = lambda batch: ([{'pred_boxes': raw_boxes, 'pred_scores': scores,
+                                         'pred_labels': torch.ones(4, dtype=torch.int64)}], {})
+
+        expected = torch.cat((raw_boxes, scores[:, None]), dim=1)[[0, 3]]
+        torch.testing.assert_close(detector.predict_device(frame()), expected)
+        detector.reset_history()
+        np.testing.assert_array_equal(detector.predict(frame()), expected.numpy())
+        pipeline = PerceptionPipeline(detector, CONFIG['tracking'])
+        np.testing.assert_array_equal(pipeline.step(frame())['detections'], expected.numpy())
+        detector.output_filter = validate_output_filter({'min_score': 1.0, 'min_box_height_m': 1.3})
+        detector.reset_history()
+        self.assertEqual(detector.predict(frame()).shape, (0, 8))
+
+        legacy_settings = {key: CONFIG['detector'][key] for key in ('config', 'checkpoint', 'extension_root', 'precision')}
+        detector.output_filter = validate_output_filter(legacy_settings.get('output_filter'))
+        detector.reset_history()
+        np.testing.assert_array_equal(detector.predict(frame()), torch.cat((raw_boxes, scores[:, None]), dim=1).numpy())
+
+    def test_invalid_output_filter_fails_before_model_initialization(self):
+        for value in ({}, {'min_score': 1.1, 'min_box_height_m': 1.3},
+                      {'min_score': 0.3, 'min_box_height_m': float('inf')}):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'output_filter'):
+                SimpleDet3dDetector({'output_filter': value})
+
     def test_class_guard_and_empty_boxes_survive_combined_host_export(self):
         import torch
         detector=SimpleDet3dDetector.__new__(SimpleDet3dDetector)

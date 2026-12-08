@@ -39,7 +39,7 @@ def public_frame(frame):
                'candidates', 'review', 'revision', 'epoch') if key in frame}
     result['model'] = {key: copy.deepcopy(value) for key, value in (frame.get('model') or {}).items()
                        if key in ('backend', 'checkpoint_sha256', 'config_sha256', 'point_cloud_range',
-                                  'single_frame', 'input_sweeps', 'precision')}
+                                  'single_frame', 'input_sweeps', 'precision', 'output_filter')}
     return result
 
 
