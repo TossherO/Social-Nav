@@ -4,6 +4,8 @@ resolution: 0.10
 window_m: 18.0
 # 相对地面的障碍高度上限，单位为米。
 max_height_m: 1.8
+# 在线地图用于记录射线覆盖的垂直层数。
+ray_height_layers: 6
 # 相对地面的障碍高度下限，单位为米。
 min_obstacle_height_m: 0.12
 # 无图地面和自由射线的最大保留时长，也是长期占据清除时射线的有效期，单位为秒。
@@ -22,7 +24,7 @@ max_range_m: 20.0
 # 处理的射线数量上限。
 max_rays: 5000
 # 在线二维栅格的目标更新频率，单位为赫兹。
-update_hz: 5.0
+update_hz: 10.0
 # 去畸变后的点不包含运动中的射线原点。射线更新使用有界的单原点近似，
 # 并检查实测的相对运动。
 # 单原点射线近似允许的单帧最大平移，单位为米。
@@ -58,8 +60,8 @@ ground_tracking:
   min_span_m: 0.6
   # 地面高度中位绝对偏差上限，单位为米。
   max_height_mad_m: 0.04
-  # 地面参考允许的高度偏差，单位为米。
-  height_tolerance_m: 0.15
+  # 地面参考允许的高度偏差，也用作低于参考地面的落差判定阈值，单位为米。
+  height_tolerance_m: 0.20
   # 参考地面附近的候选搜索带宽，单位为米。
   search_band_m: 0.20
   # 拟合前均衡 XY 支持并剔除竖直点柱。
@@ -82,7 +84,7 @@ occupied_probability: 0.65
 # 自由概率判定阈值。
 free_probability: 0.45
 # 地图关联允许的最大年龄，单位为秒。
-association_max_age_s: 0.6
+association_max_age_s: 0.5
 # 确认地图关联所需的匹配次数。
 association_confirm_matches: 2
 # 动态人物观测和临时证据设置。
@@ -179,7 +181,7 @@ poses:
 # 下游地图消费者的数据时效设置。
 consumer:
   # 局部几何数据允许的最大年龄，单位为秒。
-  max_geometry_age_s: 0.6
+  max_geometry_age_s: 0.5
   # RGB 图像允许的最大年龄，单位为秒。
   max_rgb_age_s: 0.3
   # 工具查询裁剪区域的栅格数上限。
@@ -193,7 +195,7 @@ scene:
   # 行人观察所用位姿允许的最大年龄，单位为秒。
   max_people_pose_age_s: 0.1
   # 地图关联结果允许的最大年龄，单位为秒。
-  max_association_age_s: 0.6
+  max_association_age_s: 0.5
   # 静态先验裁剪半径，单位为米。
   prior_radius_m: 15.0
   # 静态先验裁剪的栅格数上限。

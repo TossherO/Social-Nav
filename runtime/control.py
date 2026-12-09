@@ -570,11 +570,13 @@ class ControlLoop:
                         ready_mono=time.monotonic()
                         reference_request=None if available_reference is None else available_reference['result']['request']
                     direct_goal=self.direct_goal_evidence is not None and self.commands.owns_direct_goal(control_request)
+                    if tracing:control_cpu=time.thread_time();control_begin=time.monotonic()
                     with self.metrics.span('dwa_control'):
                         packet=self.controller.step(control_request,self.scene,list(self.rows),control_reference,
                             now=now,clock_domain=self.clock_domain,dt=dt,reason=environment_fault or route_fault,
                             goal_diagnostic=shadow_request is None and (route_progress is None or route_progress.final_leg),
                             hold_goal=direct_goal)
+                    if tracing:control_compute_end=time.monotonic();control_cpu_ms=1000*(time.thread_time()-control_cpu)
                     route_evidence=None
                     if route_progress is not None and route_fault is None:
                         diagnostic=packet.get('recorded_goal_diagnostic') or {}
@@ -587,11 +589,14 @@ class ControlLoop:
                         bag_shadow.note_result(shadow_request,status['status'],status['reason'],
                             proposal=packet.get('proposal'),control_reason=packet.get('reason'))
                     control_observation=self.reference.note_control(packet)
-                    self.safety.packet(packet);self.record('control',packet);self.count+=1
+                    self.safety.packet(packet)
+                    self.record('control',packet);self.count+=1
                     if tracing:
                         r=None if self.scene is None else self.scene.record
                         self.metrics.trace('control_cycle',sequence_id=packet['sequence_id'],now=now,
                             control_started_mono=mono,scene_offered_mono=offered_mono,
+                            controller_wall_ms=1000*(control_compute_end-control_begin),
+                            controller_thread_cpu_ms=control_cpu_ms,
                             reference_epoch=self.reference.epoch,
                             goal_key=None if planning_request is None else [planning_request[k] for k in ('task_id','request_id','goal_revision')],
                             reference_goal_key=None if reference_request is None else [reference_request[k] for k in ('task_id','request_id','goal_revision')],

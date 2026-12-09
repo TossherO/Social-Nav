@@ -113,6 +113,9 @@ def navigation_binding(asset):
                  resolution=metadata['resolution'],origin_xy=metadata['origin_xy'],shape=metadata['shape'])
     keepouts=asset_segment_records(asset)
     if keepouts:binding['map_keepout_segments']=keepouts
+    parking = getattr(asset, 'parking_binding', None)
+    if parking:
+        binding['parking_binding'] = parking
     return binding
 
 

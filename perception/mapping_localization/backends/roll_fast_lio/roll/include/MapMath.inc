@@ -596,8 +596,13 @@
             }
             lastInlierRatio = LM.inlier_ratio2;
             lastRegistrationError = LM.regiError;
+#ifdef SOCIAL_NAV_NATIVE_ROLL
+            const double slopeGravity = surveyedSlopeGravityLimit(gatePrediction, LM.affine_out);
+#else
+            const double slopeGravity = 0.;
+#endif
             matchingValid = localizationGate.accept(gatePrediction, LM.affine_out, affine_imu_to_odom,
-                                                     lastInlierRatio, lastRegistrationError);
+                                                     lastInlierRatio, lastRegistrationError, slopeGravity);
             
             // for relocalization in loc mode: only needed when used in actual world
             if (matchingValid && tryReloc == true)

@@ -24,7 +24,8 @@ from navigation.planning.mapped_footprint import FootprintView
 from navigation.planning.motion import interpolate_se2,motion_uncertainty_margin
 from navigation.planning.near_people import NearPeopleMemory
 from navigation.planning.people import PeopleModel,social_groups
-from navigation.planning.rollout import distinct_reference_indices,project_action,reference_actions,segments,project_progress,shared_suffix
+from navigation.planning.rollout import (distinct_reference_indices,project_action,reference_actions,
+    segments,project_progress,shared_suffix,warm_progress_projection)
 from navigation.planning.planner import se2,transform_poses
 from .config import load_control_section
 from .people_trajectory import Pace, PeopleTrajectories, short_social_cost
@@ -57,10 +58,7 @@ def load_config(path=None):
     return settings
 
 
-def _record_sweep(statistics, check, phase, elapsed):
-    statistics[phase + '_sweep_ms'] += elapsed * 1000
-    for key, value in check.get('timing_ms', {}).items():
-        statistics[key + '_ms'] += value
+def _record_sweep(statistics, check):
     statistics['cpu_fallbacks'] += int(check.get('adaptive_fallback', False))
     for key in ('reused_segments', 'gpu_refinement_batches', 'gpu_refinement_enclosures'):
         statistics[key] += check.get(key, 0)
@@ -320,7 +318,7 @@ class DwaController:
             geometry.footprint.tolist(),geometry.base_from_lidar.tolist(),self.backend_binding,
             [np.asarray(p).tolist() for p in getattr(asset,'ramp_polygons',())]])
         self._near_people=NearPeopleMemory(geometry,motion,self.planning['people'])
-        self.sweep.warmup();self.clear()
+        self.sweep.warmup();warm_progress_projection();self.clear()
 
     def clear(self):
         self.previous=None;self.result=None;self._scene=None;self._scene_binding=None;self._people=None
@@ -592,10 +590,9 @@ class DwaController:
         return choices[accepted],extended,steering_error[accepted]
 
     def command(self,request,scene,feedback,reference,*,now,clock_domain,dt=.1,pending=None):
-        began=time.perf_counter();self.result=None;timing={};budget=None;certification_start=None;join_budget_failed=False
+        began=time.perf_counter();self.result=None;budget=None;join_budget_failed=False
         results=[]
-        certification=dict(prediction_sweep_ms=0.,reference_join_sweep_ms=0.,people_ms=0.,enclosures_ms=0.,cpu_fallback_ms=0.,
-            cpu_fallbacks=0,reused_segments=0,gpu_refinement_batches=0,gpu_refinement_enclosures=0)
+        certification=dict(cpu_fallbacks=0,reused_segments=0,gpu_refinement_batches=0,gpu_refinement_enclosures=0)
         out=dict(status='unavailable',reason=None,velocity=[0.,0.],control_mode='dwa',executable=False,
             request_binding=fingerprint(request),scene_binding=scene.record['input_fingerprint'])
         try:
@@ -636,7 +633,6 @@ class DwaController:
             grid,binding,dynamic=model.navigation_grid(scene);groups,_=social_groups(request,scene,model)
             prediction_view=FootprintView(grid,scene.geometry,evidence,dynamic.get('fallback_circles', ()))
             keepout = local_segments(request,scene,self.asset,self.geometry,self.planning,now=now)
-            timing['inputs_reference']=(time.perf_counter()-began)*1000;stage=time.perf_counter()
             actual_pending=measured if pending is None else np.asarray(pending,float)
             aged,initial=ramp_path(feedback['pose'],measured,actual_pending,self.motion,age,self.settings['sample_s'],timed=True)
             if keepout:
@@ -652,21 +648,20 @@ class DwaController:
                                        observed_linear_mps=float(velocity[0]))
 
             def ensure_budget():
-                nonlocal budget,certification_start
+                nonlocal budget
                 if budget is None:
                     certification_start=time.perf_counter()
                     budget=CertificationBudget(min(began+self.settings['max_compute_s'],
                         certification_start+self.settings['certification_budget_s']),self.settings['certification_max_checks'])
 
-            def sweep(poses,margin,phase,work_budget=None):
-                started=time.perf_counter()
+            def sweep(poses,margin,work_budget=None):
                 work=budget if work_budget is None else work_budget
                 if sweep_hits_segments(keepout,self.geometry,poses,margin):
                     check=dict(status='occupied')
                 else:
                     check=self.sweep.check(grid,self.geometry,poses,margin,self.safety_settings['max_sweep_samples'],
                         binding=binding,budget=work,polygon_check=prediction_view.check)
-                _record_sweep(certification, check, phase, time.perf_counter() - started)
+                _record_sweep(certification, check)
                 if work_budget is None and not budget.check():raise ValueError(budget.reason)
                 return check
 
@@ -776,7 +771,7 @@ class DwaController:
                 ensure_budget()
                 try:
                     dense,padding=interpolate_se2(candidate,grid.metadata['resolution'],self.safety_settings['max_sweep_samples'])
-                    return sweep(dense,join_margin+padding,'reference_join')['status']
+                    return sweep(dense,join_margin+padding)['status']
                 except ValueError as error:
                     join_budget_failed=budget.reason is not None or str(error)=='trajectory_sampling_budget_exceeded'
                     raise
@@ -1012,20 +1007,20 @@ class DwaController:
                         (feedback.get('forward_start_evidence') is True if gear>0 else stationary and velocity[0]==0.) or
                         (section_handoff and stationary))
                     drift=feedback.get('progress_before_bounded_drift') or {}
-                    continue_after_drift=(drift.get('direction')==gear and adoption!='new_route' and
+                    continue_after_drift=(drift.get('direction')==gear and adoption!='new_route' and not advanced and
                         self.previous is not None and gear*self.previous[0]>0. and
                         not ((stop or cusp_stop) and distance_left<=self.settings['lookahead_m']))
                     # Retain the signed initial velocity and evaluate only the
                     # minimum translation target when the speed sign is uncertain.
-                    continuing_translation=(not at_cusp and linear_stopped and
-                        (continue_after_drift or recent_direction==gear or
-                         (recent_direction!=-gear and pending is not None and actual_pending[0]*gear>0. and start_supported)))
+                    matching_motion=(recent_direction==gear or (recent_direction!=-gear and pending is not None
+                        and actual_pending[0]*gear>0. and start_supported))
+                    continuing_translation=(not at_cusp and (continue_after_drift or (linear_stopped and matching_motion)))
                     if (minimum and measured_speed<0. and (stopped or continuing_translation) and (start_supported or continue_after_drift) and
                             not (opposite_evidence or opposite_pending)):
                         stationary_start=stationary
                         if speed>=minimum_speed:
                             choices.append(np.array([gear*minimum_speed,0.]))
-                            if continue_after_drift and not start_supported:
+                            if continue_after_drift:
                                 bounded_drift=drift
                             # A stationary estimate also supports the original
                             # minimum turn at the starting speed.
@@ -1192,7 +1187,6 @@ class DwaController:
                 risk_time=self.risk_times(distance/speed+acceleration_lag+braking_lookahead+speed/brake_rate)
             timed=None
             offset_needed=False
-            stage_people=time.perf_counter()
             if (gear and ramp is None and not (direction_blocked or approach_brake or at_goal) and speed>0. and
                     (risk_model.tracks or bypassing) and np.any(choices[:,0]*gear>0.)):
                 duration=min(risk_time[-1],risk_model.config['horizon_s']-(now-risk_model.origin)) if risk_model.tracks else risk_time[-1]
@@ -1291,8 +1285,6 @@ class DwaController:
                 choices = np.vstack((choices, view_turn))
                 if timed is not None:
                     paces.append(Pace(0., 0.))
-            if risk_model.tracks or bypassing:
-                timing['people_trajectory_setup']=(time.perf_counter()-stage_people)*1000
             if self.diagnostics:
                 out['sampling']=dict(initial=initial.tolist(),observation_velocity=velocity.tolist(),dt=dt,
                     speed_limits=speed_limits,speed=float(speed),low=low.tolist(),high=high.tolist(),
@@ -1321,7 +1313,6 @@ class DwaController:
                     if nearby.tracks or groups:
                         short_people=nearby
             if timed is not None:
-                stage=time.perf_counter()
                 _, courses, exit_rates=timed.roll(paces,choices)
                 near=timed.near_steps+1
                 continuation_clear=np.zeros(len(courses),bool)
@@ -1366,8 +1357,6 @@ class DwaController:
                     baseline[j]=float(clear_scores[j])+penalty
                 if self.device_batch is not None:
                     self.device_batch.prepare_geometry(scene,grid,dynamic)
-                timing['people_trajectory_ranking']=(time.perf_counter()-stage)*1000
-                stage=time.perf_counter()
             elif self.device_batch is None or short_people is not None:
                 # Shared current-state propagation; candidate arrays remain bounded.
                 n=max(2,int(np.ceil(self.settings['prediction_s']/self.settings['sample_s'])))
@@ -1378,7 +1367,6 @@ class DwaController:
                     poses[i+1]=advance(poses[i],(current+after)/2,step);current=after
                 exit_rates=current
                 times=np.linspace(0.,self.settings['prediction_s'],n+1)
-                timing['candidate_generation']=(time.perf_counter()-stage)*1000;stage=time.perf_counter()
                 results=[];rejects={}
                 clearance=screening_grid.layers.get('clearance')
                 for j,desired in enumerate(choices):
@@ -1409,15 +1397,12 @@ class DwaController:
                     out['trajectory_ranking']='shared_short_people_cpu'
                 if self.device_batch is not None:
                     self.device_batch.prepare_geometry(scene,grid,dynamic)
-                timing['ranking']=(time.perf_counter()-stage)*1000;stage=time.perf_counter()
             else:
                 exit_rates=None
                 results,rejected=self.device_batch.evaluate(self,scene,grid,dynamic,choices,start,initial,
                     scoring_path,prepared,progress,
                     screening_grid=screening_grid if screening_grid is not grid else None)
                 rejects={'coarse_obstacle_or_unknown':rejected} if rejected else {}
-                timing['candidate_generation_and_ranking']=(time.perf_counter()-stage)*1000
-                stage=time.perf_counter()
             if self.device_batch is not None and self.sweep.backend=='cuda':
                 self.sweep.bind_device(grid,self.device_batch.navigation_occupancy,binding=binding)
             extra_cost=np.zeros(len(choices))
@@ -1487,9 +1472,7 @@ class DwaController:
 
             def people_check(points,margin,start_time,**options):
                 if not budget.check():raise ValueError(budget.reason)
-                started=time.perf_counter()
-                try:result=model.check(points,self.geometry,margin,start_time=start_time,**options)
-                finally:certification['people_ms']+=(time.perf_counter()-started)*1000
+                result=model.check(points,self.geometry,margin,start_time=start_time,**options)
                 if not budget.check():raise ValueError(budget.reason)
                 return result
 
@@ -1532,7 +1515,7 @@ class DwaController:
                 checked_points=points if extended is None else extended
                 dense,err=interpolate_se2(checked_points[:,1:],grid.metadata['resolution'],self.safety_settings['max_sweep_samples'])
                 margin=self.planning['safety_margin_m']+err+motion_uncertainty_margin(feedback,self.geometry,float(checked_points[-1,0]))
-                check=sweep(dense,margin,'prediction')
+                check=sweep(dense,margin)
                 reason=None if check['status']=='free' else 'sweep_'+check['status']
                 prediction=None
                 if reason is None:
@@ -1555,11 +1538,9 @@ class DwaController:
                         hard_until=float(person_points[-1,0]) if model.tracks else model.config.get('hard_horizon_s'))
                     if not prediction['valid']:reason=prediction['reason']
                     if reason is None and near_people.records:
-                        started=time.perf_counter()
                         approach=np.vstack((aged,np.c_[person_points[1:,0]+age,person_points[1:,1:]])) if age>0. else person_points
                         retained=near_people.check(approach,self.geometry,self.planning['safety_margin_m']+err
                             +motion_uncertainty_margin(feedback,self.geometry,float(approach[-1,0])))
-                        certification['people_ms']+=(time.perf_counter()-started)*1000
                         prediction['retained_people']=retained
                         if not retained['valid']:reason=retained['reason']
                 if not budget.check():raise ValueError(budget.reason)
@@ -1568,7 +1549,6 @@ class DwaController:
                     if reason in ('predicted_people_collision','retained_people_collision') and np.any(choices[j]):
                         person_rejected_motion=True
                 else:chosen=(item[0],j,points,prediction);break
-            timing['certification']=(time.perf_counter()-stage)*1000
             counts.update(valid_candidates=int(chosen is not None), certification_attempts=certified,
                           unattempted_candidates=len(results)-certified,
                           selection_stopped_early=chosen is not None and certified<len(results))
@@ -1615,7 +1595,7 @@ class DwaController:
                     candidate_velocity=dict(linear_x_mps=float(desired[0]),angular_z_rps=float(desired[1]),executable=False)),
                 reference_binding=reference['binding'],
                 **counts,
-                timing_ms=dict(timing),executable=False,task_completed=False)
+                timing_ms=dict(total=(time.perf_counter()-began)*1000),executable=False,task_completed=False)
             result['certification']=dict(certification,**budget.summary())
             if bounded_drift is not None:
                 result['progress_before_bounded_drift']=bounded_drift
@@ -1660,8 +1640,6 @@ class DwaController:
                 out.update(reference_replan_required=True,reference_binding=reference['binding'])
         if budget is not None:
             out['unattempted_candidates']=len(results)-out.get('certification_attempts',0)
-            timing['certification']=(time.perf_counter()-certification_start)*1000
             out['certification']=dict(certification,**budget.summary())
         out['compute_ms']=(time.perf_counter()-began)*1000
-        out['timing_ms']=dict(timing)
         return out

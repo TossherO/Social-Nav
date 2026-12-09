@@ -746,13 +746,13 @@ class DwaTests(unittest.TestCase):
         second=PersonSupport(('tracker',0,'second'),np.array([2.4,2.]),.3,10.,'measured_track')
         memory._remember_overflow(first)
         memory._remember_overflow(second)
-        expected=memory._overflow
+        expected=memory._overflow[10.]
         self.assertAlmostEqual(expected.radius,.5)
         for _ in range(10):
             memory._remember_overflow(first)
             memory._remember_overflow(second)
-        np.testing.assert_array_equal(memory._overflow.xy,expected.xy)
-        self.assertAlmostEqual(memory._overflow.radius,expected.radius)
+        np.testing.assert_array_equal(memory._overflow[10.].xy,expected.xy)
+        self.assertAlmostEqual(memory._overflow[10.].radius,expected.radius)
 
     def test_late_people_check_cannot_publish_a_previously_free_candidate(self):
         model=self.controller._model(self.scene);original=model.check;clock=[0.]
@@ -763,7 +763,7 @@ class DwaTests(unittest.TestCase):
             result=self.controller.command(self.req,self.scene,self.feedback,self.reference,now=10.,clock_domain='synthetic')
         self.assertEqual(result['reason'],'certification_time_budget_exceeded')
         self.assertIsNone(self.controller.result);self.assertEqual(result['velocity'],[0.,0.])
-        self.assertGreaterEqual(result['certification']['people_ms'],100.)
+        self.assertGreaterEqual(result['compute_ms'],100.)
 
     def test_measurement_triggered_shadow_uses_actual_short_control_interval(self):
         from navigation.control.shadow import DwaShadowController

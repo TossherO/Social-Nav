@@ -9,7 +9,8 @@ import numpy as np
 import yaml
 
 from perception.environment.flat_map import (
-    CURRENT_HIT, RETAINED, FlatMapEnvironment, FlatPrior, HARD, MANUAL_FREE, PENDING, STATIC_FREE,
+    CURRENT_HIT, RETAINED, FlatMapEnvironment, FlatPrior, HARD, MANUAL_FREE, PARKING_FREE,
+    PARKING_UNKNOWN, PENDING, STATIC_FREE,
 )
 from perception.environment.layers import GridSnapshot, load_config
 from perception.environment.scene import SceneInputs, assemble_scene
@@ -64,6 +65,96 @@ class FlatEnvironmentTest(unittest.TestCase):
     def setUp(self):
         self.config = load_config()
         self.config['window_m'] = 4.
+
+    def test_parking_ground_revokes_only_approved_prior_and_clearance_stays_live(self):
+        from navigation.planning.footprint import VehicleGeometry
+        from navigation.planning.inputs import load_config as load_planning
+        from perception.environment.footprint_evidence import prepare_footprint_evidence
+        from navigation.planning.overlay import reference_overlay
+        from navigation.planning.reference import ReferenceRuntime
+        from tests.navigation_fixtures import FakeWorker
+
+        def parked(layers):
+            layers['occupancy'][20, 26] = 100
+        asset = flat_asset(edit=parked)
+        mask = np.zeros(asset.flat_prior.occupancy.shape, bool)
+        mask[20, 26] = True
+        asset.parking_mask, asset.parking_binding = mask, 'approved-parking'
+        engine = FlatMapEnvironment(asset, self.config)
+        static = GridSnapshot(dict(asset.snapshot.metadata, shape=list(mask.shape)), asset.snapshot.layers)
+        surface = [[.64, .05, -1.], [.66, .05, -1.]]
+        footprint = [[.62, .02], [.68, .02], [.68, .08], [.62, .08]]
+        vehicle = VehicleGeometry(np.asarray(footprint)-[.65,.05], np.eye(4), source='test')
+        reference = ReferenceRuntime(dict(load_planning(), safety_margin_m=0.), {},
+                                     vehicle, worker_factory=FakeWorker)
+
+        def check(grid, value, evidence, status):
+            self.assertEqual(grid.layers['map_evidence'][20, 26], evidence)
+            scene = assemble_scene(grid, clock_domain='runtime_live', settings=self.config['scene'])
+            local = scene.verify_navigation(asset=asset, check_asset=True)
+            self.assertEqual(cell(local, .65, field='occupancy'), value)
+            self.assertEqual(prepare_footprint_evidence(scene, asset).status(footprint, 0.), status)
+            prior, _ = reference_overlay(static, local, grid, np.eye(3), scene)
+            self.assertEqual(cell(prior, .65, field='occupancy'), value)
+            self.assertEqual(cell(prior, .55, field='occupancy'), 100)
+            self.assertEqual(reference._mapped_evidence_status(
+                {'request': {}}, scene, asset, static, np.array([[.65, .05, 0.]]), local), status)
+
+        check(update(engine, 2.), 100, 0, 'occupied')
+        check(update(engine, 2.1, surface), -1, PARKING_UNKNOWN, 'unknown')
+        heights = self.collision_heights()
+        def with_rays(stamp, values):
+            rays = [[1.75, .05, z-1.] for z in values]
+            origins = [[0., .05, 0.]]*2 + [[0., .05, z] for z in values]
+            return update(engine, stamp, surface+rays, origins=origins)
+
+        check(with_rays(2.15, heights[:3]), -1, PARKING_UNKNOWN, 'unknown')
+        cleared = with_rays(2.2, heights[3:])
+        check(cleared, 0, PARKING_FREE, 'free')
+        self.assertEqual(cell(cleared, .65, field='navigation_source_stamp'), 2.15)
+        check(update(engine, 2.3), -1, PARKING_UNKNOWN, 'unknown')
+        check(update(engine, 2.71), -1, PARKING_UNKNOWN, 'unknown')
+        check(update(engine, 2.8, surface+[[.65, .05, -.4]]), 100, CURRENT_HIT, 'occupied')
+        check(update(engine, 2.9, surface), 100, RETAINED, 'occupied')
+        check(with_rays(3.1, heights[3:]), -1, PARKING_UNKNOWN, 'unknown')
+        unavailable = update(engine, 3.2, valid=False)
+        self.assertEqual(unavailable.metadata['geometry_status'], 'GROUND_UNAVAILABLE')
+        check(update(engine, 3.3, generation=1), -1, PARKING_UNKNOWN, 'unknown')
+        check(update(FlatMapEnvironment(asset, self.config), 3.3), 100, 0, 'occupied')
+        engine.reset()
+        check(update(engine, 2.0), 100, 0, 'occupied')
+        self.assertEqual(asset.snapshot.layers['occupancy'][20, 26], 100)
+
+    def test_parking_with_known_obstacle_heights_requires_rays_at_the_measured_edges(self):
+        def parked(layers):
+            layers['occupancy'][20, 26] = 100
+            for name, height in (('obstacle_min_z', .65), ('obstacle_max_z', 1.25)):
+                layers[name] = np.full(layers['occupancy'].shape, np.nan, np.float32)
+                layers[name][20, 26] = height
+
+        asset = flat_asset(edit=parked)
+        asset.parking_mask = np.zeros(asset.flat_prior.occupancy.shape, bool)
+        asset.parking_mask[20, 26] = True
+        asset.parking_binding = 'approved-parking'
+        engine = FlatMapEnvironment(asset, self.config)
+
+        def scan(stamp, heights, hit=False):
+            points = [[.64, .05, -1.], [.66, .05, -1.]]
+            origins = [[0., .05, 0.]]*2
+            points.extend([[1.75, .05, z-1.] for z in heights])
+            origins.extend([[0., .05, z] for z in heights])
+            if hit:
+                points.append([.65,.05,-.35])
+                origins.append([0.,.05,.65])
+            return update(engine, stamp, points, origins=origins)
+
+        self.assertEqual(cell(scan(2., self.collision_heights()), .65), -1)
+        self.assertEqual(cell(scan(2.1, [.65]), .65), -1)
+        self.assertEqual(cell(scan(2.2, [1.25], hit=True), .65), 100)
+        self.assertEqual(cell(scan(2.45, [1.25]), .65), -1)
+        cleared = scan(2.5, [.65])
+        self.assertEqual(cell(cleared, .65), 0)
+        self.assertEqual(cell(cleared, .65, field='navigation_source_stamp'), 2.45)
 
     def test_native_evidence_uses_full_asset_indices_and_survives_scene_recording(self):
         static = flat_asset(width=44).snapshot
@@ -188,6 +279,53 @@ class FlatEnvironmentTest(unittest.TestCase):
                 self.assertEqual(grid.metadata['dynamic_filter']['masked_points'],0)
                 self.assertEqual(cell(grid,.86),100)
 
+    def test_recent_predicted_person_requires_current_cluster_and_keeps_collision(self):
+        asset = flat_asset()
+        engine = FlatMapEnvironment(asset, self.config)
+        stamp = 2.2
+        row = self.people(stamp, -.85)
+        row['detections'] = []
+        row['tracks'][0].update(state='predicted', last_observed_stamp_s=2., detection_index=None)
+        body = [[-.85, .05, z] for z in (.16, .20, .23)]
+        grid = update(engine, stamp, body, people=row)
+        self.assertEqual(cell(grid, -.85), 0)
+        self.assertTrue(grid.metadata['person_objects']['objects'][0]['current_only'])
+        scene = assemble_scene(grid, clock_domain='runtime_live', people=row, settings=self.config['scene'])
+        self.assertEqual(cell(scene.verify_navigation(asset=asset, check_asset=True), -.85, field='occupancy'), 100)
+
+        grid = update(engine, 2.3, people=self.people(2.3, -.85))
+        self.assertNotIn('person_objects', grid.metadata)
+        stale = self.people(2.4, -.85)
+        stale['tracks'][0].update(state='predicted', last_observed_stamp_s=2.1, detection_index=None)
+        grid = update(engine, 2.4, body, people=stale)
+        self.assertNotIn('person_objects', grid.metadata)
+        self.assertEqual(cell(grid, -.85), 100)
+
+    def test_sparse_person_edge_expires_while_independent_obstacle_persists(self):
+        engine = FlatMapEnvironment(flat_asset(), self.config)
+        body = [[-.85, .05, z] for z in (.16, .20, .23)]
+        edge = [-.85, .23, -.40]
+        obstacle = [-.45, .23, -.40]
+        for stamp in np.linspace(2., 4.2, 23):
+            stamp = float(stamp)
+            row = self.people(stamp, -.85)
+            row['tracks'][0]['velocity_xyz_mps'] = [0., .5, 0.]
+            grid = update(engine, stamp, body + [edge, obstacle], people=row)
+            self.assertEqual(grid.metadata['dynamic_filter']['masked_points'], 3)
+            self.assertEqual(cell(grid, -.85, .23), 100)
+        grid = update(engine, 4.31, [obstacle])
+        self.assertEqual(cell(grid, -.85, .23), 100)
+        grid = update(engine, 4.41)
+        self.assertEqual(cell(grid, -.85, .23), 0)
+        self.assertEqual(cell(grid, -.45, .23), 100)
+
+        # Once independent hits continue without the moving person, the same
+        # cell can still acquire ordinary obstacle history.
+        update(engine, 4.5, [edge])
+        update(engine, 4.6, [edge])
+        update(engine, 4.7, [edge])
+        self.assertEqual(cell(update(engine, 5.0), -.85, .23), 100)
+
     def test_person_endpoint_keeps_occluded_bands_and_unknown_floor(self):
         engine = FlatMapEnvironment(flat_asset(),self.config)
         for stamp in (2.,2.1,2.2):
@@ -257,9 +395,10 @@ class FlatEnvironmentTest(unittest.TestCase):
         scene = assemble_scene(grid,clock_domain='runtime_live',settings=self.config['scene'])
         checked = scene.verify_navigation(asset=asset,check_asset=True)
         self.assertEqual(cell(checked,.55,field='occupancy'), 100)
-        scene.verify_navigation(now=2.50,asset=asset,check_asset=True)
+        expires = grid.metadata['association']['measurement_stamp_s'] + self.config['association_max_age_s']
+        scene.verify_navigation(now=expires-.01,asset=asset,check_asset=True)
         with self.assertRaisesRegex(ValueError,'future_or_stale'):
-            scene.verify_navigation(now=2.56,asset=asset,check_asset=True)
+            scene.verify_navigation(now=expires+.01,asset=asset,check_asset=True)
         other = flat_asset()
         other.manifest['layers_sha256'] = 'different_map'
         with self.assertRaisesRegex(ValueError,'binding'):
@@ -353,13 +492,39 @@ class FlatEnvironmentTest(unittest.TestCase):
         self.config['obstacle_ttl_s'] = .3
         engine = FlatMapEnvironment(asset or flat_asset(), self.config)
         for stamp in np.linspace(2.,4.,11):
-            self.scan_heights(engine,stamp,hits=(1.2,),x=x)
+            self.scan_heights(engine,stamp,hits=(.6,1.2),x=x)
         return engine
 
     def collision_heights(self):
-        resolution = self.config['resolution']
-        return np.arange(self.config['min_obstacle_height_m']+resolution/2,
-                         self.config['max_height_m'],resolution)
+        lower = self.config['min_obstacle_height_m']
+        count = self.config['ray_height_layers']
+        step = (self.config['max_height_m']-lower)/count
+        return lower+(np.arange(count)+.5)*step
+
+    def test_registered_cells_retain_obstacles_without_promoting_to_long_occupancy(self):
+        asset = flat_asset()
+        mask = np.zeros(asset.flat_prior.occupancy.shape, bool)
+        mask[20, [26, 31]] = True
+        asset.no_long_obstacle_mask = mask
+        engine = FlatMapEnvironment(asset, self.config)
+        points = [[x, .05, .2] for x in (.65, .85, 1.15)]
+        for stamp in np.linspace(2., 4.2, 23):
+            grid = update(engine, float(stamp), points)
+            self.assertEqual(cell(grid, .65, field='navigation_source'), CURRENT_HIT)
+        self.assertEqual(cell(update(engine, 5.), .65, field='navigation_source'), RETAINED)
+
+        grid = update(engine, 6.21)
+        native = grid.layers['map_evidence'][20]
+        self.assertEqual(cell(grid, .65), 0)
+        self.assertEqual(cell(grid, 1.15), -1)
+        self.assertEqual(cell(grid, .55, field='navigation_source'), HARD)
+        self.assertEqual(native[26], 0)
+        self.assertEqual(native[31], 0)
+        self.assertEqual(native[28], PENDING)
+        scene = assemble_scene(grid, clock_domain='runtime_live', settings=self.config['scene'])
+        checked = scene.verify_navigation(asset=asset, check_asset=True)
+        self.assertEqual(cell(checked, .65, field='occupancy'), 0)
+        self.assertEqual(cell(checked, 1.15, field='occupancy'), -1)
 
     def test_long_obstacle_needs_a_continuous_streak_and_renews_while_locked(self):
         self.config['obstacle_ttl_s'] = .3
@@ -392,34 +557,31 @@ class FlatEnvironmentTest(unittest.TestCase):
         self.assertFalse(cell(new,.65,field='obstacle_expiry_unknown'))
         self.assertTrue(cell(update(engine,7.51),.65,field='obstacle_expiry_unknown'))
 
-    def test_full_column_of_newer_rays_releases_active_long_obstacle(self):
+    def test_crossing_both_hit_bands_releases_active_long_obstacle(self):
         engine = self.locked_heights()
-        heights = self.collision_heights()
         self.assertEqual(cell(self.scan_heights(engine,4.1,crossings=(1.2,)),.65),100)
-        self.assertEqual(cell(self.scan_heights(engine,4.2,crossings=heights[:-1]),.65),100)
-        self.assertEqual(cell(self.scan_heights(engine,4.3,crossings=heights[-1:]),.65),0)
+        self.assertEqual(cell(self.scan_heights(engine,4.2,crossings=(.62,)),.65),100)
+        self.assertEqual(cell(self.scan_heights(engine,4.3,crossings=(.6,)),.65),0)
         self.assertFalse(cell(update(engine,6.2),.65,field='obstacle_expiry_unknown'))
 
-    def test_expired_lock_needs_complete_post_cutoff_rays_in_supported_column(self):
+    def test_expired_lock_needs_post_cutoff_rays_at_all_hit_bands(self):
         engine = self.locked_heights(x=1.15)
-        heights = self.collision_heights()
-        at_cutoff = self.scan_heights(engine,6.,crossings=heights[:-1])
+        at_cutoff = self.scan_heights(engine,6.,crossings=(.6,))
         self.assertEqual(cell(at_cutoff,1.15),100)
-        new_last = self.scan_heights(engine,np.nextafter(6.,np.inf),crossings=heights[-1:])
+        new_last = self.scan_heights(engine,np.nextafter(6.,np.inf),crossings=(1.2,))
         self.assertEqual(cell(new_last,1.15,field='navigation_source'),PENDING)
         self.assertTrue(cell(new_last,1.15,field='obstacle_expiry_unknown'))
-        reviewed = self.scan_heights(engine,6.2,crossings=heights[:-1])
+        reviewed = self.scan_heights(engine,6.2,crossings=(.6,))
         self.assertFalse(cell(reviewed,1.15,field='obstacle_expiry_unknown'))
         self.assertEqual(cell(reviewed,1.15),-1)
 
-    def test_new_hit_invalidates_its_height_during_expired_lock_review(self):
+    def test_new_hit_requires_new_rays_during_expired_lock_review(self):
         engine = self.locked_heights()
-        heights = self.collision_heights()
-        self.scan_heights(engine,6.1,crossings=heights[:-1])
-        self.scan_heights(engine,6.2,hits=(heights[10],))
-        partial = self.scan_heights(engine,6.41,crossings=heights[-1:])
+        self.scan_heights(engine,6.1,crossings=(1.2,))
+        self.scan_heights(engine,6.2,hits=(.6,))
+        partial = self.scan_heights(engine,6.41,crossings=(.6,))
         self.assertTrue(cell(partial,.65,field='obstacle_expiry_unknown'))
-        reviewed = self.scan_heights(engine,6.5,crossings=heights[10:11])
+        reviewed = self.scan_heights(engine,6.5,crossings=(1.2,))
         self.assertFalse(cell(reviewed,.65,field='obstacle_expiry_unknown'))
 
     def test_long_memory_survives_leaving_the_map_crop_but_resets_with_association(self):

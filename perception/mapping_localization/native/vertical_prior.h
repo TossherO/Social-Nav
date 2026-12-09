@@ -14,6 +14,20 @@ struct SurveyedSlope {
     Eigen::Vector2f gradient;
     double measuredThrough;
 
+    bool contains(const Eigen::Vector2f& position, double stamp) const
+    {
+        if (stamp < measuredThrough)
+            return false;
+        bool inside = false;
+        for (size_t i = 0, j = polygon.size()-1; i < polygon.size(); j = i++) {
+            const auto& a = polygon[j];
+            const auto& b = polygon[i];
+            if ((a.y() > position.y()) != (b.y() > position.y()))
+                inside ^= position.x() < a.x() + (b.x()-a.x())*(position.y()-a.y())/(b.y()-a.y());
+        }
+        return inside;
+    }
+
     float priorScale(const Eigen::Vector2f& position, double stamp) const
     {
         if (stamp < measuredThrough)

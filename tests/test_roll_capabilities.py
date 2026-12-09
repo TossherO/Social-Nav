@@ -35,6 +35,14 @@ class RollCapabilitiesTests(unittest.TestCase):
                 NativeRoll(config, library='surveyed-slope.so').close()
                 lib.sn_roll_create.assert_called_once()
 
+                config.write_text(config.read_text() + '  coverageGate:\n    maxSurveyedSlopeGravity: 0.157\n')
+                lib.sn_roll_create.reset_mock()
+                with self.assertRaisesRegex(RuntimeError, 'does not support'):
+                    NativeRoll(config, library='surveyed-slope.so')
+                lib.sn_roll_create.assert_not_called()
+                lib.sn_roll_capabilities.return_value = 63
+                NativeRoll(config, library='slope-gravity.so').close()
+
     def test_requested_options_require_advertised_capabilities(self):
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory)/'config.yaml'

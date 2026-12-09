@@ -47,6 +47,7 @@ class DetectorExportTests(unittest.TestCase):
 
         detector = SimpleDet3dDetector.__new__(SimpleDet3dDetector)
         detector.torch, detector.metrics = torch, None
+        detector._trace_nvtx = False
         detector.output_filter = validate_output_filter(CONFIG['detector']['output_filter'])
         detector.precision = 'fp32'
         detector.sweeps = CausalSweeps(1)
@@ -92,6 +93,7 @@ class DetectorExportTests(unittest.TestCase):
         import torch
         detector=SimpleDet3dDetector.__new__(SimpleDet3dDetector)
         detector.torch=torch;detector.metrics=None
+        detector._trace_nvtx=False
         boxes=torch.tensor(np.array([box()]),dtype=torch.float32)
         detector._predict_device_with_labels=lambda _: (boxes,torch.tensor([1]))
         np.testing.assert_allclose(detector.predict(None),boxes.numpy())

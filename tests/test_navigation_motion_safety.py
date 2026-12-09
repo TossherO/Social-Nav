@@ -34,8 +34,10 @@ class MotionSafetyTests(unittest.TestCase):
         return guard.gate(proposal,self.req,scene,self.feedback,now=10.,clock_domain='synthetic',dt=.1,pending=pending)
 
     def test_environment_map_and_trajectory_use_distinct_age_limits(self):
+        from navigation.planning.inputs import load_config
         scene=bundle()
-        guard=LocalSafety(self.geometry,self.motion,.05,execution=True)
+        planning=dict(load_config(),max_geometry_age_s=.6)
+        guard=LocalSafety(self.geometry,self.motion,.05,execution=True,planning=planning)
         for now,trajectory_stamp,expected in (
                 (10.55,10.55,None),
                 (10.55,10.,'proposal_binding_or_age_invalid'),

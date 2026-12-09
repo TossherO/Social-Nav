@@ -142,9 +142,8 @@ class SweepChecker:
         return batches,enclosures
 
     def check(self,snapshot,geometry,poses,margin,max_samples,*,binding,budget=None,polygon_check=polygon_status):
-        began=time.perf_counter()
         if budget is not None and not budget.check():
-            return dict(status='budget_exceeded',checked_samples=0,timing_ms=dict(enclosures=0.,cpu_fallback=0.))
+            return dict(status='budget_exceeded',checked_samples=0)
         poses=np.asarray(poses,float)
         if len(poses)<2 or len(poses)>max_samples:
             return swept_check(snapshot,geometry,poses,margin,max_samples,prefix=False,budget=budget,
@@ -169,18 +168,15 @@ class SweepChecker:
             if len(valid):
                 x,y=low[valid].T;xx,yy=(high[valid]+1).T;v=self.integral
                 certified[valid]=(v[yy,xx]-v[y,xx]-v[yy,x]+v[y,x])==0
-        enclosure_ms=(time.perf_counter()-began)*1000
         refinement=dict(gpu_refinement_batches=refinement_batches,gpu_refinement_enclosures=refinement_enclosures)
         if budget is not None and not budget.check():
-            return dict(status='budget_exceeded',checked_samples=0,timing_ms=dict(enclosures=enclosure_ms,cpu_fallback=0.),**refinement)
+            return dict(status='budget_exceeded',checked_samples=0,**refinement)
         if certified.all():
             return dict(status='free',checked_samples=len(polygons),valid_distance_m=float(np.linalg.norm(delta,axis=1).sum()),
                 last_valid_pose=poses[-1].tolist(),batch_certificate=self.backend,
-                timing_ms=dict(enclosures=enclosure_ms,cpu_fallback=0.),reused_segments=int(certified[1:].sum()),**refinement)
+                reused_segments=int(certified[1:].sum()),**refinement)
         if self.metrics is not None:self.metrics.event('exact_cpu_adaptive_sweep_fallback')
-        began=time.perf_counter()
         result=swept_check(snapshot,geometry,poses,margin,max_samples,prefix=False,certified=certified,budget=budget,
                            polygon_check=polygon_check)
         return dict(result,batch_certificate=self.backend,adaptive_fallback=True,
-            timing_ms=dict(enclosures=enclosure_ms,cpu_fallback=(time.perf_counter()-began)*1000),
             reused_segments=int(certified[1:].sum()),**refinement)

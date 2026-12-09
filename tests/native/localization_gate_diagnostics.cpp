@@ -27,4 +27,16 @@ int main() {
     gate.maxGravity=6.*3.14159265358979323846/180.;
     assert(gate.begin(identity));
     assert(gate.accept(identity,tilted,identity,.94,.04));
+
+    constexpr double degree = 3.14159265358979323846 / 180.;
+    gate.maxGravity = 8. * degree;
+    tilted.linear() = Eigen::AngleAxisf(8.4 * degree, Eigen::Vector3f::UnitX()).toRotationMatrix();
+    assert(gate.begin(identity));
+    assert(!gate.accept(identity, tilted, identity, .94, .04));
+    assert(gate.rejectionMask == 128u);
+    assert(gate.begin(identity));
+    assert(gate.accept(identity, tilted, identity, .94, .04, 9. * degree));
+    assert(gate.begin(identity));
+    assert(!gate.accept(identity, tilted, identity, .20, .04, 9. * degree));
+    assert(gate.rejectionMask == 2u);
 }

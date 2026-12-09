@@ -122,6 +122,9 @@ class NativeRoll:
         if roll_config.get('localizationMode') and roll_config.get('localizationVerticalPriorTimeConstant',0):
             required |= 8
             if roll_config.get('localizationSlopePatches'):required |= 16
+        if (roll_config.get('localizationMode') and roll_config.get('localizationSlopePatches') and
+                (roll_config.get('coverageGate') or {}).get('maxSurveyedSlopeGravity')):
+            required |= 32
         if required:
             if not hasattr(lib,'sn_roll_capabilities'):
                 raise RuntimeError('The ROLL library does not advertise the requested options; rebuild it or select an updated library')

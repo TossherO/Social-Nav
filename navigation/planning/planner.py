@@ -256,7 +256,7 @@ class Planner:
             scene_binding=record['input_fingerprint'],bounds=bounds,overlay_current=False,
             geometry_only=geometry_only,confirmed_free=confirmed_free)
 
-    def _mapped_reference(self, scene, asset, contact, local_from_map, keepout_cells, follow_last_position, timing,
+    def _mapped_reference(self, scene, asset, contact, local_from_map, keepout_cells, follow_last_position,
                           people_background=None):
         from perception.environment.free_memory import remembered_free
         from .overlay import apply_map_keepout,flat_navigation,reference_overlay
@@ -271,19 +271,13 @@ class Planner:
         self._reference_work=None
         if self._prior_revisions.last is not None and scene.geometry.metadata['stamp_s']<self._prior_revisions.last:
             self._mapped_cost_input=None
-        began=time.perf_counter()
         revised=self._revise_prior(scene,source,remembered_free(scene,asset=asset))
-        timing['reference_prior_revision']=(time.perf_counter()-began)*1000
-        began=time.perf_counter()
-        revised=apply_map_keepout(revised,keepout_cells)
         measured,overlay=reference_overlay(revised,contact if people_background is None else people_background,
             scene.geometry.layers['occupancy'],local_from_map,scene,
             people_contact=contact if people_background is not None else None,
             flat_prior=asset.flat_prior if flat_navigation(scene.geometry) else None)
-        timing['reference_current_overlay']=(time.perf_counter()-began)*1000
-        began=time.perf_counter()
+        measured=apply_map_keepout(measured,keepout_cells)
         search=measured if follow_last_position else reference_grid(measured,geometry_only=True)
-        timing['reference_conditional_grid']=(time.perf_counter()-began)*1000
         # These snapshots contain only derived/static arrays, never a view into
         # the shared observation slot that the worker releases after each job.
         self._reference_work=(source,key,measured,search,overlay)
@@ -338,10 +332,7 @@ class Planner:
 
     def _query(self, r, scene, asset, now, clock, out, on_mapped_grid, people_detour,
                verified_reference_cursor, rolling):
-        prepare_begin=time.perf_counter()
         if scene is not None: scene.verify()
-        timing=out['timing_ms']
-        timing['scene_verification']=(time.perf_counter()-prepare_begin)*1000
         for key in ('request_id', 'task_id', 'frame_id'):
             if not isinstance(r[key], str) or not r[key]: raise ValueError('Missing '+key)
         if type(r['goal_revision']) is not int or r['goal_revision'] < 0: raise ValueError('Invalid goal_revision')
@@ -470,14 +461,13 @@ class Planner:
         person_on_route=False
         person_search_clearance=None
         if mode=='mapped':
-            reference_begin=time.perf_counter()
             local_from_map=se2(local_pose)@np.linalg.inv(se2(start))
             background=None
             if people_detour is None and not follow_last_position:
                 from .overlay import mapped_people_background
                 background=mapped_people_background(people,contact_grid,local_grid)
             (measured_grid,grid,overlay),reused=self._mapped_reference(
-                scene,asset,contact_grid,local_from_map,keepout_cells,follow_last_position,timing,background)
+                scene,asset,contact_grid,local_from_map,keepout_cells,follow_last_position,background)
             if people_detour is not None:
                 if not people.tracks:
                     out.update(status='unavailable',reason='waiting_for_person')
@@ -518,7 +508,6 @@ class Planner:
             out['reference_overlay']=copy.deepcopy(overlay)
             out['reference_work_reused']=reused
             out['reference_search_frame']=grid.metadata['frame_id']
-            timing['reference_work']=(time.perf_counter()-reference_begin)*1000
             if on_mapped_grid is not None:
                 on_mapped_grid(grid,local_from_map)
             if follow_last_position and out['reference_overlay']['status']!='valid':
@@ -543,8 +532,6 @@ class Planner:
         if local_approach:
             out.update(start=global_start.tolist(),goal=r['goal'],frame_id=r['frame_id'],
                        reference_search_frame=grid.metadata['frame_id'],reference_policy='local_navigation_approach')
-        out['timing_ms']['input_and_prior']=(time.perf_counter()-prepare_begin)*1000
-        costs_begin = time.perf_counter()
         physical_start=start
         prefix=None
         if rolling is not None:
@@ -560,7 +547,6 @@ class Planner:
         for label, pose in endpoints:
             status = footprint_status(grid, self.geometry, pose, self.config['safety_margin_m'])
             if status != 'free':
-                timing['endpoints']=(time.perf_counter()-costs_begin)*1000
                 out.update(status='unavailable' if status=='unknown' else 'no_path',
                            reason=label+'_footprint_'+status,needs_observation=status=='unknown'); return
         # A shorter search horizon must not conceal an occupied requested
@@ -575,13 +561,11 @@ class Planner:
                 alternatives=follow_goal_alternatives(grid,self.geometry,start,goal,self.config['safety_margin_m'])
                 out['follow_goal_adjustment']=dict(original_blockage=issue,candidate_count=len(alternatives))
             if not alternatives:
-                timing['endpoints']=(time.perf_counter()-costs_begin)*1000
                 unknown=issue.endswith('unknown')
                 out.update(status='unavailable' if unknown else 'no_path',reason=issue)
                 if issue!='goal_outside':out['needs_observation']=unknown
                 return
             goal=alternatives[0]
-        timing['endpoints']=(time.perf_counter()-costs_begin)*1000
         old_suffix=None
         if reselect is not None:
             finish=np.asarray(reselect['finish'],float)
@@ -595,14 +579,11 @@ class Planner:
                     abs(wrap(old_suffix[0,2]-start[2]))>1e-6 or abs(wrap(old_suffix[-1,2]-finish[2]))>1e-6):
                 out.update(status='unavailable',reason='rolling_reselection_suffix_unavailable')
                 return
-            before_bound=time.perf_counter()
             bound=self._reselection_bound(grid,old_suffix)
-            timing['rolling_score_bound']=(time.perf_counter()-before_bound)*1000
             if bound is not None and bound['old_score_m']-bound['lower_bound_m']+1e-6<bound['required_gain_m']:
                 out.update(status='unavailable',reason='rolling_reselection_insufficient_gain',
                            rolling_stage='reselection',rolling_plan_index=plan_index,rolling_score_bound=bound)
                 return
-        compare_begin=time.perf_counter()
         radius=self.geometry.radius if self.config['search_geometry']=='circle' else self.geometry.inscribed_radius
         cost_parameters=(radius,self.config['max_cells'],self.config['safety_margin_m'],
             self.config.get('clearance_cost_gain',1.),self.config['clearance_cost_scale_m'],
@@ -636,13 +617,10 @@ class Planner:
                 out['input_binding']['scene'] if mode == 'local' else fingerprint(out['input_binding']['static_map']),
                 cost_parameters, fingerprint(out['input_binding'].get('navigation_grid')),
                 None if not local_approach else fingerprint(map_from_local.tolist()))
-        timing['costmap_comparison']=(time.perf_counter()-compare_begin)*1000
         out['costmap_reused']=cost_binding==self._cost_binding
         if cost_binding != self._cost_binding:
             from .costmap import build_costmap
-            build_begin=time.perf_counter()
             self._costs,self._clearance = build_costmap(grid, radius, self.config,return_clearance=True)
-            timing['costmap_build']=(time.perf_counter()-build_begin)*1000
             self._cost_binding = cost_binding
         self._mapped_cost_input=mapped_cost_input
         costs = self._costs
@@ -661,7 +639,7 @@ class Planner:
             # forward anchor away from the underlying route.
             live_guide_requested=rolling.get('detour',False) and not person_on_route
             guide,arc,reused=self._rolling_guide.target(guide_grid,costs,
-                start,guide_goal,key,horizon,timing,detour=live_guide_requested,reselect=reselect is not None)
+                start,guide_goal,key,horizon,detour=live_guide_requested,reselect=reselect is not None)
             if person_on_route and guide is not None and arc[-1]>horizon:
                 point=[np.interp(horizon,arc,axis) for axis in guide.T]
                 yaw=guide_heading(guide,arc,horizon,rolling_settings['rolling_overlap_m'])
@@ -669,7 +647,7 @@ class Planner:
                                                         self.config['safety_margin_m'])!='free':
                     live_guide_requested=True
                     live_guide,live_arc,live_reused=self._rolling_guide.target(
-                        guide_grid,costs,start,guide_goal,key,horizon,timing,detour=True)
+                        guide_grid,costs,start,guide_goal,key,horizon,detour=True)
                     if live_guide is not None:
                         guide,arc,reused=live_guide,live_arc,live_reused
             if guide is None:
@@ -722,7 +700,7 @@ class Planner:
                     if (not live_guide_requested and preferred_yaw is not None and
                             footprint_status(grid,self.geometry,[*goal,preferred_yaw],margin)!='free'):
                         live_guide,live_arc,_=self._rolling_guide.target(guide_grid,costs,
-                            start,guide_goal,key,horizon,timing,detour=True)
+                            start,guide_goal,key,horizon,detour=True)
                         if live_guide is not None and live_arc[-1]>horizon+1e-6:
                             endpoint=np.array([np.interp(horizon,live_arc,coordinate)
                                                for coordinate in live_guide.T])
@@ -748,7 +726,6 @@ class Planner:
             out['rolling_search_shape']=list(search_costs.shape)
             search_budget=min(rolling_settings['rolling_search_s'],self.config['pose_search']['max_search_s'])
         out['proposal_radius_m']=self.geometry.radius if self.config['search_geometry']=='circle' else self.geometry.inscribed_radius
-        out['timing_ms']['costmap_and_endpoints'] = (time.perf_counter()-costs_begin)*1000
         out['searchable_cells'] = int(np.count_nonzero(costs < 253))
         s, g = cell_of(grid, start[:2]), cell_of(grid, goal[:2])
         poses=None;attempts=[]
@@ -796,18 +773,15 @@ class Planner:
         blocked=next((name for name,cell in [('start',s),('goal',g)] if costs[cell[1],cell[0]]>=253),None)
         if poses is None and blocked is None and algorithm!='hybrid_astar':
             if self.backend is None: self.backend = GlobalPlanner(self.config['native_library'])
-            cells, elapsed = self.backend.search(costs, s, g, algorithm)
-            out['timing_ms']['native_search_and_traceback'] = elapsed
+            cells, _ = self.backend.search(costs, s, g, algorithm)
             if len(cells):
                 xy=(cells+.5)*grid.metadata['resolution']+grid.metadata['origin_xy']
                 xy=np.vstack((start[:2],xy,goal[:2]))
                 poses=path_poses(xy,start[2],goal[2] if len(goal)==3 else None)
             else:attempts.append(dict(backend='noetic_'+algorithm,reason='search_or_traceback_failed'))
         elif poses is None and blocked is not None:attempts.append(dict(backend='search_endpoint',reason=blocked+'_search_circle_blocked'))
-        check_begin = time.perf_counter()
         check=(swept_check(grid,self.geometry,poses,self.config['safety_margin_m'],self.config['max_path_samples'],prefix=False)
                if poses is not None else dict(status='not_generated'))
-        footprint_ms=(time.perf_counter()-check_begin)*1000
         if poses is not None and not motion_valid(poses,self.config['motion_constraints']):
             check=dict(status='curvature_reference_required')
         out['search_backend']='revalidated_curvature_reference' if poses is not None and 'reference_continuity' in out else 'noetic_'+algorithm
@@ -825,14 +799,12 @@ class Planner:
                 pose_settings=dict(pose_settings,pose_search=dict(pose_settings['pose_search'],goal_approach_straight_m=0.))
             pose_binding=(cost_binding,mode,person_search_clearance,None if rolling is None else
                 (tuple(search_grid.metadata['origin_xy']),tuple(search_costs.shape),final_target))
-            began=time.perf_counter()
             reused=pose_binding==self._pose_binding
             if not reused:
                 self._pose_grid=PoseGrid(search_grid,self.geometry,pose_settings,costs=search_costs,clearance=search_clearance,
                     local=mode=='local',backend=self._footprint_backend())
                 self._pose_binding=pose_binding
             limit=min(.18,self.config['pose_search']['max_search_s']) if alternatives else search_budget
-            began_check=0.
             motion=out['input_binding'].get('start_motion')
             score_inputs={'start_motion':motion['velocity_and_stopping_travel']} if motion and prefix is None else {}
             if preferred_yaw is not None:
@@ -843,31 +815,24 @@ class Planner:
                 attempts.append(dict(backend='bounded_curvature_hybrid_astar',**detail))
                 goal=endpoint
                 poses=candidate
-                check_begin=time.perf_counter()
                 check=(swept_check(grid,self.geometry,poses,self.config['safety_margin_m'],self.config['max_path_samples'],prefix=False)
                        if poses is not None else dict(status='search_budget_exceeded' if '_budget' in str(detail.get('reason'))
                            else 'no_curvature_route'))
-                began_check+=time.perf_counter()-check_begin
                 if not alternatives or check['status']=='free':break
                 poses=None
-            out['timing_ms']['footprint_state_search']=(time.perf_counter()-began)*1000
             out['search_backend']='bounded_curvature_hybrid_astar'
-            footprint_ms+=began_check*1000
         out['search_attempts']=attempts
         out['footprint_check'] = check
-        out['timing_ms']['footprint'] = footprint_ms
         if check['status'] != 'free':
             uncertain=check['status'] in ('unknown','uncertified_clearance','budget_exceeded','search_budget_exceeded')
             out.update(status='unavailable' if uncertain else 'no_path',
                        reason='returned_path_'+check['status']); return
         if rolling is not None and out['search_backend']=='bounded_curvature_hybrid_astar':
-            score_begin=time.perf_counter()
             out['path_quality']=self._pose_grid.score_detail(poses,**score_inputs)
             if old_suffix is not None:
                 out['rolling_reselection_score']=dict(source_result=rolling['source_result'],
                     scene_binding=scene.record['input_fingerprint'],
                     old=self._pose_grid.score_detail(old_suffix,**score_inputs),new=out['path_quality'])
-            timing['rolling_path_scoring']=(time.perf_counter()-score_begin)*1000
         if prefix is not None:
             if not splice_matches(prefix,poses,waypoint=plan_index!=rolling['route_index']):
                 out.update(status='unavailable',reason='rolling_splice_motion_mismatch');return
@@ -932,7 +897,6 @@ class Planner:
             if out['conditional_reference']:
                 out.update(current_path_valid=False,global_reference_only=True,needs_observation=True)
         if mode == 'mapped':
-            check_begin = time.perf_counter()
             # A planar navigation reference anchored at the same current base pose.
             # No cross-grid interpolation or 3D motion feasibility is implied.
             local_from_map = se2(local_pose) @ np.linalg.inv(se2(physical_start))
@@ -955,12 +919,10 @@ class Planner:
                 source='static_reference_prefix')
             out['current_path_valid'] = local_check['status'] == 'free'
             out['needs_observation']=local_check['status'] in ('unknown','outside')
-            out['timing_ms']['local_check'] = (time.perf_counter()-check_begin)*1000
             out['global_reference_only'] = not out['current_path_valid']
             local_settings=self.config['local_replanning']
             if (local_settings['enabled'] and not follow_last_position and out['local_start_footprint']=='free'
                     and local_check['status']!='free' and local_check['valid_distance_m']<local_settings['lookahead_m']):
-                began=time.perf_counter()
                 remaining=local_settings['lookahead_m'];travel=0.;target=None
                 for a,b in zip(local_poses[:-1],local_poses[1:]):
                     length=float(np.linalg.norm(b[:2]-a[:2]))
@@ -995,7 +957,6 @@ class Planner:
                             self.config['safety_margin_m'],self.config['max_path_samples'])):
                         out['current_local_path'].update(poses=local['path'],valid=True,source='local_replan',
                             reference_goal=child_goal,reference_distance_m=travel)
-                out['timing_ms']['local_replan']=(time.perf_counter()-began)*1000
         else:
             out['local_check'] = dict(status='not_applicable' if mode == 'static' else 'free')
             if local_approach:

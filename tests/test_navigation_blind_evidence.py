@@ -91,7 +91,7 @@ class BlindEvidenceTests(unittest.TestCase):
         points = np.array([[0., 2., y, 0.], [1., 3., y, 0.]])
         return not view.check(points, self.geometry, .05)['valid']
 
-    def test_only_new_full_local_column_evidence_releases_region(self):
+    def test_new_full_local_column_evidence_releases_region_before_expiry(self):
         prior = surveyed_asset()
         self.observe(raw_grid(10., hit=True), observation(10.))
 
@@ -144,6 +144,28 @@ class BlindEvidenceTests(unittest.TestCase):
         measured = observation(10., velocity=(0., 1.5, 0.))
         self.observe(raw_grid(10.), measured)
         self.assertTrue(self.crosses_last_position(self.observe(raw_grid(10.2), measured)))
+
+    def test_prediction_and_repeated_scene_do_not_extend_memory(self):
+        self.observe(raw_grid(10.), observation(10.))
+        predicted = observation(11.1, (2.74, 3.5), last=10., velocity=(0., 1.5, 0.))
+        current = scene(raw_grid(11.1), predicted)
+        model = PeopleModel(current, self.settings)
+        self.assertTrue(self.crosses_last_position(self.memory.observe(current, model, now=11.1)))
+        self.assertFalse(self.crosses_last_position(self.memory.observe(current, model, now=11.2)))
+        self.assertFalse(self.memory.has_history)
+
+    def test_overflow_from_later_scan_does_not_extend_older_region(self):
+        from navigation.planning.near_people import PersonSupport
+
+        current = scene(raw_grid(10.))
+        model = PeopleModel(current, self.settings)
+        self.memory.observe(current, model, now=10.)
+        for stamp, position in ((10., [2., 2.]), (10.7, [15., 15.])):
+            self.memory._remember_overflow(PersonSupport((), np.array(position), .3, stamp, 'measured_track'))
+        with self.assertRaisesRegex(ValueError, 'near_people_evidence_budget_exceeded'):
+            self.memory.observe(current, model, now=11.19)
+        self.memory.observe(current, model, now=11.2)
+        self.assertEqual(list(self.memory._overflow), [10.7])
 
     def test_new_free_does_not_reinsert_a_repeated_detection(self):
         measured=observation(10.)
@@ -224,7 +246,7 @@ class BlindEvidenceTests(unittest.TestCase):
         blocked = gate(raw_grid(10.2))
         self.assertEqual((blocked['state'], blocked['reason'], blocked['velocity']),
                          ('stop_request', 'retained_people_collision', [0., 0.]), blocked)
-        allowed = gate(local_free_grid(10.3, 10.3))
+        allowed = gate(raw_grid(11.2))
         self.assertEqual((allowed['state'], allowed['velocity']), ('allowed', [.5, 0.]), allowed)
 
     def test_shadow_safety_sees_person_before_any_goal_or_packet(self):
@@ -235,14 +257,14 @@ class BlindEvidenceTests(unittest.TestCase):
         def run(with_person, *, tick_before_goal=True):
             safety = ShadowSafety(fixture.config, fixture.motion, fixture.geometry, clock_domain=_CLOCK)
             if with_person:
-                stamp = 8. if tick_before_goal else 9.8
+                stamp = 9.1 if tick_before_goal else 9.8
                 people = observation(stamp, (2.54, 2.))
                 first = scene(raw_grid(stamp), people)
-                safety.push_grid(first.geometry, mono=0.)
+                safety.push_grid(first.geometry, mono=stamp-8.)
                 safety.push_record(first.record)
                 safety.push_people(people)
                 if tick_before_goal:
-                    self.assertEqual(safety.tick(stamp, mono=0.)['reason'], 'no_active_goal')
+                    self.assertEqual(safety.tick(stamp, mono=stamp-8.)['reason'], 'no_active_goal')
             safety.command('goal', fixture.req)
             safety.push_grid(fixture.scene.geometry, mono=2.)
             safety.push_record(fixture.scene.record)

@@ -422,7 +422,7 @@ class ShadowSafety:
                 if self.grid_received is None or mono-self.grid_received>self.settings['grid_timeout_s']:raise ValueError('grid_wall_timeout')
                 original=packet['proposal']
                 if original is not None and original.get('control_mode')=='dwa':
-                    out['control_diagnostics']={k:original.get(k) for k in ('control_mode','candidate_count','ranked_candidates','valid_candidates','certification_attempts','unattempted_candidates','selection_stopped_early','rejections','timing_ms','compute_ms')}
+                    out['control_diagnostics']={k:original.get(k) for k in ('control_mode','candidate_count','ranked_candidates','valid_candidates','certification_attempts','unattempted_candidates','selection_stopped_early','rejections','compute_ms')}
                 out.update(controller_reason=None if original is None else original.get('reason'),controller_ms=packet['compute_ms'],
                     proposed_velocity=None if original is None else original.get('velocity'),
                     proposal_receive_delay_ms=(now-packet['stamp_s'])*1000)
@@ -430,11 +430,10 @@ class ShadowSafety:
                 # geometry. Avoid hashing/assembling full maps just to reject it.
                 if original is None or original.get('status')!='candidate':raise ValueError('planner_unavailable')
                 request=copy.deepcopy(self.active_goal)
-            t=time.perf_counter();source_scene=self._source_scene(packet['scene_binding'])
-            out['timing_ms']['source_join']=(time.perf_counter()-t)*1000
+            source_scene=self._source_scene(packet['scene_binding'])
             pending=guard.last_target if self.execution else None
             for attempt in range(2):
-                t=time.perf_counter();scene,selection,rows,grid_received,state_received=self._current_scene()
+                scene,selection,rows,grid_received,state_received=self._current_scene()
                 check_now=now if clock_now is None else clock_now()
                 if check_now<now:raise ValueError('clock_reversed')
                 if trace_scenes:
@@ -454,7 +453,6 @@ class ShadowSafety:
                     if (association_identity(source_scene.record['prior'])!=association or
                             association_identity(scene.record['prior'])!=association):
                         raise ValueError('commissioning_association_changed')
-                out['timing_ms']['observation_join']=out['timing_ms'].get('observation_join',0.)+(time.perf_counter()-t)*1000
                 # push_packet owns a deep copy. Revalidation replaces only top-level fields.
                 proposal=original.copy()
                 if self.execution and proposal.get('status')=='candidate':
@@ -467,9 +465,8 @@ class ShadowSafety:
                             out['wire_velocity_units'],out['commissioning_expiry_mono']=self._commissioning_wire(proposal,request,scene)
                     proposal['velocity']=[x/1000. for x in out['wire_velocity_units']]
                 proposal['gate_input_scene_binding']=proposal['scene_binding'];proposal['scene_binding']=scene.record['input_fingerprint']
-                t=time.perf_counter();feedback=observed_feedback(rows,scene,self.geometry,self.motion,now=check_now,
+                feedback=observed_feedback(rows,scene,self.geometry,self.motion,now=check_now,
                     continuation_evidence=window is None)
-                out['timing_ms']['feedback']=out['timing_ms'].get('feedback',0.)+(time.perf_counter()-t)*1000
                 out['scene_received_mono']=grid_received
                 if rows and feedback['stamp_s']==rows[-1]['stamp_s']:
                     out['localization_received_mono']=state_received
@@ -483,9 +480,8 @@ class ShadowSafety:
                     trajectory_source_scene_binding=proposal.get('source_scene_binding'),
                     request=request,proposal_binding=packet['packet_binding'],trajectory_binding=proposal.get('trajectory_binding'),
                     trajectory_as_of=proposal.get('trajectory_as_of'),feedback=feedback,people_status=scene.record['people']['status'])
-                t=time.perf_counter();gate=guard.gate(proposal,request,scene,feedback,now=check_now,clock_domain=self.clock_domain,
+                gate=guard.gate(proposal,request,scene,feedback,now=check_now,clock_domain=self.clock_domain,
                     dt=self.settings['period_s'],pending=pending)
-                out['timing_ms']['independent_gate']=out['timing_ms'].get('independent_gate',0.)+(time.perf_counter()-t)*1000
                 out.update(velocity=gate['velocity'],state=gate['state'],reason=gate['reason'],
                     check=gate.get('check'),people_check=gate.get('people_check'),
                     motion_uncertainty_margin_m=gate.get('motion_uncertainty_margin_m'),motion_sweep=gate.get('motion_sweep'),

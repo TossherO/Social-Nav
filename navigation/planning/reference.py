@@ -331,8 +331,9 @@ class ReferenceRuntime:
                 add_unsupported_people_contact(prior,local,contact,raw,transform,y,x,points,hit,free)
             pending=projected_unresolved_obstacles(prior,local,transform,y,x,points,scene.geometry,
                                                   flat_prior=flat_prior)
+            cleared = np.zeros(len(x), bool)
         else:
-            y,x,hit,free,pending,_=native
+            y,x,hit,free,pending,_,cleared=native
         old=prior.layers['occupancy'][y,x]
         static_unknown=np.flatnonzero((old==-1)&~free&~hit)
         origin=np.asarray(local.metadata['origin_xy'])
@@ -350,7 +351,7 @@ class ReferenceRuntime:
         unknown=pending.copy()
         unknown[static_unknown[covered]]=True
         if flat:
-            hit|=old==100
+            hit|=(old==100)&~cleared
         affected=hit|unknown
         if not affected.any():
             return dict(status='free') if prefix else 'free'
@@ -871,13 +872,14 @@ class ReferenceRuntime:
             fields=dict(role='reference',job_id=job['job_id'],as_of=job['scene'].record['as_of'],
                 goal_revision=job['request']['goal_revision'],
                 elapsed_ms=(mono-job['sent_mono'])*1000,compute_ms=reply['compute_s']*1000)
+            if 'cpu_s' in reply:
+                fields['worker_process_cpu_ms']=reply['cpu_s']*1000
             if reselect is not None:
                 fields.update(reselection_trigger=reselect.get('trigger'),release_as_of=reselect.get('release_as_of'))
             envelope=reply.get('result')
             result=envelope.get('result') if isinstance(envelope,dict) else None
             if isinstance(result,dict):
                 fields['result_status']=result.get('status');fields['result_reason']=result.get('reason')
-                fields['planning_timing_ms']=result.get('timing_ms',{})
                 fields['search_attempts']=result.get('search_attempts',[])
                 if 'follow_goal_adjustment' in result:
                     fields['follow_goal_adjustment']=result['follow_goal_adjustment']

@@ -560,7 +560,7 @@ class FloorHandoff:
             try:
                 self.log=self.log_path.open('x')
                 self.process=subprocess.Popen(['bash','-c',
-                    'source perception/scripts/ros1_env.sh && source navigation/commissioning/performance.env && exec taskset -c "$SOCIAL_NAV_COMMISSIONING_CPU_LIST" "$@" --environment-update-hz "$SOCIAL_NAV_COMMISSIONING_ENVIRONMENT_HZ" --environment-window-m "$SOCIAL_NAV_COMMISSIONING_WINDOW_M" --roll-gravity-deg "$SOCIAL_NAV_COMMISSIONING_ROLL_GRAVITY_DEG"',
+                    'source perception/scripts/ros1_env.sh && source navigation/commissioning/performance.env && exec taskset -c "$SOCIAL_NAV_COMMISSIONING_CPU_LIST" "$@" --environment-window-m "$SOCIAL_NAV_COMMISSIONING_WINDOW_M" --roll-gravity-deg "$SOCIAL_NAV_COMMISSIONING_ROLL_GRAVITY_DEG"',
                     'floor-observer','env','ROS_MASTER_URI='+self.ros_master_uri,*args],
                     cwd=ROOT,stdout=self.log,stderr=subprocess.STDOUT,start_new_session=True)
             except OSError as error:

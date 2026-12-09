@@ -112,28 +112,27 @@ class NearPeopleMemory:
         self._people_stamp = -np.inf
         self._binding = None
         self._records = {}
-        self._overflow = None
+        self._overflow = {}
 
     @property
     def has_history(self):
-        return bool(self._records or self._overflow is not None)
+        return bool(self._records or self._overflow)
 
     def _remember_overflow(self, record):
-        """Compact excess evidence into a conservative region without dropping occupancy."""
-        previous = self._overflow
+        """Compact excess evidence from the same scan without extending its lifetime."""
+        stamp = record.stamp_s
+        previous = self._overflow.get(stamp)
         radius = record.radius
         centre = record.xy
-        stamp = record.stamp_s
         if previous is not None:
             delta = centre - previous.xy
             separation = float(np.linalg.norm(delta))
-            stamp = max(stamp,previous.stamp_s)
             if separation + radius <= previous.radius:
                 centre, radius = previous.xy, previous.radius
             elif separation + previous.radius > radius:
                 radius = (separation + radius + previous.radius) / 2.
                 centre = previous.xy + delta * ((radius - previous.radius) / separation)
-        self._overflow = PersonSupport((),centre,radius,stamp,'evidence_budget')
+        self._overflow[stamp] = PersonSupport((),centre,radius,stamp,'evidence_budget')
 
     @staticmethod
     def _cleared(scene, record):
@@ -165,9 +164,17 @@ class NearPeopleMemory:
             self.clear()
             self._identity, self._scene_stamp = identity, -np.inf
         self._time = now
+        settings = self.settings
+        lifetime = settings['max_track_age_s']
+        # Expire even when the same scene is checked repeatedly.
+        for key, record in list(self._records.items()):
+            if now >= record.stamp_s + lifetime:
+                del self._records[key]
+        for stamp in list(self._overflow):
+            if now >= stamp + lifetime:
+                del self._overflow[stamp]
         objects = {tuple(obj['identity']): obj for obj in model.observed_objects}
         pose = self.geometry.pose(np.asarray(r['localization']['world_from_lidar']))
-        settings = self.settings
         reach = self.geometry.radius + self.speed * (settings['max_track_age_s'] + settings['hard_horizon_s'])
         fresh_tracks = [track for track in model.tracks if track['last_observed'] == model.origin
                         and track.get('state') in (None, 'observed')]
@@ -189,6 +196,8 @@ class NearPeopleMemory:
                 supports[key] = PersonSupport(key, np.array(obj['xy']), radius, scene.geometry.metadata['stamp_s'],
                                               'current_scan_circle')
             for record in supports.values():
+                if now >= record.stamp_s + lifetime:
+                    continue
                 previous = self._records.get(record.identity)
                 if (previous is None or record.stamp_s > previous.stamp_s
                         or record.stamp_s == previous.stamp_s and record.source == 'current_scan_circle'):
@@ -206,9 +215,10 @@ class NearPeopleMemory:
                 distant=np.linalg.norm(record.xy-pose[:2])>2.*reach+record.radius
                 if distant or key not in active and self._cleared(scene,record):
                     del self._records[key]
-            if self._overflow is not None and self._cleared(scene,self._overflow):
-                self._overflow = None
-        if self._overflow is not None and np.linalg.norm(self._overflow.xy-pose[:2]) <= reach+self._overflow.radius:
+            for stamp, record in list(self._overflow.items()):
+                if self._cleared(scene,record):
+                    del self._overflow[stamp]
+        if any(np.linalg.norm(record.xy-pose[:2]) <= reach+record.radius for record in self._overflow.values()):
             raise ValueError('near_people_evidence_budget_exceeded')
         retained = [record for key, record in self._records.items() if key not in active
                     and np.linalg.norm(record.xy-pose[:2]) <= reach + 3. * record.radius]

@@ -25,7 +25,7 @@ class DeviceBoundaryTests(unittest.TestCase):
         batch=DeviceDwaBatch.__new__(DeviceDwaBatch)
         batch.torch, batch.device, batch.metrics=torch,torch.device('cpu'),None
         batch._buffer=lambda name,shape,dtype,host=False:torch.empty(shape,dtype=dtype)
-        batch._kernel_begin, batch._kernel_end, batch._result_ready=Mock(),Mock(),Mock()
+        batch._result_ready=Mock()
 
         def predict(*args):
             self.assertEqual(len(args),16)

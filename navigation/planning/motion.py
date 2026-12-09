@@ -297,14 +297,15 @@ def _longitudinal_direction_evidence(rates, dt, config, *, stationary, rows, bou
 def _progress_before_bounded_drift(rows, boundary, selected, poses, rates, dt, velocity, geometry, config):
     """Require sustained signed travel immediately before a small opposing excursion."""
     v = velocity[0]
-    if (v == 0. or abs(v) > config['stationary_max_linear_mps'] or
+    noise_span = config['stationary_position_span_m']
+    drift_speed = noise_span / config['stationary_min_window_s']
+    if (v == 0. or abs(v) > max(config['stationary_max_linear_mps'], drift_speed) or
             dt.sum() < config['stationary_min_window_s'] - 1e-7):
         return None
     direction = -1 if v > 0. else 1
     signed_rates = direction * rates[:, 0]
     opposing = signed_rates < -1e-9
     opposing_travel = float(-np.dot(signed_rates[opposing], dt[opposing]))
-    noise_span = config['stationary_position_span_m']
     # SE(2) interval twists already separate yaw from longitudinal travel. Use
     # accumulated opposing displacement: a short noisy scan interval may have
     # a large derivative while moving only millimetres inside the measured band.
@@ -325,6 +326,14 @@ def _progress_before_bounded_drift(rows, boundary, selected, poses, rates, dt, v
         preceding_rates = rates[:first_opposite]
         preceding_dt = dt[:first_opposite]
     preceding_speed = direction * preceding_rates[:, 0]
+    # A short near-zero interval can separate deceleration from the first
+    # opposite sample. It must not hide an older pause or a direction change.
+    moving = np.flatnonzero(preceding_speed > config['reverse_tolerance_mps'])
+    if not len(moving) or preceding_dt[moving[-1]+1:].sum() >= config['stationary_min_window_s'] - 1e-7:
+        return None
+    preceding_speed = preceding_speed[:moving[-1]+1]
+    preceding_rates = preceding_rates[:moving[-1]+1]
+    preceding_dt = preceding_dt[:moving[-1]+1]
     breaks = np.flatnonzero((preceding_speed <= config['reverse_tolerance_mps']) |
                            (abs(preceding_rates[:, 1]) > config['max_initial_lateral_mps']))
     start = int(breaks[-1]) + 1 if len(breaks) else 0

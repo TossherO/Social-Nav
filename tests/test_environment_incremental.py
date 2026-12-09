@@ -96,9 +96,10 @@ class IncrementalEnvironmentTests(unittest.TestCase):
 
     def test_refinement_never_creates_a_new_height_step(self):
         config = load_config()
-        parent = _layers([-1, -1], [0., .14])
+        neighbor = config['ground_tracking']['height_tolerance_m']-.01
+        parent = _layers([-1, -1], [0., neighbor])
         parent['ground_weak_support'] = np.array([[True, False]])
-        survey = _layers([-1, -1], [-.04, .14])
+        survey = _layers([-1, -1], [-.04, neighbor])
         survey['ground_scan_column_observed'] = np.ones((1,2), bool)
         ground, masks = plan_survey_ground(parent, survey, config)
         masks, _ = merge_survey_evidence(parent, survey, ground, masks, config, survey_start=19., survey_index=1)

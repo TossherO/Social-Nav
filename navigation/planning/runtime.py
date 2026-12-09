@@ -91,7 +91,8 @@ def _asset_packet(asset):
     from .map_keepout import asset_segment_records
     return None if asset is None else dict(directory=str(asset.directory),manifest=asset.manifest,
                                             navigation_window=asset.navigation_window,
-                                            passage_keepout_segments=asset_segment_records(asset))
+                                            passage_keepout_segments=asset_segment_records(asset),
+                                            parking_polygons=getattr(asset,'parking_polygons',()))
 
 
 def _load_asset(packet,asset=None):
@@ -99,11 +100,13 @@ def _load_asset(packet,asset=None):
     from .map_keepout import asset_segment_records, validate_segment
     if packet is None:return None
     segments=packet.get('passage_keepout_segments',[])
+    parking = packet.get('parking_polygons', ())
     if (asset is None or str(asset.directory)!=packet['directory'] or
             asset.manifest!=packet['manifest'] or asset.navigation_window!=packet['navigation_window'] or
-            asset_segment_records(asset)!=segments):
+            asset_segment_records(asset)!=segments or getattr(asset,'parking_polygons',())!=parking):
         asset=StaticEnvironmentMap(packet['directory'],navigation_window=packet['navigation_window'])
         asset.passage_keepout_segments=tuple(validate_segment(segment) for segment in segments)
+        asset.parking_polygons=parking
     if asset.manifest!=packet['manifest']:raise ValueError('Static asset metadata changed')
     return asset
 
@@ -118,6 +121,8 @@ def _worker(connection,handle,owner,slots,slot_bytes,planning,geometry,initial_a
             # worker is not holding a live observation or a job deadline.
             from scipy.spatial import ConvexHull
             from .costmap import build_costmap
+            from .rollout import warm_progress_projection
+            warm_progress_projection()
             asset=_load_asset(initial_asset)
             if asset is not None:
                 from perception.environment.flat_map import warm_projection

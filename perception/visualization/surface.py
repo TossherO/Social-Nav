@@ -440,8 +440,8 @@ class NavigationGridSurface:
         flat_prior=self.asset.flat_prior if flat else None
         native=native_reference_overlay_cells(self.static,local,raw,local_from_map,flat_prior=flat_prior)
         if native is not None:
-            y,x,hit,free,unknown,_=native
-            soft=self.static.layers['occupancy'][y,x]!=100
+            y,x,hit,free,unknown,_,cleared=native
+            soft=(self.static.layers['occupancy'][y,x]!=100)|cleared
         else:
             y,x,local_xy,hit,free,_=reference_overlay_cells(
                 self.static,current_contact(local,raw),raw.layers['occupancy'],local_from_map)

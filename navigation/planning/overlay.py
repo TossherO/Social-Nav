@@ -145,7 +145,8 @@ def native_reference_overlay_cells(prior, local, raw, local_from_map, *, people_
     source_window = map_evidence_window(raw.metadata, raw.layers)
     if source_window is None:
         return None
-    from perception.environment.flat_map import CURRENT_HIT, GROUND_DROP, LOCAL_FREE, PENDING, RETAINED
+    from perception.environment.flat_map import (CURRENT_HIT, GROUND_DROP, LOCAL_FREE, PARKING_FREE,
+                                                 PARKING_UNKNOWN, PENDING, RETAINED, parking_cleared)
     from perception.environment.person_objects import observed_objects
 
     evidence = raw.layers[MAP_EVIDENCE_LAYER]
@@ -163,9 +164,11 @@ def native_reference_overlay_cells(prior, local, raw, local_from_map, *, people_
     states = evidence[y-start[1], x-start[0]]
     old = prior.layers['occupancy'][y, x]
     hit = (states == CURRENT_HIT) | (states == RETAINED) | (states == GROUND_DROP)
-    free = (old == -1) & (states == LOCAL_FREE)
+    cleared = parking_cleared(states)
+    free = ((old == -1) & (states == LOCAL_FREE)) | (states == PARKING_FREE)
     pending = (old != 100) & (states == PENDING)
     _preserve_static_free(pending, prior, y, x, raw, flat_prior)
+    pending |= states == PARKING_UNKNOWN
     timed = 0
     objects = observed_objects(raw) if person_objects is None else person_objects
     if len(x) and objects:
@@ -174,7 +177,7 @@ def native_reference_overlay_cells(prior, local, raw, local_from_map, *, people_
         timed = _add_native_people_contact(prior, local, objects, local_from_map, y, x, points,
                                            hit, free, people_contact)
         pending &= ~hit
-    return y, x, hit, free, pending, timed
+    return y, x, hit, free, pending, timed, cleared
 
 
 def _add_native_people_contact(prior, local, objects, transform, y, x, points, hit, free, people_contact):
@@ -278,8 +281,9 @@ def reference_overlay(prior, local, raw, local_from_map, scene, *, people_contac
             report['timed_people_cells']=add_unsupported_people_contact(
                 prior,local,people_contact,raw,transform,y,x,points,hit,free)
         pending=projected_unresolved_obstacles(prior,local,transform,y,x,points,scene.geometry,flat_prior=flat_prior)
+        cleared = np.zeros(len(x), bool)
     else:
-        y,x,hit,free,pending,timed=native
+        y,x,hit,free,pending,timed,cleared=native
         rejected=0
         report.update(projection='native_static_map_cells',free_source='verified_native_local_free')
         if people_contact is not None:
@@ -288,9 +292,11 @@ def reference_overlay(prior, local, raw, local_from_map, scene, *, people_contac
     old=prior.layers['occupancy'][y,x]
     conditional=prior.layers.get('conditional_obstacle')
     soft=conditional[y,x] if conditional is not None and not flat_navigation(scene.geometry) else np.zeros(len(x),bool)
-    pending&=((old!=100)|soft)&~hit
+    pending&=((old!=100)|soft|cleared)&~hit
     free&=~pending
     report['pending_reobservation']=int(pending.sum())
+    if cleared.any():
+        report['parking_prior_cleared'] = int(cleared.sum())
     changed_hit=hit&(old!=100)
     clear_conditional=(hit|pending)&soft
     report.update(status='valid',unknown_to_free=int(free.sum()),current_occupied_added=int(changed_hit.sum()),

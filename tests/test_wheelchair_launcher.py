@@ -67,8 +67,10 @@ with pathlib.Path(os.environ['TEST_LAUNCH_LOG']).open('a') as out: out.write('ta
         for command in (obs,exe):
             self.assertEqual(command[command.index('--config')+1],'navigation/commissioning/interactive.yaml')
             self.assertNotIn('--motion-profile',command)
-        for flag in ('--environment-update-hz','--environment-window-m','--vehicle-profile'):
+        for flag in ('--environment-window-m','--vehicle-profile'):
             self.assertEqual(obs[obs.index(flag)+1],exe[exe.index(flag)+1])
+        for command in (obs,exe):
+            self.assertNotIn('--environment-update-hz',command)
         self.assertEqual(self.calls(),'')
 
     def test_outdoor_preset_is_shared_by_observation_and_execution(self):

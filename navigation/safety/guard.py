@@ -12,7 +12,7 @@ from navigation.planning.inputs import association_status,load_config,request_st
 from navigation.planning.near_people import NearPeopleMemory
 from navigation.planning.map_keepout import local_segments,sweep_hits_segments
 from navigation.planning.collision import CertificationBudget,SweepChecker
-from navigation.planning.footprint import footprint_status
+from navigation.planning.footprint import footprint_status,warm_polygon_status
 from navigation.planning.mapped_footprint import FootprintView
 from perception.environment.footprint_evidence import prepare_footprint_evidence
 from perception.environment.person_objects import observed_objects
@@ -134,6 +134,7 @@ class LocalSafety:
         self._people_cache=None
         self._near_people=NearPeopleMemory(geometry,motion,self.people_settings)
         self.sweep=SweepChecker(motion.get('collision_backend','cpu'),motion.get('collision_library'))
+        warm_polygon_status()
         if shadow:self.sweep.warmup()
 
     def _people(self,scene):

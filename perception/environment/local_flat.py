@@ -55,20 +55,28 @@ class LocalFlatEnvironment(FlatMapEnvironment):
         new_x, new_y = old_x-dx, old_y-dy
         # Keep locked and pending columns on the odometry lattice. A revisit
         # reuses their hit times and deadlines and collects new clearing rays.
-        locked_until, cutoff = self.history[-3:-1]
+        locked_until, cutoff = self.history[4:6]
+        records = self.bands.records
+        bins = self.bands.bins
         for y, x in zip(*np.nonzero(np.isfinite(locked_until) | np.isfinite(cutoff))):
             if 0 <= x+dx < size and 0 <= y+dy < size:
                 continue
             world_x, world_y = old_x+x, old_y+y
             tile_key = world_x//OBSTACLE_TILE_CELLS, world_y//OBSTACLE_TILE_CELLS
             tile = self.off_window_obstacles.setdefault(tile_key, {})
-            tile[world_x, world_y] = self.history[:-1, y, x].copy()
+            key = (y*size+x)*bins
+            start, stop = records['key'].searchsorted([key, key+bins])
+            heights = records[start:stop].copy()
+            heights['key'] -= key
+            heights['crossed_at'] = -np.inf
+            tile[world_x, world_y] = self.history[:-1, y, x].copy(), heights
         self.origin = origin
         self.ground = shift_array(self.ground, dx, dy, np.nan)
         self.ground_at = shift_array(self.ground_at, dx, dy, -np.inf)
         self.history = np.stack([shift_array(layer, dx, dy, -np.inf) for layer in self.history])
         if self.ray_at is not None:
             self.ray_at = np.stack([shift_array(layer, dx, dy, -np.inf) for layer in self.ray_at])
+        restored = []
         for tile_y in range(new_y//OBSTACLE_TILE_CELLS, (new_y+size-1)//OBSTACLE_TILE_CELLS+1):
             for tile_x in range(new_x//OBSTACLE_TILE_CELLS, (new_x+size-1)//OBSTACLE_TILE_CELLS+1):
                 tile_key = tile_x, tile_y
@@ -77,23 +85,22 @@ class LocalFlatEnvironment(FlatMapEnvironment):
                     continue
                 returning = [(x, y) for x, y in tile if 0 <= x-new_x < size and 0 <= y-new_y < size]
                 for x, y in returning:
-                    self.history[:-1, y-new_y, x-new_x] = tile.pop((x, y))
+                    history, heights = tile.pop((x, y))
+                    self.history[:-1, y-new_y, x-new_x] = history
+                    heights['key'] += ((y-new_y)*size+x-new_x)*bins
+                    restored.append(heights)
                 if not tile:
                     del self.off_window_obstacles[tile_key]
-        records = self.bands.records
-        cells, height = np.divmod(records['key'], self.bands.bins)
+        cells, height = np.divmod(records['key'], bins)
         y, x = np.divmod(cells, size)
         y, x = y+dy, x+dx
         keep = (x >= 0) & (x < size) & (y >= 0) & (y < size)
         records = records[keep]
-        records['key'] = (y[keep]*size+x[keep])*self.bands.bins+height[keep]
+        records['key'] = (y[keep]*size+x[keep])*bins+height[keep]
+        if restored:
+            records = np.concatenate([records, *restored])
+            records.sort(order='key')
         self.bands.records = records
-        shifted = {}
-        for cell, dates in self.column_misses.items():
-            y, x = divmod(cell, size)
-            if 0 <= x+dx < size and 0 <= y+dy < size:
-                shifted[(y+dy)*size+x+dx] = dates
-        self.column_misses = shifted
 
     def _prepare(self, meta, points, pose):
         config = self.config
@@ -109,7 +116,8 @@ class LocalFlatEnvironment(FlatMapEnvironment):
             self.stamp, self.last_pose = stamp, pose
             if self.ray_at is not None:
                 self.ray_at.fill(-np.inf)
-            self.column_misses.clear()
+            if self.bands is not None:
+                self.bands.records['crossed_at'].fill(-np.inf)
             self.previous_view = None
             return None, None, None, 'flat_local_floor_unavailable'
         self._shift(origin, size)
@@ -118,7 +126,8 @@ class LocalFlatEnvironment(FlatMapEnvironment):
             self.ground_at.fill(-np.inf)
             if self.ray_at is not None:
                 self.ray_at.fill(-np.inf)
-            self.column_misses.clear()
+            if self.bands is not None:
+                self.bands.records['crossed_at'].fill(-np.inf)
 
         # The plane provides a height datum for classifying returns. Only
         # measured floor in a specific cell permits that cell to become free.
@@ -126,9 +135,9 @@ class LocalFlatEnvironment(FlatMapEnvironment):
         datum = (y[:, None]*plane[1]+x[None, :]*plane[0]+plane[2]).astype(np.float32)
         tolerance = config['ground_tolerance_m']
         keep = (stamp-self.ground_at <= config['voxel_ttl_s']) & (np.abs(self.ground-datum) <= tolerance)
-        if self.column_misses:
-            flat = keep.ravel()
-            self.column_misses = {key: dates for key, dates in self.column_misses.items() if flat[key]}
+        if self.bands is not None:
+            cells = self.bands.records['key']//self.bands.bins
+            self.bands.records['crossed_at'][~keep.ravel()[cells]] = -np.inf
         self.ground_at[~keep] = -np.inf
         if self.ray_at is not None:
             self.ray_at[:, ~keep] = -np.inf
@@ -163,14 +172,14 @@ class LocalFlatEnvironment(FlatMapEnvironment):
         return model.trusted
 
     def _local_free(self, coverage, grounded, unobstructed, stamp):
-        bins = np.arange(self.bands.bins)
+        layers = np.arange(self.ray_height_layers)
         if self.ray_at is None:
-            self.ray_at = np.full((len(bins), *grounded.shape), -np.inf)
+            self.ray_at = np.full((len(layers), *grounded.shape), -np.inf)
         eligible = grounded & unobstructed
         self.ray_at[:, ~eligible] = -np.inf
         if coverage is not None:
-            for index in bins:
-                crosses = (coverage[index//64] & (np.uint64(1) << np.uint64(index%64))) != 0
+            for index in layers:
+                crosses = (coverage & (np.uint64(1) << np.uint64(index))) != 0
                 self.ray_at[index, crosses & eligible] = stamp
         self.free_at = np.minimum(self.ray_at.min(axis=0), self.ground_at)
         return eligible & (self.free_at >= stamp-self.config['voxel_ttl_s'])

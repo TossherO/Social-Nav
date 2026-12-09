@@ -46,8 +46,6 @@ class DeviceDwaBatch:
             C.c_int, C.c_void_p,                                  # steps, stream
         ]
         self._predict = kernel
-        self._kernel_begin = torch.cuda.Event(enable_timing=True)
-        self._kernel_end = torch.cuda.Event(enable_timing=True)
         self._result_ready = torch.cuda.Event()
 
     def bind(self, snapshot):
@@ -130,9 +128,6 @@ class DeviceDwaBatch:
             self.metrics.transfer(
                 'd2h', scores.nbytes, 'dwa_candidate_summaries'
             )
-            self.metrics.add(
-                'dwa_gpu_event', self._kernel_begin.elapsed_time(self._kernel_end) / 1000
-            )
         return scores
 
     def prepare_geometry(self, scene, grid, dynamic):
@@ -203,7 +198,6 @@ class DeviceDwaBatch:
         score_bytes = count * _SCORE_BYTES
         scores = output[:score_bytes].view(torch.float64)
 
-        self._kernel_begin.record()
         code = self._predict(
             _pointer(targets), count, _pointer(reference), _pointer(arc), len(path),
             _pointer(state), _pointer(occupancy), _pointer(clearance), *occupancy.shape,
@@ -213,7 +207,6 @@ class DeviceDwaBatch:
         )
         if code:
             raise RuntimeError('CUDA DWA kernel failed: ' + str(code))
-        self._kernel_end.record()
 
         result = self._download_scores(output, count)
         finite = np.isfinite(result)

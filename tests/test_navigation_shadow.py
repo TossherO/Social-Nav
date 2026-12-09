@@ -210,6 +210,20 @@ class ObservedDirectionTests(unittest.TestCase):
         self.assertIn('stationary_evidence', stationary)
         self.assertNotIn('forward_motion_evidence', stationary)
 
+    def test_short_braking_tail_keeps_bounded_drift_evidence(self):
+        for direction in (1, -1):
+            with self.subTest(direction=direction):
+                rows = self.extended_rows(lambda age: 0.)[-7:]
+                for row, offset in zip(rows, (0., .015, .030, .045, .0454, .0416, .0373)):
+                    row['position'][0] += direction * offset
+                feedback = self.observe(rows, continuation_evidence=True)
+                self.assertAlmostEqual(feedback['velocity'][0], -.038 * direction)
+                evidence = feedback['progress_before_bounded_drift']
+                self.assertEqual(evidence['direction'], direction)
+                self.assertAlmostEqual(evidence['opposing_travel_m'], .0081)
+                rows[-1]['position'][0] = 2. + .033 * direction
+                self.assertNotIn('progress_before_bounded_drift', self.observe(rows, continuation_evidence=True))
+
     def test_coherent_forward_recovery_releases_earlier_reverse_evidence(self):
         recovery = self.observe(self.rows([0., -.013, .009, .024]))
         self.assertEqual(recovery['recent_longitudinal_direction'], 1)
@@ -499,12 +513,14 @@ class ShadowTests(unittest.TestCase):
             self.assertAlmostEqual(result['feedback']['stamp_s'],stamp)
         # No new source observation: its age, rather than the wake or packet,
         # must prevent further authorization.
-        result=safety.tick(10.47,mono=.47,clock_now=lambda:10.47)
+        expired_age = safety.guard.settings['feedback_max_age_s'] + .02
+        result=safety.tick(10.3 + expired_age,mono=.3 + expired_age,clock_now=lambda:10.3 + expired_age)
         self.assertEqual(result['state'],'stop_request',result)
         self.assertEqual(result['velocity'],[0.,0.])
 
     def test_feedback_cannot_age_past_its_limit_while_the_proposal_is_still_valid(self):
-        clock=iter([10.,10.16]);result=self.safety.tick(10.,mono=0.,clock_now=lambda:next(clock))
+        expired_at = 10. + self.safety.guard.settings['feedback_max_age_s'] + .01
+        clock=iter([10.,expired_at]);result=self.safety.tick(10.,mono=0.,clock_now=lambda:next(clock))
         self.assertEqual(result['reason'],'feedback_expired_during_gate');self.assertEqual(result['velocity'],[0.,0.])
 
     def test_association_lifetime_limits_authorization_and_expiry_stops(self):

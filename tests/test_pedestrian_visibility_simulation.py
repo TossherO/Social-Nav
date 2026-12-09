@@ -146,7 +146,8 @@ def test_newer_complete_dense_capture_clears_only_the_departed_circle():
     observed_pose = [2., 4., 0.]
     stopped_pose = [2.212, 4., 0.]
     old_xy = CLEARING.actors[0].at(0.)
-    settings = load_config()['people']
+    # Isolate free-column release across the full synthetic scan sequence.
+    settings = dict(load_config()['people'], max_track_age_s=15.)
     for pattern in sim.SCAN_PATTERNS:
         observations = sim.Observations(CLEARING, geometry(), .30, scan_pattern=pattern)
         memory = NearPeopleMemory(observations.geometry, load_motion_config(sim.PROFILE), settings)

@@ -1,5 +1,6 @@
 """Ordered reference actions and projection onto a single action."""
 import numpy as np
+from numba import njit
 from navigation.kinematics import advance
 from .footprint import wrap
 from .motion import twists
@@ -124,7 +125,36 @@ def segments(reference):
 def project_progress(xy,reference,prepared=None):
     a,delta,length,arc=segments(reference) if prepared is None else prepared
     if not len(length):return None
-    fraction=np.clip(np.sum((xy[:,None]-a)*delta,axis=2)/length**2,0,1)
-    distance=np.linalg.norm(xy[:,None]-a-fraction[:,:,None]*delta,axis=2)
-    index=np.argmin(distance,axis=1);rows=np.arange(len(xy))
-    return arc[index]+fraction[rows,index]*length[index],distance[rows,index],float(arc[-1])
+    progress, distance = _project_progress(xy, a, delta, length, arc)
+    return progress, distance, float(arc[-1])
+
+
+@njit(cache=True, nogil=True)
+def _project_progress(xy, origins, delta, lengths, arc):
+    progress = np.empty(len(xy))
+    distance = np.empty(len(xy))
+    squared_lengths = lengths * lengths
+    for i in range(len(xy)):
+        nearest = np.inf
+        along = 0.
+        for j in range(len(lengths)):
+            x = xy[i, 0] - origins[j, 0]
+            y = xy[i, 1] - origins[j, 1]
+            dx, dy = delta[j, 0], delta[j, 1]
+            fraction = min(1., max(0., (x * dx + y * dy) / squared_lengths[j]))
+            x -= fraction * dx
+            y -= fraction * dy
+            separation = np.sqrt(x * x + y * y)
+            if separation < nearest:
+                nearest = separation
+                along = arc[j] + fraction * lengths[j]
+        progress[i] = along
+        distance[i] = nearest
+    return progress, distance
+
+
+def warm_progress_projection():
+    path = np.array([[0., 0., 0.], [1., 0., 0.]])
+    # Rollout slices and dense scores use strided and contiguous point arrays.
+    project_progress(path[:, :2], path)
+    project_progress(path[:, :2].copy(), path)

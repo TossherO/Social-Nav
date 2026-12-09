@@ -201,6 +201,18 @@ public:
     float localizationVerticalPriorWeight = 0.f;
     std::vector<roll::SurveyedSlope> localizationSlopePatches;
     LocalizationGate localizationGate;
+    double surveyedSlopeGravity = 0.;
+    double surveyedSlopeGravityLimit(const Eigen::Affine3f& prediction, const Eigen::Affine3f& candidate) const
+    {
+        if (surveyedSlopeGravity <= localizationGate.maxGravity || !candidate.matrix().allFinite())
+            return 0.;
+        const Eigen::Vector2f from = prediction.translation().head<2>();
+        const Eigen::Vector2f to = candidate.translation().head<2>();
+        for (const auto& slope : localizationSlopePatches)
+            if (slope.contains(from, cloudInfoTime) && slope.contains(to, cloudInfoTime))
+                return surveyedSlopeGravity;
+        return 0.;
+    }
     Eigen::Affine3f gatePrediction = Eigen::Affine3f::Identity();
     bool waitForInitialPose = false, initialPoseReceived = false;
     bool frontendInitialization = false, frontendReferenceReady = false, frontendReferenceApplied = false;
@@ -351,6 +363,10 @@ public:
             get("reentryMargin",localizationGate.reentryMargin);get("minInlier",localizationGate.minInlier);
             get("maxResidual",localizationGate.maxResidual);get("maxStep",localizationGate.maxStep);
             get("maxAngle",localizationGate.maxAngle);get("maxGravity",localizationGate.maxGravity);
+            get("maxSurveyedSlopeGravity",surveyedSlopeGravity);
+            if (!std::isfinite(surveyedSlopeGravity) || surveyedSlopeGravity < 0. ||
+                surveyedSlopeGravity > 0.2617993877991494)
+                throw std::invalid_argument("Invalid ROLL surveyed slope gravity limit");
             get("consistencyDistance",localizationGate.consistencyDistance);get("consistencyAngle",localizationGate.consistencyAngle);
             if(s["confirmationMatches"])localizationGate.confirmationMatches=s["confirmationMatches"].as<int>();
         }
@@ -448,7 +464,7 @@ static thread_local string rollError;
 // Bits 0/1: tracing and robust closure; bit 2: loop quality options.
 // Bit 3: relative vertical pose prior in fixed-map localization.
 // Bit 4: reduce that prior near surveyed slopes in the fixed map.
-extern "C" int sn_roll_capabilities(){return 31;}
+extern "C" int sn_roll_capabilities(){return 63;}
 extern "C" const char* sn_roll_error(){return rollError.c_str();}
 extern "C" void* sn_roll_create(const char* path){try{return new NativeRoll(YAML::LoadFile(path));}catch(const exception& e){rollError=e.what();return nullptr;}}
 extern "C" void sn_roll_destroy(void* p){delete static_cast<NativeRoll*>(p);}

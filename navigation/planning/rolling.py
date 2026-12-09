@@ -1,5 +1,4 @@
 """Bounded mapped pose searches along a reusable two-dimensional guide."""
-import time
 
 import numpy as np
 
@@ -157,12 +156,11 @@ class MappedGuide:
         arc=np.r_[0.,np.cumsum(np.linalg.norm(np.diff(route,axis=0),axis=1))]
         return guide_heading(route,arc,0.,lookahead)
 
-    def target(self, static_grid, live_costs, start, target, key, distance, timing, *, detour, reselect=False):
+    def target(self, static_grid, live_costs, start, target, key, distance, *, detour, reselect=False):
         from .backend import GlobalPlanner
         from .costmap import build_costmap
         if self.planner.backend is None:
             self.planner.backend=GlobalPlanner(self.planner.config['native_library'])
-        began=time.perf_counter()
         reused=False
         if reselect or detour:
             costs=live_costs
@@ -195,7 +193,6 @@ class MappedGuide:
                 route=np.stack([start[:2],target[:2]])
             if not (detour or reselect) and (not found or candidate_costs is costs):
                 self.path=route
-        timing['rolling_guide']=timing.get('rolling_guide',0.)+(time.perf_counter()-began)*1000
         if route is None:
             return None,None,reused
         lengths=np.r_[0.,np.cumsum(np.linalg.norm(np.diff(route,axis=0),axis=1))]

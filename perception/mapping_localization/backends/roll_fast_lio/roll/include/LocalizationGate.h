@@ -51,7 +51,7 @@ public:
         return true;
     }
     bool accept(const Eigen::Affine3f& prediction, const Eigen::Affine3f& candidate,
-                const Eigen::Affine3f& local, double inlier, double residual) {
+                const Eigen::Affine3f& local, double inlier, double residual, double slopeGravity = 0.) {
         if (!enabled) return std::isfinite(residual) && residual >= 0 && std::isfinite(inlier) && inlier >= .3;
         const Eigen::Affine3f correction = candidate * local.inverse();
         if (!anchorReady) { anchor = prediction * local.inverse(); anchorReady = true; }
@@ -68,7 +68,7 @@ public:
         if (finiteCandidate && candidateClearance < -1e-5f) rejectionMask |= 8;
         if (correctionStep > maxStep) rejectionMask |= 16;
         if (angle > maxAngle) rejectionMask |= 32;
-        if (gravity > maxGravity) rejectionMask |= 128;
+        if (gravity > std::max(maxGravity, slopeGravity)) rejectionMask |= 128;
         if (rejectionMask) {
             tracking = false; pending = 0; reason = "coverage_match_quality_rejected"; return false;
         }

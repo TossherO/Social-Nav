@@ -10,7 +10,7 @@ Visualization Manager:
   Global Options:
     Background Color: 38; 42; 48
     Fixed Frame: odom
-    Frame Rate: 20
+    Frame Rate: 10
   Displays:
     - Class: rviz/PointCloud2
       Name: Current scan

@@ -10,7 +10,7 @@ Visualization Manager:
   Global Options:
     Background Color: 38; 42; 48
     Fixed Frame: map
-    Frame Rate: 20
+    Frame Rate: 10
   Displays:
     - Class: rviz/MarkerArray
       Name: Agent manual route suggestion (not planned path)

@@ -66,7 +66,7 @@ def _apply_command(engine, arm, chassis, kind, value, *, vehicle_limits=None):
 
 def _run(control,pose_fd,output_fd,buffer_fd,owner,slots,slot_bytes,scene_overrun,planning,motion,geometry,clock_domain,
          asset_path,navigation_window,shadow_settings,chassis_fd=None,trace_timing=False,commissioning=None,vehicle_limits=None,
-         asset_identity=None,ramp_polygons=(),passage_keepout_segments=()):
+         asset_identity=None,ramp_polygons=(),passage_keepout_segments=(),parking_polygons=()):
     signal.signal(signal.SIGINT,signal.SIG_IGN)
     os.environ['CUDA_VISIBLE_DEVICES']=''
     from navigation.safety.shadow import ShadowSafety,chassis_authorization
@@ -81,6 +81,7 @@ def _run(control,pose_fd,output_fd,buffer_fd,owner,slots,slot_bytes,scene_overru
             raise ValueError('Static map changed before independent safety startup')
         asset.ramp_polygons=ramp_polygons
         asset.passage_keepout_segments=passage_keepout_segments
+        asset.parking_polygons=parking_polygons
         from perception.environment.context import layer_binding
         from perception.environment.flat_map import warm_projection
         _ = asset.flat_prior
@@ -188,7 +189,9 @@ def _run(control,pose_fd,output_fd,buffer_fd,owner,slots,slot_bytes,scene_overru
                 # Freeze this conversion for one check; source measurements may
                 # update concurrently and are revalidated by ShadowSafety.
                 now=lambda:source['stamp']+(time.monotonic()-source['mono'])*source['rate']
+                if trace_timing:decision_cpu=time.thread_time()
                 result=engine.tick(now(),mono=mono,clock_now=now,trace_scenes=trace_timing)
+                if trace_timing:result['decision_thread_cpu_ms']=1000*(time.thread_time()-decision_cpu)
                 result.update(scope='runtime_CPU_shadow',telemetry_dropped=dropped,process_cpu_s=time.process_time()-cpu_start,
                     decision_complete_mono=time.monotonic())
                 if chassis is not None:result['scope']='runtime_CPU_execution_check'
@@ -285,7 +288,8 @@ class SafetyProcess:
                 pool.owner,pool.slots,pool.slot_bytes,self.scene_overrun,planning,motion,geometry,clock_domain,None if asset is None else str(asset.directory),
                 None if asset is None else asset.navigation_window,settings,
                 None if self.chassis is None else DupFd(self.chassis.channel.fileno()),trace_timing,commissioning,vehicle_limits,
-                asset_identity,getattr(asset,'ramp_polygons',()),getattr(asset,'passage_keepout_segments',())),daemon=True)
+                asset_identity,getattr(asset,'ramp_polygons',()),getattr(asset,'passage_keepout_segments',()),
+                getattr(asset,'parking_polygons',())),daemon=True)
             self.ready=False;self.pending={}
             self.scene_sequence=0;self.scenes_dropped=0
             self.send_lock=threading.Lock()

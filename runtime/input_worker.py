@@ -92,19 +92,19 @@ def main():
                 acquired_clock=rospy.Time.now().to_sec()
             else:acquired_clock=first+(acquired-anchor)*args.rate
             metrics.trace('input_ready',measurement_stamp_s=batch['end'],source_clock_s=acquired_clock,source_mono=acquired)
+            if args.timing_output:localization_cpu=time.thread_time()
             with metrics.span('localization_session'):
                 state,association,cloud,front,match=session.step(batch)
-            metrics.trace('localization_done',measurement_stamp_s=batch['end'],association_stamp_s=association['measurement_stamp_s'],association_valid=association['valid'])
-            for name in ('processing_ms','matching_ms','map_update_ms'):metrics.add('frontend_'+name,front[name]/1000)
+            if args.timing_output:
+                metrics.trace('localization_done',measurement_stamp_s=batch['end'],
+                              association_stamp_s=association['measurement_stamp_s'],association_valid=association['valid'],
+                              thread_cpu_ms=1000*(time.thread_time()-localization_cpu))
             stages=front.get('stages')
             if stages:
-                for name,value in stages.items():
-                    if name.endswith('_ms'):metrics.add('frontend_'+name,value/1000)
                 for direction in ('h2d','d2h'):
                     if stages['deskew_'+direction+'_bytes']:metrics.transfer(direction,stages['deskew_'+direction+'_bytes'],'frontend_cuda_deskew')
             acceleration=front.get('acceleration')
             if acceleration and acceleration['backend']=='cuda':
-                for name in ('map_sync_ms','match_wall_ms','query_device_ms'):metrics.add('frontend_cuda_'+name,acceleration[name]/1000)
                 for direction in ('h2d','d2h'):metrics.transfer(direction,acceleration[direction+'_bytes'],'frontend_cuda_map_and_matching')
             clock_mono=time.monotonic()
             source_clock=rospy.Time.now().to_sec() if args.live else first+(clock_mono-anchor)*args.rate
@@ -131,7 +131,6 @@ def main():
                 scan_duration_s=float(np.ptp(cloud[:,4]))/1000 if len(cloud) else None,
                 source_mono=acquired,source_clock_s=acquired_clock,
                 producer_complete_mono=time.monotonic(),rgb_stamp=batch['rgb_stamp'],rgb_stamp_ns=batch['rgb_stamp_ns'],rgb_frame=batch['rgb_frame'],camera_info=batch['camera_info'],
-                frontend_timing={k:front[k] for k in ('processing_ms','matching_ms','map_update_ms')},frontend_acceleration=acceleration,
                 frontend_valid=front['valid'],backend_valid=None if match is None else match['valid']))
             if playback is not None:playback.last=batch['end']
         if playback is not None and not stop.is_set():playback.boundary(wire.send,stop,ended=True)

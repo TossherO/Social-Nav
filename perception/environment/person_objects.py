@@ -118,15 +118,16 @@ def static_edge_permission(prior, transform, stamp, points, ground):
     return allowed
 
 
-def extract_current_owners(points, boxes, predicted, config, sensor, plane, edge_allowed):
+def extract_current_owners(points, boxes, predicted, config, sensor, plane, edge_allowed, *, ground_heights=None):
     """Use recent predictions only to find a supported core in the current scan."""
     if not predicted.any():
-        return point_owners(points, boxes, config, sensor, plane, edge_allowed=edge_allowed)
+        return point_owners(points, boxes, config, sensor, plane, edge_allowed=edge_allowed, ground_heights=ground_heights)
     observed = np.flatnonzero(~predicted)
-    owners = point_owners(points, boxes[observed], config, sensor, plane, edge_allowed=edge_allowed)
+    owners = point_owners(points, boxes[observed], config, sensor, plane,
+                          edge_allowed=edge_allowed, ground_heights=ground_heights)
     assigned = owners >= 0
     owners[assigned] = observed[owners[assigned]]
-    if edge_allowed is None or plane is None:
+    if edge_allowed is None or (plane is None and ground_heights is None):
         return owners
 
     predicted_ids = np.flatnonzero(predicted)
@@ -135,9 +136,11 @@ def extract_current_owners(points, boxes, predicted, config, sensor, plane, edge
     for box in boxes[predicted_ids]:
         nearby |= (np.abs(points[:, :2]-box[:2]) <= radius).all(axis=1)
     candidates = np.flatnonzero(nearby & ~assigned)
-    ground = points[candidates, :2] @ np.asarray(plane[:2]) + plane[2]
+    ground = (ground_heights[candidates] if plane is None else
+              points[candidates, :2] @ np.asarray(plane[:2]) + plane[2])
     candidates = candidates[edge_allowed(points[candidates], ground)]
-    core = point_owners(points[candidates], boxes[predicted_ids], config, sensor, plane)
+    core = point_owners(points[candidates], boxes[predicted_ids], config, sensor, plane,
+                        ground_heights=None if ground_heights is None else ground_heights[candidates])
     matched = core >= 0
     owners[candidates[matched]] = predicted_ids[core[matched]]
     return owners

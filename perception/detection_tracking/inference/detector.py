@@ -7,10 +7,10 @@ import importlib.util
 import logging
 import json
 import math
+import os
 from pathlib import Path
 import sys
 import sysconfig
-from time import perf_counter
 from collections import deque
 
 import numpy as np
@@ -176,8 +176,12 @@ def _load_extensions(extension_root):
 
 
 class SimpleDet3dDetector:
-    def __init__(self, config, *, metrics=None):
+    def __init__(self, config, *, metrics=None, trace_timing=False):
         self.metrics=metrics
+        self._trace_nvtx = trace_timing and os.environ.get('SOCIAL_NAV_DETECTOR_NVTX') == '1'
+        trigger = os.environ.get('SOCIAL_NAV_PROFILE_TRIGGER') if self._trace_nvtx else None
+        self._profile_trigger = Path(trigger) if trigger else None
+        self._capture_started = False
         self.output_filter = validate_output_filter(config.get('output_filter'))
         import torch
         self.torch = torch
@@ -255,19 +259,15 @@ class SimpleDet3dDetector:
 
     def _predict_device_with_labels(self, frame):
         """Filter final model predictions on the device before exporting any boxes."""
-        began = perf_counter()
         points = self.prepare_frame(frame)
         data = self.dataset.prepare_data({'points': points, 'frame_id': frame.observation_id})
         if not len(data['points']):
-            if self.metrics is not None:self.metrics.add('detector_prepare',perf_counter()-began)
             device=next(self.model.parameters()).device
             return self.torch.empty((0,8),device=device),self.torch.empty((0,),device=device,dtype=self.torch.int64)
         batch = self.dataset.collate_batch([data])
         if self.metrics is not None:
-            self.metrics.add('detector_prepare',perf_counter()-began)
             excluded={'frame_id','metadata','calib','image_paths','ori_shape','img_process_infos','images'}
             self.metrics.transfer('h2d',sum(v.size*4 for k,v in batch.items() if isinstance(v,np.ndarray) and k not in excluded),'detector_batch')
-        began = perf_counter()
         self.load_data_to_gpu(batch)
         # Match the existing extension-compatible test.py behavior, not inference_mode.
         with self.torch.no_grad(), self.autocast(self.precision):
@@ -277,7 +277,6 @@ class SimpleDet3dDetector:
         scores = prediction['pred_scores'].detach().float()
         labels = prediction['pred_labels'].detach()
         boxes = self.torch.cat((boxes, scores[:, None]), dim=1)
-        if self.metrics is not None:self.metrics.add('detector_device_wall',perf_counter()-began)
         return boxes, labels
 
     def predict_device(self, frame):
@@ -288,13 +287,35 @@ class SimpleDet3dDetector:
         return boxes
 
     def predict(self, frame):
+        if not self._trace_nvtx:
+            return self._predict_host(frame)
+        if self._profile_trigger is not None:
+            self._update_capture()
+        with self.torch.cuda.nvtx.range(f'Social-Nav detector stamp={frame.stamp_s:.9f}'):
+            return self._predict_host(frame)
+
+    def _update_capture(self):
+        trigger = self._profile_trigger
+        try:
+            if (trigger / 'stop').is_file():
+                if self._capture_started:
+                    self.torch.cuda.profiler.stop()
+                    logging.getLogger(__name__).info('CUDA timeline capture stopped')
+                self._profile_trigger = None
+            elif not self._capture_started and (trigger / 'start').is_file():
+                self.torch.cuda.profiler.start()
+                self._capture_started = True
+                logging.getLogger(__name__).info('CUDA timeline capture started')
+        except RuntimeError:
+            self._profile_trigger = None
+            logging.getLogger(__name__).warning('CUDA timeline control failed', exc_info=True)
+
+    def _predict_host(self, frame):
         boxes,labels=self._predict_device_with_labels(frame)
         # The online tracker immediately consumes host boxes. Copy the class
         # guard in the same transfer instead of synchronizing the device once
         # for a scalar class check and again for the boxes.
-        began = perf_counter()
         combined=self.torch.cat((boxes,(labels != 1)[:,None]),dim=1).cpu().numpy()
-        if self.metrics is not None:self.metrics.add('detector_host_result',perf_counter()-began)
         if self.metrics is not None:self.metrics.transfer('d2h',combined.nbytes,'detection_boxes_and_class_guard')
         if combined[:,8].any():raise RuntimeError('Unexpected detector class ID')
         result=combined[:,:8]

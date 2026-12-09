@@ -53,6 +53,9 @@ def load_config(path=None):
     for key in ('max_rays','ground_min_points','association_confirm_matches'):
         if not isinstance(values[key],int) or isinstance(values[key],bool):
             raise ValueError('Environment count budgets must be integers: '+key)
+    layers = values.setdefault('ray_height_layers', 6)
+    if type(layers) is not int or not 1 <= layers <= 64:
+        raise ValueError('Ray height layers must be an integer in [1, 64]')
     if not 0 < values['free_vertical_coverage'] <= 1 or not 0 < values['free_probability'] < .5 < values['occupied_probability'] < 1:
         raise ValueError('Invalid occupancy/coverage thresholds')
     if values['max_height_m'] <= values['min_obstacle_height_m'] or values['window_m']/values['resolution'] > 600:

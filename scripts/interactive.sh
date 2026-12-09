@@ -139,7 +139,7 @@ source navigation/commissioning/performance.env
 SOCIAL_NAV_SESSION_DIR="outputs/navigation/$SOCIAL_NAV_LAUNCH_OUTPUT/$(date +%Y%m%d_%H%M%S_%N)"
 SOCIAL_NAV_LAUNCH_COMMAND=(taskset -c "$SOCIAL_NAV_COMMISSIONING_CPU_LIST" "$SOCIAL_NAV_LAUNCH_PYTHON" -B -m runtime.interactive
   --live --gpu "${GPU_ID:-0}" --config "$SOCIAL_NAV_LAUNCH_CONFIG"
-  --environment-update-hz "$SOCIAL_NAV_COMMISSIONING_ENVIRONMENT_HZ" --environment-window-m "$SOCIAL_NAV_COMMISSIONING_WINDOW_M"
+  --environment-window-m "$SOCIAL_NAV_COMMISSIONING_WINDOW_M"
   --roll-gravity-deg "$SOCIAL_NAV_COMMISSIONING_ROLL_GRAVITY_DEG"
   --vehicle-profile configs/wheelchair_vehicle.yaml)
 if [[ "$SOCIAL_NAV_AGENT_OBSERVATIONS" == 1 ]]; then
@@ -206,16 +206,21 @@ from runtime.interactive import motion_selection, session_inputs
 from navigation.control.vehicle import load_vehicle_profile
 from navigation.planning.motion import load_motion_config
 try:
+    scene = yaml.safe_load(Path(sys.argv[1]).read_text())
+    asset = None
+    if sys.argv[2] == 'floor1_outdoors' or 'no_long_obstacle_regions' in scene:
+        scene, asset, _ = session_inputs(sys.argv[1])
     if sys.argv[2] == 'floor1_outdoors':
         from decision.agent.passage_site import PASSAGE_IDS
-        scene, asset, _ = session_inputs(sys.argv[1])
         if not asset.ramp_polygons:
             raise ValueError('室内外场景缺少坡道区域登记 ramp_regions')
         if len(asset.passage_keepout_segments) != len(PASSAGE_IDS):
             raise ValueError('室内外地图缺少北门或路口 1 凸起的人工通行标注')
         print(f'室内外地图与标注核对通过，已加载 {len(asset.ramp_polygons)} 个坡道区域，北门和路口 1 凸起均由人工通行。')
-    else:
-        scene = yaml.safe_load(Path(sys.argv[1]).read_text())
+        if asset.parking_polygons:
+            print(f'停车区已登记 {len(asset.parking_polygons)} 处，可复核占据 {asset.parking_mask.sum()} 格。')
+    if asset is not None and asset.no_long_obstacle_polygons:
+        print(f'已登记 {len(asset.no_long_obstacle_polygons)} 处禁止长时占据区域，覆盖 {asset.no_long_obstacle_mask.sum()} 格。')
     path, profile = motion_selection(scene)
     load_vehicle_profile('configs/wheelchair_vehicle.yaml',
         load_motion_config(path, profile=profile, live=True), require_execution=True)

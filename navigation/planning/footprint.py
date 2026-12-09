@@ -3,6 +3,7 @@ import json
 from functools import lru_cache
 from pathlib import Path
 import numpy as np
+from numba import njit, types
 from perception.detection_tracking.inference.geometry import validate_transform
 from perception.mapping_localization.context import pose_matrix
 from .backend import ROOT
@@ -101,37 +102,80 @@ def goal_obstruction(snapshot, geometry, goal, margin):
 def polygon_status(snapshot, polygon, margin):
     """Classify an entire convex polygon, including touched grid cells."""
     res = float(snapshot.metadata['resolution'])
-    origin = np.asarray(snapshot.metadata['origin_xy'])
-    occupancy = snapshot.layers['occupancy']; height, width = occupancy.shape
-    lower = np.floor((polygon.min(axis=0)-margin-origin)/res).astype(int)
-    upper = np.floor((polygon.max(axis=0)+margin-origin)/res).astype(int)
-    if np.any(lower < 0) or upper[0] >= width or upper[1] >= height:
-        return 'outside'
-    region = occupancy[lower[1]:upper[1]+1, lower[0]:upper[0]+1]
-    # Free cells cannot contribute to either collision result.
-    yy, xx = np.nonzero(region)
-    if not len(xx):
-        return 'free'
-    centres = (np.column_stack((xx, yy))+lower)*res+origin+res/2
-    overlap = polygon_cells(polygon,centres,res/2+margin)
-    values = region[yy[overlap], xx[overlap]]
-    if np.any(values == 100): return 'occupied'
-    if np.any(values == -1): return 'unknown'
-    return 'free'
+    x, y = snapshot.metadata['origin_xy']
+    cells = np.ascontiguousarray(snapshot.layers['occupancy'])
+    if cells.flags.writeable:
+        cells = cells.view()
+        cells.flags.writeable = False
+    code = _polygon_grid_status(cells,
+        np.ascontiguousarray(polygon, dtype=np.float64), float(x), float(y), res, float(margin))
+    return {0:'free', 100:'occupied', -1:'unknown', -2:'outside'}[code]
 
 
+@njit(cache=True, nogil=True)
+def _cell_axes(polygon, half_size):
+    axes = np.empty((len(polygon)+2, 5))
+    axes[0, :2] = (1., 0.)
+    axes[1, :2] = (0., 1.)
+    for i in range(len(polygon)):
+        a, b = polygon[i-1], polygon[i]
+        axes[i+2, :2] = (a[1]-b[1], b[0]-a[0])
+    for axis in axes:
+        nx, ny = axis[:2]
+        low = high = polygon[0,0]*nx+polygon[0,1]*ny
+        for point in polygon[1:]:
+            value = point[0]*nx+point[1]*ny
+            low, high = min(low, value), max(high, value)
+        axis[2], axis[3] = low-1e-10, high+1e-10
+        axis[4] = half_size*(abs(nx)+abs(ny))
+    return axes
+
+
+@njit(cache=True, nogil=True, inline='always')
+def _overlaps_cell(x, y, axes):
+    for nx, ny, low, high, radius in axes:
+        point = x*nx+y*ny
+        if not (point+radius >= low and point-radius <= high):
+            return False
+    return True
+
+
+@njit(cache=True, nogil=True)
+def _polygon_grid_status(cells, polygon, origin_x, origin_y, res, margin):
+    half = res/2
+    x0 = int(np.floor((polygon[:,0].min()-margin-origin_x)/res))
+    x1 = int(np.floor((polygon[:,0].max()+margin-origin_x)/res))
+    y0 = int(np.floor((polygon[:,1].min()-margin-origin_y)/res))
+    y1 = int(np.floor((polygon[:,1].max()+margin-origin_y)/res))
+    if x0 < 0 or y0 < 0 or x1 >= cells.shape[1] or y1 >= cells.shape[0]:
+        return -2
+    axes = _cell_axes(polygon, half+margin)
+    status = 0
+    for y in range(y0, y1+1):
+        for x in range(x0, x1+1):
+            value = cells[y, x]
+            if value != 0 and _overlaps_cell(x*res+origin_x+half, y*res+origin_y+half, axes):
+                if value == 100:
+                    return 100
+                if value == -1:
+                    status = -1
+    return status
+
+
+@njit(cache=True, nogil=True)
 def polygon_cells(polygon, centres, half_size):
     """Conservative SAT intersections shared by individual poses and kernels."""
-    axes = [np.array([1., 0.]), np.array([0., 1.])]
-    edges = np.roll(polygon, -1, axis=0)-polygon
-    axes.extend(np.column_stack((-edges[:, 1], edges[:, 0])))
-    overlap = np.ones(len(centres), bool)
-    for axis in axes:
-        projection = polygon @ axis
-        radius = half_size*np.abs(axis).sum()
-        points = centres @ axis
-        overlap &= (points+radius >= projection.min()-1e-10) & (points-radius <= projection.max()+1e-10)
-    return overlap
+    axes = _cell_axes(polygon, half_size)
+    return np.array([_overlaps_cell(x, y, axes) for x, y in centres])
+
+
+def warm_polygon_status():
+    """Compile the deployed grid signature before processing safety commands."""
+    polygon = types.Array(types.float64, 2, 'C')
+    grid = types.Array(types.int8, 2, 'C', readonly=True)
+    signature = (grid, polygon, *(types.float64,)*4)
+    if signature not in _polygon_grid_status.signatures:
+        _polygon_grid_status.compile(signature)
 
 
 def footprint_details(snapshot, geometry, pose, margin, *, source_snapshot=None):

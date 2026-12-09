@@ -29,18 +29,28 @@ def map_and_goal_timings(trace, input_ready=None):
     waits = []
     input_to_publish = []
     has_goal_trace = False
+    map_starts = {}
+    stages = defaultdict(list)
     for row in trace:
         event = row['event']
         stamp = row.get('measurement_stamp_s')
         if event == 'map_submit':
             queued[stamp] = row['monotonic_s']
-        elif event == 'map_start' and stamp in queued:
-            waits.append(1000 * (row['monotonic_s'] - queued.pop(stamp)))
+        elif event == 'map_start':
+            if stamp in queued:
+                waits.append(1000 * (row['monotonic_s'] - queued.pop(stamp)))
+            map_starts[stamp] = row['monotonic_s']
+        elif event == 'map_ready' and stamp in map_starts:
+            stages['map_wall_ms'].append(1000*(row['monotonic_s']-map_starts.pop(stamp)))
+            if 'map_thread_cpu_ms' in row:
+                stages['map_thread_cpu_ms'].append(row['map_thread_cpu_ms'])
         elif event == 'map_safety_sent':
             publications.append(row)
             if input_ready is not None and stamp in input_ready:
                 input_to_publish.append(1000 * (row['monotonic_s'] - input_ready[stamp]))
         elif event == 'control_cycle':
+            for field in ('controller_wall_ms','controller_thread_cpu_ms'):
+                if field in row:stages[field].append(row[field])
             has_goal_trace |= 'goal_key' in row
             if row.get('scene_binding') is not None:
                 first_control.setdefault(row['scene_binding'], 1000 * (row['now'] - stamp))
@@ -62,27 +72,40 @@ def map_and_goal_timings(trace, input_ready=None):
                 submit_to_map_start_ms=distribution(waits),
                 map_source_to_first_control_ms=distribution(list(first_control.values())),
                 observed_goal_revisions=len(goals),
-                goal_to_first_available_reference_ms=distribution(list(first_reference.values())))
+                goal_to_first_available_reference_ms=distribution(list(first_reference.values())),
+                host_stage_timings_ms={name:distribution(values) for name,values in stages.items()})
 
 
 def summarize(directory):
     directory = Path(directory)
     summary = json.loads((directory / 'summary.json').read_text())
-    input_ready = {row['measurement_stamp_s']: row['monotonic_s']
-                   for row in rows(directory, 'timing_input') if row['event'] == 'input_ready'}
+    input_ready = {}
+    localization_wall,localization_cpu=[],[]
+    for row in rows(directory, 'timing_input'):
+        stamp=row.get('measurement_stamp_s')
+        if row['event']=='input_ready':
+            input_ready[stamp]=row['monotonic_s']
+        elif row['event']=='localization_done' and stamp in input_ready:
+            localization_wall.append(1000*(row['monotonic_s']-input_ready[stamp]))
+            if 'thread_cpu_ms' in row:localization_cpu.append(row['thread_cpu_ms'])
     report = map_and_goal_timings(rows(directory, 'timing'), input_ready)
+    report['localization_wall_ms']=distribution(localization_wall)
+    report['localization_thread_cpu_ms']=distribution(localization_cpu)
     safety_uses = {}
     gate_times = []
+    safety_cpu=[]
     telemetry_dropped = 0
     for row in rows(directory, 'safety'):
         telemetry_dropped = max(telemetry_dropped, row.get('telemetry_dropped', 0))
         for use in row.get('grid_uses', ()):
             key = (use['measurement_stamp_s'], use['snapshot_id'])
             safety_uses.setdefault(key, 1000 * (use['source_clock_s'] - use['measurement_stamp_s']))
-        if 'independent_gate' in row['timing_ms']:
-            gate_times.append(row['timing_ms']['independent_gate'])
+        if row.get('current_observation_revalidated') and 'total' in row['timing_ms']:
+            gate_times.append(row['timing_ms']['total'])
+            if 'decision_thread_cpu_ms' in row:safety_cpu.append(row['decision_thread_cpu_ms'])
     report.update(map_source_to_first_safety_check_ms=distribution(list(safety_uses.values())),
-                  active_safety_gate_ms=distribution(gate_times), safety_telemetry_dropped=telemetry_dropped)
+                  active_safety_wall_ms=distribution(gate_times), safety_telemetry_dropped=telemetry_dropped)
+    report['active_safety_decision_thread_cpu_ms']=distribution(safety_cpu)
     dwa = []
     for row in rows(directory, 'control'):
         proposal = row.get('proposal') or {}
@@ -96,21 +119,25 @@ def summarize(directory):
         events[row['event']] += 1
         if row['event'] not in ('discarded', 'reference_ready'):
             continue
-        searches = [a for a in row.get('search_attempts', ()) if a.get('search_ms') is not None]
-        group = 'native_search' if searches else 'no_timed_native_search'
+        native_search = any(a.get('expanded') is not None for a in row.get('search_attempts', ()))
+        group = 'native_search' if native_search else 'no_native_search'
         exits[(group, row.get('result_reason') or row.get('result_status') or 'no_result')] += 1
-        for stage, value in row.get('planning_timing_ms', {}).items():
-            times[group + '/' + stage].append(value)
-        for attempt in searches:
-            kind = 'expanded' if attempt.get('expanded', 0) else 'no_expansion'
-            times['native_attempt/' + kind].append(attempt['search_ms'])
+        for field in ('elapsed_ms','compute_ms','worker_process_cpu_ms'):
+            if field in row:times[field].append(row[field])
     report['reference_events'] = dict(events)
     report['reference_outcomes'] = {'/'.join(key): n for key, n in exits.items()}
-    report['reference_stages_ms'] = {k: distribution(v) for k, v in sorted(times.items())}
+    report['reference_timings_ms'] = {k: distribution(v) for k, v in sorted(times.items())}
     report['run_counts'] = summary['counts']
     report['map_scheduling'] = summary.get('map_scheduling')
     report['trace_loss'] = {name: json.loads((directory / (name + '.summary.json')).read_text())['dropped']
                             for name in ('timing', 'timing_input')}
+    if (directory / 'people.jsonl').is_file():
+        detection = defaultdict(list)
+        for row in rows(directory, 'people'):
+            timing = row.get('timing_s', {})
+            for field in ('detector','tracking','pipeline','input_to_detector'):
+                if field in timing:detection[field].append(1000*timing[field])
+        report['detection_tracking_ms'] = {name:distribution(values) for name,values in detection.items()}
     return report
 
 

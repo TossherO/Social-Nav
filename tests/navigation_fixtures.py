@@ -63,7 +63,7 @@ def mapped_scan(source, *, stamp=10., measured=None, position=(2., 2., 0.), poin
             state[observed == 100] = CURRENT_HIT
             if expiry is not None:
                 state[expiry[window] & (observed == -1)] = PENDING
-            return state, np.full(state.shape, time), np.empty((0, 3)), np.empty(0, np.int32)
+            return state, np.full(state.shape, time), np.empty((0, 3)), np.empty(0, np.int32), 0
         engine._update_cells = evidence
     pose = np.eye(4)
     pose[:3, 3] = position

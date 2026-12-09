@@ -83,6 +83,8 @@ class StaticEnvironmentMap:
         self.directory = Path(directory)
         self.ramp_polygons = ()
         self.passage_keepout_segments = ()
+        self.parking_polygons = ()
+        self.no_long_obstacle_polygons = ()
         self.manifest = yaml.safe_load((self.directory/'manifest.yaml').read_text())
         if (self.manifest.get('kind') != 'static_environment' or
                 self.manifest.get('time_scope') != 'offline_final_prior'):
@@ -147,6 +149,44 @@ class StaticEnvironmentMap:
         from .flat_map import FlatPrior
 
         return FlatPrior.prepare(self.navigation_snapshot)
+
+    def _region_mask(self, polygons):
+        from perception.visualization.edit_geometry import grid_polygon_mask
+
+        prior = self.flat_prior
+        mask = np.zeros(prior.occupancy.shape, bool)
+        for polygon in polygons:
+            mask |= grid_polygon_mask(mask.shape, prior.origin, prior.resolution, polygon)
+        return mask
+
+    @cached_property
+    def no_long_obstacle_mask(self):
+        if not self.no_long_obstacle_polygons:
+            return None
+        mask = self._region_mask(self.no_long_obstacle_polygons)
+        mask.flags.writeable = False
+        return mask
+
+    @cached_property
+    def parking_mask(self):
+        """Select only mapped occupancy with a surveyed floor in approved regions."""
+        if not self.parking_polygons:
+            return None
+        prior = self.flat_prior
+        mask = self._region_mask(self.parking_polygons)
+        layers = self.navigation_snapshot.layers
+        mask &= (prior.occupancy == 100) & prior.trusted & np.isfinite(prior.dates)
+        if 'manual_edit' in layers:
+            mask &= ~layers['manual_edit']
+        mask.flags.writeable = False
+        return mask
+
+    @cached_property
+    def parking_binding(self):
+        mask = self.parking_mask
+        if mask is None or not mask.any():
+            return None
+        return fingerprint(dict(window=self.navigation_window, mask_sha256=hashlib.sha256(mask.tobytes()).hexdigest()))
 
     def close(self):
         pass

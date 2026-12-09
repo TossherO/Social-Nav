@@ -69,7 +69,7 @@ people:
   max_tracks: 128
   # 场景截止时刻与整包跟踪数据源时间的最大间隔，单位为秒。
   max_observation_age_s: 0.5
-  # 单条行人轨迹距最后一次三维观测允许的最大年龄，单位为秒；规划和安全共用。
+  # 行人轨迹和近车行人记忆距最后一次三维观测的最大年龄，单位为秒。规划与安全共用。
   max_track_age_s: 1.2
   # 预测时域长度，单位为秒。
   horizon_s: 6.0
@@ -94,9 +94,9 @@ max_cells: 4000000
 # 路径采样点数上限。
 max_path_samples: 200000
 # 局部几何数据允许的最大年龄，单位为秒。
-max_geometry_age_s: 0.6
+max_geometry_age_s: 0.5
 # 地图关联结果允许的最大年龄，单位为秒。
-max_association_age_s: 0.6
+max_association_age_s: 0.5
 # 规划原生库路径。
 native_library: outputs/navigation/build/libsocial_nav_global_planner.so
 # Explicitly selected historical geometry, never current hardware confirmation.

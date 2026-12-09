@@ -165,17 +165,16 @@ class FootprintSearch:
         output=np.empty((min(50000,config['max_path_samples']),3),np.float64)
         stats=np.zeros(12,np.float64)
         settings = _score_settings(config)
-        began=time.perf_counter()
+        began=time.perf_counter() if self.profile else None
         options=int(self.cache_heuristic)|int(self.profile)*2
         count = self.call(self.context, cells, costs, clearance, *grid, start, point, yaw_mode, params,
                           settings, output, len(output), stats, options, motion)
-        native_wall_ms=(time.perf_counter()-began)*1000
         if count<0:raise RuntimeError('Native footprint search failed: '+str(count))
         reasons={0:None,1:'curvature_search_time_budget',2:'curvature_search_state_budget',
             3:'no_curvature_route',4:'invalid_search_start',5:'disconnected_search_region'}
-        detail=dict(reason=reasons[int(stats[6])],search_ms=float(stats[0]),native_call_wall_ms=native_wall_ms,
+        detail=dict(reason=reasons[int(stats[6])],
             expanded=int(stats[1]),states=int(stats[2]),
-            collision_checks=int(stats[3]),heuristic_ms=float(stats[4]),endpoint_connections_checked=int(stats[5]),
+            collision_checks=int(stats[3]),endpoint_connections_checked=int(stats[5]),
             motion_model='differential_straight_arc_and_rotation' if spin else 'finite_radius_straight_and_arc',
             allow_in_place_rotation=spin,allow_reverse=policy['allow_reverse'],
             state_resolution_m=max(snapshot.metadata['resolution'],params[7]),
@@ -187,7 +186,8 @@ class FootprintSearch:
             detail.update(search_radius_m=radius,min_turning_radius_m=min_radius)
         detail.update(heuristic_cache_supported=True, heuristic_cache_reused=bool(stats[10]), profiled=bool(self.profile))
         if self.profile:
-            detail.update(endpoint_connection_ms=float(stats[7]),motion_checks_ms=float(stats[8]),
+            detail.update(search_ms=float(stats[0]),native_call_wall_ms=(time.perf_counter()-began)*1000,
+                          heuristic_ms=float(stats[4]),endpoint_connection_ms=float(stats[7]),motion_checks_ms=float(stats[8]),
                           state_search_loop_ms=float(stats[9]))
         return (output[:count].copy() if count else None),detail
 

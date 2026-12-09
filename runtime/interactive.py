@@ -36,10 +36,14 @@ def session_inputs(config_path):
               coverage=str(resolve(config['coverage'])) if config.get('coverage') else None,
               catalog=str(resolve(config['catalog'])) if config.get('catalog') else None,
               ramp_regions=config.get('ramp_regions'),
+              parking_regions=config.get('parking_regions'),
+              no_long_obstacle_regions=config.get('no_long_obstacle_regions'),
               motion_profile=config.get('motion_profile'))
     if not Path(config['map'], 'COMPLETE').is_file():
         raise ValueError('Select a complete localization map')
-    asset = load_static_map(config['static_map'], config['catalog'], ramp_regions=config['ramp_regions'])
+    asset = load_static_map(config['static_map'], config['catalog'], ramp_regions=config['ramp_regions'],
+                            parking_regions=config['parking_regions'],
+                            no_long_obstacle_regions=config['no_long_obstacle_regions'])
     fingerprint = map_fingerprint(config['map'])
     if asset.manifest['source'].get('map_fingerprint') != fingerprint:
         raise ValueError('Static environment and localization map do not match')
@@ -281,6 +285,10 @@ def runtime_command(args, config, pose):
     if config.get('catalog'):command += ['--catalog', config['catalog']]
     for region in config.get('ramp_regions') or ():
         command += ['--ramp-region', region]
+    for region in config.get('parking_regions') or ():
+        command += ['--parking-region', region]
+    for region in config.get('no_long_obstacle_regions') or ():
+        command += ['--no-long-obstacle-region', region]
     if profile is not None:command += ['--motion-profile', profile]
     if args.live:
         command += ['--live']

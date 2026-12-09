@@ -57,7 +57,7 @@ class PersonObjectTests(unittest.TestCase):
     def test_mapper_expands_only_when_bound_to_time_valid_prior(self):
         config = dict(load_config(),window_m=4.)
         body = [[x,.05,-.35] for x in (-.13,-.06,-.01,.07)]
-        for predicted, future, expected in ((False,False,4),(False,True,3),(True,False,0)):
+        for predicted, future, expected in ((False,False,4),(False,True,3),(True,False,3)):
             with self.subTest(predicted=predicted,future=future):
                 def update_date(layers):
                     layers['last_observed'][20,20] = 11. if future else 1.
@@ -71,6 +71,7 @@ class PersonObjectTests(unittest.TestCase):
                 self.assertEqual(raw.metadata['dynamic_filter']['masked_points'],expected)
                 if expected:
                     self.assertEqual(observed_objects(raw)[0]['points'],expected)
+                    self.assertEqual(observed_objects(raw)[0].get('current_only',False),predicted)
                 else:
                     self.assertFalse(observed_objects(raw))
 

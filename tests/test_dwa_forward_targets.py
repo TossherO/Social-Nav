@@ -359,6 +359,18 @@ class DwaForwardTargetTests(unittest.TestCase):
         self.assertEqual(result['sampling']['choices'], [[0., 0.]])
         self.assertNotIn('progress_before_bounded_drift', result)
 
+    def test_bounded_drift_above_stopped_speed_only_adds_straight_minimum_target(self):
+        for gear in (1, -1):
+            with self.subTest(gear=gear):
+                self.controller.clear()
+                self.use_path([[2., 2., 0.], [2. + 1.4 * gear, 2., 0.]])
+                self.assertGreater(gear * self.command([.07 * gear, 0.])['velocity'][0], 0.)
+                evidence = dict(direction=gear, travel_m=.045, opposing_travel_m=.008,
+                                opposing_speed_error_mps=.005)
+                result = self.command([-.038 * gear, 0.], progress_before_bounded_drift=evidence)
+                self.assertEqual(result['sampling']['initial'], [-.038 * gear, 0.])
+                self.assertCountEqual(result['sampling']['choices'], [[0., 0.], [.10 * gear, 0.]])
+
     def test_restored_low_speed_target_still_requires_free_sweep(self):
         original = self.controller.sweep.check
 

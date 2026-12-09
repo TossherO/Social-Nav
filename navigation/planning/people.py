@@ -273,10 +273,11 @@ class PeopleModel:
         cutoff=float(points[-1,0]) if hard_until is None else min(float(hard_until),float(points[-1,0]))
         if not np.isfinite(cutoff) or cutoff<=0:raise ValueError('Invalid hard people horizon')
         times=np.unique(np.r_[points[:,0],cutoff,np.arange(0.,points[-1,0],self.config['sample_s'])])
-        poses,_=sample_trajectory(points,times)
         # Enclose each entire relative motion interval, including body rotation.
-        mid=(times[1:]+times[:-1])/2;body,_=sample_trajectory(points,mid)
-        person,radius=self.positions(start_time+mid)
+        mid=(times[1:]+times[:-1])/2
+        samples,_=sample_trajectory(points,np.r_[times,mid])
+        poses,body=samples[:len(times)],samples[len(times):]
+        person,_=self.positions(start_time+mid)
         endpoints,rad,parts=self.positions(start_time+times,components=True)
         distance=footprint_distances(body,person,geometry)
         relative=np.diff(poses[:,:2],axis=0)[:,None]-np.diff(endpoints,axis=0)

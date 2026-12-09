@@ -5,8 +5,8 @@ import math
 import numpy as np
 from numba import njit, types
 
-from .flat_map import (COLLISION_COLUMN_PAD_M, CURRENT_HIT, GROUND_DROP, LOCAL_FREE,
-                       RETAINED, _floor_projection, _readonly, _verification_settings)
+from .flat_map import (COLLISION_COLUMN_PAD_M, CURRENT_HIT, GROUND_DROP, LOCAL_FREE, PARKING_FREE,
+                       RETAINED, _floor_projection, _readonly, _verification_settings, parking_cleared)
 from .layers import MAP_EVIDENCE_LAYER, map_evidence_window
 from .navigation import STATIC_GROUND_TOLERANCE_M, navigation_geometry
 
@@ -190,8 +190,9 @@ def prepare_footprint_evidence(scene, asset):
         if not valid_manual.all():
             floor = np.where(valid_manual, floor, np.nan)
     state = (measured | manual).astype(np.uint8)
-    state |= (live == LOCAL_FREE).astype(np.uint8) << 1
-    hit = (model.occupancy[region] == 100) | (live == CURRENT_HIT) | (live == RETAINED) | (live == GROUND_DROP)
+    state |= ((live == LOCAL_FREE) | (live == PARKING_FREE)).astype(np.uint8) << 1
+    hit = ((model.occupancy[region] == 100) & ~parking_cleared(live)) | (
+        (live == CURRENT_HIT) | (live == RETAINED) | (live == GROUND_DROP))
     state |= hit.astype(np.uint8) << 2
     state.flags.writeable = False
     transform = np.asarray(meta['association']['map_from_local'])
