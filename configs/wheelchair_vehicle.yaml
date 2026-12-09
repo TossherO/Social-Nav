@@ -44,6 +44,8 @@ navigation_motion:
   max_reverse_deceleration_mps2: 0.50
   max_angular_acceleration_rps2: 0.40
   max_angular_deceleration_rps2: 1.00
+  # 12 月建图包实测匹配框设定的典型近距，仅用于选择停车姿态。
+  person_detection_typical_near_m: 1.35
 
 # 仅测速会话读取，路径相对于本档案。
 commissioning_profile: ../navigation/commissioning/wheelchair_tl_local.yaml

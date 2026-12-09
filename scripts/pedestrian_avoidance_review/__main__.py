@@ -4,6 +4,7 @@ import argparse
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from copy import deepcopy
+from dataclasses import asdict
 import hashlib
 import json
 import os
@@ -16,9 +17,12 @@ from navigation.control.vehicle import load_vehicle_profile
 from navigation.planning.backend import FootprintSearch, POSE_SEARCH_ABI
 from navigation.planning.inputs import load_config
 from navigation.planning.motion import load_motion_config, planning_motion_constraints
+from perception.environment.layers import load_config as load_environment_config
 
 from .near_simulation import CASES, COMFORT_CASES, REGRESSION, evaluate
-from .simulate import DT, PROFILE, ROOT, TRUTH_DT
+from .simulate import (BACKGROUND_COVERAGE, DEFAULT_SCAN_PATTERN, DENSE_SCAN_MAX_RAYS, DETECTION_COVERAGE,
+                       DT, FLOOR_Z, PROFILE, ROOT, SCAN_ASSOCIATION_AGE_S, SCAN_ASSOCIATION_DISTANCE_M,
+                       SCAN_AZIMUTH_STEP_DEG, SCAN_PATTERNS, TRACK_TIMEOUT_S, TRUTH_DT)
 
 
 REGRESSION_NAMES = {case.name for case in REGRESSION}
@@ -35,6 +39,10 @@ def sources():
     extensions = ('.py', '.yaml', '.json', *NATIVE_EXTENSIONS)
     production = sorted(path for path in (ROOT / 'navigation').rglob('*')
                         if path.suffix in extensions and path.is_file())
+    environment = ROOT / 'perception/environment'
+    production += [environment / name for name in ('flat_map.py', 'layers.py', 'context.py',
+                                                   'navigation.py', 'scene.py', 'person_objects.py',
+                                                   'obstacle_memory.py', 'configs/environment.yaml')]
     runners = ('__main__.py', 'simulate.py', 'near_simulation.py', 'replay_bags.py', 'near_recorded_window.py')
     return {**{str(path.relative_to(ROOT)): digest(path) for path in production},
             **{f'evaluation/{name}': digest(harness / name) for name in runners},
@@ -50,11 +58,11 @@ def save(path, payload):
 
 
 def simulation(job):
-    scenario, comfort, planning, motion, geometry, duration = job
+    scenario, comfort, planning, motion, geometry, duration, scan_pattern = job
     if comfort is not None:
         planning = deepcopy(planning)
         planning['people']['comfort'] = comfort
-    case = evaluate(scenario, planning, motion, geometry, duration)
+    case = evaluate(scenario, planning, motion, geometry, duration, scan_pattern=scan_pattern)
     case['group'] = 'regression' if scenario.name in REGRESSION_NAMES else 'representative'
     if comfort is not None:
         case.update(id=f'{scenario.name}@{comfort:g}', group='comfort', comfort=comfort,
@@ -95,13 +103,27 @@ def run(args):
                     control_dt_s=DT, truth_dt_s=TRUTH_DT, pose_library=str(library),
                     pose_library_abi=POSE_SEARCH_ABI, pose_library_sha256=digest(library),
                     profile_sha256=digest(PROFILE), configured_comfort=planning['people'].get('comfort'),
+                    simulated_sensors=dict(detection=asdict(DETECTION_COVERAGE),
+                                           background=asdict(BACKGROUND_COVERAGE),
+                                           track_timeout_s=TRACK_TIMEOUT_S,
+                                           scan_association_age_s=SCAN_ASSOCIATION_AGE_S,
+                                           scan_association_distance_m=SCAN_ASSOCIATION_DISTANCE_M,
+                                           base_from_lidar=geometry.base_from_lidar.tolist(),
+                                           pattern=args.scan_pattern,
+                                           max_rays=(DENSE_SCAN_MAX_RAYS if args.scan_pattern == 'dense'
+                                                     else load_environment_config()['max_rays']),
+                                           azimuth_step_deg=SCAN_AZIMUTH_STEP_DEG,
+                                           elevation_deg=SCAN_PATTERNS[args.scan_pattern],
+                                           flat_floor_z_m=FLOOR_Z,
+                                           scope='synthetic_first_returns_from_walls_floor_and_body_cylinders',
+                                           limitations='snapshot geometry without chassis occlusion, calibrated beam angles or multi-return'),
                     thread_limits={name: os.environ.get(name)
                                    for name in ('OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS')})
     dataset = dict(schema_version=2, metadata=metadata, scenarios=[])
     if args.suite in ('all', 'simulation'):
         selected = [case for case in CASES if not args.case or case.name in args.case]
-        jobs = [(case, None, planning, motion, geometry, args.duration) for case in selected]
-        jobs += [(case, value, planning, motion, geometry, args.duration)
+        jobs = [(case, None, planning, motion, geometry, args.duration, args.scan_pattern) for case in selected]
+        jobs += [(case, value, planning, motion, geometry, args.duration, args.scan_pattern)
                  for case in selected if args.case or case.name in COMFORT_CASES for value in args.comfort]
         if args.jobs == 1:
             dataset['scenarios'].extend(map(simulation, jobs))
@@ -130,6 +152,7 @@ def main():
     evaluate_cmd.add_argument('--out', required=True, type=Path)
     evaluate_cmd.add_argument('--suite', choices=('all', 'simulation', 'recorded'), default='all')
     evaluate_cmd.add_argument('--case', action='append', choices=[case.name for case in CASES])
+    evaluate_cmd.add_argument('--scan-pattern', choices=SCAN_PATTERNS, default=DEFAULT_SCAN_PATTERN)
     evaluate_cmd.add_argument('--comfort', action='append', type=float, default=[])
     evaluate_cmd.add_argument('--jobs', type=int, default=1)
     evaluate_cmd.add_argument('--duration', type=float, default=32.)

@@ -73,6 +73,8 @@ class ObservationInbox:
     def __init__(self,limit):
         self.limit=limit;self.grids=OrderedDict();self.records=OrderedDict();self.latest=None;self.cached=None
         self.people=deque(maxlen=64);self.current_key=None;self.current_scene=None
+        self.pending_evidence=deque(maxlen=limit)
+        self.evidence_key=None
 
     def _put(self,table,key,value):
         table[key]=value
@@ -81,6 +83,14 @@ class ObservationInbox:
     def clear(self):
         self.grids.clear();self.records.clear();self.people.clear()
         self.latest=self.cached=self.current_key=self.current_scene=None
+        self.pending_evidence.clear();self.evidence_key=None
+
+    def _queue_evidence(self):
+        if self.latest is not None:
+            key,people=self.selection()
+            if key!=self.evidence_key:
+                self.pending_evidence.append((key,self.latest,people))
+                self.evidence_key=key
 
     def push_grid(self,snapshot):
         m=snapshot.metadata
@@ -89,6 +99,7 @@ class ObservationInbox:
             if ([m[k] for k in ('session_id','generation','frame_id')]!=[old[k] for k in ('session_id','generation','frame_id')] or m['stamp_s']<old['stamp_s']):
                 self.clear()
         self.latest=snapshot;self._put(self.grids,m['snapshot_id'],snapshot)
+        self._queue_evidence()
 
     def push_record(self,record):
         key=record['input_fingerprint']
@@ -109,6 +120,7 @@ class ObservationInbox:
     def push_people(self,people,clock):
         people=copy.deepcopy(people);people['clock_domain']=clock
         self.people.append((people,fingerprint(people)))
+        self._queue_evidence()
 
     def selection(self):
         if self.latest is None:raise ValueError('current_grid_unavailable')
@@ -173,7 +185,7 @@ class ShadowSafety:
         with self.lock:self.inbox.push_record(record)
 
     def push_people(self,people):
-        with self.lock:self.inbox.push_people(people,self.clock_domain)
+        with self.lock:self.inbox.push_people(people,self.clock_domain);self.wake.set()
 
     def push_state(self,row,*,mono=None):
         with self.lock:
@@ -215,23 +227,46 @@ class ShadowSafety:
             key,people=self.inbox.selection();snapshot=self.inbox.latest;grid_received=self.grid_received
             scene=self.inbox.current_scene if key==self.inbox.current_key else None
         if scene is None:
-            scene=planning_scene(snapshot,clock_domain=self.clock_domain,settings=self.scene_settings,people=people)
-            if self.execution and self.asset is not None and snapshot.metadata.get('navigation_fusion'):
-                # The static support proof depends on the grid, not on vehicle
-                # velocity. Do the cold projection before taking the pose
-                # snapshot: localization may advance while it runs. The gate
-                # still checks the actual bindings and ages at decision time.
-                from perception.environment.navigation import navigation_geometry
-                try:
-                    navigation_geometry(scene,asset=self.asset,check_asset=True,include_people=False)
-                except (ValueError,KeyError,TypeError) as error:
-                    raise ValueError('scene_binding_invalid') from error
+            scene=self._build_scene(snapshot,people)
         with self.lock:
             if self.inbox.selection()[0]==key:
                 self.inbox.current_key,self.inbox.current_scene=key,scene
             # A newer selection is handled by the gate's bounded recheck below.
             rows=list(self.rows);state_received=self.state_received
         return scene,key,rows,grid_received,state_received
+
+    def _build_scene(self,snapshot,people):
+        scene=planning_scene(snapshot,clock_domain=self.clock_domain,settings=self.scene_settings,people=people)
+        if self.execution and self.asset is not None and snapshot.metadata.get('navigation_fusion'):
+            # Validate static support before capturing the latest motion feedback.
+            from perception.environment.navigation import navigation_geometry
+            try:
+                navigation_geometry(scene,asset=self.asset,check_asset=True,include_people=False)
+            except (ValueError,KeyError,TypeError) as error:
+                raise ValueError('scene_binding_invalid') from error
+        return scene
+
+    def _observe_pending_people(self,guard,now):
+        with self.lock:
+            pending=tuple(item for item in self.inbox.pending_evidence if item[1].metadata['stamp_s']<=now)
+            still_future=tuple(item for item in self.inbox.pending_evidence if item[1].metadata['stamp_s']>now)
+            self.inbox.pending_evidence.clear()
+            self.inbox.pending_evidence.extend(still_future)
+        for key,snapshot,people in pending:
+            if now-snapshot.metadata['stamp_s']>self.planning['max_geometry_age_s']:
+                continue
+            if not (guard._near_people.has_history or (people or {}).get('tracks') or snapshot.metadata.get('person_objects')):
+                continue
+            try:
+                scene=self._build_scene(snapshot,people)
+                guard.observe_people(scene,now=now,clock_domain=self.clock_domain)
+            except (ValueError,KeyError,TypeError):
+                # Only a verified observation can change retained evidence.
+                # The active-motion path separately rejects an invalid current scene.
+                continue
+            with self.lock:
+                if self.inbox.latest is snapshot and self.inbox.selection()[0]==key:
+                    self.inbox.current_key,self.inbox.current_scene=key,scene
 
     def prepare_commissioning(self,value,*,vehicle_limits=None):
         from navigation.control.commissioning import CommissioningWindow
@@ -366,8 +401,12 @@ class ShadowSafety:
                 reason=self.clock.update(now,mono)
                 if reason=='clock_reversed':
                     self.active_goal=None;self.packet=None;self.last_packet=None;self.rows.clear()
+                    self.inbox.clear()
+                    guard._near_people.clear()
                     if self.commissioning_window is not None:self.commissioning_window.stop()
                 if reason:raise ValueError(reason)
+            self._observe_pending_people(guard,now)
+            with self.lock:
                 if self.barrier:
                     reason=self.barrier;self.barrier=None;raise ValueError(reason)
                 if self.emergency:raise ValueError('emergency_stop')
@@ -451,6 +490,8 @@ class ShadowSafety:
                     check=gate.get('check'),people_check=gate.get('people_check'),
                     motion_uncertainty_margin_m=gate.get('motion_uncertainty_margin_m'),motion_sweep=gate.get('motion_sweep'),
                     velocity_filter=gate.get('velocity_filter'),dynamic_geometry=gate.get('dynamic_geometry'))
+                if 'near_people' in gate:
+                    out['near_people']=gate['near_people']
                 out.pop('ramp_speed', None)
                 if 'ramp_speed' in gate:
                     out['ramp_speed'] = gate['ramp_speed']

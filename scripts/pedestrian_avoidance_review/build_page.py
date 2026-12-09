@@ -65,12 +65,16 @@ def frame_pairs(old, new, kind):
             matching(left, right, fields)
         old, new = old[:len(new)], new[:len(old)]
     joined = {}
+    side_fields = ('result', 'observation') if kind == 'simulation' else ('result',)
     for label, frames in (('baseline', old), ('updated', new)):
         for frame in frames:
-            primary = joined.setdefault(frame['t'], {key: value for key, value in frame.items() if key != 'result'})
+            primary = joined.setdefault(frame['t'], {key: value for key, value in frame.items()
+                                                     if key not in side_fields})
             sample = dict(frame['result'])
             if frame['people'] != primary['people']:
                 sample['people'] = frame['people']
+            if kind == 'simulation' and 'observation' in frame:
+                sample['observation'] = frame['observation']
             primary[label] = sample
     return [joined[stamp] for stamp in sorted(joined)]
 
@@ -150,6 +154,10 @@ def compare(before, after, out):
                    and name != 'evaluation/__main__.py'))
     previous = {case['id']: case for case in baseline['scenarios']}
     current = {case['id']: case for case in updated['scenarios']}
+    if any(case['kind'] == 'simulation' for scenarios in (previous, current) for case in scenarios.values()):
+        missing = object()
+        if old.get('simulated_sensors', missing) != new.get('simulated_sensors', missing):
+            raise ValueError('Paired evidence differs in simulated_sensors')
     if previous.keys() != {case['id'] for case in current.values() if case.get('group') != 'comfort'}:
         raise ValueError('Before and after must contain matching base scenarios')
     cases = []

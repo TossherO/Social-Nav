@@ -12,7 +12,7 @@ from tests.navigation_fixtures import bundle, dwa_fixture, dwa_inputs, mapped_sc
 
 class DeviceBoundaryTests(unittest.TestCase):
 
-    def test_dwa_adapter_packs_risk_and_reads_baseline_for_tracked_people(self):
+    def test_dwa_adapter_packs_geometric_scores_without_transferring_people(self):
         import torch
         from navigation.control.device import DeviceDwaBatch
         from navigation.control.dwa import DwaController
@@ -28,18 +28,14 @@ class DeviceBoundaryTests(unittest.TestCase):
         batch._kernel_begin, batch._kernel_end, batch._result_ready=Mock(),Mock(),Mock()
 
         def predict(*args):
-            fields, people_count, polygon, vertices, steps=args[16:21]
-            self.assertEqual(people_count, len(model.tracks))
-            self.assertEqual(bool(fields and polygon and vertices), bool(people_count))
-            self.assertEqual(steps,len(risk_time)-1)
-            parameters=(C.c_double*32).from_address(args[5])
-            self.assertEqual(parameters[26],risk_time[-1])
-            self.assertEqual(parameters[31],forecast_progress)
+            self.assertEqual(len(args),16)
+            parameters=(C.c_double*26).from_address(args[5])
+            self.assertEqual(parameters[7],controller.settings['prediction_s'])
             raster=screening_grid if screening_grid is not None else grid
             cells=np.ctypeslib.as_array((C.c_int8*raster.layers['occupancy'].size).from_address(args[6]))
             np.testing.assert_array_equal(cells,raster.layers['occupancy'].ravel())
-            output=np.ctypeslib.as_array((C.c_double*4).from_address(args[22]))
-            output[:]=[3.,1.,np.inf,0.]
+            output=np.ctypeslib.as_array((C.c_double*2).from_address(args[13]))
+            output[:]=[3.,np.inf]
             return 0
 
         batch._predict=predict
@@ -49,22 +45,19 @@ class DeviceBoundaryTests(unittest.TestCase):
         with patch('torch.cuda.current_stream',return_value=stream):
             for scene in (bundle(),tracked_scene([track()])):
                 model=controller._model(scene)
-                risk_time=controller.risk_times(1.7 if model.tracks else None)
                 grid,_,dynamic=model.navigation_grid(scene)
                 layers={key:torch.tensor(value) for key,value in grid.layers.items()}
                 batch.bind(SimpleNamespace(metadata=scene.geometry.metadata,consume=lambda:layers))
-                forecast_progress=.4 if model.tracks else 0.
                 screening_grid=None
                 if model.tracks:
                     cells=grid.layers['occupancy'].copy()
                     cells[0,0]=100
                     screening_grid=GridSnapshot(grid.metadata,{'occupancy':cells})
-                ranked,rejected,baseline=batch.evaluate(
-                    controller,scene,model,[],grid,dynamic,choices,start,np.zeros(2),path,segments(path),0.,
-                    risk_time=risk_time,forecast_progress=forecast_progress,screening_grid=screening_grid)
+                ranked,rejected=batch.evaluate(
+                    controller,scene,grid,dynamic,choices,start,np.zeros(2),path,segments(path),0.,
+                    screening_grid=screening_grid)
                 self.assertEqual(ranked,[(3.,0,None)])
                 self.assertEqual(rejected,1)
-                self.assertEqual(baseline,{0:1.} if model.tracks else {})
                 np.testing.assert_array_equal(batch.navigation_occupancy.numpy(),grid.layers['occupancy'])
 
     def test_directional_dwa_device_integrates_both_speed_signs_and_reversals(self):
@@ -110,8 +103,8 @@ class DeviceBoundaryTests(unittest.TestCase):
                 start = np.array([2., 2., .15])
                 path = np.array([start, [3., 2., .2]])
                 choices = np.array(targets)
-                ranked, rejected, _ = batch.evaluate(
-                    controller, scene, model, [], grid, dynamic, choices, start,
+                ranked, rejected = batch.evaluate(
+                    controller, scene, grid, dynamic, choices, start,
                     np.asarray(initial), path, segments(path), 0.,
                 )
                 self.assertEqual(rejected, 0)
@@ -239,12 +232,13 @@ class DeviceBoundaryTests(unittest.TestCase):
                 with torch.cuda.stream(torch.cuda.Stream(priority=-1)):
                     b=gpu.command(request,scene,feedback,reference,now=10.03,clock_domain='synthetic')
                 self.assertEqual(a['status'],b['status'])
+                self.assertEqual(a.get('trajectory_ranking'),b.get('trajectory_ranking'))
                 np.testing.assert_allclose(a['velocity'],b['velocity'],atol=1e-10)
                 np.testing.assert_allclose(
                     [[row[key] for key in ('index','cost','without_people')] for row in a['sampling']['scores']],
                     [[row[key] for key in ('index','cost','without_people')] for row in b['sampling']['scores']],atol=1e-10,rtol=0.)
-        self.assertGreater(metrics.summary()['transfer_bytes']['h2d:dwa_risk_fields'],0)
-        self.assertGreater(metrics.summary()['transfer_bytes']['h2d:dwa_groups'],0)
+        self.assertNotIn('h2d:dwa_risk_fields',metrics.summary()['transfer_bytes'])
+        self.assertNotIn('h2d:dwa_groups',metrics.summary()['transfer_bytes'])
         self.assertGreater(metrics.summary()['transfer_bytes']['d2h:dwa_candidate_summaries'],0)
 
     def test_flat_map_device_upload_and_explicit_partial_export(self):

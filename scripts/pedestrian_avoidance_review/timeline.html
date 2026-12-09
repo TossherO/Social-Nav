@@ -24,6 +24,8 @@ canvas{width:100%;height:clamp(270px,36vw,540px);display:block;background:#dae1e
 .status strong{color:#233f42;font-size:14px}.status p{margin:0;overflow-wrap:anywhere}
 .legend{display:flex;gap:12px 20px;flex-wrap:wrap;padding:11px 15px;border:1px solid var(--line);border-top:0;border-radius:0 0 12px 12px;background:#f7faf7;color:var(--muted);font-size:12px}
 .legend span{display:inline-flex;align-items:center;gap:6px}.dot{width:10px;height:10px;border-radius:50%;display:inline-block;background:#205977}
+.truth-dot{background:#d4dde4;border:1px solid #374954}.measured-dot{background:#205977}.coasting-dot{background:#9a4c15}
+.legend [hidden]{display:none}
 .line,.dash{width:19px;border-top:3px solid #007668;display:inline-block}.dash{border-color:#585a6c;border-top-style:dashed}.ellipse{border:1px solid #276490;background:#82abc858;border-radius:50%;height:12px;width:18px;display:inline-block}
 .tile{width:11px;height:11px;border:1px solid #8fa3a8;display:inline-block}.obstacle{background:#4f6571}.unknown{background:#dae1e4}.free{background:#f5f8f8}
 .lower{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.05fr);gap:22px;margin-top:22px;align-items:start}
@@ -61,7 +63,11 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:.5em 0 0;background:#eaf0
     <article class="panel"><h2>改造后</h2><canvas id="updated" aria-label="改造后地图"></canvas><div class="status" id="updated-status"></div></article>
   </section>
   <div class="legend">
-    <span><i class="dot"></i>行人及近 2.5 秒轨迹</span><span><i class="ellipse"></i>选定时距的 90% 模型预测区域，仅供显示</span>
+    <span id="recorded-person-legend"><i class="dot"></i>行人及近 2.5 秒轨迹</span>
+    <span id="truth-person-legend" hidden><i class="dot truth-dot"></i>行人真值及近 2.5 秒轨迹</span>
+    <span id="measured-person-legend" hidden><i class="dot measured-dot"></i>本检测包有实测的模型位置</span>
+    <span id="historical-person-legend" hidden><i class="dot coasting-dot"></i>只靠历史的模型位置</span>
+    <span><i class="ellipse"></i>选定时距的 90% 模型预测区域，仅供显示</span>
     <span><i class="dash"></i>参考路径</span>
     <span><i class="line"></i>速度建议对应的轨迹</span>
     <span><i class="tile obstacle"></i>占据</span><span><i class="tile free"></i>自由</span><span><i class="tile unknown"></i>未知</span>
@@ -106,19 +112,10 @@ const reasonLabels = {
   geometry_future_or_stale:'地图与控制周期时效不符',
   reference_join_opposite_measured_motion:'记录运动方向与参考接入相反',
   reference_join_outside_short_connection:'参考超出短距接入范围',
-  retain:'继续沿当前参考', selected:'已选侧向引导', active:'正在沿侧向引导前进',
-  completed:'已回到原参考', blocked:'局部引导受阻',
-  direct_clear:'直行可用', validated:'已重新检查引导',
-  yield_to_stop:'让行并停稳', yield_at_lower_speed:'沿当前参考降速让行',
-  crossing_wait:'等待横穿行人通过', awaiting_side_comparison:'等待侧向可行性比较',
-  people_outside_corridor:'行人在通行走廊外', insufficient_reference:'参考长度不足',
-  person_coasting:'行人观测处于短时外推', person_velocity_unknown:'缺少行人速度',
-  no_feasible_corridor:'未找到可行的局部通行走廊', no_feasible_side:'未找到可行的侧向引导',
-  no_people:'本帧无需行人引导', rejoined:'已接回参考',
-  person_conflict_on_selected_side:'当前侧向引导存在行人冲突',
-  person_observation_missing:'缺少当前行人观测',
-  outside_entry_tolerance:'车姿超出侧向引导的接入范围',
-  tracking_error:'车体偏离侧向引导', reference_changed:'上游参考已变化'
+  predicted_people_collision:'预计车体与行人发生接触',
+  retained_people_collision:'车体扫掠进入失视行人的保留区域',
+  near_people_evidence_budget_exceeded:'近处未解除的人体占据超过处理容量',
+  waiting_for_person:'等待行人通行'
 };
 let scenario, index = 0, timer = null, view;
 const pictureCache = new Map();
@@ -160,6 +157,9 @@ function selectScenario() {
   index = Math.max(0, representative);
   view = bounds();
   const isBag = scenario.kind === 'bag';
+  const isSimulation = scenario.kind === 'simulation';
+  get('recorded-person-legend').hidden = isSimulation;
+  for (const name of ['truth', 'measured', 'historical']) get(name+'-person-legend').hidden = !isSimulation;
   get('mode').textContent = isBag ? '真实录包 · 同一记录车姿下重算生产局部控制'
     : scenario.kind === 'recorded' ? '真实道路与行人 · 仿真反馈半闭环'
     : '闭环仿真 · 分别应用各自的安全输出';
@@ -167,7 +167,7 @@ function selectScenario() {
   get('limits').textContent = isBag
     ? '录包车姿和行人继续按源时间前进。两侧轨迹是各自的建议，无法据此测得改造后实际最小人距或抵达情况。90% 椭圆来自当前帧的高斯分布，表示位置模型分散程度。'
     : scenario.kind === 'recorded' ? '两侧车体随各自控制指令变化。灰色虚线框是原录包车姿。底图显示录包栅格，控制器按已验证的导航几何检查。输入仍来自原录包视角，遮挡和探测范围沿用录制证据。'
-    : '轨迹和间距取决于仿真车辆及行人模型。90% 椭圆表示模型分散程度。缺少协方差时，仅绘制预测中心或占据位置。';
+    : '人物编号来自仿真真值，用于查看接触与观测记录。匿名背景回波只显示数量。90% 椭圆表示模型分散程度。';
   const inventory = scenario.inventory;
   const densityText = inventory ? Object.entries(inventory).filter(([k]) => k.startsWith('density_'))
     .map(([k,v]) => `${k.slice(8)} ${v} 帧`).join('　') +
@@ -223,8 +223,7 @@ function circle(context, xy, radius, fill, stroke=null) {
   if (stroke) { context.strokeStyle = stroke; context.lineWidth = 1; context.stroke(); }
 }
 
-function appearance(context, project, scale, person, horizon) {
-  const xy = person.xy;
+function forecast(context, project, scale, person, horizon, origin, color) {
   const predict = (person.forecasts || []).find(f => Math.abs(f.h - horizon) < .02);
   if (horizon && predict) {
     if (predict.cov) {
@@ -242,14 +241,32 @@ function appearance(context, project, scale, person, horizon) {
       context.lineWidth = 1;
       context.stroke();
     }
-    path(context, project, [xy, predict.xy], '#37769a', 1, [3, 3]);
-    circle(context, project(predict.xy), 2.5, '#286691');
+    path(context, project, [origin, predict.xy], color, 1, [3, 3]);
+    circle(context, project(predict.xy), 2.5, color);
   }
-  circle(context, project(xy), Math.max(3, (person.radius || .22)*scale), '#205977cf', '#ebf4f7');
-  const x = project(xy);
+}
+
+function modelEvidence(person, observation) {
+  if (!observation?.detections || observation.measured == null) return 'unknown';
+  if (Object.prototype.hasOwnProperty.call(observation.measured, String(person.id))) return 'measured';
+  return person.forecasts?.length ? 'historical' : 'none';
+}
+
+function appearance(context, project, scale, person, horizon, isSimulation, observation) {
+  const position = project(person.xy);
+  if (!isSimulation) forecast(context, project, scale, person, horizon, person.xy, '#37769a');
+  circle(context, position, Math.max(3, (person.radius || .22)*scale),
+    isSimulation ? '#d4dde4ba' : '#205977cf', isSimulation ? '#374954' : '#ebf4f7');
   context.fillStyle = '#153d52';
   context.font = '11px system-ui';
-  context.fillText(String(person.id), x[0]+7, x[1]-7);
+  context.fillText(String(person.id), position[0]+7, position[1]-7);
+  if (!isSimulation) return;
+  const origin = person.forecasts?.find(prediction => prediction.h === 0)?.xy;
+  if (!origin) return;
+  const source = modelEvidence(person, observation);
+  const color = source === 'measured' ? '#205977' : source === 'historical' ? '#9a4c15' : '#52696a';
+  forecast(context, project, scale, person, horizon, origin, color);
+  circle(context, project(origin), 4, color, '#fff');
 }
 
 function paintMap(context, project, frame, scale) {
@@ -304,13 +321,15 @@ function drawMap(key, frame) {
   const project = point => [width/2 + (point[0]-(x0+x1)/2)*scale, height/2 - (point[1]-(y0+y1)/2)*scale];
   paintMap(context, project, frame, scale);
   const current = frame[key];
-  const people = current?.people || frame.people || [];
+  const isSimulation = scenario.kind === 'simulation';
+  const people = isSimulation && !current ? [] : current?.people || frame.people || [];
   const start = Math.max(0, index - 100);
   const history = scenario.frames.slice(start,index+1).filter(item => frame.t-item.t <= 2.5);
   const vehicleTrail = [];
   const personTrails = new Map(people.map(person => [JSON.stringify(person.identity || person.id), []]));
   for (const past of history) {
     const variant = past[key];
+    if (isSimulation && !variant) continue;
     if (variant?.pose) vehicleTrail.push(variant.pose);
     for (const person of variant?.people || past.people || []) {
       personTrails.get(JSON.stringify(person.identity || person.id))?.push(person.xy);
@@ -324,7 +343,7 @@ function drawMap(key, frame) {
     path(context, project, vehicle(scenario.footprint, frame.recorded_pose), '#526467', 1.4, [4,3], true);
   }
   const horizon = Number(get('horizon').value);
-  for (const person of people) appearance(context, project, scale, person, horizon);
+  for (const person of people) appearance(context, project, scale, person, horizon, isSimulation, current?.observation);
   if (current?.pose) {
     const polygon = current.footprint_world || vehicle(scenario.footprint, current.pose);
     path(context, project, polygon, colors[key], 2.3, [], true, colors[key] + '40');
@@ -345,6 +364,42 @@ function drawMap(key, frame) {
   context.stroke();
 }
 
+function simulationDiagnostics(card, current, people) {
+  const observation = current.observation;
+  const groups = {measured:[], historical:[], none:[], unknown:[]};
+  for (const person of people) groups[modelEvidence(person, observation)].push(person.id);
+  const sensing = document.createElement('p');
+  const groupsText = [
+    ['measured', '本包实测'], ['historical', '仅历史预测'],
+    ['none', '本包未测且无预测'], ['unknown', '检测证据未知']
+  ].filter(([key]) => groups[key].length)
+    .map(([key, title]) => `${title} ${groups[key].join('、')}`);
+  const echoCount = observation?.echo_count, matchedCount = observation?.matched_echo_count;
+  const anonymous = observation?.scan && Number.isInteger(echoCount) && Number.isInteger(matchedCount)
+    && matchedCount >= 0 && matchedCount <= echoCount
+    ? echoCount - matchedCount : '未知';
+  const sourceStamp = observation?.scan?.capture_s;
+  const scan = Number.isFinite(sourceStamp) ? `（${numeric(sourceStamp)} s 采集）` : '';
+  sensing.textContent = [...groupsText, `匿名背景回波 ${anonymous}${scan}`].join('　');
+  card.append(sensing);
+
+  const command = document.createElement('p');
+  const speed = current.applied_command;
+  const issued = current.command_timing;
+  const appliedText = Number.isFinite(current.applied_command_effective_s)
+    ? `（${numeric(current.applied_command_effective_s)} s 生效）`
+    : current.applied_command_issue_s === null ? '（初始输入）' : '（生效时刻未知）';
+  const applied = Number.isFinite(speed?.[0]) && Number.isFinite(speed?.[1])
+    ? `生效指令 ${numeric(speed[0])} m/s · ${numeric(speed[1])} rad/s ${appliedText}` : '生效指令未知';
+  let timing = '本帧下发时间未知';
+  if (Number.isFinite(issued?.issued_s)) {
+    const result = Number.isFinite(issued.applied_s) ? `${numeric(issued.applied_s)} s 生效` : '运行结束前未记录生效';
+    timing = `本帧指令 ${numeric(issued.issued_s)} s 下发，${result}`;
+  }
+  command.textContent = `${applied}　${timing}`;
+  card.append(command);
+}
+
 function status(key, frame) {
   const card = get(key+'-status');
   card.replaceChildren();
@@ -357,17 +412,17 @@ function status(key, frame) {
   const velocity = current.command || current.velocity || [];
   const work = `速度候选 ${textValue(current.candidates)}　`;
   const performance = document.createElement('p');
-  const output = current.command ? '安全指令' : '控制建议';
-  performance.textContent = `${output} ${numeric(velocity[0])} m/s · ${numeric(velocity[1])} rad/s　${work}耗时 ${numeric(current.ms)} ms`;
+  const isSimulation = scenario.kind === 'simulation';
+  const output = current.command ? (isSimulation ? '下发指令' : '安全指令') : '控制建议';
+  const outputText = isSimulation && !current.command
+    ? '下发指令未知' : `${output} ${numeric(velocity[0])} m/s · ${numeric(velocity[1])} rad/s`;
+  performance.textContent = `${outputText}　${work}耗时 ${numeric(current.ms)} ms`;
   if (current.command && current.velocity) performance.textContent += `　反馈 ${numeric(current.velocity[0])} m/s`;
   card.append(performance);
-  const guidance = current.guidance;
-  if (guidance) {
+  if (isSimulation) simulationDiagnostics(card, current, current.people || frame.people || []);
+  if (current.guidance?.reason) {
     const details = document.createElement('p');
-    const reasons = new Set([guidance.status, guidance.reason].filter(Boolean).map(translate));
-    if (guidance.side) reasons.add(guidance.side > 0 ? '左侧' : '右侧');
-    if (Number.isFinite(guidance.speed_limit_mps)) reasons.add(`限速 ${numeric(guidance.speed_limit_mps)} m/s`);
-    details.textContent = [...reasons].join(' · ');
+    details.textContent = translate(current.guidance.reason);
     card.append(details);
   }
   const safety = document.createElement('p');
@@ -422,6 +477,19 @@ function render() {
     status(key, frame);
   }
   drawSpeed(frame);
+  if (scenario.kind === 'simulation') {
+    get('evidence').textContent = JSON.stringify(Object.fromEntries(controls.map(key => {
+      const current = frame[key];
+      return [key, current ? {
+        observation:current.observation ?? null, issued_command:current.command ?? null,
+        issued_command_timing:current.command_timing ?? null, applied_command:current.applied_command ?? null,
+        applied_command_issue_s:current.applied_command_issue_s ?? null,
+        applied_command_effective_s:current.applied_command_effective_s ?? null,
+        controller_timing_ms:current.timing_ms, guidance:current.guidance
+      } : null];
+    })), null, 2);
+    return;
+  }
   get('evidence').textContent = JSON.stringify({
     source_stamp_s:frame.source_stamp_s, scene_stamp_s:frame.scene_stamp_s,
     scene_binding:frame.scene_binding, packet_binding:frame.packet_binding,

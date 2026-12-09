@@ -134,7 +134,13 @@ class DwaShadowController(_ShadowOutput):
         if scene is None:reason=reason or 'observation_unavailable'
         proposal=feedback=diagnostic=None
         commissioning_fields = {} if self.commissioning is None else {'commissioning_token': self.commissioning.plan.token}
-        if reason:self.clear()
+        if reason:
+            if reason=='clock_reversed':
+                self.controller._near_people.clear()
+            elif scene is not None and self.commissioning is None:
+                try:self.controller.observe_people(scene,now=now,clock_domain=clock_domain)
+                except (ValueError,KeyError,TypeError):pass
+            self.clear()
         else:
             feedback=observed_feedback(rows,scene,self.geometry,self.motion,now=now,
                                        continuation_evidence=self.commissioning is None)

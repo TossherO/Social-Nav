@@ -128,6 +128,10 @@ def load_motion_config(path=None, *, profile=None, live=False):
         # Older differential-drive profiles also recorded a search radius.
         cfg.pop('min_turning_radius_m', None)
     if cfg.get('collision_backend','cpu') not in ('cpu','cuda'):raise ValueError('Unknown collision backend')
+    near_range = cfg.get('person_detection_typical_near_m')
+    if 'person_detection_typical_near_m' in cfg and (
+            type(near_range) not in (int, float) or not math.isfinite(near_range) or near_range <= 0.):
+        raise ValueError('Expected a positive finite person_detection_typical_near_m')
     validate_directional_rates(cfg)
     for k,v in cfg.items():
         if k not in ('model','parameters_assumed','allow_reverse','allow_in_place_rotation','performance_reference','performance_profile','parameter_provenance','collision_backend','collision_library'):

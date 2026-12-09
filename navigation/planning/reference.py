@@ -80,8 +80,8 @@ def control_planning_observation(packet, scene, max_age_s):
     status,kind='unknown',None
     if proposal.get('reference_replan_required'):
         kind='reference_join_failed'
-    elif proposal.get('yielding_to_person') or (complete and (reason=='predicted_people_collision' or
-            reason=='no_admissible_velocity' and rejects=={'predicted_people_collision'})):
+    elif proposal.get('yielding_to_person') or (complete and (reason in ('predicted_people_collision','retained_people_collision') or
+            reason=='no_admissible_velocity' and rejects and rejects<={'predicted_people_collision','retained_people_collision'})):
         kind='waiting_for_person'
     elif reason=='no_admissible_velocity' and complete and rejects:
         if rejects=={'sweep_occupied'}:kind='local_control_blocked'

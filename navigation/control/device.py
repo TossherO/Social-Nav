@@ -9,8 +9,8 @@ import numpy as np
 from navigation.kinematics import DIRECTIONAL_RATE_AXES, motion_rates
 
 
-_SCORE_BYTES = 2 * np.dtype(np.float64).itemsize
-DWA_PREDICTION_SYMBOL = 'sn_dwa_predict_timed_trajectory_risk'
+_SCORE_BYTES = np.dtype(np.float64).itemsize
+DWA_PREDICTION_SYMBOL = 'sn_dwa_predict_trajectory'
 
 
 def _pointer(tensor):
@@ -42,8 +42,6 @@ class DeviceDwaBatch:
             C.c_void_p, C.c_int, C.c_void_p, C.c_void_p, C.c_int,  # targets, path, arc
             C.c_void_p, C.c_void_p, C.c_void_p, C.c_int, C.c_int,  # state, map, shape
             C.c_void_p, C.c_int,                                  # footprint
-            C.c_void_p, C.c_void_p, C.c_int, C.c_void_p,          # group motion, links, count, settings
-            C.c_void_p, C.c_int, C.c_void_p, C.c_int, C.c_int,    # risk fields, tracks, polygons, vertices, steps
             C.c_void_p, C.c_void_p,                               # poses, scores
             C.c_int, C.c_void_p,                                  # steps, stream
         ]
@@ -79,18 +77,12 @@ class DeviceDwaBatch:
         offset = 0
         views = []
 
-        # Float64 arrays and two-column int32 group pairs both occupy multiples
-        # of eight bytes, so every subsequent float64 view remains aligned.
         for (reason, _), array in zip(items, arrays):
-            if array.dtype == np.float64:
-                dtype = self.torch.float64
-            elif array.dtype == np.int32:
-                dtype = self.torch.int32
-            else:
+            if array.dtype != np.float64:
                 raise ValueError('Unexpected native DWA input dtype')
             end = offset + array.nbytes
             raw[offset:end] = array.view(np.uint8).reshape(-1)
-            views.append(device[offset:end].view(dtype).view(array.shape))
+            views.append(device[offset:end].view(self.torch.float64).view(array.shape))
             offset = end
             if self.metrics:
                 self.metrics.transfer('h2d', array.nbytes, reason)
@@ -99,7 +91,7 @@ class DeviceDwaBatch:
         return views
 
     @staticmethod
-    def _parameters(controller, grid, model, start, initial, progress, now, forecast_progress, risk_duration):
+    def _parameters(controller, grid, start, initial, progress):
         """Keep the flat double layout in sync with native/dwa.cu's q fields."""
         motion = controller.motion
         settings = controller.settings
@@ -116,14 +108,11 @@ class DeviceDwaBatch:
                 'path_weight', 'progress_weight', 'heading_weight',
                 'change_weight', 'clearance_weight',
             )],
-            now - model.origin,
+            0.,
             forward_down, reverse_up, reverse_down, angular_down,
             any(key in motion for key in DIRECTIONAL_RATE_AXES),
-            risk_duration, settings['people_risk_join_distance_m'], settings['people_risk_join_yaw_rad'],
-            controller.goal_settings['goal_position_tolerance_m'], settings['lookahead_m'],
-            forecast_progress,
         ].astype(np.float64)
-        if len(parameters) != 32:
+        if len(parameters) != 26:
             raise RuntimeError('Invalid DWA native parameter layout')
         return parameters
 
@@ -136,7 +125,7 @@ class DeviceDwaBatch:
 
         raw = host.numpy()
         score_bytes = count * _SCORE_BYTES
-        scores = raw[:score_bytes].view(np.float64).reshape(count, 2)
+        scores = raw[:score_bytes].view(np.float64)
         if self.metrics:
             self.metrics.transfer(
                 'd2h', scores.nbytes, 'dwa_candidate_summaries'
@@ -146,9 +135,7 @@ class DeviceDwaBatch:
             )
         return scores
 
-    def evaluate(self, controller, scene, model, groups, grid, dynamic, choices,
-                 start, initial, path, prepared, progress, *, now=None, forecast_progress=0.,
-                 risk_time=None, screening_grid=None):
+    def prepare_geometry(self, scene, grid, dynamic):
         import torch
 
         if (self.snapshot is None or
@@ -171,6 +158,13 @@ class DeviceDwaBatch:
             clearance=None
             if self.metrics is not None:self.metrics.transfer('h2d',values.nbytes,'dwa_person_fallback_grid')
         self.navigation_occupancy = occupancy
+        return occupancy, clearance
+
+    def evaluate(self, controller, scene, grid, dynamic, choices, start, initial, path, prepared, progress,
+                 *, screening_grid=None):
+        import torch
+
+        occupancy, clearance = self.prepare_geometry(scene, grid, dynamic)
         if screening_grid is not None:
             # Ranking can reject only independent local exclusions. The
             # original device view remains bound for selected sweep certificates.
@@ -186,32 +180,19 @@ class DeviceDwaBatch:
             raise ValueError('Unexpected device map dtypes')
 
         if not len(choices):
-            return [],0,{}
-        now=model.as_of if now is None else now
-        risk_time=controller.risk_times() if risk_time is None else risk_time
-        parameters = self._parameters(controller, grid, model, start, initial, progress, now, forecast_progress, risk_time[-1])
+            return [],0
+        parameters = self._parameters(controller, grid, start, initial, progress)
         rotating = not len(prepared[2])
         if not rotating and len(prepared[3]) != len(path):
             raise ValueError(
                 'GPU DWA requires the same nondegenerate reference segments as the CPU adapter'
             )
-        pairs = np.asarray(model.group_pairs(groups), np.int32).reshape(-1, 2)
-        group_motion = np.c_[model.xy, model.velocity] if len(pairs) else np.empty((0, 4))
-        group_settings = np.array([model.config[key] for key in ('group_cost', 'group_distance_m')]
-                                  if len(pairs) else [], np.float64)
-        fields,polygons=model.risk_inputs(now+risk_time,controller.geometry)
-        track_count=fields.shape[1]
-        targets, reference, arc, state, footprint, group_motion, pairs, group_settings, fields, polygons = self._upload_inputs([
+        targets, reference, arc, state, footprint = self._upload_inputs([
             ('dwa_targets', choices),
             ('dwa_reference', path),
             ('dwa_reference_arc', np.zeros(len(path)) if rotating else prepared[3]),
             ('dwa_state', parameters),
             ('dwa_footprint', controller.geometry.footprint),
-            ('dwa_group_motion', group_motion),
-            ('dwa_groups', pairs),
-            ('dwa_group_settings', group_settings),
-            ('dwa_risk_fields', fields),
-            ('dwa_risk_footprints', polygons),
         ])
 
         count = len(choices)
@@ -227,8 +208,6 @@ class DeviceDwaBatch:
             _pointer(targets), count, _pointer(reference), _pointer(arc), len(path),
             _pointer(state), _pointer(occupancy), _pointer(clearance), *occupancy.shape,
             _pointer(footprint), len(controller.geometry.footprint),
-            _pointer(group_motion), _pointer(pairs), len(pairs), _pointer(group_settings),
-            _pointer(fields), track_count, _pointer(polygons), polygons.shape[1], len(risk_time)-1,
             _pointer(self.poses), _pointer(scores),
             steps, torch.cuda.current_stream(self.device).cuda_stream,
         )
@@ -237,11 +216,10 @@ class DeviceDwaBatch:
         self._kernel_end.record()
 
         result = self._download_scores(output, count)
-        finite = np.isfinite(result[:,0])
+        finite = np.isfinite(result)
         indices=np.flatnonzero(finite).tolist()
-        ranked = [(float(result[index,0]), index, None) for index in indices]
-        baseline={index:float(result[index,1]) for index in indices} if track_count else {}
-        return ranked, int(np.count_nonzero(~finite)), baseline
+        ranked = [(float(result[index]), index, None) for index in indices]
+        return ranked, int(np.count_nonzero(~finite))
 
     def trajectory(self, j):
         out = self.poses[j].cpu().numpy()

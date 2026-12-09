@@ -36,7 +36,7 @@ class ReactivePedestrian:
 
 CROSSING = sim.Scenario(
     'moving_crossing', '已在前进时遇到横穿', (sim.Actor(4.35, 5.55, ((.6, 8., 0., -.66),)),),
-    walls=(1.3, 6.7), initial_speed=.54,
+    walls=(1.3, 6.7), initial_speed=.54, observation_period_s=.1, observation_latency_s=0.,
 )
 CLEARING = sim.Scenario(
     'moving_wait_restart', '窄道前进、停稳与重新起步',
@@ -90,10 +90,44 @@ REPRESENTATIVE = (
     sim.Scenario('near_comfort', '近身静止行人 · 通行净距与速度',
                  (sim.Actor(4.8, 4.65),), walls=(2.3, 5.7), initial_speed=.48, **DELAYED),
 )
-CASES = (*REGRESSION, *REPRESENTATIVE)
+VISIBILITY_AND_DELAY = (
+    sim.Scenario('dense_bidirectional', '七名行人双向交会',
+                 (sim.Actor(4.6, 2.65), sim.Actor(5.3, 5.05), sim.Actor(7.6, 2.88),
+                  sim.Actor(8.4, 5.12, ((0., 8., -.50, 0.),)), sim.Actor(9.1, 3.04, ((0., 8., -.53, 0.),)),
+                  sim.Actor(5.4, 4.34, ((0., 10., .28, 0.),)), sim.Actor(7.4, 5.27)),
+                 initial_speed=.45, **DELAYED),
+    sim.Scenario('blind_side_emerges', '近旁起步时检测与背景扫描均无回波',
+                 (sim.Actor(2.73, 4.76, ((.8, 4.2, 1.05, .18),)),), **DELAYED),
+    replace(CROSSING, name='delayed_actuation_crossing', title='前进中横穿 · 采集与执行均有延迟',
+            actuation_latency_s=.27, **DELAYED),
+    sim.Scenario('rear_emerges_unseen', '从后方接近进入视场 · 无既有轨迹',
+                 (sim.Actor(1.38, 4.94, ((0., 5., 1.32, 0.), (1.8, 3.1, 0., -.49))),),
+                 initial_speed=.38, phase='held_out', **DELAYED),
+    sim.Scenario('near_blind_with_history', '曾检出行人进入近距盲区 · 跟踪保留至过期',
+                 (sim.Actor(4.32, 4.92, ((0., 1.30, -1.13, -.14), (2.85, 6., .85, .25))),),
+                 phase='held_out', **DELAYED),
+)
+
+
+def dense_holdout(seed):
+    rng = np.random.default_rng(seed)
+    actors = []
+    for i, (x, y) in enumerate(((4.7, 2.65), (5.7, 5.36), (6.4, 3.08), (7.8, 5.08),
+                                (8.9, 2.77), (10.2, 4.92), (10.75, 3.55), (11.35, 5.49))):
+        vx = rng.uniform(.16, .32) if i < 2 else rng.uniform(-.62, -.28)
+        vx = 0. if i in (2, 7) else vx
+        y = float(y + rng.uniform(-.11, .11))
+        x = float(x + rng.uniform(-.24, .24))
+        actors.append(sim.Actor(x, y, ((0., float(rng.uniform(4.2, 7.0)), float(vx), 0.),)))
+    return sim.Scenario(f'dense_held_out_{seed}', f'八名行人双向交会 · 留出种子 {seed}', tuple(actors),
+                        walls=(1.7, 6.3), initial_speed=.45, phase='held_out', seed=seed, **DELAYED)
+
+
+CASES = (*REGRESSION, *REPRESENTATIVE, *VISIBILITY_AND_DELAY, dense_holdout(4319), dense_holdout(7027))
 COMFORT_CASES = ('near_comfort', 'two_sided_through')
 FIELDS = (
     ('通过主行人（s）', 'pass_s'), ('任务到达（s）', 'arrival_s'), ('首次降速（s）', 'first_brake_s'),
+    ('首个降速指令生效（s）', 'first_brake_effective_s'),
     ('降速至名义交会的提前量（s）', 'brake_lead_s'), ('首次停稳（s）', 'first_full_stop_s'),
     ('停稳后重新前进（s）', 'restart_s'), ('降速后回升（s）', 'speed_recovery_s'),
     ('首次行人身体接触（s）', 'body_contact_s'), ('首次墙体接触（s）', 'wall_contact_s'),
@@ -103,6 +137,7 @@ FIELDS = (
     ('最小墙距（m）', 'min_wall_gap_m'), ('累计停顿（s）', 'stopped_s'),
     ('最大实速跳变（m/s 每 0.1 s）', 'max_speed_step_mps'),
     ('最大指令跳变（m/s 每 0.1 s）', 'max_command_step_mps'),
+    ('最大生效指令跳变（m/s）', 'max_applied_command_step_mps'),
     ('最大角速度指令跳变（rad/s 每 0.1 s）', 'max_angular_command_step_rps'),
     ('沿任务方向的进度（m）', 'forward_progress_m'), ('最大横移（m）', 'max_lateral_m'),
     ('实际速度候选', 'velocity_candidates'),
@@ -162,26 +197,30 @@ def longitudinal_metrics(scenario, row, geometry, radius):
             if last < len(time):
                 last_stop = float(time[last])
     zero = np.flatnonzero((np.abs(speed) >= .04) & (np.abs(requested) <= .005))
+    actuation = row['actuation']['commands']
+    applied = np.asarray([scenario.initial_speed, *(event['velocity'][0] for event in actuation
+                                                       if event['applied_s'] is not None)])
     return dict(first_brake_s=None if idx is None else float(time[idx]),
+                first_brake_effective_s=None if idx is None else actuation[idx]['applied_s'],
                 brake_lead_s=None if idx is None or nominal_conflict is None
                 else round(nominal_conflict - float(time[idx]), 3),
                 nominal_conflict_s=nominal_conflict, first_full_stop_s=stopped, restart_s=restarted,
                 speed_recovery_s=recovered,
                 contact_speed_mps=contact_speed, last_stop_before_contact_s=last_stop,
                 first_moving_zero_s=float(time[zero[0]]) if len(zero) else None,
-                actor_response_s=next((actor.response_s for actor in scenario.actors
-                                       if isinstance(actor, ReactivePedestrian)), None),
+                actor_response_s=next(iter(row['reactive_responses_s']), None),
                 max_speed_step_mps=float(np.max(np.abs(np.diff(speed)), initial=0.)),
                 max_command_step_mps=float(np.max(np.abs(np.diff(requested)), initial=0.)),
+                max_applied_command_step_mps=float(np.max(np.abs(np.diff(applied)), initial=0.)),
                 max_angular_command_step_rps=float(np.max(np.abs(np.diff(command[:, 1])), initial=0.)),
                 reference_queries=len(row['ref_queries']),
                 velocity_eval_p95_ms=(row['velocity_eval_ms'] or {}).get('p95'),
                 **row['candidate_counts'])
 
 
-def evaluate(scenario, planning, motion, geometry, duration):
+def evaluate(scenario, planning, motion, geometry, duration, *, scan_pattern=sim.DEFAULT_SCAN_PATTERN):
     fixture = asdict(scenario)
-    row = sim.run(scenario, planning, motion, geometry, duration)
+    row = sim.run(scenario, planning, motion, geometry, duration, scan_pattern=scan_pattern)
     row.update(longitudinal_metrics(scenario, row, geometry, planning['people']['body_radius_m']))
     frames = row.pop('frames')
     sampled = frames[::2]
@@ -194,7 +233,14 @@ def evaluate(scenario, planning, motion, geometry, duration):
         if time is not None:
             frame = min(sampled, key=lambda frame: abs(frame['t'] - time))
             frame['result'].setdefault('markers', []).append(f'{title} {time:.2f} s')
-    source = '合成走廊的地图导航闭环。行人预测仅使用当前已交付的观测。车体使用独立安全输出。'
+    source = ('合成走廊的地图导航闭环。跟踪和背景扫描各自按采集位姿判断视场和盲区，'
+              '扫描模拟平地、竖直墙和人体圆柱的首个回波。场景使用截止时刻前已经交付的观测。'
+              '车体延时执行独立安全发出的指令。'
+              '画面中的行人真值用于离线测量。')
+    if scan_pattern == 'dense':
+        source += '扫描采用理想化密集束角，用于检验取得完整列证据后的行为。'
+    else:
+        source += '扫描采用 RS16 名义垂直束角，用于对照近距整列覆盖。'
     if scenario.name == 'reactive_pedestrian':
         source += '行人按当前的车辆接近状态侧让，两版均使用相同响应规则。'
     return dict(id=scenario.name, title=scenario.title, kind='simulation', phase=scenario.phase,

@@ -373,7 +373,7 @@ class ReferenceJoinTests(unittest.TestCase):
         self.controller.diagnostics=True
         self.controller.device_batch=Mock()
         points=np.array([[0.,2.,2.,0.],[.1,2.,2.,0.]])
-        self.controller.device_batch.evaluate.return_value=([(np.float64(1),np.int64(0),points)],0,{})
+        self.controller.device_batch.evaluate.return_value=([(np.float64(1),np.int64(0),points)],0)
         output=self.step(self.reference([[2.,2.,0.],[4.,2.,0.]]),[2.,2.,0.])
         self.assertEqual(output['status'],'candidate',output)
         self.assertEqual(output['sampling']['scores'][0]['index'],0)

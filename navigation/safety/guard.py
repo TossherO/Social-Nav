@@ -8,7 +8,8 @@ from navigation.control.speed_zones import ramp_limit
 from navigation.kinematics import DIRECTIONAL_RATE_AXES,motion_rates,ramp_path,stopping_time,turning_residual
 from navigation.planning.motion import interpolate_se2,motion_uncertainty_margin
 from navigation.planning.people import PeopleModel
-from navigation.planning.inputs import association_status,load_config,request_status
+from navigation.planning.inputs import association_status,load_config,request_status,scene_status
+from navigation.planning.near_people import NearPeopleMemory
 from navigation.planning.map_keepout import local_segments,sweep_hits_segments
 from navigation.planning.collision import CertificationBudget,SweepChecker
 from navigation.planning.footprint import footprint_status
@@ -131,6 +132,7 @@ class LocalSafety:
         self.planning=load_config() if planning is None else planning
         self.people_settings=self.planning['people'] if people_settings is None else people_settings
         self._people_cache=None
+        self._near_people=NearPeopleMemory(geometry,motion,self.people_settings)
         self.sweep=SweepChecker(motion.get('collision_backend','cpu'),motion.get('collision_library'))
         if shadow:self.sweep.warmup()
 
@@ -144,6 +146,13 @@ class LocalSafety:
             self._people_cache=cached
         return cached[2]
 
+    def observe_people(self,scene,*,now,clock_domain):
+        """Accumulate verified occupancy evidence even without a motion proposal."""
+        if scene_status(scene,now,clock_domain,self.planning):
+            return None
+        scene.verify()
+        return self._near_people.observe(scene,self._people(scene),now=now)
+
     def gate(self,proposal,request,scene,feedback,*,now,clock_domain,dt,emergency_stop=False,manual_override=False,
              pending=None):
         began=time.perf_counter()
@@ -151,6 +160,13 @@ class LocalSafety:
             request_binding=fingerprint(request),scene_binding=scene.record['input_fingerprint'])
         # Deliberately independent of the controller's validity function.
         r=scene.record
+        retained=None;observation_error=None
+        try:
+            retained=self.observe_people(scene,now=now,clock_domain=clock_domain)
+        except (ValueError,KeyError,TypeError) as error:
+            observation_error=error
+        if retained is not None and retained.records:
+            result['near_people']=retained.summary()
         try:
             invalid=(feedback is None or feedback.get('status')!='valid' or not feedback.get('source') or
                 feedback.get('local_identity')!=[r['session_id'],r['generation'],r['frame_id']] or
@@ -203,6 +219,7 @@ class LocalSafety:
             self.last_target=np.zeros(2)
             return dict(result,reason=reason,state='stop_request')
         try:
+            if observation_error is not None:raise observation_error
             from navigation.planning.inputs import validate_grid
             check_map_first = self.commissioning is not None or 'follow_last_evidence_binding' in request
             if check_map_first:
@@ -324,6 +341,10 @@ class LocalSafety:
             prediction=None if reason else people.check(points,self.geometry,self.margin+uncertainty+dynamic.get('projection_margin_m',0.),
                 start_time=prediction_start,hard_until=people_horizon)
             if prediction is not None and not prediction['valid']:reason=prediction['reason']
+            if not reason and retained is not None and retained.records:
+                memory_check=retained.check(points,self.geometry,self.margin+uncertainty)
+                prediction['retained_people']=memory_check
+                if not memory_check['valid']:reason=memory_check['reason']
             if not budget.check():reason='motion_'+budget.reason
             if reason:break
         result['certification']=budget.summary()

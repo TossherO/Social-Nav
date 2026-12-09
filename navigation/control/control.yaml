@@ -33,9 +33,6 @@ dwa:
   # 行人软评分的共同时间轴，单位为秒。
   people_risk_horizon_s: 3.0
   people_risk_sample_s: 0.25
-  # 从近端候选延伸到参考动作时允许的位置和朝向偏差。
-  people_risk_join_distance_m: 0.25
-  people_risk_join_yaw_rad: 0.35
   # 参考路径允许的最大年龄，单位为秒。
   reference_max_age_s: 5.0
 

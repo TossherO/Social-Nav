@@ -17,6 +17,22 @@ def stable_identity(data,track):
     return (data['session_id'],data['generation'],str(track['track_id']))
 
 
+def footprint_distances(poses, centres, geometry):
+    """Distance from circle centres to the convex body at each pose."""
+    delta = centres - poses[..., None, :2]
+    c, s = np.cos(poses[..., 2, None]), np.sin(poses[..., 2, None])
+    local = np.stack((c * delta[..., 0] + s * delta[..., 1],
+                      -s * delta[..., 0] + c * delta[..., 1]), axis=-1)
+    polygon = geometry.footprint
+    edge = np.roll(polygon, -1, axis=0) - polygon
+    offsets = local[..., None, :] - polygon
+    fraction = np.clip(np.sum(offsets * edge, axis=-1) / np.sum(edge**2, axis=1), 0., 1.)
+    distances = np.linalg.norm(offsets - fraction[..., None] * edge, axis=-1).min(axis=-1)
+    cross = edge[:, 0] * offsets[..., 1] - edge[:, 1] * offsets[..., 0]
+    inside = np.all(cross >= -1e-10, axis=-1) | np.all(cross <= 1e-10, axis=-1)
+    return np.where(inside, 0., distances)
+
+
 class PeopleModel:
     def __init__(self,scene,config):
         self.config=config;self.as_of=scene.record['as_of'];self.status='missing';self.reason='people_unavailable'
@@ -65,7 +81,8 @@ class PeopleModel:
                 self.ids.append(key)
                 self.tracks.append(dict(identity=key,xy=box[:2],velocity=np.asarray(velocity)[:2] if known else None,
                     radius=config['body_radius_m'],covariance=covariance,
-                    covariance_source='tracker' if track.get('covariance') is not None else 'missing',last_observed=last))
+                    covariance_source='tracker' if track.get('covariance') is not None else 'missing',last_observed=last,
+                    state=track.get('state')))
             if self.tracks:
                 self.xy=np.array([t['xy'] for t in self.tracks]);self.known=np.array([t['velocity'] is not None for t in self.tracks])
                 self.velocity=np.array([t['velocity'] if t['velocity'] is not None else [0.,0.] for t in self.tracks])
@@ -261,15 +278,7 @@ class PeopleModel:
         mid=(times[1:]+times[:-1])/2;body,_=sample_trajectory(points,mid)
         person,radius=self.positions(start_time+mid)
         endpoints,rad,parts=self.positions(start_time+times,components=True)
-        delta=person-body[:,None,:2];c,s=np.cos(body[:,2]),np.sin(body[:,2])
-        local=np.stack([c[:,None]*delta[:,:,0]+s[:,None]*delta[:,:,1],-s[:,None]*delta[:,:,0]+c[:,None]*delta[:,:,1]],axis=-1)
-        polygon=geometry.footprint;edge=np.roll(polygon,-1,axis=0)-polygon
-        projection=np.clip(np.sum((local[:,:,None]-polygon)*edge,axis=-1)/np.sum(edge**2,axis=1),0,1)
-        nearest=polygon+projection[...,None]*edge
-        distance=np.linalg.norm(local[:,:,None]-nearest,axis=-1).min(axis=-1)
-        cross=edge[:,0]*(local[:,:,None,1]-polygon[:,1])-edge[:,1]*(local[:,:,None,0]-polygon[:,0])
-        inside=np.all(cross>=-1e-10,axis=-1)|np.all(cross<=1e-10,axis=-1)
-        distance[inside]=0.
+        distance=footprint_distances(body,person,geometry)
         relative=np.diff(poses[:,:2],axis=0)[:,None]-np.diff(endpoints,axis=0)
         turn=abs(wrap(np.diff(poses[:,2])))
         enclosure=(np.linalg.norm(relative,axis=-1)+geometry.radius*turn[:,None])/2

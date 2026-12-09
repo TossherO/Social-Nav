@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import patch
 import numpy as np
 from perception.environment.context import fingerprint
-from navigation.control.dwa import DwaController
+from navigation.control.dwa import DwaController, _visibility_brake_is_better, load_config as dwa_config
 from navigation.control.runtime import DwaNavigationControl
 from navigation.kinematics import motion_rates
 from navigation.planning.planner import Planner
@@ -616,18 +616,143 @@ class DwaTests(unittest.TestCase):
                 if should_move:
                     self.assertLess(proposal['sampling']['people_risk_horizon_s'],settings['people_risk_horizon_s'])
 
-    def test_risk_forecast_continues_turn_then_returns_to_reference(self):
-        path=np.array([[2.,2.,0.],[4.,2.,0.],[7.,2.,0.]])
-        arc=np.array([0.,2.,5.])
-        times=self.controller.risk_times()
-        for side in (-1,1):
-            with self.subTest(side=side), patch.object(self.controller,'_coarse_clear',return_value=True):
-                points=np.array([[0.,2.,2.,0.],[.5,2.25,2.,side*.04]])
-                course,gain=self.controller._risk_forecast(points,np.array([.5,side*.12]),np.array([.5,side*.25]),
-                    path,arc,0.,.25,self.scene.geometry,times)
-                self.assertGreater(np.max(side*(course[:,1]-2.)),.02)
-                self.assertAlmostEqual(course[-1,1],2.,delta=.003)
-                self.assertGreater(gain,1.)
+    def test_timed_offset_preserves_certifiable_prefix_and_holds_both_sides(self):
+        from navigation.control.people_trajectory import Pace, PeopleTrajectories
+        from navigation.kinematics import ramp_path
+
+        start=np.array([2.,2.,0.])
+        initial=np.array([.5,0.])
+        path=np.array([start,[4.,2.,0.],[7.,2.,0.]])
+        settings=self.controller.settings
+        horizon=settings['prediction_s']
+        profile=PeopleTrajectories(path,0.,start,initial,1,.6,False,self.motion,settings,.08,.18,3.)
+        paces=[Pace(-.7,.6),Pace(0.,0.),Pace(.7,.6)]
+        targets,courses,rates=profile.roll(paces)
+        for target,course,rate in zip(targets,courses,rates):
+            prefix,expected_rate=ramp_path(start,initial,target,self.motion,horizon,
+                horizon/profile.near_steps,timed=True)
+            np.testing.assert_allclose(course[:profile.near_steps+1],prefix[:,1:])
+            np.testing.assert_allclose(rate,expected_rate,atol=1e-12)
+        self.assertGreater(courses[0,-1,0],3.)
+        self.assertLess(courses[0,-1,1],1.5)
+        self.assertGreater(courses[2,-1,1],2.5)
+        np.testing.assert_allclose(courses[0,:,1]+courses[2,:,1],4.)
+        np.testing.assert_allclose(courses[1,-3:,:],np.tile(courses[1,-1,:],(3,1)))
+
+    def test_social_pacing_does_not_offer_a_detour_into_transverse_traffic(self):
+        from navigation.control.people_trajectory import PeopleTrajectories
+        from navigation.planning.people import PeopleModel
+        from tests.test_navigation_prediction import track, tracked_scene
+
+        start=np.array([2.,2.,0.])
+        path=np.array([start,[5.,2.,0.],[7.,2.,0.]])
+        profile=PeopleTrajectories(path,0.,start,np.array([.45,0.]),1,.8,False,self.motion,
+            self.controller.settings,.08,.28,3.)
+        for y,velocity,active,offset,limit in (
+            (2.9,(0.,-.45,0.),True,False,False),
+            (2.,(0.,0.,0.),True,True,False),
+            (3.2,(0.,0.,0.),True,False,True),
+            (3.4,(0.,0.,0.),False,False,False),
+        ):
+            with self.subTest(y=y,velocity=velocity):
+                model=PeopleModel(tracked_scene([track(3.6,y,velocity)]),self.cfg['people'])
+                approaching,detour,pace=profile.interaction(model,[],self.geometry,.05,10.,.1)
+                self.assertEqual((approaching,detour),(active,offset))
+                self.assertEqual(pace is not None,limit)
+                if pace is not None:
+                    self.assertGreater(pace,0.)
+                    self.assertLess(pace,profile.speed)
+                if not detour:
+                    self.assertIsNone(profile.detour_bounds)
+
+    def test_detour_lanes_use_signed_person_position_and_body_width(self):
+        from navigation.control.people_trajectory import PeopleTrajectories
+        from navigation.planning.people import PeopleModel
+        from tests.test_navigation_prediction import track, tracked_scene
+
+        for gear, yaw in ((1, 0.), (-1, np.pi), (1, np.pi / 2.)):
+            with self.subTest(gear=gear, yaw=yaw):
+                start = np.array([2., 2., yaw])
+                tangent = gear * np.array([np.cos(yaw), np.sin(yaw)])
+                normal = np.array([-tangent[1], tangent[0]])
+                path = np.c_[start[:2] + np.array([[0.], [3.], [5.]]) * tangent, np.full(3, yaw)]
+                profile = PeopleTrajectories(path, 0., start, np.array([gear * .45, 0.]), gear, .5,
+                    False, self.motion, self.controller.settings, .08, .28, 3.)
+                person_xy = start[:2] + 1.6 * tangent + .2 * normal
+                model = PeopleModel(tracked_scene([track(*person_xy)]), self.cfg['people'])
+                active, detour, _ = profile.interaction(model, [], self.geometry, .05, 10., .1)
+                self.assertTrue(active and detour)
+                padding = float(model.radii[0]) + model.planning_clearance_m + .05
+                lateral = gear * .2
+                lower, upper = self.geometry.footprint[:, 1].min(), self.geometry.footprint[:, 1].max()
+                expected = [lateral - upper - padding, lateral - lower + padding]
+                np.testing.assert_allclose(profile.detour_bounds, expected)
+                span = padding + max(-lower, upper)
+                paces, _ = profile.candidates(.1, span, None, None,
+                    np.array([[gear * .5, 0.]]), self.controller.settings['max_candidates'], False, [])
+                targets = np.array([pace.offset_m for pace in paces])
+                compact = min(expected, key=abs)
+                self.assertTrue(np.isclose(targets, compact).any())
+                np.testing.assert_allclose([targets.min(), targets.max()], [-1.5 * span, 1.5 * span])
+
+    def test_compact_side_offsets_require_stable_measured_motion(self):
+        from navigation.control.people_trajectory import PeopleTrajectories
+        from navigation.planning.people import PeopleModel
+        from tests.test_navigation_prediction import track, tracked_scene
+
+        start = np.array([2., 2., 0.])
+        path = np.array([start, [5., 2., 0.], [7., 2., 0.]])
+        profile = PeopleTrajectories(path, 0., start, np.array([.45, 0.]), 1, .5,
+            False, self.motion, self.controller.settings, .08, .28, 3.)
+        for velocity, compact in (((0., 0., 0.), True), ((-.5, 0., 0.), False), (None, False)):
+            with self.subTest(velocity=velocity):
+                model = PeopleModel(tracked_scene([track(3.6, 2., velocity)]), self.cfg['people'])
+                active, detour, _ = profile.interaction(model, [], self.geometry, .05, 10., .1)
+                self.assertTrue(active and detour)
+                self.assertEqual(profile.detour_bounds is not None, compact)
+
+    def test_side_neighbour_can_keep_the_complete_detour_search(self):
+        from navigation.control.people_trajectory import PeopleTrajectories
+        from navigation.planning.people import PeopleModel
+        from tests.test_navigation_prediction import track, tracked_scene
+
+        start = np.array([2., 2., 0.])
+        path = np.array([start, [5., 2., 0.], [7., 2., 0.]])
+        profile = PeopleTrajectories(path, 0., start, np.array([.45, 0.]), 1, .5,
+            False, self.motion, self.controller.settings, .08, .28, 3.)
+        for y, compact in ((3.9, False), (4.9, True)):
+            with self.subTest(y=y):
+                model = PeopleModel(tracked_scene([track(3.6, 2.), track(3.6, y, id='side')]), self.cfg['people'])
+                active, detour, _ = profile.interaction(model, [], self.geometry, .05, 10., .1)
+                self.assertTrue(active and detour)
+                self.assertEqual(profile.detour_bounds is not None, compact)
+
+    def test_side_clearance_probes_need_only_occupancy(self):
+        from tests.navigation_fixtures import grid
+
+        cells = np.zeros((20, 20), np.int8)
+        cells[5, 6] = 100
+        cells[5, 8] = -1
+        points = np.array([[0., .5, .55, 0.], [.1, .65, .55, 0.], [.2, .85, .55, 0.], [.3, -.1, .55, 0.]])
+        np.testing.assert_array_equal(self.controller._coarse_clear(points, grid(cells), np.zeros((1, 2)),
+                                                                    per_pose=True),
+                                      [True, False, False, False])
+
+    def test_retained_people_overflow_keeps_a_bounded_enclosing_circle(self):
+        from navigation.planning.near_people import NearPeopleMemory, PersonSupport
+
+        memory=NearPeopleMemory(self.geometry,self.motion,self.cfg['people'])
+        first=PersonSupport(('tracker',0,'first'),np.array([2.,2.]),.3,10.,'measured_track')
+        second=PersonSupport(('tracker',0,'second'),np.array([2.4,2.]),.3,10.,'measured_track')
+        memory._remember_overflow(first)
+        memory._remember_overflow(second)
+        expected=memory._overflow
+        self.assertAlmostEqual(expected.radius,.5)
+        for _ in range(10):
+            memory._remember_overflow(first)
+            memory._remember_overflow(second)
+        np.testing.assert_array_equal(memory._overflow.xy,expected.xy)
+        self.assertAlmostEqual(memory._overflow.radius,expected.radius)
 
     def test_late_people_check_cannot_publish_a_previously_free_candidate(self):
         model=self.controller._model(self.scene);original=model.check;clock=[0.]
@@ -878,6 +1003,29 @@ class DwaTests(unittest.TestCase):
             runtime.cancel(self.req)
             self.assertFalse(runtime.update(self.req,newer,None,now=10.1));self.assertIsNone(runtime.current)
         finally:runtime.close()
+
+
+class VisibilityBrakeTests(unittest.TestCase):
+    def candidate(self, angular, offset, *, yaw=0., speed=.48, dt=.1, max_yaw=.18):
+        c, s = np.cos(yaw), np.sin(yaw)
+        person = np.array([2., 4.]) + 2.15*np.array([c, s])
+        return _visibility_brake_is_better(
+            np.array([0., angular]), np.zeros(2), np.array([2., 4., yaw]),
+            np.array([speed, 0.]), np.array([speed, 0.]), load_motion_config(), dwa_config(), .18,
+            dt, person, np.array(offset), yaw, max_yaw)
+
+    def test_mirrored_offset_selects_the_turn_with_more_lidar_range(self):
+        for yaw in (0., .08, -.08):
+            for direction in (-1., 1.):
+                with self.subTest(yaw=yaw, direction=direction):
+                    offset = [.67, direction*.33]
+                    self.assertTrue(self.candidate(direction*.2, offset, yaw=yaw))
+                    self.assertFalse(self.candidate(-direction*.2, offset, yaw=yaw))
+
+    def test_rejects_no_range_gain_or_excess_over_the_yaw_and_distance_limits(self):
+        self.assertFalse(self.candidate(.2, [0., 0.], speed=0.))
+        self.assertFalse(self.candidate(.2, [.67, .33], max_yaw=.04))
+        self.assertFalse(self.candidate(.2, [.67, .33], dt=.05))
 
 
 if __name__=='__main__':unittest.main()
