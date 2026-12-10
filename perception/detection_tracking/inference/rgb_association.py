@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from perception.sensors.image_geometry import project_box, project_point, sensor_box
+from perception.sensors.image_geometry import project_box_visibility, project_point, sensor_box
 
 
 def identity(track):
@@ -130,11 +130,12 @@ class ImageAssociator:
                 if record['compensation'] == 'uncompensated' and delta_s > c['max_uncompensated_delta_s']:
                     record['status'] = 'time_skew'
                     continue
+                coarse, visibility = project_box_visibility(person['box'],transform,info,[info.width,info.height])
+                record['visibility'] = visibility
                 center = project_point(person['box'][:3],transform,info)
                 if center is None:
                     record['status'] = 'no_projection'
                     continue
-                coarse = project_box(person['box'],transform,info,[info.width,info.height])
                 record['proposal_center'] = center
                 record['proposal_box'] = coarse
                 candidates.append(person)

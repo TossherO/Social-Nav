@@ -11,6 +11,8 @@ NORTH_DOOR_LOCALIZATION_MAP_ID = 'roll:4a1c3e6674a848c46ecf7698fd2dc91effe627fa5
 # The mapped traversals go outside toward +Y. The line reaches into both
 # sides of the doorway, so its length does not represent the free width.
 NORTH_DOOR_SEGMENT = ((6.856744352388038, 16.374496169825928), (9.856744352388038, 16.374496169825928))
+FOLLOW_WAIT_CLEARANCE_M = .50
+FOLLOW_EXIT_CLEARANCE_M = .20
 
 
 @dataclass(frozen=True)
@@ -33,6 +35,13 @@ class PassageSite:
 
     def edge_distance(self, sign):
         return max((sign * self.coordinates(point)[1] for point in self.polygon), default=0.)
+
+    def map_point(self, along, normal):
+        a, b = self.segment
+        length = math.dist(a, b)
+        tangent_x, tangent_y = (b[0] - a[0]) / length, (b[1] - a[1]) / length
+        return [(a[0] + b[0]) / 2 + along * tangent_x - normal * tangent_y,
+                (a[1] + b[1]) / 2 + along * tangent_y + normal * tangent_x]
 
 
 def _official_map(catalog):
@@ -80,6 +89,21 @@ def _pose_valid(pose, size):
     return pose is not None and len(pose) >= size and all(math.isfinite(v) for v in pose[:size])
 
 
+def _side_sign(site, side):
+    if side not in site.exit_sides:
+        raise ValueError('unknown_passage_side')
+    return 1. if side == site.exit_sides[1] else -1.
+
+
+def _body_clearance(site, pose, geometry, sign):
+    if len(pose) == 2:
+        # An XY-only navigation goal permits any terminal heading.
+        nearest = sign * site.coordinates(pose)[1] - geometry.radius
+    else:
+        nearest = min(sign * site.coordinates(point)[1] for point in geometry.polygon(pose))
+    return nearest - site.edge_distance(sign)
+
+
 def passage_waiting_area(site, origin_pose, exit_side=None):
     if not _pose_valid(origin_pose, 2):
         return dict(status='unavailable', reason='current_map_pose_required', target_id=site.target_id)
@@ -91,11 +115,7 @@ def passage_waiting_area(site, origin_pose, exit_side=None):
     if exit_side == side:
         return dict(status='unavailable', reason='already_on_requested_exit_side', target_id=site.target_id,
                     current_side=side)
-    a, b = site.segment
-    length = math.dist(a, b)
-    offset = sign * (2.5 + site.edge_distance(sign)) / length
-    suggested = [(a[0] + b[0]) / 2 - offset * (b[1] - a[1]),
-                 (a[1] + b[1]) / 2 + offset * (b[0] - a[0])]
+    suggested = site.map_point(0., sign * (2.5 + site.edge_distance(sign)))
     return dict(status='available', target_id=site.target_id, current_side=side, suggested_xy=suggested)
 
 
@@ -108,14 +128,9 @@ def passage_waiting_pose(site, area, pose, geometry, *, minimum_clearance_m=.50)
     distance = sign * signed_distance - site.edge_distance(sign)
     if abs(along) > 2.5 or distance > 4.:
         return False
-    # An XY-only navigation goal permits any terminal heading.
-    if len(pose) == 2:
-        clearance = distance - geometry.radius
-    elif _pose_valid(pose, 3):
-        clearance = min(sign * site.coordinates(point)[1] for point in geometry.polygon(pose)) - site.edge_distance(sign)
-    else:
+    if len(pose) != 2 and not _pose_valid(pose, 3):
         return False
-    return bool(clearance >= minimum_clearance_m)
+    return bool(_body_clearance(site, pose[:3], geometry, sign) >= minimum_clearance_m)
 
 
 def passage_exit_reached(site, entry_xy, current_pose, geometry, *, exit_side=None):
@@ -131,5 +146,68 @@ def passage_exit_reached(site, entry_xy, current_pose, geometry, *, exit_side=No
             abs(distance) > site.edge_distance(sign) + 5. or
             side == site.side(entry_distance) or exit_side not in (None, side)):
         return False
-    clearance = min(sign * site.coordinates(point)[1] for point in geometry.polygon(current_pose))
-    return bool(clearance >= site.edge_distance(sign) + .20)
+    return bool(_body_clearance(site, current_pose[:3], geometry, sign) >= .20)
+
+
+def _follow_poses_valid(current_pose, goal, geometry):
+    return (_follow_pose_valid(current_pose, geometry) and
+            goal is not None and len(goal) in (2, 3) and _pose_valid(goal, len(goal)))
+
+
+def _follow_pose_valid(pose, geometry):
+    return geometry is not None and not geometry.assumed and _pose_valid(pose, 3)
+
+
+def passage_follow_waiting_goal(site, current_map_pose, desired_map_goal, geometry, *, entry_side):
+    """Keep a safe follow goal or place a stopping point in front of the strip."""
+    sign = _side_sign(site, entry_side)
+    if (not _follow_poses_valid(current_map_pose, desired_map_goal, geometry) or
+            _body_clearance(site, current_map_pose[:3], geometry, sign) <= 0.):
+        return None
+    if _body_clearance(site, desired_map_goal, geometry, sign) >= FOLLOW_WAIT_CLEARANCE_M:
+        return list(desired_map_goal)
+    along = site.coordinates(desired_map_goal)[0]
+    half_length = math.dist(*site.segment) / 2
+    along = max(-half_length, min(half_length, along))
+    normal = sign * (site.edge_distance(sign) + geometry.radius + FOLLOW_WAIT_CLEARANCE_M)
+    return site.map_point(along, normal)
+
+
+def _strip_distance(site, point, sign):
+    along, normal = site.coordinates(point)
+    along_edges = [site.coordinates(vertex)[0] for vertex in (site.polygon or site.segment)]
+    along_gap = max(0., min(along_edges) - along, along - max(along_edges))
+    return math.hypot(along_gap, max(0., sign * normal - site.edge_distance(sign)))
+
+
+def passage_follow_near(site, current_map_pose, geometry):
+    """Whether the body is still within the local handover area of the strip."""
+    if not _follow_pose_valid(current_map_pose, geometry):
+        return False
+    sign = _side_sign(site, site.side(site.coordinates(current_map_pose)[1]))
+    return _strip_distance(site, current_map_pose, sign) <= 4. + geometry.radius
+
+
+def passage_follow_resume_goal_allowed(site, current_map_pose, desired_map_goal, geometry, *, exit_side):
+    """Admit a target with body clearance that leads along or away from the strip."""
+    sign = _side_sign(site, exit_side)
+    if (not _follow_poses_valid(current_map_pose, desired_map_goal, geometry) or
+            min(_body_clearance(site, pose, geometry, sign) for pose in
+                (current_map_pose[:3], desired_map_goal)) < FOLLOW_EXIT_CLEARANCE_M):
+        return False
+    current_distance = _strip_distance(site, current_map_pose, sign)
+    target_distance = _strip_distance(site, desired_map_goal, sign)
+    return target_distance + 1e-6 >= current_distance
+
+
+def passage_follow_keepout(site, side, grid_metadata, *, padding_m=1.):
+    """Extend the strip's outer edge across the mapped raster for a guarded goal."""
+    sign = _side_sign(site, side)
+    x, y = grid_metadata['origin_xy']
+    height, width = grid_metadata['shape']
+    resolution = grid_metadata['resolution']
+    along = [site.coordinates((u, v))[0] for u in (x, x + width * resolution)
+             for v in (y, y + height * resolution)]
+    normal = sign * site.edge_distance(sign)
+    return [site.map_point(min(along) - padding_m, normal),
+            site.map_point(max(along) + padding_m, normal)]

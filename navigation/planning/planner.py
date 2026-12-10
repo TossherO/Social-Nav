@@ -557,7 +557,8 @@ class Planner:
             if issue.startswith('goal_footprint_'):
                 out['goal_evidence']=dict(method='orientation_invariant_inner_disk',status=issue[len('goal_footprint_'):])
             if (algorithm=='hybrid_astar' and self.config['search_geometry']=='footprint' and len(goal)==2 and
-                    r.get('completion_policy')=='continuous' and issue in ('goal_occupied','goal_footprint_occupied')):
+                    r.get('completion_policy')=='continuous' and r.get('allow_follow_goal_adjustment', True) and
+                    issue in ('goal_occupied','goal_footprint_occupied')):
                 alternatives=follow_goal_alternatives(grid,self.geometry,start,goal,self.config['safety_margin_m'])
                 out['follow_goal_adjustment']=dict(original_blockage=issue,candidate_count=len(alternatives))
             if not alternatives:
@@ -983,7 +984,8 @@ class PlanningSession:
         previous = self.goal_revisions.get(request['task_id'], -1)
         if key[1] < previous: raise ValueError('Goal revision is older than the latest accepted request')
         goal = fingerprint(dict({k:request.get(k) for k in ('goal', 'frame_id', 'target_reference', 'mode',
-            'map_snapshot_id','motion_intent',*SEGMENT_FIELDS)},goal_behavior=request.get('goal_behavior','pass_through')))
+            'map_snapshot_id','motion_intent','allow_follow_goal_adjustment',*SEGMENT_FIELDS)},
+            goal_behavior=request.get('goal_behavior','pass_through')))
         if key in self.goals and self.goals[key] != goal: raise ValueError('Changed goal requires a new goal revision')
         if scene is not None:
             r = scene.record; identity = (r['session_id'], r['generation'], r['frame_id'])

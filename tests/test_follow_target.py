@@ -1,11 +1,13 @@
 """First follow selection, source binding and immutable visual references."""
+import base64
 import copy
 from contextlib import closing
 import hashlib
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from decision.agent import ROOT
 from decision.agent.core.session import AgentSession
@@ -14,7 +16,7 @@ from decision.agent.tools.observations import Observation
 from decision.agent.tools.places import Catalog
 from decision.vlm.t2.target import annotated, candidates, reference, verify_candidates
 from tests.decision_fixtures import observation
-from tests.test_agent import ScriptedFeedback
+from tests.test_agent import ScriptedFeedback, navigate, point_goal
 
 
 class FollowTargetTests(unittest.TestCase):
@@ -44,6 +46,23 @@ class FollowTargetTests(unittest.TestCase):
     def tearDown(self):
         self.store.close()
         self.temp.cleanup()
+
+    def test_scene_bound_rgb_uses_sensor_nanoseconds(self):
+        from perception.environment.layers import load_config
+        from perception.environment.scene import assemble_scene
+        rgb_ns = 1792725618772395134
+        scan_ns = rgb_ns + 20_000_000
+        row, arrays, _, scene = observation(scan_ns / 1_000_000_000, stamp_ns=scan_ns)
+        rgb = dict(pixels=arrays['rgb'], stamp_s=rgb_ns/1e9, stamp_ns=rgb_ns, frame_id='camera',
+                   reference=dict(source='sensor'))
+        scene = assemble_scene(scene.geometry, clock_domain='synthetic', rgb=rgb, people=row,
+                               settings=load_config()['scene'], stamp_ns=scan_ns)
+        def from_stamp(stamp):
+            return candidates(scene, arrays['rgb'], stamp/1_000_000_000, self.detections,
+                              self.association, detector=dict(backend='test'), rgb_stamp_ns=stamp)
+        self.assertEqual(from_stamp(rgb_ns)['rgb_stamp_ns'], rgb_ns)
+        with self.assertRaisesRegex(ValueError, 'scene-bound image'):
+            from_stamp(rgb_ns+1)
 
     def test_reference_binds_image_box_and_track_without_motion(self):
         record,image,crop=reference(self.obs,0,'穿红衣的人',task_id='task',revision=1,goal_id='follow')
@@ -114,6 +133,146 @@ class FollowTargetTests(unittest.TestCase):
         self.assertEqual(result['status'],'unavailable')
         self.assertEqual(result['reason'],'Follow visual reference changed')
         self.assertIsNone(self.session.skill.record['handle'])
+
+    def enable_saved_references(self):
+        self.nav.save_follow_reference = Mock(return_value=True)
+        self.nav.check_route = lambda place: dict(reference_found=True, proposal_allowed=True)
+        self.nav.start_follow = Mock(side_effect=lambda intent, handle: dict(accepted=True, handle=handle))
+
+    def pick(self, goal_id, candidate_id, description):
+        return self.session.call('select_follow_target', _context=self.session.context(), goal_id=goal_id,
+            observation_id=self.obs.record['observation_id'], candidate_id=candidate_id,
+            target_description=description)
+
+    def test_saved_people_survive_an_active_navigation_stage(self):
+        self.enable_saved_references()
+        self.session = AgentSession('去电梯口前记住红衣和蓝衣的人，到了再跟随红衣的人',
+            Catalog(dict(self.catalog.value, frame_id=self.scene.record['frame_id'])), self.nav, self.store)
+        follow = dict(goal_id='follow', kind='skill', target_id='', stage_type='follow', description='跟随之前的红衣人')
+        self.assertEqual(self.session.call('record_task', goals=[point_goal('elevator'), follow])['status'], 'recorded')
+        navigation = navigate(self.session, 'elevator')
+        self.assertEqual(navigation['status'], 'accepted')
+        self.session.tick()
+        self.assertFalse(self.nav.want_follow_candidates)
+        self.assertEqual(self.session.call('observe_scene', with_follow_candidates=True)['status'], 'available')
+        self.assertTrue(self.nav.want_follow_candidates)
+        old_context = self.session.context()
+        first = self.pick('elevator', 0, '红衣')
+        self.assertFalse(self.session.valid_context(old_context))
+        self.assertFalse(self.nav.want_follow_candidates)
+        self.assertEqual(self.session.call('observe_scene', with_follow_candidates=True)['status'], 'available')
+        second = self.pick('elevator', 1, '蓝衣')
+        for picked in (first, second):
+            self.assertEqual(picked['status'], 'selected')
+            self.assertTrue(picked['reusable'])
+            self.assertTrue(picked['historical_only'])
+        self.assertNotEqual(first['reference_id'], second['reference_id'])
+        self.assertEqual(self.session.skill.record['handle'], navigation['handle'])
+        self.nav.start_follow.assert_not_called()
+
+        self.nav.arrive()
+        self.session.tick()
+        self.session.prompt()
+        completed = self.session.call('complete_subtask', _context=self.session.context(),
+                                      goal_id='elevator', evidence='到达电梯口并停稳')
+        self.assertEqual(completed['status'], 'completed', completed)
+        payload = self.session.prompt()
+        self.assertIsNone(payload['follow_reference_image'])
+        self.assertEqual([item['reference_id'] for item in payload['current_state']['saved_follow_references']],
+                         [first['reference_id'], second['reference_id']])
+        started = self.session.call('start_local_task', goal_id='follow', task_type='follow',
+            reference_id=first['reference_id'])
+        self.assertEqual(started['status'], 'accepted')
+        intent, handle = self.nav.start_follow.call_args.args
+        self.assertEqual(handle['goal_id'], 'follow')
+        self.assertTrue(intent['use_saved_reference'])
+        self.assertEqual(intent['reference'], self.nav.save_follow_reference.call_args_list[0].args[0])
+        self.assertEqual(intent['target_description'], '红衣')
+        self.assertIsNone(self.session.prompt()['follow_reference_image'])
+
+    def test_delayed_start_drops_reference_missing_in_runtime(self):
+        from decision.agent.tools.navigation import IntentRejected
+        self.enable_saved_references()
+        picked = self.pick('follow', 0, '红衣')
+        self.nav.state['stamp_s'] += 10
+        self.nav.start_follow.side_effect = IntentRejected('follow_agent_saved_reference_unavailable')
+        result = self.session.call('start_local_task', goal_id='follow', task_type='follow',
+                                   reference_id=picked['reference_id'])
+        self.assertTrue(self.nav.start_follow.call_args.args[0]['use_saved_reference'])
+        self.assertEqual(result['status'], 'refused')
+        self.assertIn('重新保存', result['guidance'])
+        self.assertEqual(self.session.prompt()['current_state']['saved_follow_references'], [])
+        self.assertIsNone(self.session.follow_reference)
+
+    def test_delayed_same_stage_start_uses_original_reference(self):
+        self.enable_saved_references()
+        picked = self.pick('follow', 0, '红衣')
+        self.session.observation = None
+        self.nav.state['stamp_s'] += 10
+        result = self.session.call('start_local_task', goal_id='follow', task_type='follow',
+                                   reference_id=picked['reference_id'])
+        self.assertEqual(result['status'], 'accepted')
+        sent = self.nav.start_follow.call_args.args[0]
+        self.assertTrue(sent['use_saved_reference'])
+        self.assertEqual(sent['reference'], self.nav.save_follow_reference.call_args.args[0])
+
+    def test_all_runtime_clients_send_the_reference_without_motion(self):
+        from decision.agent.adapters.runtime import LiveRuntimeClient, ManualRuntimeClient, RuntimeClient
+        record, _, _ = reference(self.obs, 0, '红衣', task_id='task', revision=1, goal_id='follow')
+        for client_type in (LiveRuntimeClient, ManualRuntimeClient, RuntimeClient):
+            client = client_type('/tmp/agent-follow-test.sock')
+            with self.subTest(client=client_type.__name__), patch(
+                    'decision.agent.adapters.runtime.exchange_request',
+                    return_value=dict(accepted=True, reference_id=record['reference_id'], reusable=True,
+                                      executable=False, execution_feedback=False)) as exchange:
+                self.assertTrue(client.save_follow_reference(record))
+                exchange.assert_called_once_with(client.path, 'agent_follow_reference_save',
+                                                 {'reference': record}, timeout=.5)
+
+    def test_switching_off_numbered_preview_restores_ordinary_rgb_without_waiting(self):
+        from decision.agent.adapters.runtime import RuntimeClient
+        from decision.agent.adapters.shadow import RuntimeShadowNavigation
+        ordinary = Observation.from_scene(self.scene,
+            rgb=dict(pixels=self.arrays['rgb'], stamp_s=9.98, frame_id='camera'))
+        record = self.obs.record
+        control = dict(clock_domain=record['clock_domain'], stamp_s=record['stamp_s'],
+            localization=dict(zip(('session_id', 'generation', 'frame_id'), record['local_identity']), health=0),
+            map_binding=record['map_binding'], feedback={})
+
+        def snapshot(*, with_image, with_follow_candidates=False):
+            frame = self.obs if with_follow_candidates else ordinary
+            return dict(control=control, received_age_s=.01, observation=frame.record,
+                        image_base64=base64.b64encode(frame.image).decode() if with_image else None)
+
+        adapter = RuntimeShadowNavigation(self.catalog,
+            SimpleNamespace(snapshot=snapshot, observation=RuntimeClient.observation))
+        adapter.want_follow_candidates = True
+        self.assertIn('follow_candidates', adapter.observe().record)
+        adapter.want_follow_candidates = False
+        self.assertNotIn('follow_candidates', adapter.observe().record)
+
+    def test_replacing_instruction_invalidates_saved_people(self):
+        self.enable_saved_references()
+        picked = self.pick('follow', 0, '红衣')
+        self.session.event('replace', '跟随另一位行人')
+        goal = dict(goal_id='follow', kind='skill', target_id='', stage_type='follow', description='跟随另一位行人')
+        self.assertEqual(self.session.call('record_task', goals=[goal])['status'], 'recorded')
+        self.assertEqual(self.session.state['revision'], 2)
+        result = self.session.call('start_local_task', goal_id='follow', task_type='follow',
+                                   reference_id=picked['reference_id'])
+        self.assertEqual(result['reason'], 'agent_confirmed_follow_reference_required')
+        self.nav.start_follow.assert_not_called()
+
+    def test_legacy_backend_keeps_same_stage_selection(self):
+        self.enable_saved_references()
+        self.nav.save_follow_reference.return_value = False
+        picked = self.pick('follow', 0, '红衣')
+        self.assertEqual(picked['status'], 'selected')
+        self.assertFalse(picked['reusable'])
+        result = self.session.call('start_local_task', goal_id='follow', task_type='follow',
+                                    reference_id=picked['reference_id'])
+        self.assertEqual(result['status'], 'accepted')
+        self.assertNotIn('use_saved_reference', self.nav.start_follow.call_args.args[0])
 
     def test_invalid_association_and_future_image_are_rejected(self):
         wrong=copy.deepcopy(self.association)

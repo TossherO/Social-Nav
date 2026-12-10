@@ -101,7 +101,7 @@ class LocalTaskTests(unittest.TestCase):
         inbox=object.__new__(CommandInbox)
         inbox.session=SimpleNamespace(live=True,execute=False)
         inbox.lock=threading.Lock()
-        inbox.manual_preview_owner=inbox.agent_owner=None
+        inbox.manual_preview_owner=inbox.agent_owner=inbox.follow_observer=None
         inbox.pending=deque()
         inbox.follow_enabled=True
         from tests.test_follow_recovery import candidate_observation

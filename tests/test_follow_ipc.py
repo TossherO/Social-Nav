@@ -16,13 +16,15 @@ from perception.environment.context import fingerprint
 from runtime.command import CommandInbox
 from runtime.control import ControlLoop
 from runtime.follow import FollowRunner
+from runtime.transport import exchange_request
 from tests.test_follow_continuity import reference,scene
+from tests.test_local_follow_runtime import frame as local_reid_frame
 from tests.test_follow_recovery import candidate_observation
 from decision.vlm.t2.target import reference as visual_reference
 
 
-def install_reference(inbox,handle,description='red jacket'):
-    obs=candidate_observation(10.,mapped=True)
+def install_reference(inbox,handle,description='red jacket',*,obs=None):
+    if obs is None:obs=candidate_observation(10.,mapped=True)
     ref,_,_=visual_reference(obs,0,description,task_id=handle['task_id'],revision=handle['plan_revision'],goal_id=handle['goal_id'])
     state=inbox.agent_state
     current=state.snapshot()['control']
@@ -36,6 +38,79 @@ def install_reference(inbox,handle,description='red jacket'):
 
 
 class FollowIpcTests(unittest.TestCase):
+    def test_saved_reference_preserves_crop_across_follow_segments_and_localization(self):
+        from decision.agent.adapters.runtime import follow_observation
+
+        events=[]
+        session=SimpleNamespace(live=True,execute=True,status=lambda:dict(chassis=dict(
+            state='armed',status_fresh=True,arm_revision=1)),note_command=lambda *_:None)
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/'commands.sock'
+            def open_inbox():
+                return CommandInbox(path,SimpleNamespace(command=lambda *value:events.append(value)),
+                    session=session,agent_execution=True,follow_enabled=True,follow_backend='reid')
+            inbox=open_inbox()
+            packet=dict(request=None,stamp_s=10.,clock_domain='synthetic',feedback={})
+            source_handle=dict(task_id='f',goal_id='navigate',plan_revision=1,goal_revision=1,call_id='before')
+            try:
+                inbox.agent_state.publish_control(packet)
+                _,arrays,association,source=local_reid_frame(10.,associated=True)
+                obs=follow_observation(source,arrays['rgb'],association,None,None)
+                ref,binding=install_reference(inbox,source_handle,obs=obs)
+                _,_,crop=visual_reference(obs,0,'red jacket',task_id='f',revision=1,goal_id='navigate')
+                packet.update(stamp_s=17.)
+                session_id,generation,frame_id=ref['local_identity']
+                source_localization=dict(health=0,session_id=session_id,generation=generation,frame_id=frame_id)
+                inbox.agent_state.publish_control(packet,source_localization,map_binding=binding)
+                corrupt=dict(ref,crop_sha256='0'*64)
+                self.assertIn('reference_mismatch',exchange_request(path,'agent_follow_reference_save',
+                    dict(reference=corrupt),timeout=1.)['error'])
+                saved=exchange_request(path,'agent_follow_reference_save',dict(reference=ref),timeout=1.)
+                self.assertEqual(saved,dict(accepted=True,reference_id=ref['reference_id'],reusable=True,
+                                            executable=False,execution_feedback=False))
+                self.assertIsNone(inbox.agent_owner)
+                self.assertFalse(inbox.drain())
+                self.assertFalse(events)
+
+                packet.update(stamp_s=30.)
+                localization=dict(health=0,session_id='current',generation=2,frame_id='odom')
+                current_map=dict(binding,map_revision='changed')
+                inbox.agent_state.publish_control(packet,localization,map_binding=current_map)
+                inbox.agent_state.clear_follow_observations()
+                client=LiveRuntimeClient(path)
+                intent=dict(target_description='red jacket',reference=ref,use_saved_reference=True)
+                handle=dict(source_handle,goal_id='follow',goal_revision=2,call_id='first')
+                inbox.agent_state.publish_control(dict(packet,stamp_s=9.),localization,map_binding=current_map)
+                with self.assertRaisesRegex(ValueError,'saved_reference_not_causal'):
+                    client.exchange('follow_start',dict(handle=handle,intent=intent))
+                inbox.agent_state.publish_control(packet,localization,map_binding=current_map)
+                for mismatched in (dict(handle,task_id='other'),dict(handle,plan_revision=2)):
+                    with self.assertRaisesRegex(ValueError,'reference_invalid'):
+                        client.exchange('follow_start',dict(handle=mismatched,intent=intent))
+                for call,revision in (('first',2),('second',3)):
+                    handle=dict(handle,goal_revision=revision,call_id=call)
+                    inbox.agent_state.publish_control(packet,localization,map_binding=current_map)
+                    self.assertTrue(client.exchange('follow_start',dict(handle=handle,intent=intent))['accepted'])
+                    kind,pending=inbox.drain()[0]
+                    self.assertEqual(kind,'follow_start')
+                    self.assertEqual(pending['intent']['reference'],ref)
+                    self.assertEqual(pending['reference_crop'],crop)
+                    self.assertEqual(pending['reid_activation_scope'],('synthetic',('current',2,'odom')))
+                    self.assertNotIn('goal',[kind for kind,_ in events])
+                    inbox.agent_state.publish_follow(dict(status='starting',handle=handle))
+                    self.assertTrue(client.exchange('follow_cancel',dict(call_id=call))['accepted'])
+                    inbox.agent_state.publish_follow(dict(status='stopped',handle=handle))
+                    inbox.drain()
+            finally:inbox.close()
+
+            inbox=open_inbox()
+            try:
+                inbox.agent_state.publish_control(packet,localization,map_binding=current_map)
+                with self.assertRaisesRegex(ValueError,'saved_reference_unavailable'):
+                    LiveRuntimeClient(path).exchange('follow_start',dict(handle=handle,intent=intent))
+                self.assertFalse(inbox.drain())
+            finally:inbox.close()
+
     def test_heartbeat_and_cancel_do_not_wait_for_image_materialization(self):
         session=SimpleNamespace(live=True,execute=True,status=lambda:dict(chassis=dict(
             state='armed',status_fresh=True,arm_revision=1)),note_command=lambda *_:None)

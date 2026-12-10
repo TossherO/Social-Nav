@@ -10,10 +10,12 @@ record_task 的顶层参数只有 goals。数组中每项都要有唯一的 goal
 • route 用于自主选途经点，如绕区域。sequence 用于用户指定的有序地点，仅把这些正式 ID 按顺序放入 target.checkpoints。保留用户对路线和终点的要求，具体选点留给执行。manual 和 live 都可执行有序路线。用户要求依次停靠多个位置时，可登记为多项。
 • 如果指令要求“经过 A 或 B 到 C”，登记为一个 sequence，checkpoints 为 [{"any_of":["A 的正式 ID","B 的正式 ID"]},"C 的正式 ID"]。这表示中间任选其一，执行时才决定走哪里。只有用户明确允许选择时才登记选项。
 • follow 跟随指定人物，seating 停靠桌边，observation 在当前位置停稳后观察。要先到某处并观察时，登记导航及相应视觉要求。跟随描述写清最初如何认人、何时结束。“此时背对相机”等初始特征只用于选人。
+• 用户明确要求经过路口1护线槽并继续跟随同一人时，查看 runtime_current_state 的 follow_passage_available。为 true 时登记一个 follow，另填 follow_passage={"target_id":"a-06","instruction_quote":"用户原话中包括通行及继续跟随的条款"}。明确指定护线槽对侧时，在 follow_passage 内另填 exit_side。该阶段依次执行跟随、手柄通行和自动续跟。若当前功能不可用，说明无法自动续跟，请用户确认如何继续。
+• 用户要求先记住人物，完成其他阶段后再跟随时，按原顺序登记 observation、其他阶段和 follow。保存人物的 observation 要写清人物外观与保存要求。后续 follow 写清要用此前保存的哪位人物。
 • 指定已标注圆桌并要求找空位停靠时，把圆桌的正式 place_id 填入 seating 子任务的 table_id。保留桌名和避开椅子的条件，省略 target 和 conditions.facing，圆桌停靠会朝向桌心。只有用户另有明确的前往要求时，才另外登记导航阶段并在桌外设置观察位置。例如 {"goals":[{"goal_id":"g1","stage":"seating","table_id":"p-03-2","description":"在小圆桌2桌边停靠，避开椅子并朝向桌子","conditions":{"visual":[{"description":"停靠侧没有椅子","priority":"required"}]}}]}。示例 ID 须替换为实际目标桌。
 • 跨楼层任务按顺序登记用户提出的乘梯前要求、elevator 和目标楼层后续任务。各段写 floor_id，乘梯另写 to_floor。live 按 cross_floor.supported_elevator_transitions 核对方向，系统会安排到来源楼层等候区的必要导航。用户明确要求先到等候区或在区内指定位置停靠时，保留该要求。manual 仍登记到来源楼层等候区，再登记乘梯。
 
-地图目录的 assisted_passages 列出需要人工驾驶穿越的位置。在通行位置附近停靠时，使用 reference 与正式 ID。穿过该位置时，单独登记 assisted_passage，target 只填 id。明确从北门出楼时用 exit_side="outside"，明确进楼时用 exit_side="inside"。地面凸起的护线槽两侧以目录标出的地图方向为准。未指定方向时省略 exit_side，由当前位置确定对侧。普通室内地图中的同名北门沿用普通导航。
+地图目录的 assisted_passages 列出需要人工驾驶穿越的位置。在通行位置附近停靠时，使用 reference 与正式 ID。路口1同人续跟按上文登记。普通人工通行、北门通行和过线后换人跟随时，单独登记通行阶段 assisted_passage，target 只填 id。明确从北门出楼时用 exit_side="outside"，明确进楼时用 exit_side="inside"。地面凸起的护线槽两侧以目录标出的地图方向为准。未指定方向时省略 exit_side，由当前位置确定对侧。普通室内地图中的同名北门沿用普通导航。
 
 使用室内外拼接地图从实验楼经北门、路口1去食堂时，先登记北门 p-02-2，再登记路口1地面凸起 a-06。经过凸起后继续前往食堂，保留必经地点和原终点。从食堂沿同一路线返回时，先通过地面凸起，再从北门进楼。往返任务分别登记每次通行；若当前定位已经在路线上，按实际起点只登记仍需通过的位置。用户未提到人工通行位置时，也按地图和当前位置登记确实需要穿越的阶段。用户允许任选路线时，结合地图和观察选择可行路线。
 

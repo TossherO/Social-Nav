@@ -3,6 +3,7 @@ import copy
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock
 
 from decision.agent import ROOT
 from decision.agent.core.session import AgentSession
@@ -104,6 +105,80 @@ class CompositionTests(unittest.TestCase):
         self.assertEqual(result['status'],'accepted')
         self.assertEqual(sent[0]['target_description'],'背对相机、穿红衣的人')
         self.assertEqual(sent[0]['reference']['reference_id'],ref)
+
+    def test_second_follow_uses_same_saved_person_after_navigation(self):
+        from decision.agent.core.model_projection import ModelProjection
+        self.nav.save_follow_reference = Mock(return_value=True)
+        self.nav.start_follow = Mock(wraps=self.nav.start_follow)
+        self.session.call('record_task', goals=[
+            follow_goal('person'), point_goal('elevator'), follow_goal('person_again')])
+
+        def model_reference():
+            state = self.session.prompt()['current_state']
+            self.assertEqual(len(state['saved_follow_references']), 1)
+            projection = ModelProjection(self.session.model_reference_names)
+            projection.allow(dict(state, visual_inputs={}))
+            short = projection.project(state['saved_follow_references'][0])['reference_id']
+            action = projection.resolve_action(dict(tool='start_local_task', arguments=dict(reference_id=short)))
+            return short, action['arguments']['reference_id']
+
+        original = self.select_follow('红衣')
+        short, resolved = model_reference()
+        self.assertEqual(resolved, original)
+        first = self.session.call('start_local_task', goal_id='person', task_type='follow', reference_id=original)
+        self.assertEqual(first['status'], 'accepted')
+        self.session.tick()
+        self.observation('a')
+        self.session.prompt()
+        stopping = self.session.call('complete_subtask', _context=self.session.context(),
+                                    goal_id='person', evidence='目标举手')
+        self.assertEqual(stopping['status'], 'stopping')
+        self.nav.observe = lambda: None
+        self.nav.state.update(status='stopped', stopped=True, stop_observation=True)
+        self.session.tick()
+        self.assertEqual(self.session.task_goals.goals[0]['status'], 'completed')
+        self.assertIsNone(self.session.follow_reference)
+        self.assertEqual(self.finish_navigation('elevator')['status'], 'completed')
+
+        self.assertEqual(model_reference(), (short, original))
+        second = self.session.call('start_local_task', goal_id='person_again', task_type='follow', reference_id=original)
+        self.assertEqual(second['status'], 'accepted')
+        self.assertNotEqual(second['handle']['call_id'], first['handle']['call_id'])
+        self.assertEqual(second['handle']['goal_id'], 'person_again')
+        self.nav.save_follow_reference.assert_called_once()
+        first_intent, second_intent = [call.args[0] for call in self.nav.start_follow.call_args_list]
+        self.assertTrue(second_intent['use_saved_reference'])
+        self.assertEqual(first_intent, second_intent)
+
+    def test_observation_saves_numbered_person_for_follow_after_navigation(self):
+        self.nav.save_follow_reference = Mock(return_value=True)
+        self.nav.start_follow = Mock(wraps=self.nav.start_follow)
+        self.session.call('record_task', goals=[dict(goal_id='remember', stage='observation',
+            description='停稳并记住红衣人物'), point_goal('elevator'), follow_goal('person')])
+        self.nav.state['idle_stop_observation'] = True
+        self.nav.tick()
+        observation = candidate_observation(self.nav.state['stamp_s'])
+        self.nav.state['pose'] = copy.deepcopy(observation.record['base_pose'])
+        self.nav.observe = lambda: observation if self.nav.want_follow_candidates else None
+        self.assertEqual(self.session.call('observe_scene', with_follow_candidates=True)['status'], 'available')
+        observation_id = observation.record['observation_id']
+        selected = self.session.call('select_follow_target', _context=self.session.context(), goal_id='remember',
+            observation_id=observation_id, candidate_id=0, target_description='红衣人物')
+        self.assertEqual(selected['status'], 'selected', selected)
+        self.assertTrue(selected['reusable'])
+        self.assertFalse(self.nav.want_follow_candidates)
+        self.nav.start_follow.assert_not_called()
+        result = self.session.call('check_goal', _context=self.session.context(), goal_id='remember',
+            observation_id=observation_id, semantic_result='satisfied', evidence='已保存红衣人物外观参考')
+        self.assertEqual(result['status'], 'completed', result)
+        self.assertEqual(self.finish_navigation('elevator')['status'], 'completed')
+        result = self.session.call('start_local_task', goal_id='person', task_type='follow',
+                                   reference_id=selected['reference_id'])
+        self.assertEqual(result['status'], 'accepted', result)
+        intent = self.nav.start_follow.call_args.args[0]
+        self.assertTrue(intent['use_saved_reference'])
+        self.assertEqual(intent['reference']['goal_id'], 'remember')
+        self.assertEqual(intent['reference']['reference_id'], selected['reference_id'])
 
     def test_model_cannot_restart_active_follow_during_search_or_after_recovery(self):
         self.session.call('record_task',goals=[follow_goal('person')])
@@ -421,6 +496,36 @@ class CompositionTests(unittest.TestCase):
         semantic=self.session.task_goals.goals[0]['completion']['semantic']['after_stop']
         self.assertGreater(semantic['observation_age_s'],3.)
         self.assertFalse(semantic['current_scene_verified'])
+
+    def test_reid_completion_requires_an_appearance_match_in_the_action_frame(self):
+        from decision.agent.adapters.runtime import follow_observation
+        from tests.test_local_follow_runtime import frame
+
+        self.session.record_task([follow_goal('person')])
+        ref = self.select_follow()
+        self.session.start_local_task('person', 'follow', reference_id=ref)
+        self.session.tick()
+        follow = self.nav.state['follow_status']
+        call = follow['handle']['call_id']
+        _, arrays, association, scene = frame(self.nav.state['stamp_s'])
+        rgb_stamp = association['image_input']['rgb_stamp_ns']
+        for candidate, owner, accepted, eligible in (
+            (None, call, rgb_stamp, False), (1, call, rgb_stamp, False),
+            (0, 'old_call', rgb_stamp, False), (0, call, rgb_stamp-1, False),
+            (0, call, rgb_stamp+1, True),
+        ):
+            with self.subTest(candidate=candidate, owner=owner, accepted=accepted):
+                follow['visual_stamp_ns'] = accepted
+                obs = follow_observation(scene, arrays['rgb'], association, None, None,
+                    reid_observation=dict(confirmed_candidate_id=candidate, call_id=owner))
+                self.nav.observe = lambda: obs
+                self.session.call('observe_scene')
+                facts = self.session.prompt()['current_state']['completion_evidence']
+                self.assertEqual(facts['observed_follow_target'] is not None, eligible)
+                if not eligible:
+                    result = self.session.call('complete_subtask', _context=self.session.context(),
+                                               goal_id='person', evidence='画面中有人举手')
+                    self.assertIn('current_follow_target', result['missing'])
 
     def test_single_follow_verdict_survives_disappearance_until_stop(self):
         self.session.record_task([follow_goal('person')])

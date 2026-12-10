@@ -92,6 +92,7 @@ class FollowDecisionWorker:
         self.reid_model=None
         self.reid_epoch=None
         self.reid_interrupted=False
+        self.reid_interrupt_revision=0
         if backend=='reid':
             from navigation.planning.inputs import load_config
             self.reid_planning=load_config()
@@ -105,7 +106,7 @@ class FollowDecisionWorker:
         self.agent_frame_error=None
         self.thread=threading.Thread(target=self._work,name='follow-t2',daemon=True);self.thread.start()
 
-    def begin(self, handle, description, *, reference=None, crop=None):
+    def begin(self, handle, description, *, reference=None, crop=None, reid_activation=None):
         if not isinstance(handle,dict) or not isinstance(description,str) or not description.strip():
             raise ValueError('Follow task and target description required')
         if (not isinstance(reference,dict) or not isinstance(crop,bytes) or
@@ -113,12 +114,16 @@ class FollowDecisionWorker:
                 reference.get('reference_id')!=fingerprint({k:v for k,v in reference.items() if k!='reference_id'}) or
                 reference.get('crop_sha256')!=hashlib.sha256(crop).hexdigest()):
             raise ValueError('Agent-confirmed follow reference required')
+        if reid_activation is not None and self.backend!='reid':
+            raise ValueError('Saved follow references require local ReID')
         if self.backend=='reid' and (reference.get('task_id')!=handle.get('task_id') or
-                reference.get('task_revision')!=handle.get('plan_revision') or reference.get('goal_id')!=handle.get('goal_id')):
+                reference.get('task_revision')!=handle.get('plan_revision') or
+                reid_activation is None and reference.get('goal_id')!=handle.get('goal_id')):
             raise ValueError('Local ReID reference does not belong to this follow task')
         with self.lock:
             if self.task is not None:raise ValueError('Follow T2 already active')
-            self.epoch+=1;self.task=dict(handle=copy.deepcopy(handle),description=description.strip())
+            self.epoch+=1;self.task=dict(handle=copy.deepcopy(handle),description=description.strip(),
+                                        reid_activation=reid_activation)
             self.result=None;self.error=None;self.reference=copy.deepcopy(reference);self.crop=crop
             self.reid_interrupted=False
             self.buffer.reset()
@@ -140,6 +145,7 @@ class FollowDecisionWorker:
         with self.lock:
             if self.backend=='reid':
                 self.reid_interrupted=True
+                self.reid_interrupt_revision+=1
                 self.result=None
 
     def submit(self, people, arrays, *, scene, image_metadata, context=None, association=None):
@@ -171,7 +177,8 @@ class FollowDecisionWorker:
             self.inflight=True
             if preview:self.next_preview_stamp=stamp+1.
             value=dict(epoch=self.epoch,preview=preview,task=copy.deepcopy(self.task),reference=copy.deepcopy(self.reference),
-                crop=self.crop,scene=scene,context=copy.deepcopy(context),lease=lease)
+                crop=self.crop,scene=scene,context=copy.deepcopy(context),lease=lease,
+                reid_interrupt_revision=self.reid_interrupt_revision)
             self.queue.put_nowait(value)
             return True
 
@@ -194,7 +201,8 @@ class FollowDecisionWorker:
     def _publish_agent_observation(self, item, entry, pixels, **options):
         try:
             with self.lock:
-                if item['epoch'] != self.epoch or item['preview'] != (self.task is None):
+                if (item['epoch'] != self.epoch or item['preview'] != (self.task is None) or
+                        item['reid_interrupt_revision'] != self.reid_interrupt_revision):
                     return
                 handle = None if item['preview'] else item['task']['handle']
                 self.publish_agent_frame(handle,item['scene'],pixels,entry['association'],
@@ -204,7 +212,8 @@ class FollowDecisionWorker:
             self.agent_frame_error = type(error).__name__
 
     def _work_reid(self,item):
-        from .follow_reid import current_candidates, current_track_positions, search_action
+        from .follow_reid import current_candidates, current_track_positions, measured_camera_state, search_action
+        from interfaces.runtime import source_stamp_ns
         from navigation.planning.people import PeopleModel, stable_identity
 
         handle=item['task']['handle']
@@ -225,8 +234,13 @@ class FollowDecisionWorker:
                     entry=self.preparer.prepare([entry],lease['association_history'],read)[0]
                 pixels=read(entry['buffer'])['rgb'].copy()
             source=current_candidates(scene,entry,pixels)
+            activation=item['task']['reid_activation']
             people=PeopleModel(scene,self.reid_planning['people'])
             positions=current_track_positions(source,people)
+            if activation is not None:
+                positions={candidate['id']: positions[candidate['id']] for candidate in source['candidates']
+                           if candidate['id'] in positions and
+                           source_stamp_ns(candidate['track']['support_stamp_s'])>activation[1]}
             observed=None
             if people.status=='valid' and people.origin==source['stamp_s']:
                 data=scene.record['people']['data']
@@ -239,11 +253,10 @@ class FollowDecisionWorker:
                 matrix=localization['world_from_lidar']
                 pose_xy=(matrix[0][3],matrix[1][3])
             with self.lock:
-                if item['epoch']!=self.epoch or self.task is None:return None
+                if (item['epoch']!=self.epoch or self.task is None or
+                        item['reid_interrupt_revision']!=self.reid_interrupt_revision):return None
                 interrupted=self.reid_interrupted
                 self.reid_interrupted=False
-            if self.publish_agent_frame is not None:
-                self._publish_agent_observation(item,entry,pixels,bound_candidates=source)
             stage='matcher'
             if self.reid_epoch!=item['epoch']:
                 from decision.osnet.search import FollowSearch
@@ -257,7 +270,9 @@ class FollowDecisionWorker:
                                              tensorrt_version=encoder.tensorrt_version)
                         if self.metrics is not None:
                             self.metrics.trace('t2_reid_model_loaded',reid_model=self.reid_model)
-                    self.reid=FollowReid(self.reid_encoder,item['crop'],item['reference'])
+                    self.reid=FollowReid(self.reid_encoder,item['crop'],item['reference'],activation=activation)
+                elif activation is not None:
+                    self.reid=self.reid_factory(item['crop'],item['reference'],activation=activation)
                 else:self.reid=self.reid_factory(item['crop'],item['reference'])
                 self.reid_search=FollowSearch()
                 self.reid_epoch=item['epoch']
@@ -267,10 +282,27 @@ class FollowDecisionWorker:
             stage='input'
             context=item['context'] or {}
             last=context.get('last')
-            loss=self.reid_search.observe(source,decision,last=last,positions=positions,pose_xy=pose_xy,
-                observed=observed,association_tracks=entry['association']['result']['tracks'],policy=self.reid.policy)
+            association_tracks=entry['association']['result']['tracks']
+            confirmed=decision['status'] in ('same','recovered')
+            camera_state=None if confirmed else measured_camera_state(
+                source,decision,observed,association_tracks,context,self.reid.policy)
+            if camera_state is None:
+                loss=self.reid_search.observe(source,decision,last=last,positions=positions,pose_xy=pose_xy,
+                    observed=observed,association_tracks=association_tracks,policy=self.reid.policy)
+            else:
+                self.reid_search.defer()
+                loss=dict(state='tracking' if camera_state!='conflict' else 'occluded',
+                          reason='target_region_ambiguous' if camera_state=='conflict' else camera_state,
+                          search_ready=False,last_evidence_binding=None if last is None else last['binding'])
+            if self.publish_agent_frame is not None:
+                self._publish_agent_observation(item,entry,pixels,bound_candidates=source,
+                    reid_observation=dict(confirmed_candidate_id=decision['candidate_id'] if confirmed else None,
+                                          call_id=handle['call_id']))
             decision['search_eligible']=loss['search_ready']
             search=selected=continuation=None
+            if context.get('reid_search_suppressed'):
+                decision['search_eligible']=False
+                self.reid_search.defer()
             if decision['search_eligible']:
                 search=self.search_factory(scene,dict(context,local_reid=True,loss=loss,
                                                       continuation=self.reid_search.continuation))
@@ -280,6 +312,7 @@ class FollowDecisionWorker:
                     continuation=copy.deepcopy(self.reid_search.continuation)
             evidence=dict(task=handle,reference_id=item['reference']['reference_id'],source=source,
                           decision=decision,loss=loss,search=search,selected=selected,continuation=continuation,
+                          camera_state=camera_state,camera_track=context.get('reid_track') if camera_state is not None else None,
                           reid_model=self.reid_model,
                           reid_model_sha256=self.reid_model['sha256'] if self.reid_model else None)
             evidence['binding']=fingerprint(evidence)
@@ -332,7 +365,7 @@ class FollowDecisionWorker:
                 with self.lock:
                     self.inflight=False
                     if (outcome is not None and item['epoch']==self.epoch and self.task is not None and
-                            not self.reid_interrupted):
+                            item['reid_interrupt_revision']==self.reid_interrupt_revision):
                         self.result=outcome
                         if outcome.get('error') and not outcome.get('transient'):
                             self.error=outcome['error']

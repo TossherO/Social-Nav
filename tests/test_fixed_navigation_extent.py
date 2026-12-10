@@ -151,7 +151,7 @@ class FixedNavigationExtentTests(unittest.TestCase):
         inbox.asset = asset
         inbox.lock = threading.Lock()
         inbox.pending = []
-        inbox.session = inbox.agent_owner = inbox.direct_goal_owner = None
+        inbox.session = inbox.agent_owner = inbox.direct_goal_owner = inbox.follow_observer = None
         inbox.safety = SimpleNamespace(command=lambda *_: None)
         for direct in (True, False):
             incoming = dict(request_id='test', task_id='test', goal_revision=1, frame_id='map', mode='mapped',

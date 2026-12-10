@@ -1,6 +1,8 @@
 """Ordered navigation requirements and evidence; never dispatches tool calls."""
 import copy
 import math
+import re
+import unicodedata
 import numpy as np
 from navigation.control.tracking import load_config
 from perception.environment.context import fingerprint
@@ -31,7 +33,8 @@ def _verify_dining_passage(goals, initial_floor):
             junction = ridge = False
             continue
         target = requirement['target_id']
-        if stage == 'assisted_passage' and target == RIDGE_ID:
+        if (stage == 'assisted_passage' and target == RIDGE_ID or
+                (requirement.get('follow_passage') or {}).get('target_id') == RIDGE_ID):
             ridge = True
         elif target in (NORTH_DOOR_ID, RIDGE_ID) and stage != 'assisted_passage':
             continue
@@ -47,6 +50,33 @@ def _verify_dining_passage(goals, initial_floor):
 
 def user_quoted(quote, messages):
     return bool(quote and quote.strip()) and any(quote in message for message in messages)
+
+
+def _explicit_follow_passage(quote, messages):
+    if not user_quoted(quote, messages):
+        return False
+    clause = ''.join(unicodedata.normalize('NFKC', quote).lower().split())
+    site = re.search(r'路口[1一](?!\d)|[1一]号路口|护线槽|a-06|junction1(?!\d)|cableprotector', clause)
+    if site is None:
+        return False
+    if re.search(r'不(?:要|再|用|必)(?:过|穿越|跟|继续)|别(?:过|跟|继续)|停止跟|结束跟|改(?:为)?跟|换(?:个|一个)?人|'
+                 r'另[一1]?(?:个|位|名)人|别人|其他人|someoneelse|anotherperson|stopfollowing|donotcross', clause):
+        return False
+    crossing = r'过|穿越|cross|through'
+    span = r'[^。！？!?；;，,]{0,16}'
+    after_site = clause[site.end():]
+    if not re.search(fr'(?:{crossing}){span}$', clause[:site.start()]):
+        match = re.match(fr'{span}(?:{crossing})', after_site)
+        if match is None:
+            return False
+        after_site = after_site[match.end():]
+    # Continuation can omit the person or refer back to the original person.
+    # A new descriptive target requires a separate follow stage.
+    return bool(re.search(
+        r'(?:继续|接着|接续|恢复)(?:自动|直接)?跟(?:随|着)?'
+        r'(?=$|[，。！？；,.!?;]|他|她|同一|这个|那个人|该人|原|之前|先前|刚才|已选|到|去|直到|直至|前往)|'
+        r'(?:continue|resume)(?:to)?follow(?:ing)?(?=$|[,.!?;]|him|her|them|thesame)|'
+        r'keepfollowing(?=$|[,.!?;]|him|her|them|thesame)', after_site))
 
 
 def next_unfinished_goal(goals):
@@ -90,7 +120,7 @@ def normalize_registration(goal):
     if not navigation:result['stage_type']=stage
     for key in ('position','checkpoints'):
         if key in target:result[key]=copy.deepcopy(target[key])
-    for key in ('floor_id','to_floor','exit_side','table_id','monitor','execution_notes'):
+    for key in ('floor_id','to_floor','exit_side','follow_passage','table_id','monitor','execution_notes'):
         if key in goal:result[key]=copy.deepcopy(goal[key])
     conditions=goal.get('conditions',{})
     for key in ('initial_yaw','required_yaw','facing','max_distance_m','nearby_stop','robot_inside_region_id','wait_after'):
@@ -178,11 +208,13 @@ class TaskGoals:
             plans.append(plan)
         return plans
 
-    def __init__(self, catalog, *, floor_catalogs=None, live_elevator=False, assisted_passage_enabled=True):
+    def __init__(self, catalog, *, floor_catalogs=None, live_elevator=False, assisted_passage_enabled=True,
+                 follow_passage_enabled=False):
         self.catalog = catalog
         self.floor_catalogs = dict(floor_catalogs or {catalog.value.get('floor_id'):catalog})
         self.live_elevator = live_elevator
         self.assisted_passage_enabled = assisted_passage_enabled
+        self.follow_passage_enabled = follow_passage_enabled
         if self.floor_catalogs.get(catalog.value.get('floor_id')) is not catalog:
             raise ValueError('Current catalog must be registered under its floor identity')
         if any(floor!=item.value.get('floor_id') for floor,item in self.floor_catalogs.items()):
@@ -213,6 +245,9 @@ class TaskGoals:
                     raise ValueError('wait_after must quote an explicit wait instruction from the user')
                 if 'nearby_stop' in goal and not user_quoted(goal['nearby_stop']['instruction_quote'],user_messages):
                     raise ValueError('nearby_stop must quote an explicit nearby parking permission from the user')
+                if 'follow_passage' in goal and not _explicit_follow_passage(
+                        goal['follow_passage']['instruction_quote'], user_messages):
+                    raise ValueError('follow_passage requires a verbatim user instruction to follow through the junction 1 passage')
             except ValueError as error:
                 raise ValueError(f'goals[{index}]: {error}') from error
         registered = []
@@ -301,6 +336,8 @@ class TaskGoals:
             raise ValueError('Elevator monitoring supports independent frame events and interval_s while localization is paused')
         target = goal['target_id']
         sites = passage_sites(catalog)
+        if 'follow_passage' in goal and (not self.follow_passage_enabled or RIDGE_ID not in sites):
+            raise ValueError('follow_passage requires live OSNet following at the mapped junction 1 passage')
         if 'table_id' in goal:
             if goal.get('stage_type') != 'seating':
                 raise ValueError('table_id is only available for a seating stage')

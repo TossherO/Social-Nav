@@ -1,7 +1,7 @@
 """Local navigation-intent IPC. Commands never bypass independent safety."""
 import argparse
 import base64
-from collections import deque
+from collections import OrderedDict, deque
 import copy
 import json
 import math
@@ -17,7 +17,7 @@ from navigation.planning.map_keepout import SEGMENT_FIELDS, map_segments
 from .transport import Connection, exchange_request
 
 
-ACTIVE_FOLLOW_STATES = ('starting', 'running', 'searching')
+ACTIVE_FOLLOW_STATES = ('starting', 'running', 'searching', 'observing_passage')
 SESSION_COMMANDS = ('session_status', 'playback', 'arm', 'shadow_navigation', 'save_anomaly_review',
                     'commissioning_prepare', 'record_goal_evidence', 'operator_cancel', 'release_handoff_arm_inhibit')
 
@@ -33,9 +33,11 @@ class AgentState:
         self.follow_view_revision = 0
         self.follow_view_handle = None
         self.follow_candidate_history = deque(maxlen=16)
+        self.follow_references = OrderedDict()
         self.follow_candidates_requested_mono = None
         self.seating=None
         self.follow_enabled=False
+        self.follow_passage_enabled=False
         self.environment_epoch=0
         self.environment_fault=None
         self.environment_cutoff=None
@@ -135,6 +137,38 @@ class AgentState:
                     return copy.deepcopy(record),image
         return None
 
+    def confirm_follow_reference(self, observation, reference, crop):
+        with self.lock:
+            if (not self._current_follow_observation(observation,max_age_s=math.inf) or
+                    self._local_identity(self.control) != observation['local_identity'] or
+                    (self.control.get('localization') or {}).get('health') != 0 or
+                    observation.get('map_binding') != self.control.get('map_binding') or
+                    self.updated_mono is None or time.monotonic() - self.updated_mono > .5):
+                raise ValueError('follow_agent_observation_context_changed')
+            if not any(record['observation_id']==reference['observation_id'] and
+                       record['follow_candidates']['binding']==reference['candidate_binding']
+                       for record,_ in self.follow_candidate_history):
+                raise ValueError('follow_agent_observation_unavailable')
+            reference_id = reference['reference_id']
+            if reference_id not in self.follow_references and len(self.follow_references) == 8:
+                scope = (reference['task_id'], reference['task_revision'])
+                oldest = next((key for key, (saved, _) in self.follow_references.items()
+                               if (saved['task_id'], saved['task_revision']) != scope), None)
+                if oldest is None:
+                    raise ValueError('follow_agent_saved_reference_capacity')
+                del self.follow_references[oldest]
+            self.follow_references[reference_id] = (copy.deepcopy(reference), crop)
+            self.follow_references.move_to_end(reference_id)
+
+    def saved_follow_crop(self, reference):
+        with self.lock:
+            entry = self.follow_references.get(reference['reference_id'])
+            if entry is None:
+                raise ValueError('follow_agent_saved_reference_unavailable')
+            if reference != entry[0]:
+                raise ValueError('follow_agent_reference_mismatch')
+            return entry[1]
+
     def publish_follow(self, value):
         with self.lock:
             previous = self.follow or {}
@@ -166,13 +200,13 @@ class AgentState:
         localization = control.get('localization')
         return None if localization is None else [localization.get(k) for k in ('session_id','generation','frame_id')]
 
-    def _current_follow_observation(self, source):
+    def _current_follow_observation(self, source, *, max_age_s=3.):
         if not self._environment_observation_current(source) or self.control is None:
             return False
         identity = self._local_identity(self.control)
         mapping = self.control.get('map_binding')
         return (source['clock_domain'] == self.control['clock_domain'] and
-                0 <= self.control['stamp_s'] - source['stamp_s'] <= 3 and
+                0 <= self.control['stamp_s'] - source['stamp_s'] <= max_age_s and
                 (identity is None or identity == source['local_identity']) and
                 (mapping is None or mapping == source['map_binding']))
 
@@ -195,7 +229,8 @@ class AgentState:
             follow_frame=copy.deepcopy(None if frame is None else frame.source),
             vehicle_context=copy.deepcopy(self.vehicle_context), follow=copy.deepcopy(self.follow),
             seating=None if self.seating is None else self.seating.snapshot(),
-            local_skills=dict(follow=self.follow_enabled,seating=self.seating is not None),
+            local_skills=dict(follow=self.follow_enabled,seating=self.seating is not None,
+                              follow_passage=self.follow_passage_enabled),
             received_age_s=None if self.updated_mono is None else max(0., time.monotonic()-self.updated_mono),
             scope='shadow_recommendation_not_execution', executable=False, execution_feedback=False)
 
@@ -318,20 +353,29 @@ def validate_agent_route(request, *, preview=False):
 
 
 class CommandInbox:
-    def __init__(self,path,safety,*,session=None,agent_execution=False,follow_enabled=False,asset=None):
+    def __init__(self,path,safety,*,session=None,agent_execution=False,follow_enabled=False,follow_backend=None,
+                 asset=None,geometry=None):
         self.agent_state=AgentState()
         self.path=Path(path);self.safety=safety;self.session=session;self.pending=deque();self.lock=threading.Lock();self.done=False
         if agent_execution and (session is None or not session.live or not session.execute):
             raise ValueError('Agent execution requires an explicitly enabled live interactive session')
         self.agent_execution=agent_execution
         self.asset=asset
+        self.geometry=geometry
         self.follow_enabled=follow_enabled
+        self.follow_backend=follow_backend
         self.agent_state.follow_enabled=follow_enabled
+        self.follow_passage_site=getattr(asset,'follow_passage_site',None)
+        self.agent_state.follow_passage_enabled=bool(
+            agent_execution and follow_enabled and follow_backend=='reid' and self.follow_passage_site is not None and
+            geometry is not None and not geometry.assumed)
         self.agent_owner=None
+        self.follow_observer=None
         self.manual_preview_owner=None
         self.direct_goal_owner=None
         self.direct_goal_revisions={}
         self.live_goal_revisions={}
+        self.live_follow_calls=set()
         self.operator_rearm_required=False
         self.operator_cancel_arm_revision=None
         self.route_preempted=False
@@ -361,6 +405,16 @@ class CommandInbox:
             raise ValueError('route_goal_requires_agent_owner')
         with self.lock:
             if len(self.pending)>=64:raise RuntimeError('Command inbox is full')
+            if self.follow_observer is not None:
+                if kind=='goal':
+                    raise ValueError('follow_passage_observation_active')
+                if kind=='override':
+                    self.safety.command(kind,value)
+                    if any(value.values()):
+                        self._operator_cancel_locked(self.session.status().get('chassis') or {})
+                    return value
+                self._operator_cancel_locked(self.session.status().get('chassis') or {})
+                return value
             if kind in ('goal', 'cancel') and getattr(self.session,'commissioning',None) is not None:
                 if self.session.submit_commissioning_intent(kind, value):
                     self.session.note_command(kind,value)
@@ -418,6 +472,12 @@ class CommandInbox:
         owner=self.agent_owner
         target=self.direct_goal_owner
         follow_call=None
+        observing=self.follow_observer
+        if observing is not None:
+            follow_call=observing['handle']['call_id']
+            self.agent_state.clear_follow_observations(stopped_call_id=follow_call)
+            target=observing['target']
+            self.follow_observer=None
         if owner is not None:
             target=dict(task_id=owner.get('internal_task_id',owner['task_id']),
                         goal_revision=owner.get('internal_revision',owner['goal_revision']))
@@ -447,7 +507,8 @@ class CommandInbox:
             chassis=self.session.status().get('chassis') or {}
             binding=control.get('map_binding') or {}
             age=state.get('received_age_s')
-            if (self.agent_owner is not None or self.direct_goal_owner is not None or self.pending or
+            if (self.agent_owner is not None or self.direct_goal_owner is not None or
+                    self.follow_observer is not None or self.pending or
                     not self._live_chassis_ready(chassis) or value['arm_revision']!=chassis['arm_revision'] or
                     type(age) not in (int,float) or not 0 <= age <= .5 or
                     binding.get('valid') is not True or binding!=value['map_binding'] or
@@ -542,6 +603,8 @@ class CommandInbox:
             control=state.get('control') or {}
             active=control.get('request')
             if kind=='goal':
+                if self.follow_observer is not None:
+                    raise ValueError('follow_passage_observation_active')
                 chassis=self.session.status().get('chassis') or {}
                 if not self._live_chassis_ready(chassis):
                     raise ValueError('manual_arming_required')
@@ -643,9 +706,42 @@ class CommandInbox:
             self.pending.append(('cancel',cancel))
         return dict(accepted=True,scope='live_goal_intent',execution_feedback=False)
 
+    def _follow_reference_crop(self, ref):
+        from decision.agent.tools.observations import Observation
+        from decision.vlm.t2.target import reference as build_reference
+
+        candidate=self.agent_state.follow_candidate(ref.get('observation_id'),ref.get('candidate_binding'))
+        if candidate is None:raise ValueError('follow_agent_observation_unavailable')
+        record,encoded=candidate
+        observation=Observation(record,base64.b64decode(encoded,validate=True))
+        checked,_,crop=build_reference(observation,ref.get('candidate_id'),ref['description'],
+            task_id=ref['task_id'],revision=ref['task_revision'],goal_id=ref['goal_id'])
+        if checked!=ref:raise ValueError('follow_agent_reference_mismatch')
+        return record,crop
+
+    def agent_follow_reference_save(self, value):
+        if not self.follow_enabled:raise ValueError('follow_candidates_not_enabled')
+        if not isinstance(value,dict) or set(value)!={'reference'}:raise ValueError('Invalid follow reference save')
+        ref=value['reference']
+        if (not isinstance(ref,dict) or any(not isinstance(ref.get(k),str) or not 1<=len(ref[k])<=128
+                for k in ('task_id','goal_id','reference_id')) or type(ref.get('task_revision')) is not int or
+                ref['task_revision']<0 or not isinstance(ref.get('description'),str) or
+                not 1<=len(ref['description'].strip())<=2048):
+            raise ValueError('follow_agent_reference_invalid')
+        reusable=self.follow_backend=='reid'
+        if reusable:
+            from decision.osnet.reid import ReidPolicy
+            record,crop=self._follow_reference_crop(ref)
+            box=ref['box'];policy=ReidPolicy()
+            if (math.ceil(box[2])-math.floor(box[0]) < policy.min_box_width_px or
+                    math.ceil(box[3])-math.floor(box[1]) < policy.min_box_height_px or len(crop)>1_500_000):
+                raise ValueError('follow_agent_reference_crop_unusable')
+            self.agent_state.confirm_follow_reference(record,ref,crop)
+        return dict(accepted=True,reference_id=ref['reference_id'],reusable=reusable,
+                    executable=False,execution_feedback=False)
+
     def agent_follow(self, kind, value, *, live, manual=False):
         """Reserve or stop one follow owner; ACK never means the robot moved."""
-        from perception.environment.context import fingerprint
         if not self.follow_enabled:raise ValueError('follow_candidates_not_enabled')
         if manual and (live or self.session is None or not self.session.live or self.session.execute):
             raise ValueError('Manual following requires live observation without hardware output')
@@ -660,31 +756,51 @@ class CommandInbox:
                 if set(value)!={'handle','intent'}:raise ValueError('Invalid follow start')
                 handle,intent=value['handle'],value['intent']
                 if (not isinstance(handle,dict) or not isinstance(intent,dict) or
-                        set(intent)!={'target_description','reference'} or not isinstance(intent['target_description'],str) or
+                        not {'target_description','reference'}<=set(intent) or
+                        set(intent)-{'target_description','reference','use_saved_reference','follow_passage'} or
+                        'use_saved_reference' in intent and intent['use_saved_reference'] is not True or
+                        not isinstance(intent['target_description'],str) or
                         not 1<=len(intent['target_description'].strip())<=2048 or
                         any(not isinstance(handle.get(k),str) or not handle[k] or len(handle[k])>128 for k in ('task_id','goal_id','call_id')) or
                         any(type(handle.get(k)) is not int or handle[k]<0 for k in ('plan_revision','goal_revision'))):
                     raise ValueError('follow_handle_or_intent_invalid')
+                if self.follow_observer is not None:
+                    raise ValueError('follow_passage_observation_active')
+                if 'follow_passage' in intent:
+                    passage=intent['follow_passage']
+                    if (not live or not self.agent_state.follow_passage_enabled or not isinstance(passage,dict) or
+                            set(passage)-{'target_id','exit_side'} or
+                            passage.get('target_id')!=self.follow_passage_site.target_id or
+                            'exit_side' in passage and passage['exit_side'] not in self.follow_passage_site.exit_sides):
+                        raise ValueError('follow_passage_unavailable_or_invalid')
+                    if handle['call_id'] in self.live_follow_calls:
+                        raise ValueError('retired_or_superseded_follow_call')
                 if live and handle['goal_revision']<=self.live_goal_revisions.get(handle['task_id'],-1):
                     raise ValueError('retired_or_superseded_agent_goal_revision')
                 ref=intent['reference']
+                use_saved=intent.get('use_saved_reference',False)
                 if (not isinstance(ref,dict) or ref.get('task_id')!=handle['task_id'] or
-                        ref.get('task_revision')!=handle['plan_revision'] or ref.get('goal_id')!=handle['goal_id'] or
+                        ref.get('task_revision')!=handle['plan_revision'] or not use_saved and ref.get('goal_id')!=handle['goal_id'] or
                         ref.get('description')!=intent['target_description'].strip()):
                     raise ValueError('follow_agent_reference_invalid')
-                candidate=self.agent_state.follow_candidate(ref.get('observation_id'),ref.get('candidate_binding'))
-                if candidate is None:raise ValueError('follow_agent_observation_unavailable')
-                from decision.agent.tools.observations import Observation
-                from decision.vlm.t2.target import reference as build_reference
-                record,encoded=candidate
-                observation=Observation(record,base64.b64decode(encoded,validate=True)).verify()
-                checked,_,crop=build_reference(observation,ref.get('candidate_id'),intent['target_description'],
-                    task_id=handle['task_id'],revision=handle['plan_revision'],goal_id=handle['goal_id'])
-                if checked!=ref:raise ValueError('follow_agent_reference_mismatch')
-                if (record.get('clock_domain')!=control.get('clock_domain') or
-                        record.get('map_binding')!=control.get('map_binding') or
-                        type(record.get('stamp_s')) not in (int,float) or record['stamp_s']>control.get('stamp_s',-1)):
-                    raise ValueError('follow_agent_observation_context_changed')
+                if use_saved:
+                    if self.follow_backend!='reid':raise ValueError('follow_agent_saved_reference_requires_reid')
+                    if not isinstance(ref.get('reference_id'),str):raise ValueError('follow_agent_reference_invalid')
+                    crop=self.agent_state.saved_follow_crop(ref)
+                    if (ref['clock_domain']!=control.get('clock_domain') or
+                            ref['stamp_s']>control.get('stamp_s',-1)):
+                        raise ValueError('follow_agent_saved_reference_not_causal')
+                    identity=AgentState._local_identity(control)
+                    if (state.get('control') is None or control.get('environment_fault') is not None or
+                            identity is None or any(part is None for part in identity) or
+                            control['localization'].get('health')!=0):
+                        raise ValueError('follow_agent_current_localization_unavailable')
+                else:
+                    record,crop=self._follow_reference_crop(ref)
+                    if (record.get('clock_domain')!=control.get('clock_domain') or
+                            record.get('map_binding')!=control.get('map_binding') or
+                            type(record.get('stamp_s')) not in (int,float) or record['stamp_s']>control.get('stamp_s',-1)):
+                        raise ValueError('follow_agent_observation_context_changed')
                 chassis={} if not live else self.session.status().get('chassis') or {}
                 if live and not self._live_chassis_ready(chassis):
                     raise ValueError('manual_arming_required')
@@ -704,15 +820,31 @@ class CommandInbox:
                 self.agent_owner=dict(kind='follow',manual=manual,request_id=handle['call_id'],task_id=handle['task_id'],
                     goal_revision=handle['goal_revision'],internal_task_id='follow:'+handle['call_id'],internal_revision=0,
                     arm_revision=chassis.get('arm_revision'),live=live,heartbeat_mono=time.monotonic())
-                if live:self.live_goal_revisions[handle['task_id']]=handle['goal_revision']
+                if live:
+                    self.live_goal_revisions[handle['task_id']]=handle['goal_revision']
+                    self.live_follow_calls.add(handle['call_id'])
                 pending=dict(copy.deepcopy(value),reference_crop=crop)
+                if use_saved:
+                    pending['reid_activation_scope']=(control['clock_domain'],tuple(identity))
                 if manual:pending['manual']=True
                 self.pending.append(('follow_start',pending))
+            elif kind=='takeover' and live:
+                self._follow_takeover_locked(value,state,control)
+            elif kind=='resume' and live:
+                self._follow_resume_locked(value,state,control)
             elif kind in ('finish','cancel','lost'):
                 if (set(value)!=({'call_id','reason'} if kind=='lost' else {'call_id'}) or
                         not isinstance(value['call_id'],str) or kind=='lost' and
                         (not isinstance(value['reason'],str) or not value['reason'] or len(value['reason'])>128)):
                     raise ValueError('Invalid follow stop')
+                observer=self.follow_observer
+                if (kind=='cancel' and live and observer is not None and not observer.get('resumed') and
+                        observer['handle']['call_id']==value['call_id']):
+                    self.follow_observer=None
+                    self.agent_state.clear_follow_observations(stopped_call_id=value['call_id'])
+                    self.pending.append(('follow_stop',dict(call_id=value['call_id'],target=observer['target'],
+                        reason=kind,lost=False,retained=False)))
+                    return dict(accepted=True,scope='follow_intent',executable=False,execution_feedback=False)
                 owner=self.agent_owner
                 if (owner is None or owner.get('kind')!='follow' or owner['request_id']!=value['call_id'] or
                         owner.get('manual',False)!=manual or owner['live']!=live or
@@ -728,6 +860,116 @@ class CommandInbox:
             else:raise ValueError('Unknown follow intent')
             self.route_preempted=True
         return dict(accepted=True,scope='follow_intent',executable=False,execution_feedback=False)
+
+    @staticmethod
+    def _passage_context(control):
+        return (control.get('clock_domain'),AgentState._local_identity(control),control.get('map_binding'),
+                control.get('environment_epoch'))
+
+    def passage_stopped(self,state,control):
+        mapped=control.get('agent_mapped_pose') or {}
+        feedback=control.get('idle_feedback') or {}
+        age=state.get('received_age_s')
+        return (type(age) in (int,float) and 0<=age<=.5 and not control.get('environment_fault') and
+                (control.get('map_binding') or {}).get('valid') is True and self._idle_goal_stopped(control) and
+                mapped.get('source')=='current_localization_and_scene_association' and
+                mapped.get('map_binding')==control['map_binding'] and mapped.get('clock_domain')==control['clock_domain'] and
+                mapped.get('local_identity')==AgentState._local_identity(control) and
+                mapped.get('stamp_s')==control['localization']['stamp_s']==feedback['stamp_s'] and
+                'stationary_evidence' in feedback)
+
+    def _follow_takeover_locked(self,value,state,control):
+        from decision.agent.passage_site import passage_waiting_area, passage_waiting_pose
+
+        owner=self.agent_owner
+        follow=state.get('follow') or {}
+        handle=follow.get('handle') or {}
+        passage=follow.get('passage') or {}
+        chassis=self.session.status().get('chassis') or {}
+        if (set(value)!={'call_id'} or owner is None or owner.get('kind')!='follow' or owner.get('held') or
+                owner['request_id']!=value['call_id'] or handle.get('call_id')!=value['call_id'] or
+                time.monotonic()-owner['heartbeat_mono']>3. or
+                not self._live_chassis_ready(chassis) or chassis['arm_revision']!=owner['arm_revision']):
+            raise ValueError('follow_passage_takeover_unavailable')
+        if (passage.get('phase')!='ready' or not self.passage_stopped(state,control) or
+                not 0<=control['stamp_s']-passage['stamp_s']<=.5):
+            raise ValueError('follow_passage_takeover_observation_pending')
+        pose=control['agent_mapped_pose']['pose']
+        area=passage_waiting_area(self.follow_passage_site,pose,passage['exit_side'])
+        if not passage_waiting_pose(self.follow_passage_site,area,pose,self.geometry,minimum_clearance_m=.20):
+            raise ValueError('follow_passage_entry_pose_unavailable')
+        target=dict(task_id=owner['internal_task_id'],goal_revision=owner['internal_revision'])
+        self.agent_owner=None
+        self.operator_rearm_required=True
+        self.operator_cancel_arm_revision=chassis['arm_revision']
+        self.safety.command('operator_cancel',{})
+        self.session.note_command('operator_cancel',{})
+        self.follow_observer=dict(handle=copy.deepcopy(handle),target=target,context=self._passage_context(control),
+            entry_pose=copy.deepcopy(pose),exit_side=passage['exit_side'],heartbeat_mono=time.monotonic(),
+            release_stamp_s=control['idle_feedback']['stamp_s'],release_arm_revision=chassis['arm_revision'])
+        self.pending.append(('follow_takeover',copy.deepcopy(self.follow_observer)))
+
+    def _follow_resume_locked(self,value,state,control):
+        from decision.agent.passage_site import passage_exit_reached
+
+        observer=self.follow_observer
+        handle=value.get('handle')
+        follow=state.get('follow') or {}
+        passage=follow.get('passage') or {}
+        chassis=self.session.status().get('chassis') or {}
+        if (set(value)!={'call_id','handle'} or not self._follow_observer_active(observer,time.monotonic()) or
+                self.agent_owner is not None or
+                self.direct_goal_owner is not None or not isinstance(handle,dict) or
+                value['call_id']!=observer['handle']['call_id'] or
+                follow.get('handle')!=observer['handle'] or passage.get('phase')!='observing'):
+            raise ValueError('follow_passage_observation_ownership_lost')
+        previous=observer['handle']
+        if (any(handle.get(key)!=previous.get(key) for key in ('task_id','goal_id','plan_revision','task_goal_binding')) or
+                type(handle.get('plan_revision')) is not int or
+                not isinstance(handle.get('call_id'),str) or not 1<=len(handle['call_id'])<=128 or
+                handle['call_id'] in self.live_follow_calls or type(handle.get('goal_revision')) is not int or
+                handle['goal_revision']<=self.live_goal_revisions.get(previous['task_id'],-1)):
+            raise ValueError('follow_passage_resume_needs_new_handle')
+        if (not self._live_chassis_ready(chassis) or chassis['arm_revision']!=observer['release_arm_revision']+2 or
+                observer['context']!=self._passage_context(control)):
+            raise ValueError('follow_passage_context_or_new_arm_unavailable')
+        exit_stop=passage.get('exit_stop_stamp_s')
+        if (not self.passage_stopped(state,control) or type(exit_stop) not in (int,float) or
+                not observer['release_stamp_s']<exit_stop<control['idle_feedback']['stamp_s']):
+            raise ValueError('follow_passage_resume_observation_pending')
+        if not passage_exit_reached(self.follow_passage_site,observer['entry_pose'],
+                                    control['agent_mapped_pose']['pose'],self.geometry,
+                                    exit_side=observer['exit_side']):
+            raise ValueError('follow_passage_exit_pose_unavailable')
+        observer['resumed']=True
+        self.agent_state.reserve_follow_observations(handle)
+        self.agent_owner=dict(kind='follow',request_id=handle['call_id'],task_id=handle['task_id'],
+            goal_revision=handle['goal_revision'],internal_task_id='follow:'+handle['call_id'],internal_revision=0,
+            arm_revision=chassis['arm_revision'],live=True,heartbeat_mono=time.monotonic())
+        self.live_goal_revisions[handle['task_id']]=handle['goal_revision']
+        self.live_follow_calls.add(handle['call_id'])
+        self.pending.append(('follow_resume',dict(handle=copy.deepcopy(handle),observer=copy.deepcopy(observer))))
+
+    @staticmethod
+    def _follow_observer_active(observer, now):
+        return (observer is not None and not observer.get('resumed') and
+                now-observer['heartbeat_mono']<=3.)
+
+    def follow_observer_state(self,handle):
+        """Tell control whether to observe or wait for its queued resume command."""
+        with self.lock:
+            observer=self.follow_observer
+            if observer is None or observer['handle']!=handle:
+                return None
+            if observer.get('resumed'):
+                return 'resuming'
+            return 'observing' if self._follow_observer_active(observer,time.monotonic()) else None
+
+    def retire_follow_observer(self,handle):
+        with self.lock:
+            if self.follow_observer is not None and self.follow_observer['handle']==handle:
+                self.follow_observer=None
+                self.agent_state.clear_follow_observations(stopped_call_id=handle['call_id'])
 
     def _follow_stop_locked(self, owner, *, hold):
         self.agent_state.clear_follow_observations(stopped_call_id=owner['request_id'])
@@ -849,6 +1091,9 @@ class CommandInbox:
         if live:
             with self.lock:
                 state['agent_owner'] = copy.deepcopy(self.agent_owner)
+                observer=self.follow_observer
+                state['follow_passage_observer'] = (observer['handle']['call_id']
+                    if self._follow_observer_active(observer,time.monotonic()) else None)
             state.update(scope='live_observation',chassis=self.session.status().get('chassis'))
         connection.send(state)
 
@@ -857,10 +1102,13 @@ class CommandInbox:
             item = self.image_requests.get()
             if item is None:
                 return
-            connection,live,with_follow_candidates = item
+            connection,kind,value = item
             try:
-                self._send_agent_state(connection,live=live,with_image=True,
-                                       with_follow_candidates=with_follow_candidates)
+                if kind=='agent_follow_reference_save':
+                    connection.send(self.agent_follow_reference_save(value))
+                else:
+                    self._send_agent_state(connection,live=kind=='agent_live_state',with_image=True,
+                                           with_follow_candidates=value)
             except Exception as error:
                 try:connection.send(dict(accepted=False,error=str(error),executable=False))
                 except OSError:pass
@@ -891,7 +1139,8 @@ class CommandInbox:
                             value=request['value']
                             if isinstance(value,dict) and value.get('enabled') is True:
                                 if len(self.pending)>=64:raise RuntimeError('Command inbox is full')
-                                if self.agent_owner is not None or self.manual_preview_snapshot_locked() is not None:
+                                if (self.agent_owner is not None or self.follow_observer is not None or
+                                        self.manual_preview_snapshot_locked() is not None):
                                     raise ValueError('Release the current Agent goal before enabling recorded-route planning')
                             reply=self.session.handle(request['kind'],request['value'])
                             if reply['enabled'] and reply['changed']:self.pending.append(('shadow_activate',None))
@@ -917,13 +1166,18 @@ class CommandInbox:
                             'follow_call_id' in value and (not isinstance(value['follow_call_id'],str) or not value['follow_call_id'])):
                         raise ValueError('State query requires a Boolean with_image')
                     with self.lock:
+                        now=time.monotonic()
                         if (self.agent_owner is not None and self.agent_owner.get('kind')=='follow' and self.agent_owner['live']==live and
                                 value.get('follow_call_id')==self.agent_owner['request_id']):
-                            self.agent_owner['heartbeat_mono']=time.monotonic()
+                            self.agent_owner['heartbeat_mono']=now
+                        observer=self.follow_observer
+                        if (live and self._follow_observer_active(observer,now) and
+                                value.get('follow_call_id')==observer['handle']['call_id']):
+                            observer['heartbeat_mono']=now
                     candidates = value.get('with_follow_candidates',False)
                     if value['with_image']:
                         try:
-                            self.image_requests.put_nowait((connection,live,candidates))
+                            self.image_requests.put_nowait((connection,request['kind'],candidates))
                         except queue.Full:
                             pass
                         else:
@@ -950,7 +1204,14 @@ class CommandInbox:
                     connection.send(self.agent_live_cancel_owned(request['value']));continue
                 if request['kind']=='agent_live_release_idle':
                     connection.send(self.release_idle_agent_execution(request['value']));continue
+                if request['kind']=='agent_follow_reference_save':
+                    if self.follow_backend!='reid':
+                        connection.send(self.agent_follow_reference_save(request['value']));continue
+                    try:self.image_requests.put_nowait((connection,request['kind'],request['value']))
+                    except queue.Full:raise RuntimeError('Agent image inbox is full')
+                    deferred=True;continue
                 if request['kind'] in ('agent_live_follow_start','agent_live_follow_finish','agent_live_follow_cancel',
+                                       'agent_live_follow_takeover','agent_live_follow_resume',
                                        'agent_manual_follow_start','agent_manual_follow_finish','agent_manual_follow_cancel','agent_manual_follow_lost',
                                        'agent_live_follow_lost','agent_shadow_follow_start','agent_shadow_follow_finish',
                                        'agent_shadow_follow_cancel','agent_shadow_follow_lost'):

@@ -121,7 +121,9 @@ def _worker(connection,handle,owner,slots,slot_bytes,planning,geometry,initial_a
             # worker is not holding a live observation or a job deadline.
             from scipy.spatial import ConvexHull
             from .costmap import build_costmap
+            from .footprint import warm_polygon_status
             from .rollout import warm_progress_projection
+            warm_polygon_status()
             warm_progress_projection()
             asset=_load_asset(initial_asset)
             if asset is not None:

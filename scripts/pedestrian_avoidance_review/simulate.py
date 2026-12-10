@@ -157,9 +157,10 @@ class SyntheticFlatEnvironment(FlatMapEnvironment):
         # measured collision layers and the mapper's history intact.
         return replace(self.scan_snapshot, metadata=dict(self.scan_snapshot.metadata))
 
-    def _update_cells(self, points, origins, lidar, stamp, crop, window, measured, transform, boxes):
-        state, dates, owned, owners = super()._update_cells(
-            points, origins, lidar, stamp, crop, window, measured, transform, boxes)
+    def _update_cells(self, points, origins, lidar, stamp, crop, window, measured, transform, boxes,
+                      predicted, moving):
+        state, dates, owned, owners, transient_count = super()._update_cells(
+            points, origins, lidar, stamp, crop, window, measured, transform, boxes, predicted, moving)
         # Require measured near-level returns past the enclosing cell circle
         # for every bearing it subtends. Missing returns interrupt coverage.
         y, x = np.where(state == LOCAL_FREE)
@@ -180,7 +181,7 @@ class SyntheticFlatEnvironment(FlatMapEnvironment):
             reach = minimum_return_range(self.scan_reach, first[eligible], last[eligible])
             supported[eligible] = reach > distance[eligible] + radius
         state[y[~supported], x[~supported]] = 0
-        return state, dates, owned, owners
+        return state, dates, owned, owners, transient_count
 
 
 class Actuation:

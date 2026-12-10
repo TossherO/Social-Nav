@@ -122,7 +122,7 @@ def _normalized(encoder, crops):
 class FollowReid:
     """One task's visual reference and sequential confirmation state, owned by the T2 worker."""
 
-    def __init__(self, encoder, reference_crop, reference, *, policy=ReidPolicy()):
+    def __init__(self, encoder, reference_crop, reference, *, policy=ReidPolicy(), activation=None):
         if hashlib.sha256(reference_crop).hexdigest() != reference['crop_sha256']:
             raise ValueError('ReID needs the original selected crop')
         with Image.open(io.BytesIO(reference_crop)) as raw:
@@ -133,8 +133,11 @@ class FollowReid:
         self.policy = policy
         self.anchor = _normalized(encoder, [crop])[0]
         self.anchor.setflags(write=False)
-        self.scope = (reference['clock_domain'], tuple(reference['local_identity']))
-        self.last_stamp = source_stamp_ns(reference['rgb_stamp_s'], reference.get('rgb_stamp_ns'))
+        if activation is None:
+            self.scope = (reference['clock_domain'], tuple(reference['local_identity']))
+            self.last_stamp = source_stamp_ns(reference['rgb_stamp_s'], reference.get('rgb_stamp_ns'))
+        else:
+            self.scope, self.last_stamp = activation
         self.gallery = deque(maxlen=policy.gallery_size)
         self.gallery_stamp = self.last_stamp
         self.gallery_run = 0

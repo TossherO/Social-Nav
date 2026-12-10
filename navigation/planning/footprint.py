@@ -103,7 +103,7 @@ def polygon_status(snapshot, polygon, margin):
     """Classify an entire convex polygon, including touched grid cells."""
     res = float(snapshot.metadata['resolution'])
     x, y = snapshot.metadata['origin_xy']
-    cells = np.ascontiguousarray(snapshot.layers['occupancy'])
+    cells = np.asarray(snapshot.layers['occupancy'])
     if cells.flags.writeable:
         cells = cells.view()
         cells.flags.writeable = False
@@ -170,12 +170,16 @@ def polygon_cells(polygon, centres, half_size):
 
 
 def warm_polygon_status():
-    """Compile the deployed grid signature before processing safety commands."""
+    """Warm exact checks and footprint diagnostics before live queries."""
     polygon = types.Array(types.float64, 2, 'C')
-    grid = types.Array(types.int8, 2, 'C', readonly=True)
-    signature = (grid, polygon, *(types.float64,)*4)
-    if signature not in _polygon_grid_status.signatures:
-        _polygon_grid_status.compile(signature)
+    for layout in ('C', 'A'):
+        grid = types.Array(types.int8, 2, layout, readonly=True)
+        signature = (grid, polygon, *(types.float64,)*4)
+        if signature not in _polygon_grid_status.signatures:
+            _polygon_grid_status.compile(signature)
+    signature = (polygon, polygon, types.float64)
+    if signature not in polygon_cells.signatures:
+        polygon_cells.compile(signature)
 
 
 def footprint_details(snapshot, geometry, pose, margin, *, source_snapshot=None):

@@ -50,6 +50,50 @@ class CollisionTests(unittest.TestCase):
         self.assertEqual(polygon_status(snapshot, polygon, 0.), 'occupied')
         self.assertEqual(polygon_status(snapshot, polygon - [1.01, 0.], 0.), 'outside')
 
+    def test_exact_polygon_reads_strided_occupancy_without_a_copy(self):
+        from navigation.planning import footprint
+
+        source = np.zeros((64, 72), np.int8)
+        cells = source[2:62, 5:65]
+        snapshot = grid(cells)
+        snapshot.metadata['resolution'] = .125
+        polygon = np.array([[.5, .5], [1., .5], [1., 1.], [.5, 1.]])
+        self.assertFalse(cells.flags.c_contiguous)
+        footprint.warm_polygon_status()
+        signatures = tuple(footprint._polygon_grid_status.signatures)
+        with patch.object(footprint, '_polygon_grid_status', wraps=footprint._polygon_grid_status) as check:
+            self.assertEqual(polygon_status(snapshot, polygon, 0.), 'free')
+            self.assertTrue(cells.flags.writeable)
+            cells[7, 8] = -1  # Touches the polygon's right edge.
+            self.assertEqual(polygon_status(snapshot, polygon, 0.), 'unknown')
+            cells[8, 8] = 100  # Touches its upper right corner.
+            cells.flags.writeable = False
+            self.assertEqual(polygon_status(snapshot, polygon, 0.), 'occupied')
+            self.assertEqual(polygon_status(snapshot, polygon - [.5, 0.], 0.), 'free')
+            self.assertEqual(polygon_status(snapshot, polygon - [.5, 0.], .01), 'outside')
+            for args, _ in check.call_args_list:
+                query_cells = args[0]
+                self.assertTrue(np.shares_memory(query_cells, source))
+                self.assertEqual(query_cells.strides, cells.strides)
+                self.assertFalse(query_cells.flags.writeable)
+        self.assertEqual(tuple(footprint._polygon_grid_status.signatures), signatures)
+
+    def test_warmup_covers_vehicle_footprint_diagnostics(self):
+        from navigation.control.vehicle import load_observation_geometry
+        from navigation.planning import footprint
+        from navigation.planning.backend import ROOT
+
+        geometry = load_observation_geometry(ROOT/'configs/wheelchair_vehicle.yaml')
+        cells = np.zeros((64, 72), np.int8)[2:62, 5:65]
+        cells[20, 20] = 100
+        snapshot = grid(cells)
+        footprint.warm_polygon_status()
+        signatures = tuple(footprint.polygon_cells.signatures)
+        details = footprint.footprint_details(snapshot, geometry, [2., 2., .3], .05)
+        self.assertEqual(details['occupied'], 1)
+        self.assertEqual(details['occupied_intersecting_footprint'], 1)
+        self.assertEqual(tuple(footprint.polygon_cells.signatures), signatures)
+
     def test_rebound_same_grid_object_invalidates_cached_free_certificate(self):
         snapshot=grid();checker=SweepChecker();path=np.array([[2.,2.,0.],[3.,2.,0.]])
         self.assertEqual(checker.check(snapshot,self.geometry,path,.05,2000,binding=layer_binding(snapshot))['status'],'free')

@@ -43,6 +43,9 @@ def goal_request(value, *, allow_local_approach=False):
         if value.get('mode')!='mapped':
             raise ValueError('Map keepout segments require a mapped goal')
         request_segments(value)
+    if 'allow_follow_goal_adjustment' in value and (type(value['allow_follow_goal_adjustment']) is not bool or
+            value.get('completion_policy')!='continuous'):
+        raise ValueError('Follow goal adjustment requires a boolean and a continuous goal')
     for key in ('request_id','task_id','frame_id'):
         if not isinstance(value.get(key),str) or not value[key]:raise ValueError('Missing '+key)
     if type(value.get('goal_revision')) is not int or value['goal_revision']<0:raise ValueError('Invalid goal_revision')

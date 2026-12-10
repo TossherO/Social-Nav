@@ -3,20 +3,23 @@ import copy
 import math
 import time
 
-from ..tools.navigation import spatial_context
+from ..tools.navigation import IntentRejected, spatial_context
 from ..passage_site import passage_exit_reached, passage_sites, passage_waiting_area, passage_waiting_pose
 
 RELEASE_PROMPT_DELAY_S = 3.
 
 
-def start(session, stage):
+def start(session, stage, *, follow=None, entry_pose=None):
     requirement = stage['requirement']
-    site = passage_sites(session.catalog)[requirement['target_id']]
+    crossing = requirement if follow is None else follow
+    site = passage_sites(session.catalog)[crossing['target_id']]
     session.state['assisted_passage'] = dict(
         goal_id=requirement['goal_id'], target_id=site.target_id, target_name=site.name,
-        exit_side=requirement.get('exit_side'), context=copy.deepcopy(session.skill.context),
+        exit_side=crossing.get('exit_side'), context=copy.deepcopy(session.skill.context),
         phase='releasing', release_started_mono=time.monotonic(), release_failed=False,
-        release_stamp_s=None, ready_stamp_s=None, entry_pose=None, ready_arm_revision=None)
+        release_stamp_s=None, ready_stamp_s=None, entry_pose=copy.deepcopy(entry_pose), ready_arm_revision=None)
+    if follow is not None:
+        session.state['assisted_passage']['follow'] = copy.deepcopy(follow)
     session.presented_completion = session._pending_model_review = None
     session.state.update(status='waiting_passage', reason='assisted_passage_releasing')
     session._save('assisted_passage_entered')
@@ -37,6 +40,59 @@ def _disarmed(feedback):
             type(feedback.get('chassis_arm_revision')) is int)
 
 
+def maybe_start_follow(session, stage, feedback):
+    if session.navigation.scope != 'live' or stage is None or session.state['status'] not in (
+            'ready', 'waiting_navigation', 'waiting_observation', 'waiting_monitor'):
+        return False
+    requirement = stage['requirement']
+    crossing = requirement.get('follow_passage')
+    if crossing is None or stage.get('follow_passage_proof') is not None:
+        return False
+    record = session.skill.record
+    selected = stage.get('selected') or {}
+    handle = record['handle']
+    follow = feedback.get('follow_status') or {}
+    report = follow.get('passage') or {}
+    if (handle is None or record['status'] not in ('running', 'blocked') or record['context_lost'] or
+            handle != follow.get('handle') or handle != selected.get('handle') or
+            handle.get('goal_id') != requirement['goal_id'] or handle.get('task_id') != session.state['task_id'] or
+            handle.get('plan_revision') != session.state['revision'] or
+            handle.get('task_goal_binding') != stage['binding'] or report.get('phase') != 'ready' or
+            report.get('target_id') != crossing['target_id'] or not report.get('reference_id') or
+            report['reference_id'] != selected.get('follow_reference_id') or
+            report['reference_id'] != (session.follow_reference or {}).get('reference_id')):
+        return False
+    site = passage_sites(session.catalog).get(report['target_id'])
+    exit_side = report.get('exit_side')
+    stamp, now = report.get('stamp_s'), feedback.get('stamp_s')
+    if (site is None or exit_side not in site.exit_sides or crossing.get('exit_side') not in (None, exit_side) or
+            type(stamp) not in (int, float) or type(now) not in (int, float) or not 0 <= now-stamp <= .5 or
+            not _stopped(session, dict(context=session.skill.context), feedback) or
+            feedback.get('chassis_state') != 'armed' or feedback.get('chassis_status_fresh') is not True):
+        return False
+    pose = feedback['origin_pose']
+    area = passage_waiting_area(site, pose, exit_side)
+    if not passage_waiting_pose(site, area, pose, getattr(session.navigation, 'geometry', None), minimum_clearance_m=.20):
+        return False
+    start(session, stage, entry_pose=pose, follow=dict(target_id=site.target_id, exit_side=exit_side,
+                                                       reference_id=report['reference_id'], handle=handle))
+    return True
+
+
+def _follow_report_matches(passage, feedback, phase):
+    expected = passage['follow']
+    follow = feedback.get('follow_status') or {}
+    report = follow.get('passage') or {}
+    return (follow.get('handle') == expected['handle'] and report.get('phase') == phase and
+            all(report.get(key) == expected[key] for key in ('target_id', 'exit_side', 'reference_id')))
+
+
+def _follow_observing(passage, feedback):
+    return (feedback.get('follow_passage_observer') == passage['follow']['handle']['call_id'] and
+            (feedback.get('follow_status') or {}).get('status') == 'observing_passage' and
+            _follow_report_matches(passage, feedback, 'observing'))
+
+
 def operator_status(session, feedback):
     passage = session.state.get('assisted_passage')
     status = session.state['status']
@@ -46,7 +102,10 @@ def operator_status(session, feedback):
     if status == 'paused':
         hint = f'{name}人工通行已暂停。'
     elif status == 'stopping':
-        hint = f'正在结束{name}人工通行。'
+        if passage.get('interrupted') or passage.get('resume_failed'):
+            hint = '原跟随任务已中断。请保持停稳。'
+        else:
+            hint = f'正在结束{name}人工通行。'
     elif passage['phase'] == 'releasing':
         hint = '正在清除导航目标并等待停稳。请等待手柄接管提示。'
         if passage.get('entry_invalid'):
@@ -54,6 +113,8 @@ def operator_status(session, feedback):
         if (session.navigation.scope == 'live' and not _disarmed(feedback) and
                 (passage['release_failed'] or time.monotonic()-passage['release_started_mono'] >= RELEASE_PROMPT_DELAY_S)):
             hint = '请在当前 RViz 点击“取消 / 退出使能”，保持停稳。'
+            if passage.get('follow'):
+                hint += '此操作会中断本次自动续跟。'
     elif feedback.get('chassis_state') in ('checking_stationary', 'arming'):
         hint = '底盘正在使能，请保持停稳。'
     elif session.navigation.scope == 'live' and feedback.get('chassis_state') == 'armed':
@@ -62,8 +123,11 @@ def operator_status(session, feedback):
             hint = f'底盘已重新使能，正在确认整车在{name}对侧停稳。'
         else:
             hint = f'请先在 RViz 退出使能，等整车在{name}对侧停稳后再使能。'
+            if passage.get('follow'):
+                hint = f'重新使能时尚未确认整车在{name}对侧停稳。请在 RViz 退出使能，原跟随任务将中断。'
     elif passage['ready_arm_revision'] is not None:
-        hint = f'整车已到{name}对侧并停稳。在 RViz 点击“轮椅使能”继续原任务。'
+        continuation = '自动继续跟随同一人' if passage.get('follow') else '继续原任务'
+        hint = f'整车已到{name}对侧并停稳。在 RViz 点击“轮椅使能”{continuation}。'
     else:
         hint = f'请用原车手柄通过{name}，整车通过后在对侧附近停稳。'
     return dict(operator_instruction=hint, passage_target_id=passage['target_id'], passage_target_name=name)
@@ -98,10 +162,87 @@ def _complete(session, passage, feedback):
     session._save('assisted_passage_completed', proof)
 
 
+def _resume_follow(session, passage, feedback):
+    expected = passage['follow']
+    stage = session.task_goals.current(passage['goal_id'])
+    old = expected['handle']
+    selected = stage['selected']
+    if (old != session.skill.record['handle'] or old != selected['handle'] or
+            expected['reference_id'] != selected['follow_reference_id'] or
+            expected['reference_id'] != (session.follow_reference or {}).get('reference_id') or
+            old['task_id'] != session.state['task_id'] or old['plan_revision'] != session.state['revision'] or
+            old['task_goal_binding'] != stage['binding']):
+        return
+    stamp = feedback['stop_measurement_stamp_s']
+    if stamp <= passage.get('resume_attempt_stamp_s', passage['ready_arm_stop_stamp_s']):
+        return
+    passage['resume_attempt_stamp_s'] = stamp
+    result = session.skill.start_follow(passage['goal_id'], None, session.state['revision'], stage['requirement'],
+                                        resume_from=old)
+    if result['status'] == 'refused':
+        if result.get('reason') == 'follow_passage_resume_observation_pending':
+            return
+        passage['resume_failed'] = True
+        session.state.update(status='stopping', stop_target='needs_clarification',
+                             reason='assisted_follow_passage_resume_refused')
+        session._save('assisted_follow_passage_resume_refused', result)
+        return
+    if result['status'] == 'uncertain':
+        passage['resume_failed'] = True
+        session.state.update(status='stopping', stop_target='needs_clarification',
+                             reason='assisted_follow_passage_resume_unconfirmed')
+        session._save('assisted_follow_passage_resume_unconfirmed', result)
+        return
+    selected['handle'] = copy.deepcopy(result['handle'])
+    proof = dict(source='localized_passage_stop', target_id=passage['target_id'], exit_side=passage['exit_side'],
+                 old_handle=old, handle=result['handle'], reference_id=expected['reference_id'],
+                 entry_pose=passage['entry_pose'], pose=feedback['origin_pose'], context=passage['context'],
+                 stop_measurement_stamp_s=stamp, resumed_arm_revision=feedback['chassis_arm_revision'])
+    stage['follow_passage_proof'] = copy.deepcopy(proof)
+    session.state.pop('assisted_passage')
+    session.state.update(status='waiting_navigation', reason='assisted_follow_passage_resuming')
+    session.observation = session.spatial_view = None
+    session._clear_candidates()
+    session.monitor.reset_runtime()
+    session.conversation.notice('assisted_follow_passage_completed', goal_id=passage['goal_id'],
+                                evidence='定位显示整车已通过路口1护线槽并停稳，已恢复同一人物的跟随请求。')
+    session._save('assisted_follow_passage_completed', proof)
+
+
+def _release_follow(session, passage, feedback, site, geometry):
+    stamp = feedback['stop_measurement_stamp_s']
+    if (passage['release_stamp_s'] is not None or
+            stamp <= passage.get('takeover_attempt_stamp_s', -math.inf) or
+            not _follow_report_matches(passage, feedback, 'ready')):
+        return
+    pose = feedback['origin_pose']
+    area = passage_waiting_area(site, pose, passage['exit_side'])
+    if not passage_waiting_pose(site, area, pose, geometry, minimum_clearance_m=.20):
+        return
+    passage['takeover_attempt_stamp_s'] = stamp
+    try:
+        session.navigation.take_over_follow_passage(passage['follow']['handle'])
+    except IntentRejected as error:
+        if str(error) == 'follow_passage_takeover_observation_pending':
+            return
+        passage['interrupted'] = True
+        session.state.update(status='stopping', stop_target='needs_clarification',
+                             reason='assisted_follow_passage_release_refused')
+        session._save('assisted_follow_passage_release_refused', dict(reason=str(error)))
+    except (OSError, EOFError, ValueError) as error:
+        passage.update(release_stamp_s=stamp, release_failed=True)
+        session._save('assisted_passage_release_unconfirmed', dict(error_type=type(error).__name__))
+    else:
+        passage.update(release_stamp_s=stamp, entry_pose=copy.deepcopy(pose))
+        session.skill.record.update(status='waiting_passage', reason='assisted_passage_release')
+        session._save('assisted_passage_release_requested')
+
+
 def tick(session):
     state = session.state
     passage = state['assisted_passage']
-    if state['status'] == 'paused' and passage['phase'] != 'releasing':
+    paused_waiting = state['status'] == 'paused' and passage['phase'] != 'releasing'
+    if paused_waiting and not passage.get('follow'):
         return
     navigation, skill = session.navigation, session.skill
     record = skill.record
@@ -112,6 +253,37 @@ def tick(session):
         return
     stopping = state['status'] == 'stopping'
     stopped = _stopped(session, passage, feedback)
+    following = passage.get('follow')
+    if following and not stopping and not feedback.get('input_stale'):
+        follow = feedback.get('follow_status') or {}
+        ended = follow.get('handle') == following['handle'] and follow.get('status') in ('failed', 'preempted')
+        observing_lost = (passage['phase'] == 'waiting' and 'follow_passage_observer' in feedback and
+                          feedback['follow_passage_observer'] != following['handle']['call_id'])
+        if ended or observing_lost:
+            passage['interrupted'] = True
+            state.update(status='stopping', stop_target='needs_clarification', reason='assisted_follow_passage_interrupted')
+            session._save('assisted_follow_passage_interrupted', dict(reason=follow.get('reason'), handle=following['handle']))
+            stopping = True
+    if paused_waiting and not stopping:
+        return
+    if following and stopping:
+        released = (feedback.get('goal_idle') is True and not feedback.get('input_stale') and
+                    'follow_passage_observer' in feedback and feedback['follow_passage_observer'] is None and
+                    not _follow_observing(passage, feedback))
+        if not released and not passage.get('cancel_requested'):
+            passage['cancel_requested'] = True
+            try:
+                navigation.cancel_follow_passage(following['handle'])
+            except (OSError, EOFError, ValueError) as error:
+                session._save('assisted_follow_passage_cancel_unconfirmed', dict(error_type=type(error).__name__))
+            return
+        if released and feedback.get('stopped') is True:
+            navigation.clear_passage_target()
+            record.update(status='idle', handle=None, pending_completion=None)
+            state.pop('assisted_passage')
+            state.update(status=state['stop_target'])
+            session._save('task_stop_confirmed')
+        return
     if not stopped and not (stopping and feedback.get('stopped') is True and not feedback.get('input_stale')):
         passage['ready_arm_revision'] = None
         return
@@ -126,7 +298,14 @@ def tick(session):
                 return
             passage['entry_pose'] = copy.deepcopy(pose)
         if navigation.scope == 'live':
-            if not (_disarmed(feedback) and feedback.get('goal_idle') is True):
+            released = (_disarmed(feedback) and feedback.get('goal_idle') is True and
+                        (not following or _follow_observing(passage, feedback)))
+            if not released:
+                if following:
+                    if (stopped and feedback.get('chassis_state') == 'armed' and
+                            feedback.get('chassis_status_fresh') is True):
+                        _release_follow(session, passage, feedback, site, geometry)
+                    return
                 if (stopped and passage['release_stamp_s'] is None and record['status'] != 'stopping' and
                         feedback.get('chassis_state') == 'armed' and feedback.get('chassis_status_fresh') is True and
                         (session._confirmed_live_hold(feedback) or feedback.get('idle_stop_observation') is True)):
@@ -146,10 +325,13 @@ def tick(session):
                 return
         elif record['handle'] is not None or navigation.value['control'].get('manual_preview'):
             return
-        navigation.clear_passage_target()
-        skill._clear_blockage()
-        record.update(status='idle', handle=None, goal_id=None, place_id=None, selected_pose=None, reason=None,
-                      pending_completion=None, stage_type='navigation', follow_ready=False, search_deadline_s=None)
+        if not following:
+            navigation.clear_passage_target()
+            skill._clear_blockage()
+            record.update(status='idle', handle=None, goal_id=None, place_id=None, selected_pose=None, reason=None,
+                          pending_completion=None, stage_type='navigation', follow_ready=False, search_deadline_s=None)
+        else:
+            record.update(status='waiting_passage', reason='assisted_passage_waiting')
         if stopping:
             state.update(status=state['stop_target'])
             session._save('task_stop_confirmed')
@@ -160,6 +342,7 @@ def tick(session):
         session._save('assisted_passage_ready_for_operator')
         return
     if (stopping or feedback['stop_measurement_stamp_s'] <= passage['ready_stamp_s'] or
+            following and not _follow_observing(passage, feedback) or
             not passage_exit_reached(site, passage['entry_pose'], feedback['origin_pose'], geometry,
                                      exit_side=passage['exit_side'])):
         passage['ready_arm_revision'] = None
@@ -169,13 +352,24 @@ def tick(session):
     elif not feedback.get('goal_idle') or not feedback.get('chassis_status_fresh'):
         passage['ready_arm_revision'] = None
     elif _disarmed(feedback):
+        if following:
+            runtime_stop = ((feedback.get('follow_status') or {}).get('passage') or {}).get('exit_stop_stamp_s')
+            if (type(runtime_stop) not in (int, float) or
+                    not passage['ready_stamp_s'] < runtime_stop <= feedback['stop_measurement_stamp_s']):
+                passage['ready_arm_revision'] = None
+                return
         has_next = any(goal['requirement']['goal_id'] != passage['goal_id'] and
                        goal['status'] not in ('completed', 'skipped') for goal in session.task_goals.goals)
-        if has_next:
+        if following or has_next:
             passage['ready_arm_revision'] = feedback['chassis_arm_revision']
+            passage['ready_arm_stop_stamp_s'] = feedback['stop_measurement_stamp_s']
         else:
             _complete(session, passage, feedback)
     elif (feedback.get('idle_stop_observation') is True and feedback.get('chassis_state') == 'armed' and
           passage['ready_arm_revision'] is not None and
           feedback.get('chassis_arm_revision') == passage['ready_arm_revision'] + 1):
-        _complete(session, passage, feedback)
+        if following:
+            if not passage.get('resume_failed'):
+                _resume_follow(session, passage, feedback)
+        else:
+            _complete(session, passage, feedback)

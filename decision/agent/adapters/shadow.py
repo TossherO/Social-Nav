@@ -353,8 +353,9 @@ class RuntimeShadowNavigation:
             selected = self._selected_record(value)
             record = value.get('observation') or {}
             candidate_view = 'follow_candidates' in record
+            candidate_required = (preview or self.follow_active) and follow_frame or value.get('follow_frame') is not None
             if (not self._current_image_record(record, actual) or _frame_key(record)!=_frame_key(selected) or
-                    (follow_frame or value.get('follow_frame') is not None) and not candidate_view or
+                    candidate_required and not candidate_view or
                     candidate_view==follow_frame and observation_rgb_key(record)[2]<requested_rgb_ns):
                 return None
             observation = self.client.observation(value)
@@ -422,6 +423,10 @@ class RuntimeShadowNavigation:
             self.cancel_requested = False
             raise ValueError('Runtime cancellation was not accepted')
 
+    def save_follow_reference(self, reference):
+        register = getattr(self.client, 'save_follow_reference', None)
+        return register(reference) if callable(register) else False
+
     def start_follow(self, intent, handle):
         from ..tools.navigation import IntentRejected
         previous=(self.handle,self.request,self.cancel_requested,getattr(self,'follow_active',False))
@@ -465,6 +470,42 @@ class RuntimeLiveNavigation(RuntimeShadowNavigation):
 
     def start_route(self, place, handle):
         return self.start(place,handle)
+
+    @property
+    def follow_passage_enabled(self):
+        return (self.value.get('local_skills') or {}).get('follow_passage') is True
+
+    def take_over_follow_passage(self, handle):
+        from ..tools.navigation import IntentRejected
+        if self.handle != handle or not self.follow_active:
+            raise ValueError('Wrong live follow call')
+        self.cancel_requested = True
+        try:
+            ack = self.client.exchange('follow_takeover', dict(call_id=handle['call_id']))
+            if ack.get('accepted') is not True:
+                raise IntentRejected('follow_passage_takeover_rejected')
+        except IntentRejected:
+            self.cancel_requested = False
+            raise
+
+    def resume_follow_passage(self, old, new):
+        from ..tools.navigation import IntentRejected
+        if self.handle != old or not self.follow_active or not self.cancel_requested:
+            raise IntentRejected('follow_passage_ownership_lost')
+        self.handle, self.cancel_requested = copy.deepcopy(new), False
+        try:
+            ack = self.client.exchange('follow_resume', dict(call_id=old['call_id'], handle=new))
+            if ack.get('accepted') is not True:
+                raise IntentRejected('follow_passage_resume_rejected')
+        except IntentRejected:
+            self.handle, self.cancel_requested = old, True
+            raise
+        return dict(accepted=True, handle=copy.deepcopy(new), execution_feedback=False)
+
+    def cancel_follow_passage(self, handle):
+        ack = self.client.exchange('follow_cancel', dict(call_id=handle['call_id']))
+        if ack.get('accepted') is not True:
+            raise ValueError('Follow passage cancellation was not accepted')
 
     def hold(self, handle):
         if self.handle != handle:
@@ -547,8 +588,12 @@ class RuntimeLiveNavigation(RuntimeShadowNavigation):
         cancelled = bool(result.get('proposal_cancelled') or failed_follow and not active and
                          cancellation==follow.get('cancelled_request'))
         goal_idle = not active and not owner
-        idle = self.handle is None and goal_idle
-        feedback = (control.get('idle_feedback') if cancelled or goal_idle else control.get('feedback')) or {}
+        passage_observation = follow.get('status') == 'observing_passage'
+        passage_observer = self.value.get('follow_passage_observer')
+        idle = goal_idle and (self.handle is None or passage_observation)
+        feedback = (control.get('idle_feedback') if cancelled or goal_idle or
+                    (follow.get('passage') or {}).get('phase') == 'ready' and not active
+                    else control.get('feedback')) or {}
         velocity = feedback.get('velocity')
         settings = self.tracking
         stopped = (isinstance(velocity, list) and len(velocity) == 2 and
@@ -589,6 +634,7 @@ class RuntimeLiveNavigation(RuntimeShadowNavigation):
                       stop_reason=follow.get('reason') if failed_follow else None,
                       chassis_state=chassis.get('state'),chassis_status_fresh=chassis.get('status_fresh') is True,
                       chassis_arm_revision=chassis.get('arm_revision'),goal_idle=goal_idle,
+                      follow_passage_observer=copy.deepcopy(passage_observer),
                       planning_status=control.get('planning_status'),planning_reason=control.get('planning_reason'),
                       planning_observation=planning,
                       goal=dict(task_id=evidence.get('task_id'),goal_revision=evidence.get('goal_revision')) if arrival else None,

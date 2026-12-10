@@ -17,7 +17,7 @@ class LiveIntentTests(unittest.TestCase):
         self.control=dict(request=None,map_binding=dict(valid=True),goal_observation={})
         self.inbox=object.__new__(CommandInbox)
         self.inbox.agent_execution=True
-        self.inbox.agent_owner=None
+        self.inbox.agent_owner=self.inbox.follow_observer=None
         self.inbox.direct_goal_owner=None
         self.inbox.direct_goal_revisions={}
         self.inbox.live_goal_revisions={}

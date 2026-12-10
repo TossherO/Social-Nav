@@ -30,7 +30,7 @@ def navigation_ros_master(navigation):
 
 
 def follow_observation(scene,pixels,association,geometry,camera_info,*,image_metadata=None,
-                       bound_candidates=None,fast_png=False):
+                       bound_candidates=None,reid_observation=None,fast_png=False):
     """Expose the exact frame and associations already prepared by the T2 worker."""
     from decision.vlm.t2.target import candidates,raw_candidates
     from ..tools.sensors import sensor_context
@@ -50,8 +50,11 @@ def follow_observation(scene,pixels,association,geometry,camera_info,*,image_met
                             detector=dict(identity=association['detector_identity']),rgb_stamp_ns=stamp_ns)
         if detected['rgb_pixel_sha256']!=image['raw_rgb_sha256']:
             raise ValueError('T2 associations do not refer to these RGB pixels')
+    source=dict(kind='t2_window_current_rgb')
+    if reid_observation is not None:
+        source['reid']=reid_observation
     return Observation.from_scene(scene,geometry=geometry,
-        rgb=dict(pixels=pixels,stamp_s=stamp,stamp_ns=stamp_ns,frame_id=frame,source=dict(kind='t2_window_current_rgb')),
+        rgb=dict(pixels=pixels,stamp_s=stamp,stamp_ns=stamp_ns,frame_id=frame,source=source),
         sensors=sensor_context(geometry,camera_info,rgb_shape=pixels.shape,rgb_frame=frame,rgb_stamp=stamp,rgb_stamp_ns=stamp_ns),
         include_local_grid=True,follow_candidates=detected,fast_png=fast_png)
 
@@ -59,7 +62,7 @@ def follow_observation(scene,pixels,association,geometry,camera_info,*,image_met
 class FollowAgentFrame:
     """One owned RGB frame and its sealed T2 inputs, encoded only on demand."""
     def __init__(self,scene,pixels,association,geometry,camera_info,*,image_metadata=None,
-                 bound_candidates=None,metrics=None):
+                 bound_candidates=None,reid_observation=None,metrics=None):
         if not pixels.flags.owndata:
             raise ValueError('Agent follow RGB needs its own storage')
         pixels.setflags(write=False)
@@ -67,7 +70,7 @@ class FollowAgentFrame:
         record = scene.record
         stamp_ns = image['rgb_stamp_ns']
         if type(stamp_ns) is not int or not 0 <= rgb_age_s(
-                record['as_of'],stamp_ns/1e9,record.get('stamp_ns'),stamp_ns) <= .15:
+                record['as_of'],stamp_ns/1_000_000_000,record.get('stamp_ns'),stamp_ns) <= .15:
             raise ValueError('Agent follow RGB is missing or stale')
         self.source = dict(observation_id=record['observation_id'],stamp_s=record['as_of'],
             stamp_ns=record.get('stamp_ns'),clock_domain=record['clock_domain'],
@@ -75,7 +78,7 @@ class FollowAgentFrame:
             local_identity=[record[k] for k in ('session_id','generation','frame_id')],
             map_binding={k:copy.deepcopy(record['prior'].get(k)) for k in
                 ('valid','map_id','map_frame','map_revision','association_session','association_generation')},
-            rgb_stamp_ns=stamp_ns,rgb_stamp_s=stamp_ns/1e9,
+            rgb_stamp_ns=stamp_ns,rgb_stamp_s=stamp_ns/1_000_000_000,
             rgb_frame=image.get('camera_frame',image.get('rgb_frame')))
         # The sealed scene arrays are shared, but verification's mutable
         # navigation cache belongs to this reader.
@@ -86,6 +89,7 @@ class FollowAgentFrame:
         self.association,self.camera_info = copy.deepcopy(association),copy.deepcopy(camera_info)
         self.image_metadata = copy.deepcopy(image_metadata)
         self.bound_candidates = copy.deepcopy(bound_candidates)
+        self.reid_observation = copy.deepcopy(reid_observation)
         self.metrics = metrics
         self.lock = threading.Lock()
         self.encoded = None
@@ -95,7 +99,8 @@ class FollowAgentFrame:
             if self.encoded is None:
                 started=time.monotonic()
                 result=follow_observation(self.scene,self.pixels,self.association,self.geometry,self.camera_info,
-                    image_metadata=self.image_metadata,bound_candidates=self.bound_candidates,fast_png=True)
+                    image_metadata=self.image_metadata,bound_candidates=self.bound_candidates,
+                    reid_observation=self.reid_observation,fast_png=True)
                 encoded=base64.b64encode(result.image).decode('ascii')
                 if len(encoded)>1500000:
                     raise ValueError('Agent follow observation exceeds IPC budget')
@@ -204,6 +209,16 @@ class RuntimeClient:
             raise ValueError('Unexpected runtime scope')
         return result
 
+    def save_follow_reference(self, reference):
+        result = exchange_request(self.path, 'agent_follow_reference_save', dict(reference=reference), timeout=.5)
+        if result.get('accepted') is not True:
+            raise ValueError(result.get('error', 'Follow visual reference was not saved by runtime'))
+        if (result.get('reference_id') != reference['reference_id'] or
+                result.get('executable') is True or result.get('execution_feedback') is True or
+                type(result.get('reusable')) is not bool):
+            raise ValueError('Follow visual reference acknowledgement is invalid')
+        return result['reusable']
+
     @staticmethod
     def observation(value):
         record, image = value.get('observation'), value.get('image_base64')
@@ -232,7 +247,7 @@ class LiveRuntimeClient(RuntimeClient):
             raise ValueError(result.get('error','Idle execution release was not accepted'))
 
     def exchange(self, kind, value):
-        if kind not in ('agent_state','agent_seating_select','agent_seating_cancel', 'goal', 'cancel', 'hold','retarget','cancel_owned','follow_start','follow_finish','follow_cancel','follow_lost'):
+        if kind not in ('agent_state','agent_seating_select','agent_seating_cancel', 'goal', 'cancel', 'hold','retarget','cancel_owned','follow_start','follow_finish','follow_cancel','follow_lost','follow_takeover','follow_resume'):
             raise ValueError('Live Agent cannot arm or manage safety')
         if kind == 'agent_state':
             wire_kind = 'agent_live_state'

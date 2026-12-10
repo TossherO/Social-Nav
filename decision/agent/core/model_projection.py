@@ -5,7 +5,7 @@ import json
 import re
 from threading import Lock
 
-from ..tools.framework import unique_fields, validate_call
+from ..tools.framework import follow_supervision_active, unique_fields, validate_call
 from .store import encode
 
 
@@ -14,7 +14,7 @@ ACTION_REFERENCES = {
 }
 REFERENCE_SOURCES = {
     'view_id': 'visual_inputs.maps', 'observation_id': 'visual_inputs.rgb',
-    'keyframe_id': 'keyframes', 'reference_id': 'follow_reference',
+    'keyframe_id': 'keyframes', 'reference_id': 'saved_follow_references / follow_reference',
 }
 REFERENCE_FIELDS = dict(ACTION_REFERENCES, reference_map_id='map')
 REFERENCE_PREFIXES = dict(view='v', obs='o', key='k', ref='r', map='m', track='p')
@@ -108,6 +108,7 @@ class ModelProjection:
         self.default_visual_review = False
         self.visual_priority = None
         self.registered_round_table = False
+        self.numbered_people_preview = False
         self.hidden_tools = {}
 
     def reference(self, kind, value):
@@ -126,6 +127,7 @@ class ModelProjection:
             ('ref', (state.get('follow_reference') or {}).get('reference_id')),
         ]
         sources.extend(('key', item['keyframe_id']) for item in state.get('keyframes', ()))
+        sources.extend(('ref', item['reference_id']) for item in state.get('saved_follow_references', ()))
         for kind, original in sources:
             if original:
                 self.allowed.add(self.reference(kind, original))
@@ -186,10 +188,18 @@ class ModelProjection:
     def configure_stage_tools(self, state, requirement, conditional, adjustment):
         stage = requirement.get('stage_type', 'navigation')
         stage = requirement.get('kind') if stage == 'navigation' else stage
+        self.numbered_people_preview = (state.get('can_preview_follow_target', False) or
+                                        stage == 'follow' and not follow_supervision_active(state.get('navigation', {})))
+        may_select_early = (state.get('can_preview_follow_target') and self.rgb and
+                            (state['visual_inputs'].get('rgb') or {}).get('has_numbered_people'))
         tools = STAGE_TOOLS.get(stage)
         if tools is None:
+            if not may_select_early:
+                self.hidden_tools['select_follow_target'] = 'numbered_people_preview_unavailable'
             return
         for tool in STAGE_SPECIFIC_TOOLS.difference(tools):
+            if tool == 'select_follow_target' and may_select_early:
+                continue
             self.hidden_tools[tool] = 'tool_unavailable_for_current_stage'
         self.navigation_visual_goal = bool(requirement.get('semantic_conditions') or
                                            requirement.get('visual_preferences'))
@@ -227,6 +237,8 @@ class ModelProjection:
                 hidden.add('view_id')
             if self.rgb and name in CURRENT_RGB_TOOLS:
                 hidden.add('observation_id')
+            if name == 'observe_scene' and not self.numbered_people_preview:
+                hidden.add('with_follow_candidates')
             if self.orientation_source and name in ('navigate', 'navigate_route'):
                 hidden.add('orientation_source')
             if name == 'navigate' and self.navigation_visual_goal is False:

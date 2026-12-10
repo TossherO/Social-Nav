@@ -179,6 +179,9 @@ class FollowSearch:
         if association.get('status') == 'ambiguous' or len(nearby) > len(fragments):
             self.defer()
             return dict(result, state='occluded', reason='target_region_ambiguous')
+        if track in observed:
+            self.defer()
+            return dict(result, reason='follow_reid_track_still_observed')
 
         absent = (decision['reason'] == 'no_detections' or
                   decision['reason'] == 'below_similarity' and decision['score'] <= policy.min_reference_score or
@@ -186,8 +189,6 @@ class FollowSearch:
                   all(item in fragments for item in source['candidates']))
         if not departure or not absent:
             self.defer()
-            if not departure and decision['reason'] == 'no_detections' and track in observed:
-                return dict(result, state='holding', reason='isolated_detector_dropout')
             return result
 
         if (self.latest_loss_ns is None or stamp - self.latest_loss_ns > self.max_gap_ns or

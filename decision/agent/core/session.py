@@ -17,7 +17,7 @@ from .context import robot_context
 from .model_projection import ModelReferenceNames
 from .store import encode
 from ..adapters.shadow import observation_rgb_key
-from ..passage_site import passage_sites, passage_waiting_area, passage_waiting_pose
+from ..passage_site import RIDGE_ID, passage_sites, passage_waiting_area, passage_waiting_pose
 from ..tools.framework import FOLLOW_RESTART_TOOLS, TOOL_SPECS, follow_supervision_active, validate_call
 from ..tools.navigation import NavigationSkill, spatial_context
 from ..tools.spatial import SpatialView, ReferenceMap, spatial_source_binding, layer_binding, static_sightline
@@ -37,6 +37,9 @@ class AgentSession:
         self.memory = EvidenceMemory() if use_memory else None
         self.observation = None
         self.follow_reference = None
+        self.saved_follow_references = {}
+        self.follow_preview_stage = None
+        self.follow_reference_reuse_unsupported = False
         self.follow_loss = None
         self.spatial_view = None
         self.reference_map = None
@@ -65,7 +68,8 @@ class AgentSession:
             floor_catalogs=dict(floor_catalogs)
             floor_catalogs[self.catalog.value['floor_id']]=self.catalog
         self.task_goals = TaskGoals(self.catalog, floor_catalogs=floor_catalogs, live_elevator=navigation.scope=='live',
-                                    assisted_passage_enabled=navigation.scope in ('manual', 'live'))
+                                    assisted_passage_enabled=navigation.scope in ('manual', 'live'),
+                                    follow_passage_enabled=self._follow_passage_enabled())
         self.monitor = TaskMonitor(self.catalog)
         self.conversation = self._new_conversation(instruction)
         self.state = dict(task_id=task_id, revision=1, instruction=instruction, status='ready', reason=None,
@@ -82,6 +86,7 @@ class AgentSession:
         self.state['task_goals'] = self.task_goals.snapshot()
         self.state['task_monitor'] = self.monitor.snapshot()
         self.state['follow_reference'] = copy.deepcopy(self.follow_reference)
+        self.state['saved_follow_references'] = copy.deepcopy(list(self.saved_follow_references.values()))
         self.state['follow_loss'] = copy.deepcopy(self.follow_loss)
         self.state['spatial_view'] = None if self.spatial_view is None else copy.deepcopy(self.spatial_view.record)
         self.state['conversation'] = self.conversation.snapshot()
@@ -145,6 +150,10 @@ class AgentSession:
         self.monitor=TaskMonitor(catalog)
         self.skill=NavigationSkill(navigation,catalog,self.state['task_id'],self._save)
         self.observation=self.spatial_view=self.reference_map=None
+        self.follow_reference = self.follow_loss = None
+        self.saved_follow_references.clear()
+        self.follow_preview_stage = None
+        self.follow_reference_reuse_unsupported = False
         self.requested_bounds=None;self.requested_static_crop=False
         self.route_preview=None;self.candidate_checks=[];self.candidate_source=self.candidate_space=None
         self.trajectory=Trajectory()
@@ -200,6 +209,8 @@ class AgentSession:
                      handle=copy.deepcopy(self.skill.record['handle']),
                      follow_reference_id=None if self.follow_reference is None else self.follow_reference['reference_id'],
                      **spatial_context(navigation))
+        if self.saved_follow_references:
+            value['saved_follow_references'] = list(self.saved_follow_references)
         if navigation.get('environment_epoch'):value['environment_epoch']=navigation['environment_epoch']
         if self.skill.record['status']=='blocked' and self.skill.record.get('blockage'):
             blockage=self.skill.record['blockage']
@@ -369,6 +380,9 @@ class AgentSession:
                          automatically_retried=False)
         finally:
             self._applying_context = None
+        if self.follow_preview_stage is not None and tool_name not in (
+                'observe_scene', 'wait_for_event', 'select_follow_target'):
+            self.follow_preview_stage = None
         if tool_name == 'check_candidate' and value.get('status') == 'available':
             self._remember_candidate(value)
         if tool_name == 'navigate_route' and value.get('status') == 'refused' and value.get('diagnostics'):
@@ -551,6 +565,7 @@ class AgentSession:
     def record_task(self, goals):
         if self.skill.record['handle'] is not None:
             return dict(status='refused', reason='active_navigation')
+        self.task_goals.follow_passage_enabled = self._follow_passage_enabled()
         self.task_goals.record(goals,user_messages=self._user_messages())
         self.conversation.begin_execution(self.task_goals.execution_plan(),
                                           self.state['clarifications'])
@@ -563,6 +578,9 @@ class AgentSession:
         self._enter_current_stage()
         return dict(status='recorded', goals=self.task_goals.snapshot(),
                     original_instruction=self.state['instruction'], automatically_executed=False)
+
+    def _follow_passage_enabled(self):
+        return self.navigation.scope == 'live' and getattr(self.navigation, 'follow_passage_enabled', False) is True
 
     def query_map(self, bounds=None):
         self.catalog.require_complete()
@@ -747,7 +765,26 @@ class AgentSession:
                 self.input_status['maps'] = 'current_map_source_unavailable'
                 self.store.event('current_maps_unavailable',dict(error_type=type(error).__name__))
 
-    def observe_scene(self):
+    def _can_preview_follow_target(self, stage):
+        if stage is None:
+            return False
+        stage_type = stage['requirement'].get('stage_type', 'navigation')
+        return (stage_type in ('navigation', 'observation', 'seating') and
+                not self.follow_reference_reuse_unsupported and
+                callable(getattr(self.navigation, 'save_follow_reference', None)) and
+                any(goal['status'] not in ('completed', 'skipped') and
+                    goal['requirement'].get('stage_type') == 'follow'
+                    for goal in self.task_goals.goals))
+
+    def observe_scene(self, with_follow_candidates=False):
+        if with_follow_candidates:
+            stage = next_unfinished_goal(self.task_goals.goals)
+            follow_stage = stage is not None and stage['requirement'].get('stage_type') == 'follow'
+            if (not (follow_stage or self._can_preview_follow_target(stage)) or
+                    follow_supervision_active(self.skill.record)):
+                return dict(status='refused', reason='numbered_people_preview_unavailable')
+            self.follow_preview_stage = stage['binding']
+            self.navigation.want_follow_candidates = True
         observation = self.navigation.observe() if hasattr(self.navigation, 'observe') else None
         current = self.navigation.snapshot()
         if observation is None:
@@ -761,13 +798,18 @@ class AgentSession:
                 not 0 <= current['stamp_s']-r['stamp_s'] <= 3):
             return dict(status='unavailable', reason='observation_not_current_or_localization_invalid')
         self.observation = observation
+        if with_follow_candidates and not (r.get('follow_candidates') or {}).get('candidates'):
+            return dict(status='unavailable', reason='no_numbered_people_in_current_rgb')
         return dict(status='available', observation=observation.prompt())
 
     def select_follow_target(self,goal_id,observation_id,candidate_id,target_description):
         current=self.task_goals.current(goal_id)
-        if current['requirement'].get('stage_type')!='follow':
+        follow_stage = current['requirement'].get('stage_type') == 'follow'
+        if current['requirement'].get('follow_passage') and (current.get('selected') or {}).get('follow_reference_id'):
+            return dict(status='refused', reason='follow_passage_requires_original_person')
+        if not follow_stage and not self._can_preview_follow_target(current):
             return dict(status='refused',reason='current_stage_is_not_follow')
-        if self.skill.record.get('handle') is not None and not self._confirmed_live_hold(self.navigation.snapshot()):
+        if follow_stage and self.skill.record.get('handle') is not None and not self._confirmed_live_hold(self.navigation.snapshot()):
             return dict(status='refused',reason='cancel_and_confirm_existing_call_first')
         context=self._applying_context or {};observation=self.observation
         if (observation is None or not self.valid_context(context) or
@@ -780,10 +822,33 @@ class AgentSession:
         from decision.vlm.t2.target import reference
         record,image,crop=reference(observation,candidate_id,target_description,
             task_id=self.state['task_id'],revision=self.state['revision'],goal_id=goal_id)
+        register = getattr(self.navigation, 'save_follow_reference', None)
+        try:
+            reusable = register(record) if callable(register) else False
+        except ValueError as error:
+            reason = str(error)
+            result = dict(status='refused', reason=reason)
+            if reason in ('follow_agent_observation_unavailable', 'follow_agent_observation_context_changed',
+                          'follow_agent_reference_crop_unusable'):
+                result['guidance'] = '用 observe_scene 重新获取带编号的当前 RGB，再选择看得清楚的同一人物。'
+            return result
+        if callable(register) and not reusable:
+            self.follow_reference_reuse_unsupported = True
+        if not follow_stage and not reusable:
+            self.follow_preview_stage = None
+            self.navigation.want_follow_candidates = False
+            return dict(status='refused', reason='cross_stage_person_reference_not_supported_by_follow_backend')
         self.store.follow_reference(record,image,crop)
-        self.follow_reference=record
+        if reusable:
+            self.saved_follow_references[record['reference_id']] = record
+        if follow_stage:
+            self.follow_reference=record
+        else:
+            self.follow_preview_stage = None
+            self.navigation.want_follow_candidates = False
         self._save('follow_target_confirmed',dict(reference=record,executable=False))
         return dict(status='selected',reference_id=record['reference_id'],candidate_id=candidate_id,
+                    description=record['description'], historical_only=True, reusable=reusable,
                     has_3d_track=record['track'] is not None,executable=False,execution_completed=False)
 
     def start_local_task(self, goal_id, task_type, target_description=None, table_roi=None, reference_id=None,
@@ -807,19 +872,37 @@ class AgentSession:
             return dict(status='refused',reason='table_roi_only_applies_to_seating')
         if table_id is not None:
             return dict(status='refused',reason='table_id_only_applies_to_seating')
-        ref=self.follow_reference
+        passage = current['requirement'].get('follow_passage')
+        selected_reference = (current.get('selected') or {}).get('follow_reference_id')
+        if passage and not self._follow_passage_enabled():
+            return dict(status='refused', reason='follow_passage_requires_live_osnet')
+        if passage and selected_reference is not None and reference_id != selected_reference:
+            return dict(status='refused', reason='follow_passage_requires_original_person')
+        reusable = isinstance(reference_id, str) and reference_id in self.saved_follow_references
+        ref = self.saved_follow_references[reference_id] if reusable else self.follow_reference
         if (not isinstance(ref,dict) or not isinstance(reference_id,str) or not reference_id or
-                reference_id!=ref.get('reference_id') or ref.get('goal_id')!=goal_id or
+                reference_id!=ref.get('reference_id') or not reusable and ref.get('goal_id')!=goal_id or
                 ref.get('task_id')!=self.state['task_id'] or ref.get('task_revision')!=self.state['revision'] or
                 not isinstance(ref.get('description'),str) or not ref['description'].strip() or
                 ref.get('reference_id')!=fingerprint({k:v for k,v in ref.items() if k!='reference_id'})):
             return dict(status='refused',reason='agent_confirmed_follow_reference_required')
-        saved=self.store.read_follow_reference(self.state['task_id'],self.state['revision'],goal_id,reference_id)
+        saved=self.store.read_follow_reference(self.state['task_id'],self.state['revision'],ref['goal_id'],reference_id)
         if saved is None or saved[0]!=ref:
             return dict(status='refused',reason='agent_confirmed_follow_reference_unavailable')
         intent=dict(target_description=ref['description'],reference=copy.deepcopy(ref))
+        if reusable:
+            intent['use_saved_reference'] = True
+        if passage and current.get('follow_passage_proof') is None:
+            intent['follow_passage'] = {key: passage[key] for key in ('target_id','exit_side') if key in passage}
         result=self.skill.start_follow(goal_id,intent,self.state['revision'],current['requirement'])
+        if reusable and result.get('reason') == 'follow_agent_saved_reference_unavailable':
+            del self.saved_follow_references[reference_id]
+            if self.follow_reference == ref:
+                self.follow_reference = None
+            result['guidance'] = '先用当前带编号的 RGB 重新保存目标人物，再尝试启动跟随。'
+            self._save('follow_reference_unavailable', dict(reference_id=reference_id))
         if result['status'] in ('accepted','uncertain'):
+            self.follow_reference = ref
             self.follow_loss=None
             current['selected']=dict(handle=copy.deepcopy(result['handle']),follow_reference_id=ref['reference_id'],
                                      pose=None,orientation_source=None,view_id=None)
@@ -845,7 +928,9 @@ class AgentSession:
             raise ValueError('Follow loss context changed')
         return self.follow_loss
 
-    def _observed_follow_target(self, identity, generation):
+    def _observed_follow_target(self, follow):
+        identity=follow.get('target_identity')
+        generation=follow.get('target_generation')
         if not identity or type(generation) is not int or self.observation is None:
             return None
         record=self.observation.record
@@ -854,6 +939,19 @@ class AgentSession:
                  item['track']['identity']==identity and item['track']['lifecycle_generation']==generation]
         if len(matched)!=1:
             return None
+        # Only active OSNet frames carry this source. A new LiDAR measurement
+        # cannot establish who performed an action in the corresponding RGB.
+        source=record['rgb'].get('source')
+        reid=source.get('reid') if isinstance(source,dict) else None
+        if reid is not None or 'visual_stamp_ns' in follow:
+            stamp=record['rgb'].get('stamp_ns')
+            accepted=follow.get('visual_stamp_ns')
+            if (not isinstance(reid,dict) or not reid.get('call_id') or
+                    reid['call_id']!=(follow.get('handle') or {}).get('call_id') or
+                    type(reid.get('confirmed_candidate_id')) is not int or
+                    reid['confirmed_candidate_id']!=matched[0]['id'] or
+                    type(stamp) is not int or type(accepted) is not int or not 0<stamp<=accepted):
+                return None
         return dict(target_identity=identity,target_generation=generation,candidate_id=matched[0]['id'],candidate_binding=candidates['binding'],
                     observation_id=record['observation_id'],rgb_stamp_s=record['rgb']['stamp_s'])
 
@@ -864,6 +962,8 @@ class AgentSession:
             return dict(status='unavailable',reason='stage_skill_not_available',stage_type=stage_type)
         if stage_type!='follow' or self.skill.record['goal_id']!=goal_id:
             return dict(status='refused',reason='current_stage_is_not_active_local_task')
+        if current['requirement'].get('follow_passage') and current.get('follow_passage_proof') is None:
+            return dict(status='refused', reason='awaiting_local_follow_passage_handoff')
         context=self._applying_context or {};observation=self.observation
         state=self.navigation.snapshot()
         if (observation is None or observation_id!=observation.record['observation_id'] or
@@ -871,7 +971,7 @@ class AgentSession:
                 not self._current_rgb_context(context,observation,state) or
                 not isinstance(evidence,str) or not evidence.strip()):
             return dict(status='refused',reason='current_rgb_and_stage_evidence_required')
-        target=self._observed_follow_target(context.get('follow_target_identity'),context.get('follow_target_generation'))
+        target=self._observed_follow_target(state.get('follow_status') or {})
         if target is None:
             return dict(status='refused',reason='follow_target_not_identified_in_observed_rgb')
         semantic=dict(**target,source_stamp_s=observation.record['rgb']['stamp_s'],
@@ -1615,6 +1715,10 @@ class AgentSession:
         self._pending_model_review = None
         self.seating_pending=None
         self.state.update(stop_target=target, reason=reason)
+        if (self.state.get('assisted_passage') or {}).get('follow'):
+            self.state['status'] = 'stopping'
+            self._save('task_stop_requested')
+            return
         if self.skill.record.get('pending_completion') is not None:
             self.skill.record['pending_completion'] = None
         if (self.skill.record['handle'] is None and self.skill.record['status']=='failed' and
@@ -1733,6 +1837,8 @@ class AgentSession:
                      status='ready', reason=None, clarifications=[])
             self.observation = None
             self.follow_reference = None
+            self.saved_follow_references.clear()
+            self.follow_preview_stage = None
             self.follow_loss = None
             self.spatial_view = None
             self.requested_bounds = None
@@ -1740,7 +1846,8 @@ class AgentSession:
             self._clear_candidates()
             self.task_goals = TaskGoals(self.catalog,floor_catalogs=self.task_goals.floor_catalogs,
                                         live_elevator=self.navigation.scope=='live',
-                                        assisted_passage_enabled=self.navigation.scope in ('manual', 'live'))
+                                        assisted_passage_enabled=self.navigation.scope in ('manual', 'live'),
+                                        follow_passage_enabled=self._follow_passage_enabled())
             self.monitor = TaskMonitor(self.catalog)
             self.conversation = self._new_conversation(s['instruction'])
             s['assistant_text'] = None
@@ -1757,6 +1864,8 @@ class AgentSession:
         self.task_goals.skip(goal_id)
         self.monitor=TaskMonitor(self.catalog)
         self.observation=self.spatial_view=None
+        if goal['requirement'].get('stage_type') == 'follow':
+            self.follow_reference = self.follow_loss = None
         self.requested_bounds=None;self.requested_static_crop=False
         self.presented_completion=None;self._clear_candidates()
         self._history('user',dict(event='subtask_skipped',goal_id=goal_id))
@@ -1870,8 +1979,10 @@ class AgentSession:
                 s['status'] in ('ready','waiting_navigation','waiting_observation','waiting_monitor')):
             self._start_elevator_observation(stage['requirement']['goal_id'])
             return s
-        self.navigation.want_follow_candidates=bool(stage and stage['requirement'].get('stage_type')=='follow' and
-                                                    self.skill.record['handle'] is None)
+        self.navigation.want_follow_candidates = bool(stage and (
+            stage['requirement'].get('stage_type') == 'follow' and self.skill.record['handle'] is None or
+            self.follow_preview_stage is not None and stage.get('binding') == self.follow_preview_stage and
+            self._can_preview_follow_target(stage)))
         association_epoch=self.skill.record['association_epoch']
         was_association_waiting=self.skill.record['association_waiting']
         pending_blockage=self.skill.record.get('blockage') or {}
@@ -1903,6 +2014,9 @@ class AgentSession:
             self._save('navigation_environment_reset',dict(epoch=epoch,reason=feedback.get('environment_fault') or 'environment_changed'))
         if (feedback.get('environment_fault') and self.skill.record['connected'] and
                 not self.skill.record['context_lost'] and s['status'] not in TERMINAL):
+            return s
+        if assisted_passage.maybe_start_follow(self, stage, feedback):
+            assisted_passage.tick(self)
             return s
         if (self.navigation.scope=='live' and self.skill.record['connected'] and
                 not self.skill.record['context_lost'] and self._tick_live_elevator_departure(stage,feedback)):
@@ -2127,6 +2241,13 @@ class AgentSession:
                      catalog_fingerprint=self.catalog.fingerprint),
             recent_model_tool_choices=[] if self.memory is None else self.memory.recall(
                 place_ids=[*self.catalog.places,''],now=now['stamp_s'],clock_domain=now['clock_domain']))
+        current['can_preview_follow_target'] = self._can_preview_follow_target(stage)
+        current['follow_passage_available'] = self._follow_passage_enabled() and RIDGE_ID in passage_sites(self.catalog)
+        current['saved_follow_references'] = [
+            dict(reference_id=record['reference_id'], description=record['description'],
+                 source_goal_id=record['goal_id'], historical_only=True)
+            for record in self.saved_follow_references.values()
+        ]
         if self.navigation.scope == 'manual':
             current['execution_mode'] = dict(mode='operator_driven',
                 meaning='目标或少量有序途经点交给操作者使用原车手柄移动，程序不控制底盘；中间经过点无须停车或模型逐点决策，终点根据当前定位与持续停稳估计自动检查，人工确认是备用方式；结合途经记录、实际轨迹和当前观察判断任务。')
@@ -2228,7 +2349,8 @@ class AgentSession:
         attachments = self.keyframes.attachments(messages,s['revision'])
         follow_image=None
         if (stage is not None and stage['requirement'].get('stage_type')=='follow' and
-                self.follow_reference is not None):
+                self.follow_reference is not None and
+                self.follow_reference['reference_id'] not in self.saved_follow_references):
             saved=self.store.read_follow_reference(s['task_id'],s['revision'],self.follow_reference['goal_id'],self.follow_reference['reference_id'])
             if saved is not None:
                 follow_image=(saved[0],saved[2])

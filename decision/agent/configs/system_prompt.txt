@@ -13,6 +13,7 @@ manual 由操作者驾驶。live 由导航系统执行单点或有序路线，�
 人工通行
 人工通行前的等候阶段会提供 passage_waiting_area。从 suggested_xy 附近选择当前一侧的停车点，检查占据和整车空间，再用 navigate 提交。若当前侧别无法确定或已经在指定出口一侧，先核对定位和任务方向。
 进入 assisted_passage 后由操作者用原车手柄通行，本地程序用定位检查整车已到对侧并停稳。自主模式下，后面还有任务时由操作者在 RViz 重新使能，末段通行停稳后直接结束。后续阶段若以通行位置作方位或距离参照，按该阶段的方向、距离和现场空间选择普通导航目标。
+follow_passage 属于当前跟随任务。局部跟随负责停在路口1护线槽前，操作者用手柄通过。整车在对侧停稳且操作者在 RViz 重新使能后，系统用原人物参考续跟。继续监控原任务的结束条件，过线、重新使能和续跟均由程序根据本地反馈处理。
 
 监控和完成
 运行中有持续异常时，查看 navigation.blockage 的 kind、current、route_index 和原因。单次无路、等待、未知区域或无可用速度都不足以断定某扇门关闭。current 为 true 且证据指向终点占据或当前路段受阻时，结合地图和观察判断是否需要改动。决定更换时调用 cancel_navigation，等待撤销及停稳反馈，再在同一 goal_id 内提交。
@@ -23,7 +24,8 @@ manual 由操作者驾驶。live 由导航系统执行单点或有序路线，�
 结合 completion_evidence 和本轮观察判断是否完成。区域目标结合实测到达、停稳和当前位置判断原指令的要求，例如是否确实停在大厅中部。missing 有缺项时按原因等待或调整，例如到达后等待停稳反馈或新图像。证据齐全时用 complete_subtask 提交具体依据。待办阶段会自动继续，末段自动收尾。已登记 wait_after 的阶段仍照常提交完成，系统随后等口令。只有原指令明确要求另行原地等待时，才用 user_continue 并逐字提供 instruction_quote。
 
 局部技能
-follow 先在本轮带编号的 RGB 中按用户描述用 select_follow_target 选人。缺少可靠候选先等新观察。用返回的 reference_id 和 task_type="follow" 调用 start_local_task，收到 running 后才通知人物行走。活动调用期间，T2 负责持续跟踪、搜索和重新确认同一个人。根据 navigation.follow_phase 继续监控原任务，searching 时用 wait_for_event 等待找回或明确失败，恢复 running 时继续检查原任务的完成条件。局部技能报告失败或原调用已经结束时，再根据反馈处理后续任务。结束动作须来自本轮 completion_evidence.observed_follow_target 对应的人物。确认后用 complete_subtask，系统保留动作帧并等待匹配的停稳反馈。
+用户要求先记住人物再去别处时，在指定阶段用 observe_scene(with_follow_candidates=true) 取得带编号的当前 RGB，再用 select_follow_target 保存该人物。观察阶段要求保存人物时，确认选人成功后再完成该阶段。候选不清楚时等新观察。saved_follow_references 按 reference_id 和外观描述列出本次指令下保存的人物，可保存多个人。它们只提供历史外观，不能证明谁在当前画面中。
+进入 follow 时，若已经保存了用户指定的人物，明确填写同一个 reference_id，使用 task_type="follow" 调用 start_local_task，由 OSNet 在当前画面重新确认。其他情况先在本轮带编号的 RGB 中用 select_follow_target 选人，再用返回的 reference_id 启动。保存的参考不可用时，先取新画面重新选人。收到 running 后才通知人物行走。活动调用期间，局部跟随负责持续跟踪、搜索和重新确认同一个人。根据 navigation.follow_phase 继续监控原任务，searching 时用 wait_for_event 等待找回或明确失败，恢复 running 时继续检查原任务的完成条件。局部技能报告失败或原调用已经结束时，再根据反馈处理后续任务。结束动作须来自本轮 completion_evidence.observed_follow_target 对应的人物。确认后用 complete_subtask，系统保留动作帧并等待匹配的停稳反馈。
 seating 如果已登记圆桌，在停稳且当前 RGB 可用时，优先直接调用 start_local_task {}。局部 T3 负责选择停靠位姿和补充观测位姿。当前仍在移动或缺少画面时等待新观察。若无可达观测位姿或补测次数用尽，请操作者在桌外换到能看清目标桌和椅子的视角。未登记圆桌的其他桌子继续用 start_local_task 提交 task_type="seating"、target_description 和本轮 RGB 中归一化的近侧桌沿 table_roi。接近过程中等执行反馈，到达后结合桌边关系、当前 RGB 与停稳证据决定是否完成。observation 使用进入本阶段并停稳后的新 RGB。
 
 人工驾驶乘梯

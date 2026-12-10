@@ -160,7 +160,7 @@
       "osnet": {
         "path": "decision/osnet", "status": "partial_online",
         "runtime_backend": "reid", "hardware_verified": false,
-        "documentation": "docs/decision/技术实现-T2行人跟随.md#本地身份匹配"
+        "documentation": "docs/decision/技术实现-T2行人跟随.md"
       },
       "agent": {
         "path": "decision/agent", "status": "simulation_and_causal_shadow_ready",
@@ -170,7 +170,7 @@
         "architecture": "single_vlm_tool_loop",
         "model_protocol": "native_function_calls_with_bounded_conversation",
         "message_policy": "validated_plan_handoff_fixed_execution_tools_and_ephemeral_unlocalized_observations",
-        "task_scope": "indoor_complete_map_navigation_manual_floor_handoff_t2_follow_and_rgb_lidar_t3_seating",
+        "task_scope": "complete_map_navigation_manual_floor_handoff_floor1_outdoors_assisted_passages_t2_follow_and_rgb_lidar_t3_seating",
         "map_conditions": {"complete": "simulation_shadow_manual_and_gated_live", "simple": "interface_only", "none": "interface_only"},
         "pose_selection": "vlm_continuous_xy_yaw_without_tool_candidates",
         "capabilities": ["read_only_scene_queries", "read_only_environment_queries", "single_hosted_vlm_tool_decisions", "schema_checked_tool_arguments", "ordered_point_region_requirements", "semantic_heading_constraints", "source_bound_global_local_maps_and_optional_rgb", "continuous_vlm_selected_pose", "per_goal_execution_geometry_and_semantic_checks", "async_navigation_skill", "event_waiting", "task_bound_origin", "original_instruction_and_clarifications", "optional_observation_bound_tool_memory", "spatial_evidence_invalidation", "unconfirmed_transport_preserves_intent", "processed_shadow_cancellation_receipt", "feedback_simulation", "causal_saved_observation_shadow", "runtime_shadow_state_and_optional_rgb"],

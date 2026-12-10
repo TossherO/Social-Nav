@@ -522,6 +522,8 @@ class Model:
             raise ValueError('Unknown elevator phase for transient model request')
         state['visual_inputs'] = visual_inputs(state,observation,spatial_view,reference,
             payload.get('keyframes',{}),payload.get('input_status',{}))
+        if observation is not None and (observation.record.get('follow_candidates') or {}).get('candidates'):
+            state['visual_inputs']['rgb']['has_numbered_people'] = True
         if ride_inputs:
             state['visual_inputs'].update(rgb=dict(available=True,source='current_elevator_rgb'),
                 maps=dict(available=False,reason='map_localization_paused'),
@@ -554,7 +556,7 @@ class Model:
                 if observation.record['follow_candidates'].get('mode')=='raw_rgb':
                     content.append(dict(type='text',text='当前 RGB 为原图，持续跟随期间未进行二维人物检测或关联。'))
                 else:
-                    content.append(dict(type='text',text='当前RGB中的黄色数字是本观察的跟随候选编号；原图和检测框另行绑定。'))
+                    content.append(dict(type='text',text='当前 RGB 中的黄色数字是本帧人物候选编号。'))
             content += [dict(type='text',text=encode(observation_context(messages,
                 'current_rgb_observation','observation',observation.prompt()))),
                 image_part(rgb,768,'JPEG')]

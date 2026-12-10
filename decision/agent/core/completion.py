@@ -188,8 +188,10 @@ def stage_evidence(session, goal):
                 missing.append('selected_heading')
     elif stage=='follow':
         follow = state.get('follow_status') or {}
-        target = session._observed_follow_target(follow.get('target_identity'),follow.get('target_generation'))
+        target = session._observed_follow_target(follow)
         facts['observed_follow_target'] = target
+        if req.get('follow_passage') and not goal.get('follow_passage_proof'):
+            missing.append('awaiting_local_follow_passage_handoff')
         if not target or follow.get('status')!='running' or follow.get('handle')!=selected.get('handle'):
             missing.append('current_follow_target')
     elif stage=='elevator':

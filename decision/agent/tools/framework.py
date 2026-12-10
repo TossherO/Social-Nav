@@ -22,6 +22,12 @@ NEARBY_STOP = parameters({
     'allow_visual_reselection': dict(type='boolean',
                                     description='仅用户允许因视觉不足改点，或无条件允许在原点附近停车时填写 true。'),
 }, ['instruction_quote'])
+FOLLOW_PASSAGE = parameters({
+    'target_id': dict(type='string', const='a-06', description='路口1护线槽的正式 ID。'),
+    'instruction_quote': dict(TEXT, description='逐字引用用户明确要求跟随同一人并通过路口1的条款。'),
+    'exit_side': dict(type='string', enum=['southeast', 'northwest'],
+                      description='用户明确指定的护线槽对侧。未指定时省略。'),
+}, ['target_id', 'instruction_quote'])
 XY = dict(type='array', items=dict(type='number'), minItems=2, maxItems=2)
 POSE = dict(type='array', items=dict(type='number'), minItems=3, maxItems=3)
 GOAL = parameters({
@@ -35,6 +41,7 @@ GOAL = parameters({
     'floor_id': dict(TEXT,description='跨楼层任务中该阶段所在楼层；只使用当前任务提供的楼层身份。'),
     'to_floor': dict(TEXT,description='仅乘梯阶段填写目标楼层身份；由用户的跨楼层任务确定。'),
     'exit_side': dict(TEXT,description='仅人工通行阶段使用，取值以地图目录的 exit_sides 为准。未指定方向时省略。'),
+    'follow_passage': dict(FOLLOW_PASSAGE, description='仅在支持该功能的现场 OSNet 跟随阶段登记。人工通过路口1护线槽后自动继续跟随同一人。'),
     'table_id': dict(TEXT,description='已标注圆桌停靠使用本楼层圆桌的正式 place_id。'),
     'initial_yaw': dict(type='number',description='仅点目标使用。用户明确指定的首次停靠地图 yaw，单位为弧度。'),
     'required_yaw': dict(type='number',description='用户硬性指定的完成朝向，使用地图 yaw 弧度。视觉调整仍须遵守。'),
@@ -85,6 +92,8 @@ GOAL['allOf'] = [
      'then':{'required':['floor_id','to_floor']}},
     {'if':{'required':['exit_side']},
      'then':{'required':['stage_type'],'properties':{'stage_type':{'const':'assisted_passage'}}}},
+    {'if':{'required':['follow_passage']},
+     'then':{'required':['stage_type'],'properties':{'stage_type':{'const':'follow'},'kind':{'const':'skill'}}}},
 ]
 
 # The model-facing registration contract groups the target and constraints.
@@ -124,6 +133,7 @@ REGISTRATION_GOAL = parameters({
     'floor_id': GOAL['properties']['floor_id'],
     'to_floor': GOAL['properties']['to_floor'],
     'exit_side': GOAL['properties']['exit_side'],
+    'follow_passage': GOAL['properties']['follow_passage'],
     'monitor': GOAL['properties']['monitor'],
     'execution_notes': GOAL['properties']['execution_notes'],
 }, ['goal_id','stage','description'])
@@ -152,9 +162,10 @@ TOOL_SPECS = {
                         parameters({'pose':dict(POSE,minItems=2,description='以 base_link 为参考的地图 [x,y] 或 [x,y,yaw]，单位为米和弧度。'),
                                     'view_id':dict(TEXT,description='原样填写本轮当前空间图提供的短 view_id。'),
                                     'point_ids':dict(type='array',items=TEXT,maxItems=16,description='观察任务中需要估计视野和静态遮挡的标注点 ID，同框对象一起填写，pose 必须含 yaw。普通停车可省略。')}, ['pose','view_id'])),
-    'observe_scene': ('当前RGB缺失或需要显式重新读取时使用，返回available或不可用原因；不移动轮椅、不主动推进录包，等新帧用wait_for_event。', parameters()),
-    'select_follow_target': ('从本轮带编号的当前 RGB 人物候选中确认跟随对象，保存该人物的视觉参考。此操作不启动跟随或运动；观察不足时重新观察。',
-                 parameters({'goal_id':dict(TEXT,description='当前跟随阶段的 goal_id。'),
+    'observe_scene': ('当前 RGB 缺失或需要重新读取时使用。该工具读取现有观察，等新帧用 wait_for_event。',
+                      parameters({'with_follow_candidates':dict(type='boolean',description='需要保存人物参考时设为 true，请求当前 RGB 的人物编号。')})),
+    'select_follow_target': ('从本轮带编号的当前 RGB 选人并保存视觉参考。可为后续跟随提前保存。此操作不启动运动。',
+                 parameters({'goal_id':dict(TEXT,description='拍摄参考的当前阶段 goal_id。'),
                              'observation_id':dict(TEXT,description='本轮当前 RGB 的 observation_id。'),
                              'candidate_id':dict(type='integer',minimum=0,description='RGB 标注中的人物候选编号。'),
                              'target_description':dict(TEXT,description='与用户要求一致的目标外观描述。')},
@@ -163,7 +174,7 @@ TOOL_SPECS = {
         parameters({'goal_id':dict(TEXT,description='当前阶段的goal_id。'),
                     'task_type':dict(type='string',enum=['follow','seating'],description='必须与登记阶段的stage_type一致。'),
                     'target_description':dict(TEXT,description='桌边停靠时填写用户要求；跟随时无需填写，系统使用已确认参考中的人物描述。'),
-                    'reference_id':dict(TEXT,description='跟随时填写 Agent 已确认的目标参考 reference_id；桌边停靠不使用。'),
+                    'reference_id':dict(TEXT,description='跟随时明确填写当前任务中该人物的 reference_id；桌边停靠不使用。'),
                     'table_id':dict(TEXT,description='圆桌的正式 place_id。程序从本楼层读取标注圆心和预设半径。'),
                     'table_roi':dict(type='array',minItems=4,maxItems=4,items=dict(type='number',minimum=0,maximum=1),
                         description='直桌沿停靠使用当前 RGB 中近侧桌沿的归一化 [左,上,右,下]。')},

@@ -434,7 +434,8 @@ def _run(args, resources, handles):
         if display is not None and not args.live:
             display.on_review_displayed=interactive.confirm_review_display
     commands = resources['commands'] = CommandInbox(output/'commands.sock',safety,session=interactive,agent_execution=args.agent_execution,
-                          follow_enabled=args.agent_follow_candidates,asset=asset)
+                          follow_enabled=args.agent_follow_candidates,follow_backend=args.t2_backend,asset=asset,
+                          geometry=geometry)
     commands.agent_state.configure_vehicle(geometry,motion)
     agent_observer=None
     follow_decision=None
@@ -453,9 +454,9 @@ def _run(args, resources, handles):
         from .follow_decision import FollowDecisionWorker
         from decision.agent.adapters.runtime import FollowAgentFrame
         from navigation.search import follow_candidates
-        def publish_agent_frame(handle,scene,pixels,association,camera_info,*,image_metadata=None,bound_candidates=None):
+        def publish_agent_frame(handle,scene,pixels,association,camera_info,*,image_metadata=None,bound_candidates=None,reid_observation=None):
             frame=FollowAgentFrame(scene,pixels,association,geometry,camera_info,image_metadata=image_metadata,
-                                  bound_candidates=bound_candidates,metrics=metrics)
+                                  bound_candidates=bound_candidates,reid_observation=reid_observation,metrics=metrics)
             commands.agent_state.offer_follow_frame(frame,handle)
         def search_factory(source,context):
             value=context or {}

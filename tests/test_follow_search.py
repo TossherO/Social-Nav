@@ -223,7 +223,7 @@ class LocalFollowLossTests(unittest.TestCase):
             self.observe(stamp, confirmed=True, recovered=stamp == 10., box=[105, 48, 145, 48 + height],
                          position=position)
         self.assertEqual(self.observe(10.8, reason='appearance_low_quality', box=[115, 55, 128, 82])['state'], 'occluded')
-        self.assertEqual(self.observe(11., observed=True)['state'], 'holding')
+        self.assertEqual(self.observe(11., observed=True)['reason'], 'follow_reid_track_still_observed')
         self.assertEqual(self.observe(11.3, reason='below_similarity', score=.1, box=[10, 35, 50, 110])['state'], 'unknown')
         for stamp in (11.5, 12., 12.5, 13.):
             self.assertEqual(self.observe(stamp)['state'], 'unknown')

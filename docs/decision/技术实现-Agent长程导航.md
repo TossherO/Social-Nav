@@ -50,7 +50,9 @@ Qwen 的 `tool_calls` 和 OpenAI Responses 的 `function_call` 进入同一套�
 
 `record_task` 将用户原指令及已接受的澄清登记为有序要求。每项要求有独立的 `goal_id` 和 `description`，用 `stage` 表示点、区域、参考对象、路线、指定顺序、跟随、观察、停靠、乘梯或人工通行。目标用 `target` 引用目录 ID、用户原始坐标或有序 `checkpoints`。跨层用 `floor_id` 和乘梯项的 `to_floor` 指明所属楼层。
 
-`conditions` 保存首停朝向 `initial_yaw`、完成时朝向 `required_yaw`、面向关系 `facing`、距离 `max_distance_m`、区域约束 `robot_inside_region_id`、等待口令 `wait_after`，以及区分硬条件和偏好的 `visual` 条目。省略 `monitor` 时用阶段默认配置，空对象只订阅状态事件。`execution_notes` 提供工具和观察线索。人工通行阶段引用标注处和可选的目的侧，交接方法见[Agent 运行手册](Agent运行手册.md)。
+`conditions` 保存首停朝向 `initial_yaw`、完成时朝向 `required_yaw`、面向关系 `facing`、距离 `max_distance_m`、区域约束 `robot_inside_region_id`、等待口令 `wait_after`，以及区分硬条件和偏好的 `visual` 条目。省略 `monitor` 时用阶段默认配置，空对象只订阅状态事件。`execution_notes` 提供工具和观察线索。
+
+普通人工通行阶段引用通行处标注和可选的目的侧。用户明确要求手动过路口 1 后继续跟随同一人时，实机 OSNet 会话在一个 `follow` 阶段内登记 `follow_passage`。通行后恢复该阶段，最终完成条件仍由原任务决定。[登记字段](../接口约定.md#外层agent开发接口) · [人工通行操作](Agent运行手册.md#手动通过路口-1-后续跟)
 
 Agent 单独保存所选位姿、导航句柄及完成证据。指定点用原坐标，区域任务在标注范围内选点，参考对象任务按登记的距离、面向及观察要求复核。精确点因占据需改成附近停车时，须有 `conditions.nearby_stop` 和用户原话许可，未给许可半径时采用 0.75 米。替换任务先撤销活动调用，再创建新修订。人工驾驶可复用历史成功登记，启动时重新校验任务和各楼层地图资产、重新取得起点，目标、轨迹和进度从本次会话生成。
 
@@ -104,7 +106,7 @@ Agent 单独保存所选位姿、导航句柄及完成证据。指定点用原�
 
 ### 人物选择、跟随与找回
 
-`select_follow_target` 确认当前编号人物并保存参考，`start_local_task` 用参考启动 T2。Agent 通过 `navigation.follow_phase` 读取状态，在同一调用有效时由 T2 负责搜索和重新确认。操作者和独立安全仍可停车。跟随完成若依赖约定的瞬时动作，记录当时的 RGB、轨迹身份及代次，再等对应调用确认停稳。T3 启动方式和完成条件见桌边专题。[T2 行人跟随](技术实现-T2行人跟随.md) · [T3 桌边停靠](技术实现-T3桌边停靠.md)
+Agent 用 `select_follow_target` 保存当前编号人物的外观，用 `start_local_task` 启动 T2，再通过 `navigation.follow_phase` 读取状态。跨阶段时可在本地 OSNet 会话提前存图。活动调用中的搜索和找回由 T2 执行，操作者和独立安全仍可停车。跟随完成若依赖约定的瞬时动作，记录当时的 RGB、轨迹身份及代次，再等对应调用确认停稳。[T2 行人跟随](技术实现-T2行人跟随.md) · [T3 桌边停靠](技术实现-T3桌边停靠.md)
 
 ### 乘梯与楼层切换
 

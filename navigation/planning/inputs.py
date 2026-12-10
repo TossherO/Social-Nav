@@ -189,6 +189,9 @@ def request_status(request,scene,now,clock):
     """Optional task-policy lifecycle and expiry; manual goals remain explicit."""
     r=scene.record
     if request.get('completion_policy','goal') not in ('goal','continuous'):return 'invalid_completion_policy'
+    if 'allow_follow_goal_adjustment' in request and (type(request['allow_follow_goal_adjustment']) is not bool or
+            request.get('completion_policy')!='continuous'):
+        return 'invalid_follow_goal_adjustment'
     issue=ordered_route_issue(request)
     if issue:return issue
     if 'route_waypoints' in request and 'route_context' in request:

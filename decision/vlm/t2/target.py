@@ -32,9 +32,12 @@ def candidates(scene, pixels, rgb_stamp_s, detections, association, *, detector,
         raise ValueError('Follow candidates require a causal RGB observation')
     bound_rgb = source.get('rgb') or {}
     pixel_hash = hashlib.sha256(rgb.tobytes()).hexdigest()
-    if bound_rgb.get('status') == 'valid' and (bound_rgb.get('sha256') != pixel_hash or
-            bound_rgb.get('stamp_s') != rgb_stamp_s):
-        raise ValueError('RGB differs from the scene-bound image')
+    if bound_rgb.get('status') == 'valid':
+        bound_ns = bound_rgb.get('stamp_ns')
+        same_time = (bound_ns == rgb_stamp_ns if bound_ns is not None and rgb_stamp_ns is not None
+                     else bound_rgb.get('stamp_s') == rgb_stamp_s)
+        if bound_rgb.get('sha256') != pixel_hash or not same_time:
+            raise ValueError('RGB differs from the scene-bound image')
     if not isinstance(detections, list) or len(detections) > 64:
         raise ValueError('Follow candidate count exceeds the bounded input')
     height, width = rgb.shape[:2]

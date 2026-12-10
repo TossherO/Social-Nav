@@ -293,6 +293,35 @@ class ModelProjectionTests(unittest.TestCase):
         self.assertEqual(projection.resolve_action(dict(tool='start_local_task',
             arguments=dict(reference_id=result['follow_reference']['reference_id'])))['arguments']['reference_id'],'c'*64)
 
+    def test_numbered_preview_is_optional_and_saved_people_are_distinct(self):
+        state = self.state()
+        state.update(can_preview_follow_target=True, completion_evidence=dict(
+            requirement=dict(goal_id='g1', stage_type='navigation', kind='point')))
+        state['saved_follow_references'] = [
+            dict(reference_id='a'*64, description='红衣', historical_only=True),
+            dict(reference_id='b'*64, description='蓝衣', historical_only=True),
+        ]
+        projection = ModelProjection()
+        projection.allow(state)
+        self.assertNotIn('select_follow_target', projection.available_tools(EXECUTION_TOOLS))
+        schema = projection.tools(native_tools(('observe_scene',)))[0]['function']['parameters']
+        self.assertIn('with_follow_candidates', schema['properties'])
+        self.assertNotIn('with_follow_candidates', schema['required'])
+
+        state['visual_inputs']['rgb']['has_numbered_people'] = True
+        numbered = ModelProjection(projection.names)
+        numbered.allow(state)
+        self.assertIn('select_follow_target', numbered.available_tools(EXECUTION_TOOLS))
+        self.assertNotIn('start_local_task', numbered.available_tools(EXECUTION_TOOLS))
+        early_selection = numbered.validate_action(dict(tool='select_follow_target',
+            arguments=dict(candidate_id=0, target_description='红衣')))
+        self.assertEqual(numbered.resolve_action(early_selection)['arguments']['observation_id'], 'original-rgb')
+        people = numbered.project(state)['saved_follow_references']
+        self.assertEqual([person['reference_id'] for person in people], ['r1', 'r2'])
+        for person, original in zip(people, ('a'*64, 'b'*64)):
+            self.assertEqual(numbered.resolve_action(dict(tool='start_local_task',
+                arguments=dict(reference_id=person['reference_id'])))['arguments']['reference_id'], original)
+
     def test_short_shaped_source_identity_is_not_mistaken_for_an_existing_alias(self):
         projection=ModelProjection()
         projection.reference('view','a'*64)

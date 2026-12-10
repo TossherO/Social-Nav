@@ -7,7 +7,7 @@ from perception.environment.storage import ROOT, StaticEnvironmentMap
 
 def load_static_map(directory, catalog_path=None, *, ramp_regions=None, parking_regions=None,
                     no_long_obstacle_regions=None):
-    from decision.agent.passage_site import NORTH_DOOR_MAP_SNAPSHOT_ID, PASSAGE_IDS, passage_keepout_segments
+    from decision.agent.passage_site import NORTH_DOOR_MAP_SNAPSHOT_ID, PASSAGE_IDS, RIDGE_ID, passage_sites
 
     # A deployed scene can register fixed annotations beside its raster.
     # Read this binding even for direct runtime invocations using --static-map.
@@ -29,7 +29,7 @@ def load_static_map(directory, catalog_path=None, *, ramp_regions=None, parking_
                 if not scene.get('catalog'):
                     raise ValueError(key+' requires a bound semantic catalog')
                 if registered[key] is not None and registered[key] != scene[key]:
-                    raise ValueError(key+' differs from the deployed map scene')
+                    raise ValueError('Values for '+key+' differ from the deployed map scene')
                 if scene[key] is None:
                     raise ValueError(key+' must contain semantic region IDs')
                 registered[key] = scene[key]
@@ -54,7 +54,9 @@ def load_static_map(directory, catalog_path=None, *, ramp_regions=None, parking_
     catalog = Catalog.load(catalog_path)
     catalog.require_complete()
     asset = load_catalog_map(catalog, directory=directory)
-    asset.passage_keepout_segments = passage_keepout_segments(catalog)
+    sites = passage_sites(catalog)
+    asset.passage_keepout_segments = tuple(site.segment for site in sites.values())
+    asset.follow_passage_site = sites.get(RIDGE_ID)
     if (asset.manifest['snapshot_id'] == NORTH_DOOR_MAP_SNAPSHOT_ID and
             len(asset.passage_keepout_segments) != len(PASSAGE_IDS)):
         raise ValueError('The stitched map requires the north door and ground bump assisted passage annotations')
@@ -71,7 +73,8 @@ def load_static_map(directory, catalog_path=None, *, ramp_regions=None, parking_
         selected = []
         for region in regions or ():
             if region not in catalog.regions:
-                raise ValueError('Missing semantic region for '+key+': '+region)
+                region_type = key.rsplit('_', 1)[0].replace('_', ' ')
+                raise ValueError(f'Missing registered {region_type} region: {region}')
             if key == 'parking_regions' and (region in (registered['ramp_regions'] or ()) or region in PASSAGE_IDS):
                 raise ValueError('Invalid registered parking region: '+region)
             polygon = np.array(catalog.regions[region]['polygon'], dtype=float)

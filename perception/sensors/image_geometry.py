@@ -22,23 +22,36 @@ def sensor_box(box, inverse):
 
 
 def project_box(box, transform, info, size):
+    return project_box_visibility(box, transform, info, size)[0]
+
+
+def project_box_visibility(box, transform, info, size):
+    """Project the body and distinguish a proven exit from an invalid projection."""
     if info is None:
-        return None
+        return None, 'unknown'
     import cv2
     optical = corners(np.asarray(box)) @ transform[:3, :3].T + transform[:3, 3]
-    if np.any(optical[:, 2] <= .05):
-        return None
     if info.distortion_model not in ('plumb_bob', 'rational_polynomial', ''):
-        return None
+        return None, 'unknown'
     k = np.asarray(info.K).reshape(3, 3)
-    if k[0, 0] <= 0 or k[1, 1] <= 0 or (info.width, info.height) != tuple(size):
-        return None
+    if (not np.isfinite(optical).all() or k[0, 0] <= 0 or k[1, 1] <= 0 or
+            (info.width, info.height) != tuple(size)):
+        return None, 'unknown'
+    # The projection cutoff also covers points just in front of the camera.
+    # Only a box entirely behind the camera plane proves a rearward exit.
+    if np.all(optical[:, 2] <= 0.):
+        return None, 'outside'
+    if np.any(optical[:, 2] <= .05):
+        return None, 'unknown'
     pixels, _ = cv2.projectPoints(optical, np.zeros(3), np.zeros(3), k, np.asarray(info.D, dtype=float))
     pixels = pixels.reshape(-1, 2)
+    if not np.isfinite(pixels).all():
+        return None, 'unknown'
     low, high = pixels.min(axis=0), pixels.max(axis=0)
-    if not np.isfinite(pixels).all() or high[0] < 0 or high[1] < 0 or low[0] >= size[0] or low[1] >= size[1]:
-        return None
-    return [float(max(0, low[0])), float(max(0, low[1])), float(min(size[0], high[0])), float(min(size[1], high[1]))]
+    if high[0] < 0 or high[1] < 0 or low[0] >= size[0] or low[1] >= size[1]:
+        return None, 'outside'
+    return [float(max(0, low[0])), float(max(0, low[1])),
+            float(min(size[0], high[0])), float(min(size[1], high[1]))], 'in_view'
 
 
 def camera_fov(transform, info, size):

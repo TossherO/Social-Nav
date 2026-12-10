@@ -177,8 +177,10 @@ class FollowOwnershipTests(unittest.TestCase):
         self.control=dict(request=None,map_binding=dict(valid=True))
         self.inbox=object.__new__(CommandInbox)
         self.inbox.follow_enabled=True;self.inbox.agent_execution=True;self.inbox.agent_owner=None
+        self.inbox.follow_observer=None
         self.inbox.direct_goal_owner=None;self.inbox.direct_goal_revisions={}
         self.inbox.live_goal_revisions={}
+        self.inbox.live_follow_calls=set()
         self.inbox.operator_rearm_required=False
         self.inbox.operator_cancel_arm_revision=None
         self.inbox.lock=threading.Lock();self.inbox.pending=deque();self.inbox.route_preempted=False

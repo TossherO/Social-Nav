@@ -53,6 +53,8 @@ def goal_binding(request):
     if 'map_keepout_circle' in request:value['map_keepout_circle']=request['map_keepout_circle']
     for field in SEGMENT_FIELDS:
         if field in request:value[field]=request[field]
+    if 'allow_follow_goal_adjustment' in request:
+        value['allow_follow_goal_adjustment']=request['allow_follow_goal_adjustment']
     if 'follow_last_evidence_binding' in request:
         value['follow_last_evidence_binding']=request['follow_last_evidence_binding']
     for field in ('route_waypoints','route_checkpoint_indices','route_context','route_after_stamp_s'):

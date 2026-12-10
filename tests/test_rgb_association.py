@@ -81,6 +81,25 @@ class AssociationTests(unittest.TestCase):
         compensated=dict(person(),compensation='causal_track_prediction')
         self.assertEqual(self.step([compensated],delta=.08)['matches'],1)
 
+    def test_projection_separates_exit_from_partial_view_and_invalid_depth(self):
+        near = person('near/g0', y=0.)
+        near['box'][0] = .2
+        at_camera = person('at-camera/g0', y=0.)
+        at_camera['box'][0] = -.32  # Front corners are 3 cm in front of the camera.
+        behind = person('behind/g0', y=0.)
+        behind['box'][0] = -1.
+        tracks = self.step([person(), person('edge/g0', y=-5.1),
+                            person('outside/g0', y=-10.), near, at_camera, behind], [])['tracks']
+        self.assertEqual(tracks['A/g0']['visibility'], 'in_view')
+        self.assertEqual(tracks['edge/g0']['visibility'], 'in_view')
+        self.assertGreater(tracks['edge/g0']['proposal_center'][0], CAMERA['width'])
+        self.assertEqual(tracks['edge/g0']['proposal_box'][2], CAMERA['width'])
+        self.assertEqual(tracks['outside/g0']['visibility'], 'outside')
+        self.assertIsNone(tracks['outside/g0']['proposal_box'])
+        self.assertEqual(tracks['near/g0']['visibility'], 'unknown')
+        self.assertEqual(tracks['at-camera/g0']['visibility'], 'unknown')
+        self.assertEqual(tracks['behind/g0']['visibility'], 'outside')
+
     def test_temporal_geometry_uses_only_earlier_tracks_and_preserves_source(self):
         current=dict(stamp_s=1.,health='valid',pose_health='valid',pose_source='localization',
                      pose_stamp_s=1.,world_from_lidar=np.eye(4).tolist(),sequence_id='bag',session_id='run',

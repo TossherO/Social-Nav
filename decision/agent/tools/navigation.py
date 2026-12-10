@@ -263,14 +263,19 @@ class NavigationSkill:
         self._emit('navigation_ack')
         return dict(status='accepted', handle=handle, scope=self.navigation.scope, execution_completed=False, route=route)
 
-    def start_follow(self, goal_id, intent, revision, requirement):
+    def start_follow(self, goal_id, intent, revision, requirement, *, resume_from=None):
         r=self.record;state=self.navigation.snapshot()
-        if not callable(getattr(self.navigation,'start_follow',None)):
+        method = 'start_follow' if resume_from is None else 'resume_follow_passage'
+        if not callable(getattr(self.navigation, method, None)):
             return dict(status='refused',reason='follow_not_supported_by_adapter')
         if (r['context_lost'] or not r['connected'] or state.get('input_stale') or
                 state.get('localization_status','valid')!='valid'):
             return dict(status='refused',reason='navigation_context_unavailable')
-        if r['handle'] is not None and not (self.navigation.scope=='live' and r['status']=='held'):
+        if resume_from is not None and (self.navigation.scope != 'live' or r['handle'] != resume_from or
+                                        r['status'] != 'waiting_passage'):
+            return dict(status='refused', reason='follow_passage_ownership_lost')
+        if (resume_from is None and r['handle'] is not None and
+                not (self.navigation.scope=='live' and r['status']=='held')):
             return dict(status='refused',reason='cancel_and_confirm_existing_call_first')
         route=self.navigation.check_route({})
         if not route.get('proposal_allowed'):
@@ -287,7 +292,10 @@ class NavigationSkill:
         self._clear_blockage()
         self.last_stamp=None;self.follow_phase=None;self._emit('follow_intent')
         try:
-            ack=self.navigation.start_follow(intent,handle)
+            if resume_from is None:
+                ack=self.navigation.start_follow(intent,handle)
+            else:
+                ack=self.navigation.resume_follow_passage(resume_from,handle)
             if ack.get('accepted') is not True or ack.get('handle')!=handle:raise ValueError('Follow ACK identity invalid')
         except IntentRejected as error:
             r.update(previous);self._mark_attempt(handle,'refused');self._emit('follow_refused')

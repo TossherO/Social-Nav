@@ -71,14 +71,30 @@ python -B -m decision.agent.manual_ui --execute
 
 选 `--floor floor1_outdoors`。穿越北门和路口 1 的凸起分别交接。先在当前一侧等候点停稳，核实窗口提示且 RViz 已退出使能，再用手柄通过。让整车离开门框或条带，在对侧停稳。后续有自主路段时等提示后重新使能，最后一段则保持退出使能直至确认完成。只要求到同侧等候点时在该侧结束。在 RViz 直接给对侧目标不会创建人工交接。[路线与现场验收](../navigation/实验楼到食堂导航开发与测试计划.md)
 
+### 手动通过路口 1 后续跟
+
+使用含护线槽条带 `a-06` 的正式拼接图和本车执行档案。旧版标注若只有点 `p-04`，须换用包含条带的配套资产才能启动这项任务。沿用[实机自动执行](#实机自动执行)的启动步骤，将导航终端命令换成下面的示例。将权重路径替换成本机已准备好的文件。
+
+```bash
+bash scripts/interactive.sh execute --execute --floor floor1_outdoors \
+  --agent-observations --agent-execution --agent-follow-candidates \
+  --t2-backend reid --t2-reid-weights /path/to/osnet.engine
+```
+
+1. 在 Agent 窗口选择本次会话。可下达“跟着穿红衣的人去食堂，路口 1 由我用手柄通过，过去后继续跟着他”。轮椅在来车侧停稳后，程序撤销自主目标并退出使能。等窗口提示使用手柄，且 RViz 显示轮椅已退出使能，再通过条带。若窗口要求手动点“取消 / 退出使能”，本次自动续跟会中断。
+2. 整车离开条带后在对侧停稳。等 Agent 窗口提示整车已到对侧并停稳，再在 RViz 点“轮椅使能”。交接由有效定位、停稳反馈和重新使能推进，无需另说“继续”。
+3. 人物尚未走到足够远的位置，或身份仍需重新确认时，轮椅会在出口侧等候。核对首个目标位于出口侧，再观察是否恢复跟随。[恢复判据](技术实现-T2行人跟随.md#手动通过路口-1-后续跟) · [现场验收](../navigation/实验楼到食堂导航开发与测试计划.md#现场验收)
+
 ## 启用持续跟随
 
-在 `observe` 或已授权的 `execute` 会话增加 `--agent-observations --agent-follow-candidates`，准备当前相机标定、YOLO 权重及所选后端。首位跟随对象由外层 Agent 从当前已关联的人物中选择。后端顺序为命令行 `--t2-backend`、本机 `configs/t2_backend.local.json`、入口默认值。[跟随与恢复](技术实现-T2行人跟随.md)
+在 `observe` 或已授权的 `execute` 会话增加 `--agent-observations --agent-follow-candidates`，准备当前相机标定、YOLO 权重及所选后端。外层 Agent 从当前 RGB 的编号人物中选择外观参考，建立跟随还需要匹配当前三维轨迹。后端顺序为命令行 `--t2-backend`、本机 `configs/t2_backend.local.json`、入口默认值。[跟随与恢复](技术实现-T2行人跟随.md)
 
 | 后端 | 准备与检查 |
 | --- | --- |
 | `dspark` 或 `hosted` | 现场未设置后端时使用 DSPARK。托管模式复用外层 API。现场预设默认发送质量 80 的 JPEG，可指定 `--t2-image-format` 和 `--t2-jpeg-quality`。非执行观察可用 `--t2-raw-rgb` 对照原始 RGB，此模式缺少结束跟随所需的当前二维关联。 |
 | `reid` | `--t2-reid-weights` 指定 OpenCV CPU 的 ONNX 或本机 TensorRT CUDA 的 FP32 引擎。引擎须与同名 `.engine.json` 配套。更换 GPU 或 TensorRT 时从已核对摘要的 ONNX 在新路径重建。引擎失败会报告错误。 |
+
+需要自主导航后再次跟随同一个人时，选择 `reid`，在指令中指明人物和重逢地点。例如，“记住穿红衣服的人，跟他到走廊口，然后自己去大厅等他，看到同一个人后再跟随。”首次存图时，让目标清楚出现在相机画面中。重逢时，等系统用新观测重新确认并报告跟随已建立，再让目标开始行走。[跨阶段参考如何复用](技术实现-T2行人跟随.md#跨阶段跟随同一人)
 
 需要生成本地权重时，导出工具的帮助列出上游文件与摘要。以下示例从可信检查点构建，并启动本地跟随观察。
 
