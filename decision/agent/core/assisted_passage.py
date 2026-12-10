@@ -106,6 +106,8 @@ def operator_status(session, feedback):
             hint = '原跟随任务已中断。请保持停稳。'
         else:
             hint = f'正在结束{name}人工通行。'
+    elif feedback.get('chassis_reason') == 'chassis_serial_reconnecting':
+        hint = '底盘串口正在重连。请保持停稳，连接恢复后再核对通行状态。'
     elif passage['phase'] == 'releasing':
         hint = '正在清除导航目标并等待停稳。请等待手柄接管提示。'
         if passage.get('entry_invalid'):

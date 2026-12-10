@@ -594,6 +594,37 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(self.state.command(now+.21),(0,0,3))
         self.assertEqual(self.state.reason,'safety_watchdog')
 
+    def test_arm_waits_for_fresh_stationary_evidence_after_speed_spikes(self):
+        disturbed = set()
+        for i in range(100):
+            now = 10. + i * .02
+            self.state.receive(self.packet(now), now)
+            phase = self.state.state
+            mode = 3 if phase == 'checking_stationary' else 1
+            spike = phase not in disturbed and now - self.state.phase >= .46
+            self.state.observe(decode_feedback(frame(mode=mode, angular=.06 if spike else 0.)), now)
+            self.assertEqual(self.state.command(now)[:2], (0, 0))
+            if spike:
+                disturbed.add(phase)
+                self.assertEqual(self.state.state, phase)
+                self.assertEqual(self.state.command_reason, 'waiting_for_stationary')
+                last_spike = now
+            if self.state.state != phase:
+                self.assertGreater(now - last_spike, .25)
+            if self.state.state == 'armed':
+                break
+        self.assertEqual(disturbed, {'checking_stationary', 'arming'})
+        self.assertEqual(self.state.state, 'armed')
+
+    def test_arm_still_times_out_with_sustained_motion(self):
+        for i in range(105):
+            now = 10. + i * .02
+            self.state.receive(self.packet(now), now)
+            self.state.observe(decode_feedback(frame(mode=3, velocity=.018)), now)
+            self.assertEqual(self.state.command(now), (0, 0, 3))
+        self.assertEqual(self.state.state, 'disarmed')
+        self.assertEqual(self.state.reason, 'not_stationary')
+
     def test_takeover_latches_until_new_operator_revision(self):
         now=self.arm()
         feedback=decode_feedback(frame());feedback['joystick_axes_raw']=[1,0]
@@ -648,7 +679,8 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(result['check']['status'],'free')
         self.assertGreater(result['motion_sweep']['points'][-1][0], safety.guard.settings['prediction_s'])
         self.assertEqual([x/1000 for x in result['wire_velocity_units']],result['velocity'])
-        self.assertLessEqual(result['remaining_validity_s'],.15)
+        feedback_limit = safety.guard.settings['feedback_max_age_s']
+        self.assertLessEqual(result['remaining_validity_s'],feedback_limit)
         self.assertEqual(packet,original)
 
     def test_bag_execution_is_rejected_before_gpu_or_serial_access(self):

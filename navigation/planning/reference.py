@@ -252,7 +252,8 @@ class ReferenceRuntime:
             return poses[index:] if tail is None else tail
         return poses
 
-    def _new_geometry_issue(self,envelope,scene,asset,now,*,grid=None,poses=None,prefix=False):
+    def _new_geometry_issue(self,envelope,scene,asset,now,*,grid=None,poses=None,prefix=False,
+                            reference_guidance=False):
         result=envelope['result']
         try:
             keepouts=map_segments(result['request'],asset)
@@ -291,7 +292,8 @@ class ReferenceRuntime:
                 grid,_,_=people.navigation_grid(scene,include_confirmed_free=True)
             status=self._check_grid_evidence(poses,grid,include_unknown=local_approach,expiry=expiry)
         else:
-            status=self._mapped_evidence_status(result,scene,asset,navigation_grid(asset),poses,grid,prefix=prefix)
+            status=self._mapped_evidence_status(result,scene,asset,navigation_grid(asset),poses,grid,
+                                                prefix=prefix,reference_guidance=reference_guidance)
         if prefix:
             return status
         if status=='occupied':
@@ -300,13 +302,40 @@ class ReferenceRuntime:
             return 'reference_unconfirmed_by_new_observation'
         return None
 
-    def _mapped_evidence_status(self,result,scene,asset,prior,poses,contact,*,prefix=False,person_objects=None):
+    def _departing_crossing(self,people,poses,local_from_map):
+        """Recognize recent lateral departure of a single, briefly lost person."""
+        if len(people.tracks)!=1 or len(people.observed_objects)!=1:
+            return False
+        track=people.tracks[0]
+        person=people.observed_objects[0]
+        if (not person.get('current_only') or tuple(person['identity'])!=track['identity'] or
+                track['state']!='predicted' or track['velocity'] is None):
+            return False
+        age=people.as_of-track['last_observed']
+        if not 0<=age<=people.config['max_observation_age_s']:
+            return False
+        rotation=local_from_map[:2,:2]
+        centre=(np.asarray(person['xy'])-local_from_map[:2,2])@rotation
+        velocity=track['velocity']@rotation
+        nearest=poses[np.argmin(np.linalg.norm(poses[:,:2]-centre,axis=1))]
+        forward=np.array([np.cos(nearest[2]),np.sin(nearest[2])])
+        normal=np.array([-forward[1],forward[0]])
+        lateral=(centre-nearest[:2])@normal
+        speed=velocity@normal
+        clearance=np.max(abs(self.geometry.footprint[:,1]))+person['radius_m']+self.planning['safety_margin_m']
+        remaining=people.config['max_track_age_s']-age
+        return (lateral*speed>=0. and abs(speed)>abs(velocity@forward) and
+                abs(lateral+remaining*speed)>clearance)
+
+    def _mapped_evidence_status(self,result,scene,asset,prior,poses,contact,*,prefix=False,person_objects=None,
+                                reference_guidance=False):
         from perception.environment.free_memory import remembered_free
         from .people import PeopleModel
 
         transform=np.linalg.inv(self._map_from_local(scene))
         extent=self.geometry.radius+self.planning['safety_margin_m']+prior.metadata['resolution']
         bounds=(poses[:,:2].min(axis=0)-extent,poses[:,:2].max(axis=0)+extent)
+        flat=flat_navigation(scene.geometry)
         background=None
         if (person_objects is None and 'follow_last_evidence_binding' not in result['request'] and 'people_detour' not in result and
                 scene.geometry.metadata.get('person_objects')):
@@ -314,8 +343,12 @@ class ReferenceRuntime:
             if people.delegated:
                 local,_,_=people.navigation_grid(scene,include_confirmed_free=True)
                 background=mapped_people_background(people,contact,local)
+            elif (reference_guidance and flat and result['request'].get('completion_policy','goal')=='goal'
+                    and self._departing_crossing(people,poses,transform)):
+                # Retain guidance over verified free background. The contact
+                # circle remains in all motion and braking checks.
+                background=navigation_geometry(scene,include_people=False,include_confirmed_free=True)
         local=contact if background is None else background
-        flat=flat_navigation(scene.geometry)
         flat_prior=asset.flat_prior if flat else None
         native=native_reference_overlay_cells(prior,local,scene.geometry,transform,
             people_contact=contact if background is not None else None,flat_prior=flat_prior,bounds=bounds,
@@ -582,17 +615,17 @@ class ReferenceRuntime:
 
         result=envelope['result']
         if 'rolling_route_index' not in result:
-            return None
+            return None,'not_rolling'
         frame=result['frame_id']
         remaining=self._remaining_path(envelope,scene,frame)
         check=self._new_geometry_issue(envelope,scene,asset,now,grid=grid,poses=remaining,prefix=True)
         if not isinstance(check,dict) or check.get('last_valid_pose') is None:
-            return None
+            return None,'no_verified_prefix'
         cursor=self._cursor(envelope)
         source=np.asarray(result['path'])
         end=cursor+check.get('failed_segment',0)
         if end<=cursor or end>=len(source):
-            return None
+            return None,'no_remaining_prefix'
         pose=self.geometry.pose(scene.record['localization']['world_from_lidar'])
         evidence=prepare_footprint_evidence(scene,asset)
         contact=FootprintView(grid,scene.geometry,evidence,observed_objects(scene.geometry) if evidence else ())
@@ -600,11 +633,11 @@ class ReferenceRuntime:
         state=item['motion_source'](scene) if item['motion_source'] else item['state']
         measured=reference_start_motion(state,scene,self.motion)
         if measured is None:
-            return None
+            return None,'braking_feedback_unavailable'
         age=now-measured['stamp_s']
         settings=self.safety_settings
         if not 0<=age<=settings['feedback_max_age_s']:
-            return None
+            return None,'braking_feedback_stale'
         nominal=np.asarray(measured['velocity_and_stopping_travel'][:2])
         raw=np.asarray(state.get('velocity_raw',nominal),float)
         if raw.shape==(3,):raw=raw[[0,2]]
@@ -621,7 +654,7 @@ class ReferenceRuntime:
         try:
             keepouts=local_segments(result['request'],scene,asset,self.geometry,self.planning,now=now)
         except ValueError:
-            return None
+            return None,'braking_keepout_unavailable'
         for model in (self.motion,symmetric):
             for velocity in velocities:
                 for target in targets:
@@ -633,14 +666,16 @@ class ReferenceRuntime:
                     points,error=interpolate_se2(path[:,1:],grid.metadata['resolution'],settings['max_sweep_samples'])
                     travel=body_travel(points)
                     margin=self.planning['safety_margin_m']+error+motion_uncertainty_margin(state,self.geometry,path[-1,0])
-                    if (travel+grid.metadata['resolution']>=distance or
-                            sweep_hits_segments(keepouts,self.geometry,points,margin) or
-                            swept_check(grid,self.geometry,points,margin,self.planning['max_path_samples'],
-                                        prefix=False,polygon_check=contact.check)['status']!='free'):
-                        return None
+                    if travel+grid.metadata['resolution']>=distance:
+                        return None,'prefix_shorter_than_stopping_travel'
+                    if sweep_hits_segments(keepouts,self.geometry,points,margin):
+                        return None,'braking_sweep_hits_keepout'
+                    if swept_check(grid,self.geometry,points,margin,self.planning['max_path_samples'],
+                                   prefix=False,polygon_check=contact.check)['status']!='free':
+                        return None,'braking_sweep_not_free'
                     map_points=transform_poses(points,self._map_from_local(scene))
                     if self._mapped_evidence_status(result,scene,asset,navigation_grid(asset),map_points,grid)!='free':
-                        return None
+                        return None,'mapped_braking_sweep_not_free'
         path=source[:end+1].tolist()
         waypoint_index=result.get('rolling_prefetched_waypoint_index')
         return self._revise_rolling_envelope(envelope,
@@ -655,7 +690,7 @@ class ReferenceRuntime:
             path_length_m=path_distance(source[:end+1]),
             rolling_splice=dict(source_result=result['result_binding'],source_path_start_index=0,shared_pose_count=len(path)),
             rolling_conflict=dict(source_observation=scene.record['input_fingerprint'],
-                                  source_as_of=scene.record['as_of'],check=check))
+                                  source_as_of=scene.record['as_of'],check=check)),None
 
     def update(self,request,scene,state,asset=None,*,now,clock_rate=1.,follow_key=None,locked_follow_goal=False,
                motion_source=None,route_index=0,**unused):
@@ -769,14 +804,18 @@ class ReferenceRuntime:
                 previous_validation=reference_validation_stamp(self.reference)
                 validation_gap=scene.record['as_of']-previous_validation
                 issue=('reference_future_or_stale' if rolling and validation_gap>self.settings['max_age_s']
-                       else self._new_geometry_issue(self.reference,scene,asset,now,grid=grid))
+                       else self._new_geometry_issue(self.reference,scene,asset,now,grid=grid,reference_guidance=True))
                 if issue is None and not self._reference_inside_work_extent(self.reference,scene,asset):
                     issue='reference_outside_work_extent'
                 if issue is not None:
-                    kept=None if self.blocked or not rolling or validation_gap>self.settings['max_age_s'] else (
-                        self._trim_rolling(self.reference,scene,asset,now,grid))
+                    if self.blocked or not rolling or validation_gap>self.settings['max_age_s']:
+                        kept=None
+                        trim_reason=('start_footprint_not_free' if self.blocked else
+                                     'reference_future_or_stale' if rolling else 'not_rolling')
+                    else:
+                        kept,trim_reason=self._trim_rolling(self.reference,scene,asset,now,grid)
                     self._event('reference_withdrawn' if kept is None else 'rolling_prefix_retained',
-                                reason=issue,as_of=scene.record['as_of'],
+                                reason=issue,prefix_rejection=trim_reason,as_of=scene.record['as_of'],
                                 reference_binding=self.reference['binding'])
                     self.reference=self.current=kept
                     self.planning_observation=None

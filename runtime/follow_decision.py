@@ -59,7 +59,7 @@ class FollowRequestRecorder:
 
 class FollowDecisionWorker:
     """Prepare from sealed frames off the perception thread; never command motion."""
-    def __init__(self, search_factory, *, metrics=None, image_policy=None, camera_calibration=None,
+    def __init__(self, observation_factory, *, metrics=None, image_policy=None, camera_calibration=None,
                  image_preparer_factory=None, inference=None, buffer=None, publish_agent_frame=None,backend='dspark',record_directory=None,
                  jpeg_quality=None,raw_rgb=False,preview_requested=None,camera_client=None,
                  reid_weights=None,reid_device=None,reid_factory=None):
@@ -68,7 +68,7 @@ class FollowDecisionWorker:
             raise ValueError('Local ReID requires associated detections and does not use VLM request settings')
         if backend=='reid' and reid_factory is None and not reid_weights:
             raise ValueError('Local ReID requires explicit weights')
-        self.search_factory=search_factory
+        self.observation_factory=observation_factory
         self.camera_client=camera_client
         self.buffer=buffer or DecisionBuffer(metrics=metrics,camera_lookup=camera_client.lookup if camera_client else None)
         self.metrics=metrics
@@ -88,7 +88,7 @@ class FollowDecisionWorker:
         self.reid_weights=reid_weights
         self.reid_device=reid_device
         self.reid_factory=reid_factory
-        self.reid_encoder=self.reid=self.reid_search=None
+        self.reid_encoder=self.reid=None
         self.reid_model=None
         self.reid_epoch=None
         self.reid_interrupted=False
@@ -212,7 +212,7 @@ class FollowDecisionWorker:
             self.agent_frame_error = type(error).__name__
 
     def _work_reid(self,item):
-        from .follow_reid import current_candidates, current_track_positions, measured_camera_state, search_action
+        from .follow_reid import current_candidates, current_track_positions, measured_camera_state
         from interfaces.runtime import source_stamp_ns
         from navigation.planning.people import PeopleModel, stable_identity
 
@@ -247,11 +247,6 @@ class FollowDecisionWorker:
                 observed={(stable_identity(data,track),track['lifecycle_generation']) for track in data['tracks']
                           if track['confirmed'] and track['state']=='observed' and
                           track['last_observed_stamp_s']==people.origin}
-            localization=scene.record['localization']
-            pose_xy=None
-            if localization['status']=='valid':
-                matrix=localization['world_from_lidar']
-                pose_xy=(matrix[0][3],matrix[1][3])
             with self.lock:
                 if (item['epoch']!=self.epoch or self.task is None or
                         item['reid_interrupt_revision']!=self.reid_interrupt_revision):return None
@@ -259,7 +254,6 @@ class FollowDecisionWorker:
                 self.reid_interrupted=False
             stage='matcher'
             if self.reid_epoch!=item['epoch']:
-                from decision.osnet.search import FollowSearch
                 if self.reid_factory is None:
                     from decision.osnet.reid import FollowReid, OsnetEmbedder
                     if self.reid_encoder is None:
@@ -274,58 +268,41 @@ class FollowDecisionWorker:
                 elif activation is not None:
                     self.reid=self.reid_factory(item['crop'],item['reference'],activation=activation)
                 else:self.reid=self.reid_factory(item['crop'],item['reference'])
-                self.reid_search=FollowSearch()
                 self.reid_epoch=item['epoch']
             if interrupted:
-                self.reid.interrupt();self.reid_search.defer()
-            decision=self.reid.step(pixels,source,track_positions=positions)
-            stage='input'
+                self.reid.interrupt()
             context=item['context'] or {}
-            last=context.get('last')
+            target=context.get('reid_track')
+            key=None if target is None else (tuple(target[0]),target[1])
+            locked=key if not context.get('reid_track_lost') and observed is not None and key in observed else None
+            decision=self.reid.step(pixels,source,track_positions=positions,locked_track=locked)
+            stage='input'
             association_tracks=entry['association']['result']['tracks']
             confirmed=decision['status'] in ('same','recovered')
-            camera_state=None if confirmed else measured_camera_state(
-                source,decision,observed,association_tracks,context,self.reid.policy)
-            if camera_state is None:
-                loss=self.reid_search.observe(source,decision,last=last,positions=positions,pose_xy=pose_xy,
-                    observed=observed,association_tracks=association_tracks,policy=self.reid.policy)
-            else:
-                self.reid_search.defer()
-                loss=dict(state='tracking' if camera_state!='conflict' else 'occluded',
-                          reason='target_region_ambiguous' if camera_state=='conflict' else camera_state,
-                          search_ready=False,last_evidence_binding=None if last is None else last['binding'])
+            pose=scene.record['localization'].get('world_from_lidar')
+            sensor_xy=None if pose is None else (pose[0][3],pose[1][3])
+            camera_state='visual' if confirmed else measured_camera_state(
+                source,decision,observed,association_tracks,context,positions,sensor_xy) or 'unseen'
             if self.publish_agent_frame is not None:
                 self._publish_agent_observation(item,entry,pixels,bound_candidates=source,
                     reid_observation=dict(confirmed_candidate_id=decision['candidate_id'] if confirmed else None,
                                           call_id=handle['call_id']))
-            decision['search_eligible']=loss['search_ready']
-            search=selected=continuation=None
-            if context.get('reid_search_suppressed'):
-                decision['search_eligible']=False
-                self.reid_search.defer()
-            if decision['search_eligible']:
-                search=self.search_factory(scene,dict(context,local_reid=True,loss=loss,
-                                                      continuation=self.reid_search.continuation))
-                selected=self.reid_search.choose(search,last=last,scene=scene)
-                search_action(search,source,selected)
-                if selected is not None and selected['kind']!='wait':
-                    continuation=copy.deepcopy(self.reid_search.continuation)
             evidence=dict(task=handle,reference_id=item['reference']['reference_id'],source=source,
-                          decision=decision,loss=loss,search=search,selected=selected,continuation=continuation,
-                          camera_state=camera_state,camera_track=context.get('reid_track') if camera_state is not None else None,
+                          decision=decision,camera_state=camera_state,camera_track=context.get('reid_track'),
                           reid_model=self.reid_model,
                           reid_model_sha256=self.reid_model['sha256'] if self.reid_model else None)
             evidence['binding']=fingerprint(evidence)
             elapsed=time.monotonic()-started
             if self.metrics is not None:
                 self.metrics.trace('t2_reid_done',measurement_stamp_s=stamp,rgb_stamp_ns=source['rgb_stamp_ns'],
-                                   elapsed_s=elapsed,status=decision['status'],reason=decision['reason'],loss=loss)
+                                   elapsed_s=elapsed,status=decision['status'],reason=decision['reason'],
+                                   camera_state=camera_state)
             if self.recorder is not None:
                 self.recorder.submit(evidence['binding'],'reid_observation',dict(evidence,elapsed_s=elapsed))
             return dict(handle=handle,local=evidence,timing=dict(elapsed_s=elapsed))
         except Exception as error:
             if self.reid_epoch==item['epoch']:
-                self.reid.interrupt();self.reid_search.defer()
+                self.reid.interrupt()
             return dict(handle=handle,error=type(error).__name__,
                         reason=str(error),transient=stage=='input' and isinstance(error,(ValueError,KeyError,TypeError)))
 
@@ -395,8 +372,8 @@ class FollowDecisionWorker:
                         view_binding=self.view,image_preparation=None if self.preparer is None else self.preparer.metadata,
                         include_predicted=True,raw_rgb=self.raw_rgb,in_memory=True)
                     if self.metrics is not None:self.metrics.trace('t2_render_done',measurement_stamp_s=stamp)
-                    search=self.search_factory(item['scene'],item['context'])
-                    prepared=prepare(window,images,item['task']['description'],search,
+                    options=self.observation_factory(item['scene'],item['context'])
+                    prepared=prepare(window,images,item['task']['description'],options,
                         reference_image=item['crop'],reference=item['reference'],task=item['task']['handle'],
                         jpeg_quality=self.jpeg_quality)
                     if self.publish_agent_frame is not None:

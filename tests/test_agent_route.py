@@ -9,12 +9,47 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 from decision.agent import CONFIG_DIR,ROOT
-from decision.agent.core.route import record_route_visit,validate_route_progress
+from decision.agent.core.route import record_route_visit,validate_route_progress,waypoint_occupancy_diagnostics
 from decision.agent.core.loop import AgentLoop
 from decision.agent.core.session import AgentSession
 from decision.agent.core.store import Store
 from decision.agent.tools.places import Catalog
 from tests.test_agent import ScriptedFeedback,query_map,reply
+
+
+class RollingTerminalClearanceTests(unittest.TestCase):
+    def test_long_route_endpoint_requires_guide_clearance(self):
+        from navigation.planning.footprint import VehicleGeometry
+        from navigation.planning.inputs import load_config
+        from navigation.planning.reference import planning_config
+        from perception.environment.layers import GridSnapshot
+
+        planning = planning_config(load_config())
+        margin = planning['safety_margin_m']
+        geometry = VehicleGeometry([[-.28, -.33], [.82, -.33], [.82, .33], [-.28, .33]],
+                                   np.eye(4), source='synthetic')
+        metadata = dict(frame_id='map', shape=[100, 140], resolution=.1, origin_xy=[0., 0.])
+        occupancy = np.zeros(metadata['shape'], np.int8)
+        occupancy[44, 100] = -1
+        inputs = dict(global_grid=GridSnapshot(metadata, dict(occupancy=occupancy)), geometry=geometry)
+
+        def terminal(start, goal):
+            return waypoint_occupancy_diagnostics(
+                inputs, [start, goal], margin, rolling_config=planning)['waypoints'][-1]
+
+        blocked = terminal([4.05, 4.05], [10.05, 4.05])
+        self.assertEqual(blocked['static_cell'], 'free')
+        self.assertEqual(blocked['reason'], 'route_terminal_insufficient_guide_clearance')
+        self.assertIsNone(terminal([4.05, 4.05], [9.85, 4.05])['reason'])
+        short = terminal([8.05, 4.05], [10.05, 4.05])
+        self.assertIsNone(short['reason'])
+        self.assertNotIn('rolling_guide', short)
+
+        inputs.update(local_grid=GridSnapshot(metadata, dict(occupancy=np.zeros_like(occupancy))),
+                      local_grid_map_from_local=np.eye(4))
+        observed = terminal([4.05, 4.05], [10.05, 4.05])
+        self.assertIsNone(observed['reason'])
+        self.assertTrue(observed['rolling_guide']['current_local']['passable'])
 
 
 class RouteFeedback(ScriptedFeedback):

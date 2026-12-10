@@ -1,5 +1,6 @@
 """Independent serial owner for explicitly enabled, supervised live navigation."""
 from collections import deque
+import errno
 import json
 import multiprocessing as mp
 from multiprocessing.reduction import DupFd
@@ -15,6 +16,11 @@ from .telemetry import ChassisTelemetry
 from .vehicle import FEEDBACK_REVERSE_SPEED_FIELD, controller_settings
 
 COMMAND_PERIOD_S = .05
+SERIAL_RETRY_S = .25
+
+
+class SerialDisconnected(RuntimeError):
+    pass
 
 
 def _command_due(now, next_write, last_write, command):
@@ -29,7 +35,7 @@ def _read_available(fd):
     except BlockingIOError:
         return None
     if not data:
-        raise RuntimeError('Serial input disconnected')
+        raise SerialDisconnected('Serial input disconnected')
     return data
 
 
@@ -214,13 +220,13 @@ class DriveState:
             return (0, 0, 1 if self.state in ('arming', 'armed') else 3)
         if self.state in ('checking_stationary', 'arming'):
             mode = 3 if self.state == 'checking_stationary' else 1
-            if any(any(abs(v) > .01 for v in r['velocity_mps_rps']) for r in fresh):
-                self.stop('not_stationary'); return (0, 0, 3)
+            # A speed excursion must age out before fresh feedback can prove rest.
+            stationary = all(abs(v) <= .01 for r in fresh for v in r['velocity_mps_rps'])
             if now-self.phase > 2.:
-                self.stop('arm_confirmation_timeout'); return (0, 0, 3)
-            self.command_reason = 'arming_handshake'
+                self.stop('arm_confirmation_timeout' if stationary else 'not_stationary'); return (0, 0, 3)
+            self.command_reason = 'arming_handshake' if stationary else 'waiting_for_stationary'
             span=now-min(stamp for stamp,_ in self.feedback if now-stamp<=.25)
-            if now-self.phase >= .5 and span>=.2 and len(fresh) >= 4 and all(r['mode_raw'] == mode for r in fresh):
+            if stationary and now-self.phase >= .5 and span>=.2 and len(fresh) >= 4 and all(r['mode_raw'] == mode for r in fresh):
                 self.state = 'arming' if mode == 3 else 'armed'
                 self.reason = None
                 self.phase = now
@@ -273,7 +279,7 @@ class DriveState:
             self.hold_deadline = now + self.target_hold_s
 
 
-def _owner(channel_fd, port, output, motion, commissioning=None, vehicle_limits=None):
+def _owner(channel_fd, port, output, motion, commissioning=None, vehicle_limits=None, serial_link=None):
     import fcntl
     import termios
     channel = socket.socket(fileno=channel_fd.detach()); channel.setblocking(False)
@@ -312,6 +318,12 @@ def _owner(channel_fd, port, output, motion, commissioning=None, vehicle_limits=
         nonlocal last_status, status_at
         row = dict(state=state.state, reason=state.reason, arm_revision=state.revision,
                    execution_feedback=False, task_completed=False)
+        if serial_link is not None:
+            epoch = serial_link.value
+            link_ready = bool(epoch % 2 and state.heartbeat is not None)
+            row.update(serial_link_epoch=epoch, serial_ready=link_ready)
+            if not link_ready:
+                row.update(state='unavailable', reason='chassis_serial_reconnecting')
         if state.commissioning_token is not None:
             row.update(commissioning_token=state.commissioning_token,
                        commissioning_binding=state.commissioning.binding,
@@ -326,12 +338,16 @@ def _owner(channel_fd, port, output, motion, commissioning=None, vehicle_limits=
             recorder.status(dict(row, status_mono=now, telemetry=recorder.summary()))
             status_at = now
 
-    try:
+    def run_port():
+        nonlocal fd, original, next_write
         fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
         fcntl.ioctl(fd, termios.TIOCEXCL)
         # TIOCEXCL prevents later opens; reject an already open port too.
         import subprocess
-        owners = subprocess.run(['fuser', str(Path(port).resolve())], capture_output=True, text=True)
+        try:
+            owners = subprocess.run(['fuser', str(Path(port).resolve())], capture_output=True, text=True)
+        except OSError as error:
+            raise RuntimeError('Could not verify exclusive serial ownership') from error
         if owners.returncode != 0 or {int(x) for x in owners.stdout.split()} != {os.getpid()}:
             raise RuntimeError('Serial port is already in use or ownership cannot be verified')
         original = termios.tcgetattr(fd)
@@ -349,6 +365,9 @@ def _owner(channel_fd, port, output, motion, commissioning=None, vehicle_limits=
                     try: packet = json.loads(channel.recv(4096))
                     except BlockingIOError: break
                     if packet.get('close'): stopping[0] = True; break
+                    if serial_link is not None and (not serial_link.value % 2 or
+                            packet.get('serial_link_epoch') != serial_link.value):
+                        continue
                     received = time.monotonic()
                     state.receive(packet, received)
                     recorder.emit('authorization', mono=received, packet=packet)
@@ -358,6 +377,11 @@ def _owner(channel_fd, port, output, motion, commissioning=None, vehicle_limits=
                     received = time.monotonic()
                     for row in parser.feed(data):
                         state.observe(row, received)
+                        if (serial_link is not None and not serial_link.value % 2 and
+                                row['candidate_checksum_matches']):
+                            # A new link only becomes visible after a frame has
+                            # been received on the reopened descriptor.
+                            serial_link.value += 1
                         recorder.emit('feedback', mono=received, feedback=row,
                                       timestamp_source='host_receive_monotonic',
                                       device_measurement_stamp_s=None)
@@ -374,30 +398,69 @@ def _owner(channel_fd, port, output, motion, commissioning=None, vehicle_limits=
             # No IPC, GPU operation or telemetry write grants additional validity.
             if state.heartbeat is not None and time.monotonic()-state.heartbeat > 1.:
                 raise RuntimeError('Safety process disconnected')
+    def close_port(*, retrying=False):
+        nonlocal fd, original
+        state.stop('shutdown' if stopping[0] else state.reason)
+        if fd is not None and original is not None:
+            end = time.monotonic()+1.
+            while True:
+                try: write((0, 0, 3), None, cleanup_reason=state.reason or 'serial_owner_cleanup')
+                except (OSError, RuntimeError): break
+                if retrying or time.monotonic() >= end:
+                    break
+                time.sleep(.05)
+            try: termios.tcsetattr(fd, termios.TCSANOW, original)
+            except (OSError, termios.error): pass
+        if fd is not None:
+            os.close(fd)
+        fd = original = None
+
+    try:
+        while not stopping[0]:
+            try:
+                run_port()
+            except (OSError, termios.error, SerialDisconnected) as error:
+                code = error.args[0] if error.args else None
+                if serial_link is None or not (isinstance(error, SerialDisconnected) or
+                        code in (errno.ENOENT, errno.EIO, errno.ENODEV, errno.ENXIO, errno.EPIPE)):
+                    raise
+                if serial_link.value % 2:
+                    serial_link.value += 1
+                state.stop('chassis_serial_disconnected')
+                status()
+                close_port(retrying=True)
+                state = DriveState(motion, vehicle_limits=vehicle_limits)
+                parser = FeedbackFrames()
+                next_write = 0.
+                # Drain stale authorization datagrams while waiting to reopen.
+                deadline = time.monotonic() + SERIAL_RETRY_S
+                while not stopping[0] and (remaining := deadline - time.monotonic()) > 0:
+                    if channel in select.select([channel], [], [], remaining)[0]:
+                        packet = json.loads(channel.recv(4096))
+                        stopping[0] = packet.get('close') is True
+                continue
+            break
     except Exception as error:
         state.stop(type(error).__name__+': '+str(error)); status()
     finally:
-        state.stop('shutdown' if stopping[0] else state.reason)
-        if fd is not None and original is not None:
-            cleanup_reason = 'shutdown' if stopping[0] else (state.reason or 'serial_owner_cleanup')
-            end = time.monotonic()+1.
-            while time.monotonic() < end:
-                try: write((0, 0, 3), None, cleanup_reason=cleanup_reason)
-                except OSError: break
-                time.sleep(.05)
-            termios.tcsetattr(fd, termios.TCSANOW, original)
-        if fd is not None: os.close(fd)
+        if serial_link is not None and serial_link.value % 2:
+            serial_link.value += 1
+        close_port()
         try:status()
         except OSError:pass
         recorder.close(); channel.close()
 
 
 class ChassisProcess:
-    def __init__(self, port, output, motion, *, commissioning=None, vehicle_limits=None):
+    def __init__(self, port, output, motion, *, commissioning=None, vehicle_limits=None, recover_serial=False):
         self.channel, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
         self.channel.setblocking(False)
-        self.process = mp.get_context('spawn').Process(target=_owner,
-            args=(DupFd(child.fileno()), port, output, motion, commissioning, vehicle_limits))
+        context = mp.get_context('spawn')
+        # Even epochs represent an unavailable link. Odd epochs bind fresh
+        # feedback and safety authorizations to one open serial descriptor.
+        self.serial_link = context.Value('Q', 0) if recover_serial and commissioning is None else None
+        self.process = context.Process(target=_owner,
+            args=(DupFd(child.fileno()), port, output, motion, commissioning, vehicle_limits, self.serial_link))
         self.process.start(); child.close()
 
     def close(self):

@@ -16,7 +16,9 @@ class FollowRunner:
         self.reid_reference_id=self.reid_stamp_ns=None
         self.reid_activation=None
         self.reid_last_evidence=None
-        self.reid_camera_stamp_ns=self.reid_dropout_ns=self.reid_camera_state=None
+        self.reid_camera_stamp_ns=self.reid_camera_state=self.reid_camera_box=None
+        self.reid_motion_paused=self.reid_track_lost=False
+        self.reid_track_conflict=self.reid_pending_visual=None
         self.reid_map_identity=None
         self.revision_floor=0
         self.trace=deque(maxlen=30)
@@ -101,13 +103,14 @@ class FollowRunner:
                 rgb<=self.policy.last_visual):
             raise ValueError('follow_visual_result_expired_or_out_of_order')
         key,generation=self.history.validate(reference,scene,now=now)
+        changed=(key,generation)!=(self.policy.target,self.policy.tracked_generation)
         self.policy.apply_validated_follow_reference(reference,key,generation,scene,self.history)
         self.reference=copy.deepcopy(reference)
         self.occluded_since=None
-        self.trace.clear()
+        if changed:self.trace.clear()
 
     def apply_t2(self, handle, prepared, result, window, scene, *, now, deadline_s=None):
-        """Apply one bound T2 choice; caller owns scheduling and checked search motion."""
+        """Apply a VLM identity or visibility assessment to the current follow task."""
         from decision.vlm.t2.online import selected_reference
         from decision.vlm.t2.schema import parse_selection
         from decision.vlm.project_config import load_config
@@ -127,41 +130,70 @@ class FollowRunner:
             raise ValueError('follow_t2_result_invalid_or_expired')
         if self.handle is not None and self.handle!=handle:
             raise ValueError('follow_t2_handle_changed')
+        observed_scene=window['scene']
+        if [observed_scene[key] for key in ('session_id','generation','frame_id')]!=[
+                scene.record[key] for key in ('session_id','generation','frame_id')]:
+            raise ValueError('follow_t2_observation_context_changed')
+        rgb_stamp=window['sources'][-1]['rgb_input']['rgb_stamp_ns']
+        if self.reid_stamp_ns is not None and rgb_stamp<=self.reid_stamp_ns:
+            return dict(operation='continue',reason='follow_t2_source_not_new')
         choice=result['choice']
         if choice['kind']=='person':
             ref=selected_reference(prepared,result,window,task_id=handle['task_id'],
                                    revision=handle['plan_revision'],goal_id=handle['goal_id'])
+            track=ref['track']
+            key=tuple(track['identity'])
+            generation=track['lifecycle_generation']
+            if self.policy is not None:
+                self._current_reid_support(scene,now=now)
+                if not self.reid_track_lost and (key,generation)!=(self.policy.target,self.policy.tracked_generation):
+                    self.reid_stamp_ns=rgb_stamp
+                    return self.update_reid(scene,now=now)
+            map_identity,_=self._check_reid_track(ref['scene_binding'],key,generation,scene,now=now)
+            row=next(row for row in self.history.rows if row['scene_binding']==ref['scene_binding'])
+            if self.policy is not None and self.reid_track_lost:
+                pending=self.reid_pending_visual
+                continuous=False
+                if (pending is not None and pending[:2]==(key,generation) and
+                        0<prepared['source_stamp_s']-pending[2]<=deadline_s):
+                    try:
+                        self._check_reid_track(pending[3],key,generation,scene,now=now)
+                    except ValueError:
+                        pass
+                    else:
+                        continuous=True
+                if not continuous:
+                    self.reid_pending_visual=(key,generation,prepared['source_stamp_s'],ref['scene_binding'])
+                    self.reid_stamp_ns=rgb_stamp
+                    return self.update_reid(scene,now=now)
             if self.policy is None:
-                action=self.start(handle,ref,scene,now=now)
+                self.start(handle,ref,scene,now=now)
             else:
+                if self.reid_track_lost and (key,track['lifecycle_generation'])==(
+                        self.policy.target,self.policy.tracked_generation):
+                    self.policy.track_scene_binding=ref['scene_binding']
                 self.retarget(ref,scene,now=now,max_age_s=deadline_s)
-                action=self.update(scene,now=now)
             self.t2_active=True
-            return dict(action,source_stamp_s=prepared['source_stamp_s'],t2_choice=result['selection'])
-        if choice['kind']!='observation':raise ValueError('follow_t2_choice_invalid')
-        if self.policy is not None:
-            rows=list(self.history.rows)
-            source=next((row for row in rows if row['scene_binding']==prepared['scene_binding']),None)
-            current=next((row for row in reversed(rows) if row['scene_binding']==scene.record['input_fingerprint']),None)
-            key=self.policy.target
-            old=None if source is None else source['tracks'].get(key)
-            new=None if current is None else current['tracks'].get(key)
-            if (old is not None and new is not None and
-                    new[0]==self.policy.tracked_generation and new[1]=='observed' and
-                    new[2]>source['stamp_s'] and 0<=now-self.policy.last_visual<=self.policy.hold_s):
-                self.history.continue_from(source['scene_binding'],key,self.policy.tracked_generation,scene)
-                return dict(operation='continue',reason='follow_t2_occlusion_superseded',
-                            source_stamp_s=prepared['source_stamp_s'])
-            self.policy.cancel();self.policy=None;self.request=None
-        return dict(operation='search',candidate=copy.deepcopy(choice['candidate']),
-                    search_binding=prepared['search_binding'],source_stamp_s=prepared['source_stamp_s'],
-                    task_completed=False,executable=False)
+            self.reid_track_lost=False
+            self._accept_measured_reid(ref,map_identity,*row['observations'][key])
+        elif choice['kind']=='observation':
+            self.reid_pending_visual=None
+            modes={'wait':'conflict','visual_only':'visual_only','lost':'unseen'}
+            candidate=choice['candidate']['kind']
+            if candidate not in modes:raise ValueError('follow_t2_observation_invalid')
+            self.reid_camera_state=modes[candidate]
+            if candidate=='visual_only':self.reid_camera_stamp_ns=rgb_stamp
+        else:
+            raise ValueError('follow_t2_choice_invalid')
+        self.reid_stamp_ns=rgb_stamp
+        if self.policy is None:return dict(operation='wait',reason='follow_t2_awaiting_confirmed_track')
+        return self.update_reid(scene,now=now)
 
     def apply_reid(self, handle, evidence, scene, *, now):
         """Apply local evidence through the same 3D continuity and task policy checks."""
         from perception.environment.context import fingerprint
         from interfaces.runtime import source_stamp_ns
-        from .follow_reid import bound, checked_departure, fresh_source, search_action, SEARCH_LEASE_S, VISUAL_HOLD_S
+        from .follow_reid import bound, fresh_source, VISUAL_HOLD_S
 
         reference_id=evidence['reference_id']
         if (scene is None or not bound(evidence) or evidence['task']!=handle or
@@ -179,38 +211,24 @@ class FollowRunner:
                 return dict(operation='wait',reason='follow_reid_awaiting_new_source')
         if self.reid_stamp_ns is not None and stamp_ns<=self.reid_stamp_ns:
             return dict(operation='continue',reason='follow_reid_source_not_new')
-        state=decision['status'];search=evidence['search'];selected=evidence['selected']
-        loss=evidence['loss']
-        continuation=evidence['continuation']
-        if selected is not None and selected['kind']!='wait':
-            last=self.reid_last_evidence
-            if (selected['kind']!='approach' or last is None or
-                    loss['last_evidence_binding']!=last['binding'] or
-                    selected['last_evidence_binding']!=last['binding'] or
-                    not isinstance(continuation,dict) or
-                    set(continuation)!={'intent_id','kind','target','expires_s'} or
-                    not isinstance(continuation['intent_id'],str) or not continuation['intent_id'] or
-                    continuation['kind']!=selected['kind'] or continuation['target']!=selected['pose'] or
-                    not now<continuation['expires_s']<=last['stamp_s']+45.):
-                raise ValueError('follow_reid_search_intent_invalid')
-            if len(selected['pose'])!=(3 if loss.get('departure_yaw_rad') is not None else 2):
-                raise ValueError('follow_reid_search_pose_invalid')
-            if len(selected['pose'])==3 and 'continuation_id' not in selected:
-                checked_departure(loss,last,self.history)
-        elif continuation is not None:
-            raise ValueError('follow_reid_search_intent_unexpected')
+        state=decision['status']
         if state in ('same','recovered'):
             item=next((item for item in source['candidates'] if item['id']==decision['candidate_id']),None)
             track=None if item is None else item['track']
-            if (loss['state']!='confirmed' or track is None or source['association_status']!='complete' or track['identity']!=decision['identity'] or
-                    track['lifecycle_generation']!=decision['lifecycle_generation'] or
-                    search is not None or selected is not None):
+            if (track is None or source['association_status']!='complete' or track['identity']!=decision['identity'] or
+                    track['lifecycle_generation']!=decision['lifecycle_generation']):
                 raise ValueError('follow_reid_person_evidence_invalid')
             key=tuple(track['identity'])
             generation=track['lifecycle_generation']
-            if self.policy is not None and (key,generation)!=(self.policy.target,self.policy.tracked_generation):
-                raise ValueError('follow_reid_track_changed')
-            if self.policy is None and (state!='recovered' or type(decision.get('confirmation_count')) is not int or
+            same_track=self.policy is not None and (key,generation)==(self.policy.target,self.policy.tracked_generation)
+            if self.policy is not None:
+                self._current_reid_support(scene,now=now)
+                if not same_track and not self.reid_track_lost:
+                    self.reid_stamp_ns=stamp_ns
+                    return self.update_reid(scene,now=now)
+            if (not same_track or self.reid_track_lost) and (
+                    state!='recovered' and (not same_track or self.reid_track_conflict is not None) or
+                    type(decision.get('confirmation_count')) is not int or
                     decision['confirmation_count']<2):
                 raise ValueError('follow_reid_initial_confirmation_unavailable')
             if activation is not None and source_stamp_ns(track['support_stamp_s'])<=activation[1]:
@@ -219,68 +237,48 @@ class FollowRunner:
                 track=track,reid_evidence_binding=evidence['binding'],
                 **{key:source[key] for key in ('stamp_s','rgb_stamp_s','rgb_stamp_ns','clock_domain','local_identity','scene_binding')})
             reference['reference_id']=fingerprint(reference)
-            self.history.validate(reference,scene,now=now)
-            binding=source['scene_binding'] if self.policy is None else self.policy.track_scene_binding
-            map_identity,support_stamp=self._check_reid_track(binding,key,generation,scene,now=now)
-            if binding!=source['scene_binding']:
-                self._check_reid_track(source['scene_binding'],key,generation,scene,now=now)
+            self.reid_camera_stamp_ns=stamp_ns
+            self.reid_camera_box=item['box']
+            self.reid_camera_state='visual'
+            self.reid_stamp_ns=stamp_ns
+            try:
+                map_identity,_=self._check_reid_track(source['scene_binding'],key,generation,scene,now=now)
+            except ValueError as error:
+                if self.policy is None:raise
+                if str(error) in ('follow_reid_track_crossing','follow_reid_track_position_inconsistent'):
+                    self.reid_track_conflict=str(error)
+                return self.update_reid(scene,now=now)
             row=next(row for row in self.history.rows if row['scene_binding']==source['scene_binding'])
-            position,velocity=row['observations'][tuple(track['identity'])]
+            position,velocity=row['observations'][key]
             if self.policy is None:
-                action=self.start(handle,reference,scene,now=now,visual_hold_s=VISUAL_HOLD_S)
+                self.start(handle,reference,scene,now=now,visual_hold_s=VISUAL_HOLD_S)
             else:
+                if self.reid_track_lost:
+                    self.policy.track_scene_binding=source['scene_binding']
                 self.retarget(reference,scene,now=now,max_age_s=VISUAL_HOLD_S)
-                action=self.update(scene,now=now)
             self.t2_active=True
-            if action['operation']=='plan':
-                self._accept_measured_reid(reference,map_identity,position,velocity)
-                action=self._limit_reid_lease(action,'visual',support_stamp)
+            self.reid_track_lost=False
+            self._accept_measured_reid(reference,map_identity,position,velocity)
         elif state=='unconfirmed':
             if decision['reason']=='source_not_new':return dict(operation='continue',reason='follow_reid_source_not_new')
-            if source['association_status']!='complete' and self.policy is not None:
-                if search is not None or selected is not None:
-                    raise ValueError('follow_reid_search_evidence_invalid')
-                self.reid_stamp_ns=stamp_ns
-                self.reid_camera_state='awaiting_image'
-                return self.update_reid(scene,now=now)
-            camera_state=evidence.get('camera_state')
-            if camera_state is not None:
-                target=evidence.get('camera_track')
-                if (source['association_status']!='complete' or search is not None or selected is not None or
-                        camera_state not in ('out_of_view','detector_dropout','visual_recheck','conflict') or
-                        loss['state']!=('occluded' if camera_state=='conflict' else 'tracking')):
-                    raise ValueError('follow_reid_camera_evidence_invalid')
-                self.reid_stamp_ns=stamp_ns
-                if self.policy is None:
-                    return dict(operation='wait',reason=loss['reason'])
-                if target!=[list(self.policy.target),self.policy.tracked_generation]:
-                    raise ValueError('follow_reid_track_changed')
-                if camera_state=='conflict':
-                    return dict(operation='stop',reason=loss['reason'])
-                self._check_reid_track(source['scene_binding'],self.policy.target,self.policy.tracked_generation,scene,now=now)
-                if camera_state=='out_of_view':
-                    self.reid_dropout_ns=None
-                elif self.reid_dropout_ns is None:
-                    self.reid_dropout_ns=self.reid_camera_stamp_ns
+            camera_state=evidence['camera_state']
+            if camera_state not in ('out_of_view','detector_dropout','visual_recheck','visual_only','conflict','unseen'):
+                raise ValueError('follow_reid_camera_evidence_invalid')
+            if camera_state=='visual_only':
+                best=next((item for item in source['candidates'] if item['id']==decision['best_candidate_id']),None)
+                if best is None or decision['reason'] not in ('appearance_without_track','awaiting_confirmation'):
+                    raise ValueError('follow_reid_visual_only_evidence_invalid')
+                self.reid_camera_box=best['box']
+            if camera_state=='out_of_view':
+                self.reid_camera_box=None
+            if camera_state in ('out_of_view','visual_only','visual_recheck'):
                 self.reid_camera_stamp_ns=stamp_ns
-                self.reid_camera_state=camera_state
-                return self.update_reid(scene,now=now,judged_image=True)
-            if (selected is not None and search is None or search is not None and
-                    (loss['state']!='lost' or not decision['search_eligible'] or source['association_status']!='complete')):
-                raise ValueError('follow_reid_search_evidence_invalid')
-            if search is not None:search_action(search,source,selected)
-            if selected is not None and selected['kind']=='approach':
-                valid_until=source['stamp_s']+SEARCH_LEASE_S
-                if continuation is not None:valid_until=min(valid_until,continuation['expires_s'])
-                action=dict(operation='search',candidate=copy.deepcopy(selected),
-                            search_binding=search['binding'],valid_until_s=valid_until,
-                            continuation=copy.deepcopy(continuation),reason=decision['reason'])
-            else:
-                action=dict(operation='wait',reason=loss['reason'])
+            self.reid_camera_state=camera_state
         else:
             raise ValueError('follow_reid_decision_invalid')
         self.reid_stamp_ns=stamp_ns
-        return action
+        if self.policy is None:return dict(operation='wait',reason=decision['reason'])
+        return self.update_reid(scene,now=now)
 
     def _accept_measured_reid(self,reference,map_identity,position,velocity):
         from perception.environment.context import fingerprint
@@ -294,8 +292,8 @@ class FollowRunner:
             position_xy_m=position,velocity_xy_mps=velocity)
         last['binding']=fingerprint(last)
         self.reid_last_evidence=copy.deepcopy(last)
+        self.reid_track_conflict=self.reid_pending_visual=None
         self.reid_camera_stamp_ns=stamp_ns
-        self.reid_dropout_ns=None
         self.reid_camera_state='visual'
         self.reid_map_identity=map_identity
 
@@ -339,8 +337,9 @@ class FollowRunner:
     def reid_context(self):
         track=None if self.policy is None or self.policy.target is None else [
             list(self.policy.target),self.policy.tracked_generation]
-        return dict(reid_track=track,reid_dropout_ns=self.reid_dropout_ns,
-                    reid_camera_stamp_ns=self.reid_camera_stamp_ns)
+        return dict(reid_track=track,reid_camera_box=copy.deepcopy(self.reid_camera_box),
+                    reid_camera_stamp_ns=self.reid_camera_stamp_ns,reid_track_lost=self.reid_track_lost,
+                    reid_last_position=None if self.last_evidence is None else self.last_evidence['position_xy_m'])
 
     def _check_reid_track(self,binding,key,generation,scene,*,now):
         from decision.osnet.reid import ReidPolicy
@@ -359,41 +358,71 @@ class FollowRunner:
             raise ValueError('follow_reid_track_support_expired')
         return map_identity,support_stamp
 
-    def _reid_limit(self):
-        from .follow_reid import VISUAL_HOLD_S
-
-        stamp=self.reid_camera_stamp_ns
-        if self.reid_dropout_ns is not None:
-            stamp=min(stamp,self.reid_dropout_ns)
-        return stamp/1_000_000_000+VISUAL_HOLD_S
-
-    def _limit_reid_lease(self,action,state,support_stamp):
-        if action['operation']=='plan':
-            limit=min(self._reid_limit(),support_stamp+self.planning['people']['max_observation_age_s'])
-            action['request']['valid_until_s']=min(action['request']['valid_until_s'],limit)
-            self.request['valid_until_s']=action['request']['valid_until_s']
-            action['reason']=None if state=='visual' else 'follow_reid_3d_'+state
-        return action
-
-    def update_reid(self, scene, *, now, judged_image=False):
-        """Advance the measured trail with a bounded, independent camera lease."""
+    def _current_reid_support(self, scene, *, now):
+        if self.reid_track_lost:
+            return None
         policy=self.policy
-        if (scene is None or policy is None or self.reid_last_evidence is None or
-                self.reid_camera_stamp_ns is None):
-            return dict(operation='stop',reason='follow_reid_measured_support_unavailable')
-        if not self.reid_camera_stamp_ns/1_000_000_000<=now<self._reid_limit():
-            return dict(operation='stop',reason='follow_reid_camera_or_detection_expired')
         try:
             self.reid_map_identity,support_stamp=self._check_reid_track(
                 policy.track_scene_binding,policy.target,policy.tracked_generation,scene,now=now)
-            result=policy.update(scene,now=now,history=self.history)
-        except (ValueError,KeyError,TypeError) as error:
-            return dict(operation='stop',reason=str(error))
-        state=self.reid_camera_state
-        if not judged_image and (state=='visual' and scene.record['input_fingerprint']!=
-                self.reid_last_evidence['scene_binding']):
-            state='awaiting_image'
-        return self._limit_reid_lease(self._translate(result,scene),state,support_stamp)
+        except ValueError as error:
+            self.reid_track_lost=True
+            if str(error) in ('follow_reid_track_crossing','follow_reid_track_position_inconsistent'):
+                self.reid_track_conflict=str(error)
+            return None
+        return support_stamp
+
+    def update_reid(self, scene, *, now):
+        """Use continuous 3D support or finish the last checked stand-off goal."""
+        from navigation.planning.inputs import scene_status
+        from navigation.tasks import identity
+        from .follow_reid import VISUAL_HOLD_S
+
+        policy=self.policy
+        last=self.reid_last_evidence
+        if scene is None or policy is None or last is None:
+            return dict(operation='wait',reason='follow_reid_measured_support_unavailable')
+        record=scene.record
+        if (identity(scene)!=last['local_identity'] or record['clock_domain']!=last['clock_domain'] or
+                scene_status(scene,now,record['clock_domain'],self.planning,check_navigation=False)):
+            self.reid_track_lost=True
+            return dict(operation='wait',reason='follow_reid_scene_unavailable')
+        latest=self.history.rows[-1] if self.history.rows else None
+        if (latest is None or latest['scene_binding']!=record['input_fingerprint'] or
+                self.reid_map_identity is not None and latest['map_identity']!=self.reid_map_identity):
+            self.reid_track_lost=True
+            return dict(operation='wait',reason='follow_reid_map_or_history_changed')
+        support_stamp=self._current_reid_support(scene,now=now)
+        if support_stamp is not None:
+            action=self._translate(policy.update(scene,now=now,history=self.history),scene)
+            if action['operation']=='plan':
+                action['request']['valid_until_s']=min(action['request']['valid_until_s'],
+                    support_stamp+self.planning['people']['max_observation_age_s'])
+                return self._reid_motion(action,'tracking_3d')
+            return action
+        if self.reid_track_conflict is None and self.reid_camera_state=='conflict':
+            self.reid_track_conflict='follow_reid_pedestrian_occlusion'
+        if self.reid_track_conflict is not None:
+            return dict(operation='wait',reason=self.reid_track_conflict)
+        if self.request is None:
+            return dict(operation='wait',reason='follow_reid_no_previous_goal')
+        visual=self.reid_camera_state in ('visual','visual_only','visual_recheck') and (
+            self.reid_camera_stamp_ns is not None and 0<=now-self.reid_camera_stamp_ns/1e9<VISUAL_HOLD_S)
+        # The fixed request uses a fresh navigation lease, without refreshing person evidence.
+        request=dict(self.request,valid_until_s=record['as_of']+self.planning['max_geometry_age_s'])
+        action=dict(operation='plan',request=request,target_identity=last['identity'],
+                    target_generation=last['lifecycle_generation'])
+        return self._reid_motion(action,'holding_visual_goal' if visual else 'approaching_last_goal')
+
+    def _reid_motion(self, action, phase):
+        request=action['request']
+        if self.reid_motion_paused:
+            revision=max(self.revision_floor,self.policy.revision)+1
+            self.policy.revision=self.revision_floor=request['goal_revision']=revision
+            if self.policy.request is not None:self.policy.request['goal_revision']=revision
+            self.reid_motion_paused=False
+        self.request=copy.deepcopy(request)
+        return dict(action,reason='follow_reid_'+phase,phase=phase)
 
     def _translate(self, result, scene):
         if result['operation']!='plan':return result
@@ -431,7 +460,9 @@ class FollowRunner:
         self.reid_reference_id=self.reid_stamp_ns=None
         self.reid_activation=None
         self.reid_last_evidence=None
-        self.reid_camera_stamp_ns=self.reid_dropout_ns=self.reid_camera_state=None
+        self.reid_camera_stamp_ns=self.reid_camera_state=self.reid_camera_box=None
+        self.reid_motion_paused=self.reid_track_lost=False
+        self.reid_track_conflict=self.reid_pending_visual=None
         self.reid_map_identity=None
         self.revision_floor=0
         self.trace.clear()

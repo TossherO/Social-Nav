@@ -34,7 +34,7 @@ class FollowT2ApplicationTests(unittest.TestCase):
         geometry=VehicleGeometry([[-.2,-.2],[.2,-.2],[.2,.2],[-.2,.2]],np.eye(4),source='synthetic')
         self.runner=FollowRunner(load_config(),geometry)
         self.handle=dict(task_id='mission',goal_id='g',plan_revision=1,goal_revision=1,call_id='call')
-        self.scene,self.window,self.images=two_person_window(include_predicted=True)
+        self.scene,self.window,self.images=two_person_window(include_predicted=True,second_y=3.5)
         self.runner.observe(self.scene)
         self.prepared=request(self.window,self.images,self.handle)
 
@@ -79,33 +79,40 @@ class FollowT2ApplicationTests(unittest.TestCase):
                     self.assertEqual(action['operation'],'plan')
                 finally:buffer.close()
 
-    def test_delayed_occlusion_does_not_interrupt_new_observation(self):
+    def test_visual_conflict_keeps_continuous_3d_observation(self):
         self.runner.apply_t2(self.handle,self.prepared,response(self.prepared,'P0'),self.window,self.scene,now=11.1)
-        covered,source,images=two_person_window(10.1,include_predicted=True,predict_last=True);self.runner.observe(covered)
-        latest,_,_=two_person_window(10.2,include_predicted=True);self.runner.observe(latest)
+        covered,source,images=two_person_window(10.1,include_predicted=True,second_y=3.5);self.runner.observe(covered)
+        latest,_,_=two_person_window(10.2,include_predicted=True,second_y=3.5);self.runner.observe(latest)
         pending=request(source,images,self.handle)
         wait=next(k for k,v in pending['choices'].items() if v['kind']=='observation')
         result=self.runner.apply_t2(self.handle,pending,response(pending,wait),source,latest,now=11.3)
-        self.assertEqual(result['operation'],'continue')
+        self.assertEqual(result['phase'],'tracking_3d')
         self.assertEqual(self.runner.policy.last_visual,11.08)
-        self.assertEqual(self.runner.update(latest,now=11.3)['operation'],'plan')
+        self.assertEqual(self.runner.update_reid(latest,now=11.3)['phase'],'tracking_3d')
 
-    def test_other_visible_person_can_replace_target_with_continuity(self):
+    def test_replacement_requires_original_loss_and_two_matching_visual_results(self):
         self.runner.apply_t2(self.handle,self.prepared,response(self.prepared,'P0'),self.window,self.scene,now=11.1)
-        current,source,images=two_person_window(10.1,include_predicted=True);self.runner.observe(current)
+        current,source,images=two_person_window(10.1,include_predicted=True,second_y=3.5);self.runner.observe(current)
         pending=request(source,images,self.handle)
         person=next(k for k,v in pending['choices'].items() if v.get('identity')==['tracker_session',7,'b'])
         outcome=self.runner.apply_t2(self.handle,pending,response(pending,person),source,current,now=11.2)
-        self.assertEqual(outcome['target_identity'],['tracker_session',7,'b'])
+        self.assertEqual(outcome['target_identity'],['tracker_session',7,'a'])
+        for start, now, expected in ((10.2,11.3,'a'),(10.3,11.4,'b')):
+            current,source,images=two_person_window(start,include_predicted=True,predict_last=True,second_y=3.5)
+            self.runner.observe(current)
+            pending=request(source,images,self.handle)
+            person=next(k for k,v in pending['choices'].items() if v.get('identity')==['tracker_session',7,'b'])
+            outcome=self.runner.apply_t2(self.handle,pending,response(pending,person),source,current,now=now)
+            self.assertEqual(outcome['target_identity'],['tracker_session',7,expected])
 
-    def test_late_search_choice_with_newer_observation_needs_new_visual_confirmation(self):
+    def test_pedestrian_occlusion_waits_for_visual_confirmation(self):
         self.runner.apply_t2(self.handle,self.prepared,response(self.prepared,'P0'),self.window,self.scene,now=11.1)
-        old,source,images=two_person_window(10.1,include_predicted=True);self.runner.observe(old)
-        latest,_,_=two_person_window(10.2,include_predicted=True);self.runner.observe(latest)
+        old,source,images=two_person_window(10.1,include_predicted=True,predict_last=True,second_y=3.5);self.runner.observe(old)
+        latest,_,_=two_person_window(10.2,include_predicted=True,second_y=3.5);self.runner.observe(latest)
         pending=request(source,images,self.handle)
         wait=next(k for k,v in pending['choices'].items() if v['kind']=='observation')
         result=self.runner.apply_t2(self.handle,pending,response(pending,wait),source,latest,now=11.3)
-        self.assertEqual(result['operation'],'continue')
+        self.assertEqual(result['operation'],'wait')
         self.assertEqual(self.runner.policy.last_visual,11.08)
         self.assertEqual(self.runner.policy.target,('tracker_session',7,'a'))
 

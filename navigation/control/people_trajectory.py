@@ -36,6 +36,7 @@ class PeopleTrajectories:
         self.motion, self.settings = motion, settings
         self.goal_tolerance, self.response = goal_tolerance, response
         self.detour_bounds = None
+        self.crossing = False
         _, forward_brake, _, reverse_brake, _, _ = motion_rates(motion)
         self.brake = forward_brake if gear > 0 else reverse_brake
         minimum = motion.get('minimum_command_speeds', {})
@@ -106,9 +107,20 @@ class PeopleTrajectories:
                 progress = np.clip(progress, self.progress - travel, self.progress + travel)
         return first_targets, poses, near_rates
 
+    def _crossing_tracks(self, nominal, people, now):
+        centres, _ = people.positions(now + self.time)
+        closest = np.argmin(np.linalg.norm(centres - nominal[:, None, :2], axis=-1), axis=0)
+        yaw = nominal[closest, 2]
+        tangent = np.c_[np.cos(yaw), np.sin(yaw)]
+        normal = np.c_[-tangent[:, 1], tangent[:, 0]]
+        lateral = np.abs(np.sum(people.velocity * normal, axis=1))
+        longitudinal = np.abs(np.sum(people.velocity * tangent, axis=1))
+        return people.known & (lateral > longitudinal) & (lateral * self.time[-1] > people.planning_clearance_m)
+
     def interaction(self, model, groups, geometry, margin, now, cycle_s):
         """The central pace and a previously selected detour use the same rollout."""
         self.detour_bounds = None
+        self.crossing = False
         _, poses, _ = self.roll([Pace(0., self.speed)])
         nominal = poses[0]
         points = np.c_[self.time, nominal]
@@ -123,18 +135,11 @@ class PeopleTrajectories:
                 # A transverse flow can clear the current lane with time.
                 # Side candidates are useful for a sustained obstruction,
                 # such as an approaching, slow or stopped person in that lane.
-                centres, _ = nearby.positions(now + self.time)
-                closest = np.argmin(np.linalg.norm(centres - nominal[:, None, :2], axis=-1), axis=0)
-                yaw = nominal[closest, 2]
-                tangent = np.c_[np.cos(yaw), np.sin(yaw)]
-                normal = np.c_[-tangent[:, 1], tangent[:, 0]]
-                lateral = np.abs(np.sum(nearby.velocity * normal, axis=1))
-                longitudinal = np.abs(np.sum(nearby.velocity * tangent, axis=1))
-                crosses = nearby.known & (lateral > longitudinal) & (
-                    lateral * self.time[-1] > model.planning_clearance_m)
+                crosses = self._crossing_tracks(nominal, nearby, now)
                 sustained = nearby._subset(~crosses)
                 offset_needed = not crosses.any() or bool(sustained.tracks and not sustained.check(
                     points, geometry, needed_clearance, start_time=now)['valid'])
+                self.crossing = len(model.tracks) == 1 and not groups and bool(crosses[0])
                 pace_limit = None
                 if offset_needed:
                     # The static side envelope is meaningful when track motion
@@ -163,6 +168,8 @@ class PeopleTrajectories:
                 return True, offset_needed, pace_limit
         risk_people = model.near_path(nominal[:, :2], now, now + self.time[-1], pad, include_risk=True)
         peak, _ = risk_people.risk(nominal, self.time, geometry, start_time=now)
+        if peak >= .35 and len(model.tracks) == len(risk_people.tracks) == 1 and not groups:
+            self.crossing = bool(self._crossing_tracks(nominal, risk_people, now)[0])
         speed_limit = None
         if risk_people.tracks:
             adjacent = risk_people._subset(~risk_people.known | (
@@ -298,6 +305,11 @@ class PeopleTrajectories:
             + settings['heading_weight'] * (heading_error.mean(axis=1) + .25 * heading_error[:, -1])
             + settings['change_weight'] * np.linalg.norm(targets - prior_target, axis=1)
         )
+        if self.crossing:
+            # Compare speeds on the centre course before favouring extra steering.
+            centre_targets = self._target(poses[:, 0], np.full(count, self.progress),
+                                          np.zeros(count), abs(targets[:, 0]))
+            baseline += settings['heading_weight'] * abs(targets[:, 1] - centre_targets[:, 1])
         measured = model._subset(np.array([not track.get('geometry_only') for track in model.tracks], dtype=bool))
         fields, polygons = measured.risk_inputs(now + self.time, geometry)
         peak, mean = footprint_risk(poses, self.time, fields, polygons)

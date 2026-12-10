@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from navigation.control.dwa import DwaController
+from navigation.control.shadow import DwaShadowController
 from navigation.planning.continuity import reference_envelope
 from navigation.planning.planner import Planner
 from perception.environment.context import fingerprint
@@ -91,6 +92,27 @@ class ReferenceJoinTests(unittest.TestCase):
         feedback=dict(self.inputs.feedback,pose=[2.39,2.,0.],velocity=[.2,0.],stamp_s=10.)
         next_step=self.controller.command(self.req,self.scene,feedback,reference,now=10.1,clock_domain='synthetic')
         self.assertEqual(next_step['verified_path_index'],4,next_step)
+
+    def test_direct_goal_hold_preserves_progress_for_the_same_reference(self):
+        self.req=dict(self.req,goal=[4.,2.,0.],goal_behavior='stop',source='rviz_2d_nav_goal')
+        reference=self.reference([[2.,2.,0.],self.req['goal']])
+        shadow=DwaShadowController(self.inputs.cfg,self.inputs.motion,self.inputs.geometry)
+        self.controller=shadow.controller
+        for x in np.linspace(2.,3.8,10):
+            self.assertEqual(self.step(reference,[x,2.,0.],[.1,0.])['status'],'candidate')
+
+        def at(x):
+            feedback=dict(self.inputs.feedback,pose=[x,2.,0.],velocity=[0.,0.])
+            with patch('navigation.control.shadow.observed_feedback',return_value=feedback):
+                return shadow.step(self.req,self.scene,[],reference,now=10.,clock_domain='synthetic',hold_goal=True)
+
+        held=at(3.96)
+        self.assertEqual(held['reason'],'direct_goal_holding')
+        self.assertIsNone(held['proposal'])
+        resumed=at(3.86)['proposal']
+        self.assertEqual(resumed['status'],'candidate',resumed)
+        self.assertEqual(resumed['reference_adoption'],'same_reference')
+        self.assertLess(resumed['reference_join_distance_m'],.08)
 
     def test_revalidation_keeps_sparse_straight_tail_when_door_closes_behind(self):
         self.req=dict(self.req,goal=[4.,2.,0.])

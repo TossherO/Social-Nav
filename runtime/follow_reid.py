@@ -1,13 +1,9 @@
 """Evidence shared by the local follow worker and the control-thread consumer."""
-import math
-
 from interfaces.runtime import rgb_age_s
 from perception.environment.context import fingerprint
 
-
 RESULT_MAX_AGE_S = .5
 VISUAL_HOLD_S = .75
-SEARCH_LEASE_S = .75
 
 
 def current_candidates(scene, entry, pixels):
@@ -43,81 +39,55 @@ def current_track_positions(source, model):
     return positions
 
 
-def measured_camera_state(source, decision, observed, association_tracks, context, policy):
-    """Classify the image only for the trajectory already accepted by control."""
+def measured_camera_state(source, decision, observed, association_tracks, context, positions, sensor_xy):
+    """Separate visual uncertainty from a measured person in front of the lost target."""
     target = context.get('reid_track')
     if target is None or source['association_status'] != 'complete':
         return None
     identity, generation = target
-    if observed is None or (tuple(identity), generation) not in observed:
-        return None
+    target_key = tuple(identity), generation
     association = association_tracks.get(f'{identity[2]}/g{generation}', {})
-    status = association.get('status')
     reason = decision['reason']
-    best = next((item for item in source['candidates'] if item['id'] == decision['best_candidate_id']), None)
-    support = None if best is None else best['track']
-    best_is_target = (support is not None and support['identity'] == list(identity) and
-                      support['lifecycle_generation'] == generation)
-    if reason == 'source_not_new' or status in ('time_skew', 'unconfirmed', None):
-        return None
-    if status == 'ambiguous':
-        return 'conflict'
-    box = association.get('proposal_box')
-    width, height = source['image_size']
-    center = association.get('proposal_center')
-    past_edge = center is not None and not (0 <= center[0] < width and 0 <= center[1] < height)
-    outside = association.get('visibility') == 'outside' or past_edge and box is not None
-    if status == 'matched':
-        candidate = next((item for item in source['candidates']
-                          if item['id'] == association.get('detection_index')), None)
-        clipped = (candidate is not None and box is not None and
-                   (box[0] == 0 and candidate['box'][0] <= .04*width or
-                    box[2] == width and candidate['box'][2] >= .96*width))
-        if reason == 'awaiting_confirmation' and best_is_target:
-            mode = 'visual_recheck'
-        elif reason in ('below_similarity', 'below_reference_similarity', 'appearance_low_quality') and clipped:
-            if outside:
-                return 'out_of_view'
-            mode = 'detector_dropout'
-        elif reason == 'appearance_low_quality' and best_is_target:
-            mode = 'detector_dropout'
-        else:
-            return 'conflict'
-    else:
-        if reason == 'position_inconsistent' or (reason == 'awaiting_confirmation' and not best_is_target):
-            return 'conflict'
-        if box is not None:
-            from decision.osnet.search import _overlaps
-            if any(_overlaps(box, item['box']) and (not outside or item['track'] is not None)
-                   for item in source['candidates']):
-                return 'conflict'
-        if outside:
+    if observed is not None and target_key in observed:
+        if association.get('visibility') == 'outside':
             return 'out_of_view'
-        mode = 'detector_dropout'
-    start_ns = context.get('reid_dropout_ns')
-    if start_ns is None:
-        start_ns = context.get('reid_camera_stamp_ns')
-    if start_ns is not None and not 0 <= source['rgb_stamp_ns']-start_ns < VISUAL_HOLD_S*1e9:
-        return None
-    return mode
+        return 'visual_recheck' if reason == 'awaiting_confirmation' else 'detector_dropout'
+    if reason in ('appearance_without_track', 'awaiting_confirmation'):
+        return 'visual_only'
+    if association.get('visibility') == 'outside':
+        return 'out_of_view'
+    box = association.get('proposal_box')
+    stamp = context.get('reid_camera_stamp_ns')
+    if box is None and stamp is not None and 0 <= source['rgb_stamp_ns']-stamp < VISUAL_HOLD_S*1e9:
+        box = context.get('reid_camera_box')
+    target_xy = context.get('reid_last_position')
+    if box is None or target_xy is None or sensor_xy is None:
+        return 'unseen'
+    if foreground_occluder(source['candidates'], positions, target_key, target_xy, sensor_xy, box):
+        return 'conflict'
+    return 'unseen'
+
+
+def foreground_occluder(candidates, positions, target_key, target_xy, sensor_xy, box):
+    target_range_sq = sum((a-b)**2 for a, b in zip(target_xy, sensor_xy))
+    for candidate in candidates:
+        xy = positions.get(candidate['id'])
+        track = candidate['track']
+        if xy is None or track is None or (tuple(track['identity']),track['lifecycle_generation']) == target_key:
+            continue
+        if _overlaps(box, candidate['box']) and sum((a-b)**2 for a,b in zip(xy,sensor_xy)) < target_range_sq:
+            return True
+    return False
+
+
+def _overlaps(a, b):
+    area=(max(0.,min(a[2],b[2])-max(a[0],b[0])) *
+          max(0.,min(a[3],b[3])-max(a[1],b[1])))
+    return area>0. and area>=.25*min((a[2]-a[0])*(a[3]-a[1]),(b[2]-b[0])*(b[3]-b[1]))
 
 
 def bound(value):
     return value.get('binding') == fingerprint({key: field for key, field in value.items() if key != 'binding'})
-
-
-def search_action(search, candidates, selected):
-    if (not bound(search) or search['clock_domain'] != candidates['clock_domain'] or
-            search['source_stamp_s'] != candidates['stamp_s'] or search['scene_binding'] != candidates['scene_binding'] or
-            (selected is not None and
-             (selected not in search['candidates'] or selected.get('kind') not in ('wait', 'approach')))):
-        raise ValueError('follow_reid_search_evidence_invalid')
-    if selected is not None and selected['kind'] != 'wait':
-        check = selected['check']
-        if (check['valid'] is not True or check['clock_domain'] != candidates['clock_domain'] or
-                check['source_stamp_s'] != candidates['stamp_s']):
-            raise ValueError('follow_reid_search_geometry_source_mismatch')
-    return selected
 
 
 def fresh_source(source, scene, history, now):
@@ -133,33 +103,3 @@ def fresh_source(source, scene, history, now):
     if (row is None or row['stamp_s'] != source['stamp_s'] or
             not 0 <= rgb_age_s(row['stamp_s'], source['rgb_stamp_s'], row['stamp_ns'], source['rgb_stamp_ns']) <= .15):
         raise ValueError('follow_reid_source_history_unavailable')
-
-
-def checked_departure(loss, last, history):
-    """Verify the turn's outgoing direction against its observed 3D positions."""
-    proof=loss.get('departure_evidence')
-    yaw=loss.get('departure_yaw_rad')
-    if loss['reason']!='turned_toward_image_side' or not isinstance(proof,list) or len(proof)!=4:
-        raise ValueError('follow_reid_departure_evidence_invalid')
-    rows={row['scene_binding']:row for row in history.rows}
-    key=tuple(last['identity'])
-    if proof[-1]['scene_binding']!=last['scene_binding'] or proof[-1]['rgb_stamp_ns']!=last['rgb_stamp_ns']:
-        raise ValueError('follow_reid_departure_anchor_mismatch')
-    previous=None
-    for item in proof:
-        row=rows[item['scene_binding']]
-        track=row['tracks'].get(key)
-        stamp=item['rgb_stamp_ns']
-        if (track is None or track[0]!=last['lifecycle_generation'] or track[1]!='observed' or
-                track[2]!=item['support_stamp_s'] or row['local_identity']!=last['local_identity'] or
-                row['clock_domain']!=last['clock_domain'] or
-                math.dist(row['observations'][key][0],item['position_xy_m'])>1e-6 or
-                type(stamp) is not int or previous is not None and stamp<=previous or
-                not 0<=rgb_age_s(row['stamp_s'],stamp/1_000_000_000,row['stamp_ns'],stamp)<=.15):
-            raise ValueError('follow_reid_departure_source_mismatch')
-        previous=stamp
-    corner=proof[1]['position_xy_m']
-    position=proof[-1]['position_xy_m']
-    outgoing=math.atan2(position[1]-corner[1],position[0]-corner[0])
-    if type(yaw) not in (float,int) or not math.isfinite(yaw) or abs(yaw-outgoing)>1e-6:
-        raise ValueError('follow_reid_departure_direction_mismatch')

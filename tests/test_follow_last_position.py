@@ -7,7 +7,6 @@ import numpy as np
 from navigation.planning.footprint import VehicleGeometry, swept_check
 from navigation.planning.inputs import load_config
 from navigation.planning.planner import Planner
-from navigation.search import check_last_position, follow_candidates
 from perception.environment.context import fingerprint
 from perception.environment.layers import load_config as environment_config
 from perception.environment.scene import assemble_scene
@@ -61,21 +60,3 @@ class LastPositionPlanningTests(unittest.TestCase):
         self.assertEqual(occupied['reason'], 'goal_occupied')
         self.assertEqual(occupied['path'], [])
         self.assertNotIn('follow_goal_adjustment', occupied)
-
-    def test_corner_heading_is_transformed_and_required_only_when_present(self):
-        scene = bundle()
-        grid = scene.geometry
-        mapping = np.array([[0.,-1.,0.,5.],[1.,0.,0.,0.],[0.,0.,1.,0.],[0.,0.,0.,1.]])
-        grid.metadata['association']['map_from_local'] = mapping.tolist()
-        scene = assemble_scene(grid,clock_domain='synthetic',settings=environment_config()['scene'])
-        static = asset()
-        last = dict(stamp_s=9.9,clock_domain='synthetic',local_identity=['test',0,'odom'],position_xy_m=[4.,2.])
-        last['binding'] = fingerprint(last)
-        plain = follow_candidates(scene,static,self.geometry,last,planning=self.planning,local_reid=True)
-        turned = follow_candidates(scene,static,self.geometry,last,planning=self.planning,local_reid=True,
-                                   loss=dict(departure_yaw_rad=0.))
-        np.testing.assert_allclose(plain['candidates'][1]['pose'], [3.,4.])
-        np.testing.assert_allclose(turned['candidates'][1]['pose'], [3.,4.,np.pi/2])
-        check_last_position(scene,static,self.geometry,[3.,2.,0.],self.planning,now=10.,clock_domain='synthetic')
-        with self.assertRaisesRegex(ValueError, 'follow_last_position_reached'):
-            check_last_position(scene,static,self.geometry,[3.,2.,np.pi/2],self.planning,now=10.,clock_domain='synthetic')

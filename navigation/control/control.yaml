@@ -48,6 +48,8 @@ tracking:
   goal_yaw_tolerance_rad: 0.12
   # 判定停止时允许的线速度上限，单位为米每秒。
   stopped_linear_mps: 0.03
+  # 持续跟随恢复前进时允许的短时后退位移，单位为米。
+  follow_restart_reverse_span_m: 0.02
   # 判定停止时允许的角速度上限，单位为弧度每秒。
   stopped_angular_rps: 0.03
   # 到达后保持停止状态所需时间，单位为秒。
@@ -82,7 +84,9 @@ motion_estimation:
   # 判定静止所需的最短位姿窗口，单位为秒。
   stationary_min_window_s: 0.2
   # 静止判定允许的位置变化范围，单位为米。
-  stationary_position_span_m: 0.01
+  stationary_position_span_m: 0.02
+  # 用于位姿跳变与行驶方向证据的定位位置噪声，单位为米。
+  pose_position_noise_m: 0.01
   # 静止判定允许的偏航角变化范围，单位为弧度。
   stationary_yaw_span_rad: 0.01
   # 静止判定允许的线速度上限，单位为米每秒。

@@ -17,7 +17,7 @@ from navigation.kinematics import (advance,bound_target,minimum_turning_radius,m
 from navigation.planning.continuity import check_reference,local_goal,context_binding
 from navigation.planning.collision import SweepChecker,CertificationBudget
 from navigation.planning.curvature import motion_valid,reconnect_paths
-from navigation.planning.footprint import footprint_status,wrap
+from navigation.planning.footprint import footprint_status,swept_check,wrap
 from navigation.planning.inputs import navigation_grid,scene_status,request_status,validate_grid
 from navigation.planning.map_keepout import local_segments,sweep_hits_segments
 from navigation.planning.mapped_footprint import FootprintView
@@ -215,7 +215,7 @@ def _angular_stop_limit(error, tolerance, motion, response):
     return min(motion['max_angular_rps'], max(floor, braking_limit))
 
 
-def _rotation_targets(error, tolerance, velocity, motion, horizon, response):
+def _rotation_targets(error, tolerance, velocity, motion, horizon, response, *, stopped_angular=None):
     """Sample effective actuator targets that can brake inside the remaining turn."""
     direction = np.sign(error)
     floor = motion.get('minimum_command_speeds', {}).get('angular_rps', 0.)
@@ -224,12 +224,16 @@ def _rotation_targets(error, tolerance, velocity, motion, horizon, response):
     directed = direction * velocity[1]
     if limit == 0. or not floor:
         return limit, []
-    if directed < 0.:
+    if directed < -(stopped_angular or 0.):
         return limit, [np.array([0., direction * floor])]
     # The already supported startup target is the base of the command window;
     # the rollout still accelerates from the observed rate.
     target = min(limit, max(directed, floor) + acceleration * horizon)
-    rates = dict.fromkeys((floor, min(target, max(directed, floor)), target))
+    # Once the vehicle is rotating in the intended direction, also try the
+    # braking-limited setpoint. The rollout still starts at the signed rate.
+    established_turn=stopped_angular is not None and directed>stopped_angular
+    rates = dict.fromkeys((floor, min(target, max(directed, floor)), target,
+                           limit if established_turn else target))
     return limit, [np.array([0., direction * rate]) for rate in rates]
 
 
@@ -265,23 +269,35 @@ def _visibility_brake_is_better(turn, ordinary, start, initial, pending, motion,
     return True
 
 
-def _rotation_continuation_cost(choices, error, tolerance, initial, motion, settings):
+def _rotation_continuation_cost(choices, error, tolerance, initial, motion, settings, stopped_angular):
     """Credit angular progress beyond the first rollout, up to the stopping region."""
     direction = np.sign(error)
     directed = direction * initial[1]
     targets = direction * choices[:, 1]
-    accelerating = (choices[:, 0] == 0.) & (targets > max(0., directed)) & (directed >= 0.)
-    *_, acceleration, _ = motion_rates(motion)
+    accelerating = (choices[:, 0] == 0.) & (targets > max(0., directed)) & (directed >= -stopped_angular)
+    *_, acceleration, deceleration = motion_rates(motion)
     horizon = settings['prediction_s']
-    deficit = np.maximum(0., targets - directed)
+    reversal_time = max(0., -directed) / deceleration
+    aligned_rate = max(0., directed)
 
-    def advance_angle(duration):
-        ramp = np.minimum(duration, deficit / acceleration)
-        return targets * duration - ramp * (deficit - .5 * acceleration * ramp)
+    def advance_angle(duration, rates):
+        forward = max(0., duration - reversal_time)
+        deficit = np.maximum(0., rates - aligned_rate)
+        ramp = np.minimum(forward, deficit / acceleration)
+        return rates * forward - ramp * (deficit - .5 * acceleration * ramp)
 
-    first = advance_angle(horizon)
+    first = advance_angle(horizon, targets)
     remaining = np.maximum(0., abs(error) - tolerance - first)
-    gain = np.minimum(remaining, advance_angle(2 * horizon) - first)
+    gain = np.minimum(remaining, advance_angle(2 * horizon, targets) - first)
+    floor = motion.get('minimum_command_speeds', {}).get('angular_rps', 0.)
+    ordinary_target = max(floor, aligned_rate) + acceleration * horizon
+    if targets.max() > ordinary_target + 1e-9:
+        # Credit only the additional progress beyond the ordinary setpoint.
+        # The longer comparison does not extend the certified rollout.
+        duration = horizon + reversal_time + (targets.max() - aligned_rate) / acceleration
+        ordinary = advance_angle(duration, np.minimum(targets, ordinary_target))
+        extra_gain = np.maximum(0., advance_angle(duration, targets) - ordinary)
+        gain += np.minimum(remaining - gain, extra_gain)
     return -settings['heading_weight'] * np.where(accelerating, gain, 0.)
 
 
@@ -312,7 +328,9 @@ class DwaController:
             Path(__file__).parents[1]/'planning/near_people.py',
             Path(__file__).parents[1]/'planning/rolling.py']
         if self.sweep.backend=='cuda':sources.append(Path(self.sweep.library))
-        if device_batch is not None:sources.extend([Path(__file__).with_name('device.py'),Path(device_batch.library)])
+        if device_batch is not None:
+            sources.append(Path(__file__).with_name('device.py'))
+            if device_batch.ranking_enabled:sources.append(Path(device_batch.library))
         self.backend_binding={str(p):hashlib.sha256(p.read_bytes()).hexdigest() for p in sources}
         self.configuration_binding=fingerprint([self.planning,self.motion,self.settings,self.goal_settings,self.safety_settings,
             geometry.footprint.tolist(),geometry.base_from_lidar.tolist(),self.backend_binding,
@@ -320,10 +338,11 @@ class DwaController:
         self._near_people=NearPeopleMemory(geometry,motion,self.planning['people'])
         self.sweep.warmup();warm_progress_projection();self.clear()
 
-    def clear(self):
+    def clear(self,*,keep_progress=False):
         self.previous=None;self.result=None;self._scene=None;self._scene_binding=None;self._people=None
-        self._path_key=None;self._route=None;self._route_pose=None;self._progress=0.;self._section=0
-        self._section_prefix=0.
+        if not keep_progress:
+            self._path_key=None;self._route=None;self._route_pose=None;self._progress=0.;self._section=0
+            self._section_prefix=0.
         self._linear_brake_key=None
         self._terminal_yaw=False
         self._cusp_yaw=False
@@ -450,6 +469,15 @@ class DwaController:
             choices.append((target,path[i+1+int(fraction>=1.-1e-8):],action))
             choices.extend((path[j],path[j+1:],action) for j in range(i+1,min(i+5,len(path)))
                            if np.linalg.norm(path[j,:2]-target[:2])<=.6)
+            if terminal and len(choices)>1:
+                # Use the same bounded endpoints and prefer one that can be
+                # reached without packing both heading corrections into a short chord.
+                endpoints=np.array([endpoint for endpoint,_,_ in choices])
+                chord=endpoints[:,:2]-start[:2]
+                bearing=np.arctan2(chord[:,1],chord[:,0])+(np.pi if action<0 else 0.)
+                turn=np.maximum(abs(wrap(bearing-start[2])),abs(wrap(endpoints[:,2]-bearing)))
+                order=np.argsort(turn/np.maximum(np.linalg.norm(chord,axis=1),1e-9),kind='stable')
+                choices=[choices[j] for j in order]
         attempts=0
         skipped_alternates=False
         checked_shapes=set()
@@ -497,23 +525,21 @@ class DwaController:
         if model.status=='invalid' or model.status=='missing' and model.config['required']:raise ValueError(model.reason)
         return model,self._near_people.observe(scene,model,now=now)
 
-    def _coarse_clear(self,points,grid,footprint=None,*,per_pose=False):
-        """Definite collision rejection only; success still needs a full sweep."""
-        poses=points[:,1:];c,s=np.cos(poses[:,2]),np.sin(poses[:,2])
+    def _coarse_free_poses(self,poses,grid,footprint=None):
+        """Screen one or more courses; free probes still need a full sweep."""
+        x,y,yaw=np.moveaxis(poses,-1,0)
+        c,s=np.cos(yaw[...,None]),np.sin(yaw[...,None])
         fp=self.geometry.footprint if footprint is None else footprint
-        xy=np.empty((len(poses),len(fp),2))
-        xy[:,:,0]=poses[:,0,None]+c[:,None]*fp[:,0]-s[:,None]*fp[:,1]
-        xy[:,:,1]=poses[:,1,None]+s[:,None]*fp[:,0]+c[:,None]*fp[:,1]
-        ij=np.floor((xy-grid.metadata['origin_xy'])/grid.metadata['resolution']).astype(int)
+        origin_x,origin_y=grid.metadata['origin_xy']
+        resolution=grid.metadata['resolution']
+        col=np.floor((x[...,None]+c*fp[:,0]-s*fp[:,1]-origin_x)/resolution).astype(int)
+        row=np.floor((y[...,None]+s*fp[:,0]+c*fp[:,1]-origin_y)/resolution).astype(int)
         cells=grid.layers['occupancy']
-        shape=np.array(cells.shape)[::-1]
-        if per_pose:
-            in_grid=np.all((ij>=0)&(ij<shape),axis=-1)
-            inside=ij[in_grid]
-            free=np.zeros_like(in_grid)
-            free[in_grid]=cells[inside[:,1],inside[:,0]]==0
-            return free.all(axis=1)
-        return bool((ij>=0).all() and (ij<shape).all() and not np.any(cells[ij[:,:,1],ij[:,:,0]]!=0))
+        rows,cols=cells.shape
+        in_grid=(col>=0)&(col<cols)&(row>=0)&(row<rows)
+        free=np.zeros_like(in_grid)
+        free[in_grid]=cells[row[in_grid],col[in_grid]]==0
+        return free.all(axis=-1)
 
     def risk_times(self, duration=None):
         horizon=self.settings['people_risk_horizon_s']
@@ -654,15 +680,24 @@ class DwaController:
                     budget=CertificationBudget(min(began+self.settings['max_compute_s'],
                         certification_start+self.settings['certification_budget_s']),self.settings['certification_max_checks'])
 
-            def sweep(poses,margin,work_budget=None):
-                work=budget if work_budget is None else work_budget
-                if sweep_hits_segments(keepout,self.geometry,poses,margin):
+            def sweep(poses,margin,*,cpu_only=False):
+                search_issue=None
+                if request.get('search_bounds') is not None:
+                    from navigation.search import bounds_status
+                    search_issue=bounds_status(request,scene,self.asset,self.planning,poses,
+                        margin=max(0.,margin-self.planning['safety_margin_m']),geometry=self.geometry)
+                if search_issue:
+                    check=dict(status='outside_search_bounds',reason=search_issue)
+                elif sweep_hits_segments(keepout,self.geometry,poses,margin):
                     check=dict(status='occupied')
+                elif cpu_only:
+                    check=swept_check(grid,self.geometry,poses,margin,self.safety_settings['max_sweep_samples'],
+                        prefix=False,budget=budget,polygon_check=prediction_view.check)
                 else:
                     check=self.sweep.check(grid,self.geometry,poses,margin,self.safety_settings['max_sweep_samples'],
-                        binding=binding,budget=work,polygon_check=prediction_view.check)
+                        binding=binding,budget=budget,polygon_check=prediction_view.check)
                 _record_sweep(certification, check)
-                if work_budget is None and not budget.check():raise ValueError(budget.reason)
+                if not budget.check():raise ValueError(budget.reason)
                 return check
 
             changed=(reference['context_binding'],reference['result']['result_binding'])!=self._path_key
@@ -771,7 +806,9 @@ class DwaController:
                 ensure_budget()
                 try:
                     dense,padding=interpolate_se2(candidate,grid.metadata['resolution'],self.safety_settings['max_sweep_samples'])
-                    return sweep(dense,join_margin+padding)['status']
+                    # A single interval can use the exact host sweep without waiting for CUDA.
+                    cpu_only=self.sweep.backend=='cuda' and len(dense)==2
+                    return sweep(dense,join_margin+padding,cpu_only=cpu_only)['status']
                 except ValueError as error:
                     join_budget_failed=budget.reason is not None or str(error)=='trajectory_sampling_budget_exceeded'
                     raise
@@ -878,16 +915,22 @@ class DwaController:
                         scoring_path[-1,2]=start[2]+np.clip(error,-np.pi/2,np.pi/2)
                 tolerance=cusp_tolerance if cusp_stop and abs(action)==2 else yaw_tol
                 if joined in ('recertified_terminal_rotation','recertified_cusp_rotation'):tolerance/=2
-                limit,angular_targets=_rotation_targets(error,tolerance,initial,self.motion,horizon,braking_lookahead)
+                stopped_angular=self.goal_settings['stopped_angular_rps']
+                limit,angular_targets=_rotation_targets(error,tolerance,initial,self.motion,horizon,braking_lookahead,
+                    stopped_angular=stopped_angular)
                 rotation_scoring=(error,tolerance) if angular_targets else None
                 approach_brake=abs(error)<=tolerance+np.max(np.sign(error)*stop_travel[:,1])
                 target_w=np.sign(error)*limit
                 low=np.array([0.,max(-limit,reachable_low[1])])
                 high=np.array([0.,min(limit,reachable_high[1])])
                 choices=[np.zeros(2)];speed_limits=dict(angular_approach=float(limit))
-                # Arrive at the pivot and brake translation before rotating.
+                # Starting a pivot still requires translation to stop. During
+                # an established pivot, bounded longitudinal drift can retain
+                # zero-linear targets; the rollout includes that measured drift.
                 translation_pending=pending is not None and actual_pending[0]!=0.
-                if not (observed_translation or translation_pending) and linear_stopped:
+                continuing_pivot=(self.previous is not None and self.previous[0]==0. and
+                    self.previous[1]*error>0. and np.sign(error)*initial[1]>stopped_angular)
+                if linear_stopped and not translation_pending and (not observed_translation or continuing_pivot):
                     if high[1]>=low[1]:
                         choices.extend(np.array([0.,w]) for w in np.linspace(low[1],high[1],self.settings['angular_samples']))
                         choices.append(np.array([0.,np.clip(target_w,low[1],high[1])]))
@@ -998,7 +1041,6 @@ class DwaController:
                 high=np.minimum([speed if gear>0 else 0.,angular_limit],reachable_high)
                 # A zero target is a braking action, not an instantaneous zero state.
                 choices=[np.zeros(2)]
-                stationary_start=False
                 if direction_blocked:
                     stationary=bool(feedback.get('stationary_evidence'))
                     # Short-window progress can support a minimum target. It
@@ -1008,25 +1050,37 @@ class DwaController:
                         (section_handoff and stationary))
                     drift=feedback.get('progress_before_bounded_drift') or {}
                     continue_after_drift=(drift.get('direction')==gear and adoption!='new_route' and not advanced and
-                        self.previous is not None and gear*self.previous[0]>0. and
+                        ((self.previous is not None and gear*self.previous[0]>0.) or
+                         (pending is not None and gear*actual_pending[0]>0.)) and
                         not ((stop or cusp_stop) and distance_left<=self.settings['lookahead_m']))
                     # Retain the signed initial velocity and evaluate only the
                     # minimum translation target when the speed sign is uncertain.
                     matching_motion=(recent_direction==gear or (recent_direction!=-gear and pending is not None
                         and actual_pending[0]*gear>0. and start_supported))
                     continuing_translation=(not at_cusp and (continue_after_drift or (linear_stopped and matching_motion)))
-                    if (minimum and measured_speed<0. and (stopped or continuing_translation) and (start_supported or continue_after_drift) and
-                            not (opposite_evidence or opposite_pending)):
-                        stationary_start=stationary
-                        if speed>=minimum_speed:
+                    if minimum and measured_speed<0. and not opposite_pending and speed>=minimum_speed:
+                        ordinary_start=(not opposite_evidence and (stopped or continuing_translation)
+                                        and (start_supported or continue_after_drift))
+                        if ordinary_start:
                             choices.append(np.array([gear*minimum_speed,0.]))
                             if continue_after_drift:
                                 bounded_drift=drift
-                            # A stationary estimate also supports the original
-                            # minimum turn at the starting speed.
+                            # A bounded excursion may continue the same bend
+                            # while the rollout still starts at the signed speed.
                             turn_sign=np.sign(gear*curvature)
-                            if stationary_start and turn_sign:
+                            prior_turn=actual_pending[1] if pending is not None else (
+                                self.previous[1] if self.previous is not None else 0.)
+                            continuing_turn=continue_after_drift and prior_turn*turn_sign>0.
+                            if (stationary or continuing_turn) and turn_sign:
                                 choices.append(np.array([gear*minimum_speed,turn_sign*minimum['angular_rps']]))
+                        elif (gear>0 and request.get('completion_policy')=='continuous' and
+                                not (at_cusp or cusp_stop or approach_brake)):
+                            reverse_travel=feedback.get('bounded_reverse_travel_m',0.)
+                            if 0.<reverse_travel<=self.goal_settings['follow_restart_reverse_span_m']:
+                                # Compare a minimum forward target with braking.
+                                # The rollout starts with the measured reverse velocity.
+                                choices.append(np.array([minimum_speed,0.]))
+                                out['follow_restart_reverse_travel_m']=reverse_travel
                 elif initial[0]*gear>=0 and np.all(high>=low):
                     choices.extend([np.array([v,w]) for v in np.linspace(low[0],high[0],self.settings['linear_samples'])
                         for w in np.linspace(low[1],high[1],self.settings['angular_samples'])])
@@ -1079,8 +1133,11 @@ class DwaController:
                 # The rollout, not the command sampling step, limits its achieved acceleration.
                 settled_start=linear_stopped and bool(feedback.get('stationary_evidence'))
                 same_direction_target=(pending is not None and gear*actual_pending[0]>0.)
+                continuing_start=(minimum is not None and curved_reference and not (advanced or at_cusp) and
+                    adoption!='new_route' and self.previous is not None and gear*self.previous[0]>0. and
+                    (recent_direction==gear or (gear>0 and feedback.get('forward_start_evidence') is True)))
                 response_ready=(motion_confirmed or (minimum and not direction_blocked and
-                                (settled_start or same_direction_target)))
+                                (settled_start or same_direction_target or continuing_start)))
                 if response_ready and not approach_brake:
                     far_speed=min(speed,max(minimum_speed,measured_speed+accel_rate*horizon))
                     prediction_target=float(gear*far_speed)
@@ -1095,6 +1152,12 @@ class DwaController:
                     if len(curve)==len(length) and not ((stop or cusp_stop) and distance_left<=preview_distance):
                         transition=_turn_entry(arc,signed_curve,progress,far_speed,initial[1],self.motion,
                             horizon,dt,yaw_tol/2.)
+                    preview_end=min(arc[-1],progress+far_speed*horizon)
+                    ahead_turn=0.
+                    unwrapped_yaw=None
+                    if curved_reference and preview_end>progress and not ((stop or cusp_stop) and distance_left<=preview_distance):
+                        unwrapped_yaw=np.unwrap(path[:,2])
+                        ahead_turn=float(np.diff(np.interp([progress,preview_end],arc,unwrapped_yaw))[0])/(preview_end-progress)
                     if transition is not None:
                         turn,entry_speed,*_=transition
                         slower=max(minimum_speed,entry_speed)
@@ -1120,6 +1183,8 @@ class DwaController:
                         if lower>upper:continue
                         if target_speed==far_speed:prediction_angles=[float(lower),float(upper)]
                         turn=target_v*curvature
+                        if ahead_turn*turn>=0. and abs(ahead_turn*target_speed)>abs(turn) and not round_turn_to_zero:
+                            turn=ahead_turn*target_speed
                         # The predicted rate may still be below the first effective
                         # nonzero setpoint. Retain that command while the rollout
                         # checks the slower, physically reachable response.
@@ -1142,6 +1207,15 @@ class DwaController:
                                     key=lambda choice:abs(choice-turn),default=angular)
                             prediction_targets.append(np.round([target_v,angular],12))
                             if angular!=0. and 0. in turns:prediction_targets.append(np.round([target_v,0.],12))
+                        if unwrapped_yaw is not None and not round_turn_to_zero and motion_confirmed:
+                            # Try correcting the present yaw lag while still
+                            # moving. Using only curvature times speed leaves
+                            # the minimum-speed sample with the tightest turn.
+                            end=min(arc[-1],progress+target_speed*horizon)
+                            yaw_error=wrap(np.interp(end,arc,unwrapped_yaw)-start[2])
+                            correction=bound_target([target_v,np.clip(yaw_error/horizon,-limit,limit)],self.motion)
+                            if abs(correction[1])>=minimum_w and abs(correction[1]-turn)>1e-9:
+                                prediction_targets.insert(0,np.round(correction,12))
             choices=np.unique(np.round(choices,12),axis=0)
             if minimum:
                 v,w=choices[:,0],choices[:,1]
@@ -1316,7 +1390,8 @@ class DwaController:
                 _, courses, exit_rates=timed.roll(paces,choices)
                 near=timed.near_steps+1
                 continuation_clear=np.zeros(len(courses),bool)
-                nearby_candidates=[]
+                nearby_clear=self._coarse_free_poses(courses[:,:near],screening_grid).all(axis=1)
+                nearby_candidates=np.flatnonzero(nearby_clear).tolist()
                 resolution=grid.metadata['resolution']
                 footprint=self.geometry.footprint
                 edge=np.roll(footprint,-1,axis=0)-footprint
@@ -1324,40 +1399,40 @@ class DwaController:
                 boundary=(footprint[:,None,:]+edge[:,None,:]*np.linspace(0.,1.,divisions,endpoint=False)[None,:,None])
                 probes=np.vstack((boundary.reshape(-1,2),np.mean(footprint,axis=0)))
                 wall_cost=np.zeros(len(courses))
-                score_side_clearance=span>0. and timed.detour_bounds is not None
-                if score_side_clearance:
+                for j in nearby_candidates:
+                    dense,error=interpolate_se2(courses[j,near-1:],resolution,self.safety_settings['max_sweep_samples'])
+                    continuation_clear[j]=(self._coarse_free_poses(dense,grid,probes).all()
+                        and not sweep_hits_segments(keepout,self.geometry,dense,join_margin+error))
+                if span>0. and timed.detour_bounds is not None and continuation_clear.any():
                     # Probe a narrow margin outside each oriented body edge, using
                     # the existing occupancy map instead of deriving a distance map.
                     orientation=np.sign(np.sum(footprint[:,0]*edge[:,1]-footprint[:,1]*edge[:,0]))
                     normal=orientation*np.c_[edge[:,1],-edge[:,0]]/np.linalg.norm(edge,axis=1)[:,None]
                     margin=max(join_margin,resolution)+resolution
                     border=(boundary+margin*normal[:,None,:]).reshape(-1,2)
-                for j,course in enumerate(courses):
-                    points=np.c_[timed.time,course]
-                    if not self._coarse_clear(points[:near],screening_grid):
-                        continue
-                    nearby_candidates.append((j,points[:near].copy()))
-                    dense,error=interpolate_se2(course[near-1:],resolution,self.safety_settings['max_sweep_samples'])
-                    continuation_clear[j]=(self._coarse_clear(np.c_[np.zeros(len(dense)),dense],grid,probes)
-                        and not sweep_hits_segments(keepout,self.geometry,dense,join_margin+error))
-                    if score_side_clearance and continuation_clear[j]:
-                        clear=self._coarse_clear(points,screening_grid,border,per_pose=True)
-                        wall_cost[j]=self.settings['clearance_weight']/margin * (1.-clear.mean())
-                ranking_people=risk_model.near_path(courses[:,:,:2].reshape(-1,2),now,now+risk_time[-1],
-                                               self.geometry.radius,include_risk=True)
-                scores,clear_scores=timed.scores(paces,choices,courses,ranking_people,model,groups,self.geometry,
-                    now,join_margin+dynamic.get('projection_margin_m',0.),previous_pace,
-                    initial if self.previous is None else self.previous,continuation_clear)
+                    clear=self._coarse_free_poses(courses[continuation_clear],screening_grid,border)
+                    wall_cost[continuation_clear]=self.settings['clearance_weight']/margin * (1.-clear.mean(axis=1))
                 rejected=len(courses)-len(nearby_candidates)
                 rejects={'coarse_obstacle_or_unknown':rejected} if rejected else {}
                 results=[]
-                for j,points in nearby_candidates:
-                    penalty=wall_cost[j] if continuation_clear[j] else 6.
-                    results.append((float(scores[j])+penalty,j,points))
-                    baseline[j]=float(clear_scores[j])+penalty
+                if nearby_candidates:
+                    # Keep the same track selection and score only the surviving courses.
+                    ranking_people=risk_model.near_path(courses[:,:,:2].reshape(-1,2),now,now+risk_time[-1],
+                                                       self.geometry.radius,include_risk=True)
+                    selection=nearby_candidates if rejected else slice(None)
+                    ranked_paces=[paces[j] for j in nearby_candidates] if rejected else paces
+                    scores,clear_scores=timed.scores(ranked_paces,choices[selection],courses[selection],
+                        ranking_people,model,groups,self.geometry,now,
+                        join_margin+dynamic.get('projection_margin_m',0.),previous_pace,
+                        initial if self.previous is None else self.previous,continuation_clear[selection])
+                    for j,score,clear_score in zip(nearby_candidates,scores,clear_scores):
+                        points=np.c_[timed.time[:near],courses[j,:near]]
+                        penalty=wall_cost[j] if continuation_clear[j] else 6.
+                        results.append((float(score)+penalty,j,points))
+                        baseline[j]=float(clear_score)+penalty
                 if self.device_batch is not None:
                     self.device_batch.prepare_geometry(scene,grid,dynamic)
-            elif self.device_batch is None or short_people is not None:
+            elif self.device_batch is None or not self.device_batch.ranking_enabled or short_people is not None:
                 # Shared current-state propagation; candidate arrays remain bounded.
                 n=max(2,int(np.ceil(self.settings['prediction_s']/self.settings['sample_s'])))
                 step=self.settings['prediction_s']/n;poses=np.empty((n+1,len(choices),3));poses[0]=start
@@ -1369,31 +1444,43 @@ class DwaController:
                 times=np.linspace(0.,self.settings['prediction_s'],n+1)
                 results=[];rejects={}
                 clearance=screening_grid.layers.get('clearance')
-                for j,desired in enumerate(choices):
-                    points=np.c_[times,poses[:,j]]
-                    reason=None if self._coarse_clear(points,screening_grid) else 'coarse_obstacle_or_unknown'
-                    if reason:
-                        rejects[reason]=rejects.get(reason,0)+1;continue
+                courses=poses.transpose(1,0,2)
+                clear=self._coarse_free_poses(courses,screening_grid).all(axis=1)
+                nearby_candidates=np.flatnonzero(clear).tolist()
+                if nearby_candidates:
+                    selection=nearby_candidates if len(nearby_candidates)<len(choices) else slice(None)
+                    feasible=courses[selection]
+                    xy=feasible[:,:,:2]
+                    speed_change=choices[selection]-(initial if self.previous is None else self.previous)
                     if rotation_mode:
-                        projected=np.zeros(len(points));offset=np.linalg.norm(points[:,1:3]-path[0,:2],axis=1)
-                    else:projected,offset,total=project_progress(points[:,1:3],path,prepared)
-                    end=points[-1,1:]
-                    ref_yaw=scoring_path[-1,2] if rotation_mode else np.interp(projected[-1],arc,np.unwrap(path[:,2]))
-                    heading_error=wrap(ref_yaw-end[2])
-                    score=(self.settings['path_weight']*float(np.mean(offset)+offset[-1])-
-                        progress_weight*float(projected[-1]-progress)+self.settings['heading_weight']*abs(heading_error)+
-                        self.settings['change_weight']*float(np.linalg.norm(desired-(initial if self.previous is None else self.previous))))
+                        end_progress=0.
+                        offset=np.linalg.norm(xy-path[0,:2],axis=2)
+                        ref_yaw=scoring_path[-1,2]
+                    else:
+                        projected,offset,_=project_progress(xy.reshape(-1,2),path,prepared)
+                        end_progress=projected.reshape(xy.shape[:2])[:,-1]
+                        offset=offset.reshape(xy.shape[:2])
+                        ref_yaw=np.interp(end_progress,arc,np.unwrap(path[:,2]))
+                    ends=feasible[:,-1]
+                    heading_error=wrap(ref_yaw-ends[:,2])
+                    scores=(self.settings['path_weight']*(offset.mean(axis=1)+offset[:,-1])-
+                        progress_weight*(end_progress-progress)+self.settings['heading_weight']*abs(heading_error)+
+                        self.settings['change_weight']*np.linalg.norm(speed_change,axis=1))
                     # Use supplied clearance only as a soft preference, never a certificate.
                     if clearance is not None:
-                        ij=np.floor((end[:2]-grid.metadata['origin_xy'])/grid.metadata['resolution']).astype(int)
-                        if 0<=ij[1]<clearance.shape[0] and 0<=ij[0]<clearance.shape[1]:
-                            c=clearance[ij[1],ij[0]]
-                            if np.isfinite(c):score+=self.settings['clearance_weight']/max(.1,float(c))
-                    results.append((score,j,points))
+                        x,y=np.floor((ends[:,:2]-grid.metadata['origin_xy'])/grid.metadata['resolution']).astype(int).T
+                        inside=np.flatnonzero((0<=y)&(y<clearance.shape[0])&(0<=x)&(x<clearance.shape[1]))
+                        distances=clearance[y[inside],x[inside]].astype(float)
+                        finite=np.isfinite(distances)
+                        scores[inside[finite]]+=self.settings['clearance_weight']/np.maximum(.1,distances[finite])
+                    results=[(float(score),j,np.c_[times,courses[j]]) for j,score in zip(nearby_candidates,scores)]
+                rejected=len(choices)-len(results)
+                if rejected:rejects['coarse_obstacle_or_unknown']=rejected
                 if short_people is not None and results:
-                    scores=short_social_cost(poses.transpose(1,0,2),times,model,short_people,groups,self.geometry,now)
+                    selection=nearby_candidates if rejected else slice(None)
+                    scores=short_social_cost(courses[selection],times,model,short_people,groups,self.geometry,now)
                     baseline={j:score for score,j,_ in results}
-                    results=[(score+scores[j],j,points) for score,j,points in results]
+                    results=[(score+cost,j,points) for (score,j,points),cost in zip(results,scores)]
                     out['trajectory_ranking']='shared_short_people_cpu'
                 if self.device_batch is not None:
                     self.device_batch.prepare_geometry(scene,grid,dynamic)
@@ -1408,21 +1495,23 @@ class DwaController:
             extra_cost=np.zeros(len(choices))
             if rotation_scoring is not None and len(choices)>1:
                 error,tolerance=rotation_scoring
-                extra_cost+=_rotation_continuation_cost(choices,error,tolerance,initial,self.motion,self.settings)
+                extra_cost+=_rotation_continuation_cost(choices,error,tolerance,initial,self.motion,self.settings,
+                    stopped_angular)
             turn_cost=None
             if timed is None and transition is not None and not (at_goal or approach_brake) and len(choices)>1:
                 turn_cost=_turn_entry_cost(start,initial,choices,self.motion,path,prepared,signed_curve,
                     progress,transition,far_speed,minimum_speed,gear,self.settings)
                 extra_cost+=turn_cost
             steering_cost = None
-            if timed is None and gear != 0 and self.previous is not None and gear * self.previous[0] > 0. and self.previous[1] != 0.:
+            if (gear!=0 and (timed is None or transition is not None) and self.previous is not None and
+                    gear*self.previous[0]>0. and self.previous[1]!=0.):
                 steering_cost = _steering_continuity_cost(choices, self.previous, curvature, dt, self.settings)
                 extra_cost+=steering_cost
             if terminal_pose and len(choices)>1:
                 if terminal_heading_error is None:
                     if timed is not None:
                         ends=advance(courses[:,near-1],exit_rates,stopping_time(exit_rates,self.motion)/2)
-                    elif self.device_batch is None or short_people is not None:
+                    elif exit_rates is not None:
                         ends=advance(poses[-1],current,stopping_time(current,self.motion)/2)
                     else:
                         ends,_,_,rates,_=_terminal_rollout(start,initial,choices,self.motion,
@@ -1516,7 +1605,7 @@ class DwaController:
                 dense,err=interpolate_se2(checked_points[:,1:],grid.metadata['resolution'],self.safety_settings['max_sweep_samples'])
                 margin=self.planning['safety_margin_m']+err+motion_uncertainty_margin(feedback,self.geometry,float(checked_points[-1,0]))
                 check=sweep(dense,margin)
-                reason=None if check['status']=='free' else 'sweep_'+check['status']
+                reason=None if check['status']=='free' else check.get('reason','sweep_'+check['status'])
                 prediction=None
                 if reason is None:
                     person_points=checked_points
@@ -1568,10 +1657,14 @@ class DwaController:
             if not yielded and baseline and not np.any(np.abs(desired)>1e-9):
                 unblocked=min((k for k in baseline if k not in rejected_indices),key=baseline.__getitem__)
                 yielded=bool(np.any(np.abs(choices[unblocked])>1e-9) and baseline[unblocked]<baseline[j]-1e-9)
-            # The temporary connector starts at the measured pose. Once stopped,
-            # staying there can win every cycle even though the goal is elsewhere.
+            # Replan a temporary connector that keeps ranking a stop first.
+            # For translation with usable moving candidates, start the search
+            # during deceleration if there is no active pedestrian scoring.
             same_action=adoption!='new_route' and not advanced
-            if (joined in ('translation_connection','rotation_anchor_connection') and same_action and stopped and
+            replan_during_braking=(joined=='translation_connection' and timed is None and short_people is None and
+                                   not holding_view and bool(np.any(choices[:,0])))
+            if (joined in ('translation_connection','rotation_anchor_connection') and same_action and
+                    (stopped or replan_during_braking) and
                     not (at_goal or approach_brake or yielded or rejects) and not np.any(desired) and
                     self.previous is not None and not np.any(self.previous)):
                 raise ValueError('reference_join_stalled_at_rest')

@@ -210,11 +210,11 @@ def _earlier_longitudinal_motion(rows, boundary, selected, poses, steps, geometr
     """Extend direction evidence across continuous history without changing the velocity window."""
     latest = selected[-1]['stamp_s']
     reverse_tolerance = config['reverse_tolerance_mps']
-    noise_span = config['stationary_position_span_m']
+    noise_span = config.get('pose_position_noise_m', config['stationary_position_span_m'])
     required_span = max(config['state_window_s'], noise_span / reverse_tolerance)
     earlier = _continuous_history_before(rows, boundary, selected, config['state_max_gap_s'], required_span)
     if not earlier:
-        return {}, False, False
+        return {}, False, 0.
     times = np.array([row['stamp_s'] for row in earlier] + [selected[0]['stamp_s']])
     earlier_poses = [geometry.measured_pose(row) for row in earlier]
     earlier_dt = np.diff(times)
@@ -236,13 +236,14 @@ def _earlier_longitudinal_motion(rows, boundary, selected, poses, steps, geometr
     # recent slowdown exceeds the configured reverse velocity tolerance.
     historical_rate = net_reverse / available_span
     ongoing = historical_rate <= recent_reverse_rate + min(recent_reverse_rate, reverse_tolerance)
-    proven = bool(np.any((net_reverse > noise_span) & ongoing & since_pause))
+    ongoing_reverse = float(np.max(net_reverse[ongoing & since_pause], initial=0.))
     provenance = dict(direction_source_binding=fingerprint([*earlier, *selected]),
                       direction_window_s=[float(times[0]), float(latest)])
-    return provenance, available_span[0] >= required_span, proven
+    return provenance, available_span[0] >= required_span, ongoing_reverse
 
 
-def _longitudinal_direction_evidence(rates, dt, config, *, stationary, rows, boundary, selected, poses, geometry):
+def _longitudinal_direction_evidence(rates, dt, config, *, stationary, rows, boundary, selected, poses, geometry,
+                                     follow_restart_reverse_span_m=0.):
     """Distinguish bounded sign changes from coherent longitudinal travel."""
     if len(dt) < 2 or dt.sum() < config['stationary_min_window_s'] - 1e-7:
         return {}
@@ -251,7 +252,7 @@ def _longitudinal_direction_evidence(rates, dt, config, *, stationary, rows, bou
     steps[np.abs(steps) < 1e-9] = 0.
     displacement = np.r_[0., np.cumsum(steps)]
     backward_drawdown = float(np.max(np.maximum.accumulate(displacement) - displacement))
-    noise_span = config['stationary_position_span_m']
+    noise_span = config.get('pose_position_noise_m', config['stationary_position_span_m'])
     forward_travel = float(np.maximum(steps, 0.).sum())
     backward_travel = float(-np.minimum(steps, 0.).sum())
     quiet_displacement = config['reverse_tolerance_mps'] * dt.sum()
@@ -271,16 +272,21 @@ def _longitudinal_direction_evidence(rates, dt, config, *, stationary, rows, bou
     # higher forward target based on mixed-direction measurements.
     forward_recovered=(recent.get('recent_longitudinal_direction')==1 and steps[-1]>0.
         and displacement[-1]-displacement.min()>noise_span)
-    if backward_drawdown > noise_span and not forward_recovered:
-        return dict(recent, reverse_motion_evidence=True)
+    reverse_drawdown = backward_drawdown > noise_span and not forward_recovered
+    follow_restart = longitudinal and 0. < backward_travel <= follow_restart_reverse_span_m
     provenance = {}
     sufficient_history = False
-    if backward_travel > forward_travel:
-        provenance, sufficient_history, proven = _earlier_longitudinal_motion(
+    ongoing_reverse = 0.
+    if backward_travel > forward_travel and (not reverse_drawdown or follow_restart):
+        provenance, sufficient_history, ongoing_reverse = _earlier_longitudinal_motion(
             rows, boundary, selected, poses, steps, geometry, config)
-        recent.update(provenance)
-        if proven and not forward_recovered:
-            return dict(recent, reverse_motion_evidence=True)
+        if not reverse_drawdown:
+            recent.update(provenance)
+    if (follow_restart and ongoing_reverse <= follow_restart_reverse_span_m and
+            (sufficient_history or backward_travel <= forward_travel or backward_drawdown <= quiet_displacement)):
+        recent['bounded_reverse_travel_m'] = backward_travel
+    if reverse_drawdown or (ongoing_reverse > noise_span and not forward_recovered):
+        return dict(recent, reverse_motion_evidence=True)
     # A mixed-sign window needs forward recovery of at least half its backward
     # travel. A lone positive sign amidst sustained displacement is insufficient.
     if not longitudinal:
@@ -297,10 +303,8 @@ def _longitudinal_direction_evidence(rates, dt, config, *, stationary, rows, bou
 def _progress_before_bounded_drift(rows, boundary, selected, poses, rates, dt, velocity, geometry, config):
     """Require sustained signed travel immediately before a small opposing excursion."""
     v = velocity[0]
-    noise_span = config['stationary_position_span_m']
-    drift_speed = noise_span / config['stationary_min_window_s']
-    if (v == 0. or abs(v) > max(config['stationary_max_linear_mps'], drift_speed) or
-            dt.sum() < config['stationary_min_window_s'] - 1e-7):
+    noise_span = config.get('pose_position_noise_m', config['stationary_position_span_m'])
+    if v == 0. or dt.sum() < config['stationary_min_window_s'] - 1e-7:
         return None
     direction = -1 if v > 0. else 1
     signed_rates = direction * rates[:, 0]
@@ -348,7 +352,7 @@ def _progress_before_bounded_drift(rows, boundary, selected, poses, rates, dt, v
                 source_binding=fingerprint(evidence))
 
 
-def estimate_motion(rows,scene,geometry,config,*,continuation_evidence=False):
+def estimate_motion(rows,scene,geometry,config,*,continuation_evidence=False,follow_restart_reverse_span_m=0.):
     """Past-only median interval twists; an invalid boundary ends the usable history."""
     cutoff=scene.record['as_of'];key=identity(scene);selected=[];reason='insufficient_pose_history'
     boundary = len(rows)
@@ -374,8 +378,9 @@ def estimate_motion(rows,scene,geometry,config,*,continuation_evidence=False):
                                config.get('execution_max_reverse_speed_mps', 0.))
             planar = np.hypot(longitudinal, config['max_initial_lateral_mps'])
             angular = max(ratio * config['max_angular_rps'], config.get('execution_max_angular_rps', 0.))
+            position_noise = config.get('pose_position_noise_m', config['stationary_position_span_m'])
             if (np.any(np.linalg.norm(np.diff(poses[:, :2], axis=0), axis=1) >
-                       planar * dt + 2. * config['stationary_position_span_m']) or
+                       planar * dt + 2. * position_noise) or
                     np.any(abs(rates[:, 2]) * dt > angular * dt + 2. * config['stationary_yaw_span_rad'])):
                 return dict(status='unavailable', reason='pose_history_jump', local_identity=key,
                             clock_domain=scene.record['clock_domain'])
@@ -392,7 +397,8 @@ def estimate_motion(rows,scene,geometry,config,*,continuation_evidence=False):
                     position_span<=config['stationary_position_span_m'] and yaw_span<=config['stationary_yaw_span_rad'] and
                     linear<=config['stationary_max_linear_mps'] and angular<=config['stationary_max_angular_rps'])
             result.update(_longitudinal_direction_evidence(rates, dt, config, stationary=stationary,
-                rows=rows, boundary=boundary, selected=selected, poses=poses, geometry=geometry))
+                rows=rows, boundary=boundary, selected=selected, poses=poses, geometry=geometry,
+                follow_restart_reverse_span_m=follow_restart_reverse_span_m if velocity[0]<0. else 0.))
             if (continuation_evidence and not stationary and
                     not (result.get('forward_motion_evidence') or result.get('reverse_motion_evidence'))):
                 progress = _progress_before_bounded_drift(rows, boundary, selected, poses, rates, dt, velocity, geometry, config)

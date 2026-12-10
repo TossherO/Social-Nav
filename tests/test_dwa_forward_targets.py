@@ -131,6 +131,23 @@ class DwaForwardTargetTests(unittest.TestCase):
                         else:
                             self.assertEqual(w, 0.)
 
+    def test_bend_start_can_build_speed_and_tolerate_bounded_opposite_drift(self):
+        angles = np.linspace(0., 1.2, 12)
+        self.use_path(np.c_[2. + np.sin(angles), 3. - np.cos(angles), angles].tolist())
+        self.command([.06, .015], forward_motion_evidence=True)
+        self.controller.previous = np.array([.10, .20])
+
+        drift = dict(direction=1, travel_m=.045, opposing_travel_m=.006)
+        resumed = self.command([-.04, 0.], progress_before_bounded_drift=drift)
+        self.assertEqual(resumed['sampling']['initial'][0], -.04)
+        self.assertIn([.10, .20], resumed['sampling']['choices'])
+        self.assertLessEqual(max(v for v,_ in resumed['sampling']['choices']), .10)
+
+        self.controller.previous = np.array([.10, .20])
+        building = self.command([.015, .015], forward_start_evidence=True)
+        self.assertGreater(building['sampling']['forward_target_max_mps'], .10)
+        self.assertTrue(any(v > .10 and w > 0. for v,w in building['sampling']['choices']))
+
     def test_bend_preview_prefers_rolling_brake_over_full_stop(self):
         motion = dict(self.controller.motion, allow_in_place_rotation=True,
                       max_forward_mps=.80, max_reverse_mps=.30, max_reverse_acceleration_mps2=.15,
@@ -164,6 +181,21 @@ class DwaForwardTargetTests(unittest.TestCase):
                                         dict(fixture.feedback, velocity=measured, **{evidence: True}),
                                         now=10., clock_domain='synthetic', dt=.1)
                     self.assertEqual(checked['state'], 'allowed', checked)
+
+    def test_rolling_arc_can_correct_heading_lag_above_nominal_yaw_target(self):
+        angles = np.linspace(0., 1.25, 18)
+        for sign in (-1, 1):
+            with self.subTest(sign=sign):
+                self.controller.clear()
+                self.use_path(np.c_[2. + np.sin(angles), 2. + sign * (1. - np.cos(angles)),
+                                    sign * angles].tolist())
+                result = self.command([.15, sign * .12], pose=[2., 2. - sign * .02, -sign * .08],
+                                      forward_motion_evidence=True)
+                v, w = result['velocity']
+                angular_bounds = result['sampling']['forward_target_angular_range_rps']
+                self.assertGreater(v, .10)
+                self.assertGreater(sign * w, max(map(abs, angular_bounds)))
+                self.assertLessEqual(abs(w), self.controller.motion['max_angular_rps'])
 
     def test_arc_only_radius_and_stop_limit_bound_forward_targets(self):
         fixture = self.fixture
@@ -358,6 +390,29 @@ class DwaForwardTargetTests(unittest.TestCase):
         result = self.command([-.012, 0.], progress_before_bounded_drift=evidence)
         self.assertEqual(result['sampling']['choices'], [[0., 0.]])
         self.assertNotIn('progress_before_bounded_drift', result)
+
+    def test_follow_restart_with_bounded_reverse_travel_checks_signed_rollout(self):
+        self.fixture.req['completion_policy'] = 'continuous'
+        self.use_path([[2., 2., 0.], [3.4, 2., 0.]])
+        feedback = [-.04, 0.]
+        result = self.command(feedback, bounded_reverse_travel_m=.015, reverse_motion_evidence=True)
+        self.assertEqual(result['velocity'], [.10, 0.])
+        self.assertEqual(result['sampling']['choices'], [[0., 0.], [.10, 0.]])
+        self.assertEqual(result['sampling']['initial'], feedback)
+        points = np.asarray(self.controller.result['trajectory']['points'])
+        self.assertLess(points[1, 1], points[0, 1])
+        self.assertGreater(points[-1, 1], points[0, 1])
+
+        for blockers in ({'bounded_reverse_travel_m': .021},
+                         {'reverse_motion_evidence': True},
+                         {'bounded_reverse_travel_m': .008, 'pending': [-.10, 0.]}):
+            with self.subTest(blockers=blockers):
+                self.controller.clear()
+                self.assertEqual(self.command(feedback, **blockers)['sampling']['choices'], [[0., 0.]])
+        self.fixture.req['completion_policy'] = 'goal'
+        self.use_path([[2., 2., 0.], [3.4, 2., 0.]])
+        self.controller.clear()
+        self.assertEqual(self.command(feedback, bounded_reverse_travel_m=.008)['sampling']['choices'], [[0., 0.]])
 
     def test_bounded_drift_above_stopped_speed_only_adds_straight_minimum_target(self):
         for gear in (1, -1):

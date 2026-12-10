@@ -20,7 +20,7 @@ def _pointer(tensor):
 class DeviceDwaBatch:
     """One control thread owns the workspace and consumes each result before reuse."""
 
-    def __init__(self, *, device='cuda:0', library=None, metrics=None):
+    def __init__(self, *, device='cuda:0', library=None, metrics=None, ranking_enabled=True):
         import torch
 
         self.torch = torch
@@ -28,6 +28,9 @@ class DeviceDwaBatch:
         self.metrics = metrics
         self.snapshot = None
         self._buffers = {}
+        self.ranking_enabled = ranking_enabled
+        if not ranking_enabled:
+            return
 
         root = Path(__file__).resolve().parents[2]
         self.library = Path(

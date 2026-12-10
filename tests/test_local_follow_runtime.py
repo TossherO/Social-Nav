@@ -16,7 +16,6 @@ from decision.osnet.reid import FollowReid
 from decision.vlm.t2.target import reference
 from navigation.planning.footprint import VehicleGeometry
 from navigation.planning.inputs import load_config
-from navigation.search import follow_candidates
 from perception.environment.context import fingerprint
 from perception.environment.layers import load_config as environment_config
 from perception.environment.scene import assemble_scene
@@ -33,7 +32,7 @@ from tests.test_navigation_prediction import track
 
 def frame(stamp, *, ambiguous=False, corrupt=False, lost=False, associated=False,
           box=None, position=None, vehicle=None, occupied=None, predicted=False, generation=0,
-          missing=False, proposal=None, track_generation=None, competitor=None, wrong_appearance=False,
+          missing=False, proposal=None, track_generation=None, competitor=None, competitor_matched=False, wrong_appearance=False,
           rgb_stamp_ns=None, map_id='map-a'):
     people, arrays, association, scene = observation(stamp,generation=generation)
     pixels = arrays['rgb']
@@ -85,7 +84,8 @@ def frame(stamp, *, ambiguous=False, corrupt=False, lost=False, associated=False
         if competitor is not None:
             people['tracks'].append(dict(track(*competitor, id='b', stamp=stamp),
                                          lifecycle_generation=7, state='observed'))
-            association['result']['tracks']['b/g7'] = dict(status='unmatched')
+            association['result']['tracks']['b/g7'] = (
+                dict(status='matched', detection_index=0, rgb_box=box) if competitor_matched else dict(status='unmatched'))
         people['input_fingerprint'] = fingerprint({key: value for key, value in people.items()
                                                     if key != 'input_fingerprint'})
         association['perception_input_fingerprint'] = people['input_fingerprint']
@@ -240,25 +240,24 @@ class LocalFollowRuntimeTests(unittest.TestCase):
         self.assertEqual(self.states[-1]['status'], 'failed')
         self.assertEqual(self.states[-1]['reason'], 'follow_t2_engine mismatch')
 
-    def test_ambiguous_and_missing_pixels_pause_and_require_new_confirmations(self):
+    def test_ambiguous_and_missing_pixels_keep_continuous_3d_track(self):
         self.feed(10.1)
         self.feed(10.2)
         self.feed(10.3, ambiguous=True)
-        self.assertIsNone(self.control.request)
-        self.assertEqual(self.states[-1]['reason'], 'target_region_ambiguous')
-        self.assertTrue(self.pauses)
+        self.assertEqual(self.states[-1]['phase'], 'tracking_3d')
+        self.assertFalse(self.pauses)
         self.feed(10.4)
-        self.assertIsNone(self.control.request)
+        self.assertEqual(self.states[-1]['phase'], 'tracking_3d')
         self.feed(10.5)
         self.assertEqual(self.states[-1]['status'], 'running')
         self.feed(10.6, corrupt=True)
         self.assertIsNotNone(self.control.request)
-        self.assertEqual(self.states[-1]['reason'], 'follow_reid_3d_awaiting_image')
+        self.assertEqual(self.states[-1]['phase'], 'tracking_3d')
         self.assertEqual(self.events[-1]['event'], 'follow_t2_input_unavailable')
         self.feed(10.7)
-        self.assertEqual(self.states[-1]['reason'], 'follow_reid_3d_visual_recheck')
+        self.assertEqual(self.states[-1]['phase'], 'tracking_3d')
         self.feed(10.8)
-        self.assertIsNone(self.states[-1]['reason'])
+        self.assertEqual(self.states[-1]['phase'], 'tracking_3d')
 
     def test_stale_and_cancelled_results_cannot_acquire_owner(self):
         self.feed(10.1)
@@ -335,12 +334,12 @@ class LocalFollowRuntimeTests(unittest.TestCase):
         self.assertEqual(self.control.request['goal'], [3., 2.])
         self.assertGreater(self.control.request['goal_revision'], issued['goal_revision'])
         self.assertGreater(self.control.request['valid_until_s'], issued['valid_until_s'])
-        self.assertEqual(self.states[-1]['reason'], 'follow_reid_3d_awaiting_image')
+        self.assertEqual(self.states[-1]['phase'], 'tracking_3d')
         self.feed(10.4, lost=True, position=[4.8, 2.])
         np.testing.assert_allclose(self.control.request['goal'], [3.3, 2.])
-        self.assertEqual(self.states[-1]['reason'], 'follow_reid_3d_detector_dropout')
+        self.assertEqual(self.states[-1]['phase'], 'tracking_3d')
         self.feed(10.5, lost=True, predicted=True)
-        self.assertIsNone(self.control.request)
+        self.assertEqual(self.states[-1]['phase'], 'approaching_last_goal')
 
     def test_measured_out_of_view_trail_outlives_visual_anchor_and_rechecks_on_return(self):
         self.control.follow.history.seconds = .6
@@ -353,7 +352,7 @@ class LocalFollowRuntimeTests(unittest.TestCase):
         for i in range(1, 13):
             position = [4.+.3*min(i,5), 2.+.3*max(0,i-5)]
             self.feed(round(10.3+.2*i,2), lost=True, proposal=outside, position=position)
-            self.assertEqual(self.states[-1]['reason'], 'follow_reid_3d_out_of_view')
+            self.assertEqual(self.states[-1]['phase'], 'tracking_3d')
             self.assertEqual(self.states[-1]['visual_stamp_ns'], visual['rgb_stamp_ns'])
             self.assertEqual(self.control.request['completion_policy'], 'continuous')
         np.testing.assert_allclose(self.control.request['goal'], [5.5, 2.6])
@@ -362,10 +361,10 @@ class LocalFollowRuntimeTests(unittest.TestCase):
         self.assertFalse(self.pauses)
 
         self.feed(12.8, position=position)
-        self.assertEqual(self.states[-1]['reason'], 'follow_reid_3d_visual_recheck')
+        self.assertEqual(self.states[-1]['phase'], 'tracking_3d')
         self.assertEqual(self.states[-1]['visual_stamp_ns'], visual['rgb_stamp_ns'])
         self.feed(12.9, position=position)
-        self.assertIsNone(self.states[-1]['reason'])
+        self.assertEqual(self.states[-1]['phase'], 'tracking_3d')
         self.assertGreater(self.states[-1]['visual_stamp_ns'], visual['rgb_stamp_ns'])
 
     def test_passage_observer_keeps_measured_track_after_the_visual_history_expires(self):
@@ -382,7 +381,7 @@ class LocalFollowRuntimeTests(unittest.TestCase):
         follow.clear()
         follow.handle=self.handle
         self.control.request=None
-        self.worker.search_factory=Mock(side_effect=AssertionError('passage asked for a recovery goal'))
+        self.worker.observation_factory=Mock(side_effect=AssertionError('local passage invoked the VLM'))
         for i in range(1,26):
             now=round(10.2+.2*i,2)
             current=self.feed(now,apply=False,associated=True,lost=True,
@@ -391,7 +390,6 @@ class LocalFollowRuntimeTests(unittest.TestCase):
             evidence=self.worker.poll()['local']
             passage.accept_observation(evidence,follow,current,now)
             self.assertTrue(passage.continuous)
-            self.assertIsNone(evidence['selected'])
             self.assertIsNone(self.control.request)
         self.assertNotIn(original['scene_binding'],[row['scene_binding'] for row in follow.history.rows])
         proof=passage.measured_resume()
@@ -400,9 +398,9 @@ class LocalFollowRuntimeTests(unittest.TestCase):
         follow.resume_measured_passage(resumed,proof,current,now=now)
         action=follow.update_reid(current,now=now)
         self.assertEqual(action['request']['request_id'],'new-call')
-        self.assertEqual(action['reason'],'follow_reid_3d_out_of_view')
+        self.assertEqual(action['phase'],'tracking_3d')
         self.assertEqual(follow.reid_last_evidence,original)
-        self.worker.search_factory.assert_not_called()
+        self.worker.observation_factory.assert_not_called()
 
     def test_passage_observer_cannot_reacquire_a_broken_continuity_proof(self):
         self.feed(10.1, associated=True)
@@ -436,7 +434,7 @@ class LocalFollowRuntimeTests(unittest.TestCase):
         current=self.feed(10.3,apply=False,associated=True)
         evidence=self.worker.poll()['local']
         self.assertEqual(evidence['decision']['status'],'same')
-        evidence['loss']['state']='occluded'
+        evidence['camera_state']='conflict'
         evidence.pop('binding')
         evidence['binding']=fingerprint(evidence)
         passage.verify_measured(follow,current,10.3)
@@ -506,38 +504,17 @@ class LocalFollowRuntimeTests(unittest.TestCase):
         passage.retire_motion(checked['goal_revision'])
         self.assertGreater(passage.bind_motion(renewed,0)['goal_revision'],checked['goal_revision'])
 
-    def test_fresh_rgb_with_persistent_in_view_dropout_stops_even_with_3d_updates(self):
+    def test_persistent_rgb_dropout_and_silence_keep_measured_tracking(self):
         self.feed(10.1)
         self.feed(10.2)
-        self.feed(10.4, position=[4.4, 2.], box=[0., 5., 22., 45.])
-        for i in range(1, 11):
-            self.feed(round(10.4+.2*i,2), lost=True, position=[4.4+.1*i,2.])
-            if i<=3:
-                self.assertEqual(self.states[-1]['reason'], 'follow_reid_3d_detector_dropout')
-            else:
-                self.assertIsNone(self.control.request)
-                self.assertIsNone(self.control.follow_search_choice)
-        self.assertEqual(self.states[-1]['reason'], 'follow_reid_track_still_observed')
-
-    def test_no_rgb_submission_or_repeated_source_cannot_renew_camera_expiry(self):
-        self.feed(10.1)
-        self.feed(10.2)
-        outside = dict(visibility='outside')
-        self.feed(10.4, lost=True, proposal=outside, position=[4.4,2.])
-        visual = self.states[-1]['visual_stamp_ns']
-        self.feed(10.5, lost=True, proposal=outside, position=[4.5,2.], rgb_stamp_ns=10_380_000_000)
-        for i in range(6, 13):
-            self.feed(10.+.1*i, submit=False, position=[4.+.1*i, 2.])
-            if i<=11:
-                self.assertIsNotNone(self.control.request)
-                self.assertLessEqual(self.control.request['valid_until_s'], 11.13)
-                self.assertEqual(self.states[-1]['visual_stamp_ns'], visual)
-        self.assertIsNone(self.control.request)
-        self.assertEqual(self.states[-1]['reason'], 'follow_reid_camera_or_detection_expired')
-        self.feed(11.3, position=[5.3,2.])
-        self.assertIsNone(self.control.request)
-        self.feed(11.4, position=[5.4,2.])
-        self.assertEqual(self.states[-1]['status'], 'running')
+        visual=self.states[-1]['visual_stamp_ns']
+        for i in range(1, 12):
+            self.feed(round(10.2+.2*i,2), lost=True, submit=i<=5, position=[4.+.1*i,2.])
+            self.assertIsNotNone(self.control.request)
+            self.assertEqual(self.states[-1]['phase'],'tracking_3d')
+            self.assertEqual(self.states[-1]['visual_stamp_ns'],visual)
+        self.assertFalse(self.pauses)
+        self.assertGreater(self.control.request['goal'][0],3.)
 
     def test_swept_crossing_stops_before_waiting_for_the_camera_worker(self):
         self.feed(10.1, competitor=[4.7,2.])
@@ -546,32 +523,51 @@ class LocalFollowRuntimeTests(unittest.TestCase):
         self.feed(10.3, submit=False, position=[4.7,2.], competitor=[4.,2.])
         self.assertIsNone(self.control.request)
         self.assertEqual(self.states[-1]['reason'], 'follow_reid_track_crossing')
+        self.feed(10.4, missing=True, lost=True)
+        self.assertIsNone(self.control.request)
+        self.assertEqual(self.states[-1]['reason'], 'follow_reid_track_crossing')
+
+    def test_confirmed_foreground_track_stops_after_original_track_is_lost(self):
+        self.feed(10.1)
+        self.feed(10.2)
+        self.feed(10.3, missing=True, competitor=[3.,2.], competitor_matched=True, wrong_appearance=True)
+        self.assertIsNone(self.control.request)
+        self.assertEqual(self.states[-1]['reason'], 'follow_reid_pedestrian_occlusion')
+        self.feed(10.4, missing=True, lost=True)
+        self.assertIsNone(self.control.request)
+        self.feed(10.5)
+        self.assertIsNone(self.control.request)
+        self.feed(10.6)
+        self.assertEqual(self.states[-1]['phase'], 'tracking_3d')
 
     def test_track_generation_cannot_change_without_another_visual_lock(self):
         self.feed(10.1)
         self.feed(10.2)
         self.feed(10.3, submit=False, lost=True, track_generation=8, proposal=dict(visibility='outside'))
-        self.assertIsNone(self.control.request)
+        self.assertEqual(self.states[-1]['phase'],'holding_visual_goal')
+        self.assertEqual(self.states[-1]['target_generation'],7)
         self.feed(10.4, track_generation=8)
-        self.assertIsNone(self.control.request)
+        self.assertEqual(self.states[-1]['target_generation'],7)
         self.feed(10.5, track_generation=8)
         self.assertEqual(self.states[-1]['target_generation'], 8)
 
-    def test_same_3d_track_with_ordinary_in_view_appearance_conflict_pauses(self):
+    def test_same_3d_track_survives_low_appearance_score(self):
         self.feed(10.1)
         self.feed(10.2)
+        goal=copy.deepcopy(self.control.request)
         self.feed(10.3, wrong_appearance=True)
-        self.assertIsNone(self.control.request)
-        self.assertEqual(self.states[-1]['reason'], 'target_region_ambiguous')
+        self.assertFalse(self.pauses)
+        self.assertEqual(self.states[-1]['phase'], 'tracking_3d')
+        self.assertEqual(self.control.request['goal_revision'],goal['goal_revision'])
 
     def test_map_lifecycle_change_blocks_measured_continuation(self):
         self.feed(10.1, associated=True)
         self.feed(10.2, associated=True)
-        self.feed(10.3, submit=False, lost=True, position=[4.1,2.])
+        self.feed(10.3, submit=False, lost=True, associated=True, position=[4.1,2.])
         self.assertIsNotNone(self.control.request)
         self.feed(10.4, submit=False, associated=True, map_id='map-b', position=[4.2,2.])
         self.assertIsNone(self.control.request)
-        self.assertEqual(self.states[-1]['reason'], 'follow_reid_map_changed')
+        self.assertEqual(self.states[-1]['reason'], 'follow_reid_map_or_history_changed')
 
     def test_last_position_uses_visual_source_even_when_3d_is_newer(self):
         self.feed(10.1)
@@ -584,89 +580,45 @@ class LocalFollowRuntimeTests(unittest.TestCase):
         self.assertEqual(self.control.follow.reid_last_evidence['position_xy_m'], [4., 2.])
         self.assertEqual(self.control.follow.last_evidence['position_xy_m'], [4.5, 2.])
 
-    def test_manual_preview_uses_the_same_fixed_recovery_goal_and_withdraws_it_on_ambiguity(self):
-        self.control.manual_follow = True
-        previews = []
-        self.control.commands.follow_preview = lambda handle, request: previews.append(copy.deepcopy(request))
-        self.start_recovery()
+    def test_camera_only_and_total_loss_keep_last_standoff_request(self):
+        self.feed(10.1, associated=True)
+        self.feed(10.2, associated=True)
+        self.feed(10.4, associated=True, position=[4.5, 2.])
+        issued=copy.deepcopy(self.control.request)
+        self.feed(10.5, missing=True, associated=True)
+        self.assertEqual(self.states[-1]['phase'],'holding_visual_goal')
+        self.feed(10.6, lost=True, missing=True, associated=True)
+        self.assertEqual(self.states[-1]['phase'],'approaching_last_goal')
+        for check in ('request_id','goal_revision','goal'):
+            self.assertEqual(issued[check],self.control.request[check])
+        self.assertFalse(self.pauses)
+        self.assertGreater(self.control.request['valid_until_s'],issued['valid_until_s'])
+        self.feed(10.8, associated=True, position=[4.7,2.])
+        self.feed(11., associated=True, position=[4.9,2.])
+        self.assertEqual(self.states[-1]['phase'],'tracking_3d')
+        self.assertEqual(self.control.request['request_id'],issued['request_id'])
+
+    def test_last_goal_lease_requires_fresh_navigation_geometry(self):
+        self.feed(10.1, associated=True)
+        self.feed(10.2, associated=True)
+        self.feed(10.3, lost=True, missing=True, associated=True)
+        self.assertEqual(self.states[-1]['phase'],'approaching_last_goal')
+        self.control._update_follow(self.control.request['valid_until_s']+.01)
         self.assertIsNone(self.control.request)
-        first = previews[-1]
-        self.assertEqual(first['goal'], [4.5,2.])
-        self.assertEqual(first['mode'], 'mapped')
-        self.feed(11.8, lost=True, missing=True, associated=True)
+        self.assertEqual(self.states[-1]['reason'],'follow_reid_scene_unavailable')
+
+    def test_manual_preview_keeps_standoff_goal_after_visual_ambiguity(self):
+        self.control.asset=asset()
+        self.control.manual_follow=True
+        previews=[]
+        self.control.commands.follow_preview=lambda handle,request:previews.append(copy.deepcopy(request))
+        self.feed(10.1, associated=True)
+        self.feed(10.2, associated=True)
+        first=previews[-1]
+        self.feed(10.3, lost=True, missing=True, associated=True)
+        self.assertIsNone(self.control.request)
+        self.assertEqual(previews[-1]['goal'],first['goal'])
         self.assertEqual(previews[-1]['goal_revision'],first['goal_revision'])
-        self.assertGreater(previews[-1]['valid_until_s'],first['valid_until_s'])
-        pauses = len(self.pauses)
-        self.feed(12., ambiguous=True, associated=True)
-        self.assertEqual(len(self.pauses),pauses+1)
-        self.assertIsNone(self.control.follow_search_intent)
-
-    def start_recovery(self):
-        self.control.asset = asset()
-        self.worker.search_factory = lambda scene, context: follow_candidates(
-            scene, self.control.asset, self.control.follow.geometry, context['last'],
-            planning=self.control.reference.planning, local_reid=True, loss=context['loss'],
-            continuation=context['continuation'])
-        self.feed(10.1, associated=True)
-        self.feed(10.2, associated=True)
-        self.feed(10.4, associated=True, position=[4.5, 2.], box=[0., 5., 22., 45.])
-        for i in range(6):
-            self.feed(10.6+.2*i, lost=True, missing=True, associated=True)
-            if i < 5:
-                self.assertIsNone(self.control.request)
-
-    def test_fresh_loss_renews_same_safe_search_and_silence_expires_it(self):
-        invalidations = []
-        self.control.reference.invalidate = invalidations.append
-        self.start_recovery()
-        first = copy.deepcopy(self.control.request)
-        self.assertEqual(first['goal'], [4.5, 2.])
-        self.assertEqual(first['completion_policy'], 'goal')
-        for i in range(26):
-            stamp=round(11.8+.2*i, 2)
-            self.feed(stamp, lost=True, missing=True, associated=True, vehicle=[2.+i*.08, 2.])
-            renewed = self.control.request
-            self.assertEqual(first['goal_revision'], renewed['goal_revision'])
-            self.assertEqual(first['goal'], renewed['goal'])
-        self.assertGreater(renewed['valid_until_s'], first['valid_until_s']+4.)
-        self.assertEqual(invalidations, ['follow_search_goal'])
-        self.control._update_follow(renewed['valid_until_s']+.01)
-        self.assertIsNone(self.control.request)
-        self.assertEqual(self.states[-1]['reason'], 'follow_reid_search_observation_expired')
-
-    def test_recovery_pauses_after_new_endpoint_occupancy(self):
-        self.start_recovery()
-        self.feed(11.8, lost=True, missing=True, associated=True, occupied=(20, 45), apply=False)
-        with patch.object(self.worker, 'poll', return_value=None):
-            self.control._update_follow(11.8)
-        self.assertIsNone(self.control.request)
-        self.assertEqual(self.states[-1]['reason'], 'follow_last_position_currently_occupied')
-
-    def test_recovery_arrival_waits_and_new_visual_confirmation_resumes_follow(self):
-        self.start_recovery()
-        self.feed(11.8, lost=True, missing=True, associated=True, vehicle=[4.48, 2.])
-        self.assertIsNone(self.control.request)
-        self.feed(12., associated=True, position=[4.8, 2.], vehicle=[4.48, 2.])
-        self.feed(12.2, associated=True, position=[5., 2.], vehicle=[4.48, 2.])
-        self.assertEqual(self.states[-1]['status'], 'running')
-        self.assertEqual(self.control.request['completion_policy'], 'continuous')
-
-    def test_recovery_turn_uses_observed_exit_direction_then_renews_in_place(self):
-        self.control.asset = asset()
-        self.worker.search_factory = lambda scene, context: follow_candidates(
-            scene, self.control.asset, self.control.follow.geometry, context['last'],
-            planning=self.control.reference.planning, local_reid=True, loss=context['loss'],
-            continuation=context['continuation'])
-        self.feed(10.1, associated=True)
-        self.feed(10.2, associated=True)
-        self.feed(10.4, associated=True, position=[4.25, 2.])
-        self.feed(10.6, associated=True, position=[4.25, 2.22], box=[31., 5., 51., 45.])
-        self.feed(10.8, associated=True, position=[4.25, 2.45], box=[39., 5., 59., 45.])
-        for i in range(6):
-            self.feed(round(11.+.2*i,2), lost=True, missing=True, associated=True)
-        first = copy.deepcopy(self.control.request)
-        np.testing.assert_allclose(first['goal'],[4.25,2.45,np.pi/2])
-        self.feed(12.2, lost=True, missing=True, associated=True, vehicle=[4.25,2.45])
-        self.assertEqual(first['goal'],self.control.request['goal'])
-        self.assertEqual(first['goal_revision'],self.control.request['goal_revision'])
-        self.assertGreater(self.control.request['valid_until_s'],first['valid_until_s'])
+        self.feed(10.4, ambiguous=True, associated=True)
+        self.assertFalse(self.pauses)
+        self.assertEqual(previews[-1]['goal'],first['goal'])

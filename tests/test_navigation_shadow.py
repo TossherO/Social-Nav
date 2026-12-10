@@ -78,9 +78,10 @@ class ObservedDirectionTests(unittest.TestCase):
         return [dict(row, position=[2. + offset, 2., 0.])
                 for row, offset in zip(self.fixture.rows, offsets)]
 
-    def observe(self, rows, now=10., *, continuation_evidence=False):
+    def observe(self, rows, now=10., *, continuation_evidence=False, follow_restart_reverse_span_m=0.):
         return observed_feedback(rows, self.fixture.scene, self.fixture.geometry, self.fixture.motion, now=now,
-                                 continuation_evidence=continuation_evidence)
+                                 continuation_evidence=continuation_evidence,
+                                 follow_restart_reverse_span_m=follow_restart_reverse_span_m)
 
     def extended_rows(self, position):
         return [dict(self.fixture.rows[-1], stamp_s=10. - index / 10.,
@@ -115,6 +116,18 @@ class ObservedDirectionTests(unittest.TestCase):
         self.assertIs(feedback['forward_start_evidence'], True)
         self.assertNotIn('reverse_motion_evidence', feedback)
 
+    def test_stationary_position_tolerance_accepts_more_than_one_centimeter_at_low_speed(self):
+        stamps = (9.651, 9.751, 9.851, 9.951, 10.)
+        for speed in (.0295, .031):
+            with self.subTest(speed=speed):
+                rows = [dict(self.fixture.rows[-1], stamp_s=stamp,
+                             position=[2. + speed * (stamp - stamps[0]), 2., 0.])
+                        for stamp in stamps]
+                feedback = self.observe(rows)
+                self.assertEqual('stationary_evidence' in feedback, speed < .03)
+                if speed < .03:
+                    self.assertGreater(feedback['stationary_evidence']['position_span_m'], .01)
+
     def test_longer_history_can_resolve_stationary_noise_and_exclude_finished_reverse(self):
         for earlier in [0., .08]:
             with self.subTest(earlier=earlier):
@@ -133,6 +146,18 @@ class ObservedDirectionTests(unittest.TestCase):
         self.assertIs(feedback['forward_start_evidence'], True)
         self.assertLess(feedback['direction_window_s'][0], rows[-4]['stamp_s'])
         self.assertNotEqual(feedback['source_binding'], feedback['direction_source_binding'])
+
+    def test_bounded_reverse_travel_excludes_continuous_retreat(self):
+        bounced = self.extended_rows(lambda age: 0.)
+        for row, offset in zip(bounced[-4:], (0., -.008, -.015, -.013)):
+            row['position'][0] += offset
+        feedback = self.observe(bounced, follow_restart_reverse_span_m=.02)
+        self.assertLess(feedback['velocity'][0], 0.)
+        self.assertAlmostEqual(feedback['bounded_reverse_travel_m'], .015)
+        self.assertTrue(feedback['reverse_motion_evidence'])
+        for rows in (self.extended_rows(lambda age: .015 * age), bounced[-4:]):
+            self.assertNotIn('bounded_reverse_travel_m', self.observe(rows, follow_restart_reverse_span_m=.02))
+        self.assertNotIn('bounded_reverse_travel_m', self.observe(bounced, follow_restart_reverse_span_m=.01))
 
     def test_extended_evidence_cannot_cross_a_pose_gap_or_identity_change(self):
         rows = self.extended_rows(lambda age: .01 * min(age, .3))
@@ -270,6 +295,29 @@ class ShadowTests(unittest.TestCase):
         self.assertEqual(r['trajectory_source_scene_binding'],self.result['input_binding']['scene'])
         self.assertFalse(r['executable']);self.assertFalse(r['task_completed']);self.assertFalse(r['execution_feedback'])
         self.assertFalse(self.packet['feedback']['execution_feedback'])
+
+    def test_goal_and_packet_switch_together_without_retiring_the_old_pair_early(self):
+        req=dict(self.req,goal_revision=self.req['goal_revision']+1)
+        packet=copy.deepcopy(self.packet)
+        packet.update(sequence_id=packet['sequence_id']+1,request=req)
+        packet['proposal']['request_binding']=fingerprint(req)
+        packet['packet_binding']=fingerprint({k:v for k,v in packet.items() if k!='packet_binding'})
+        self.assertEqual(self.safety.tick(10.,mono=0.)['request'],self.req)
+        with self.assertRaisesRegex(ValueError,'goal_packet_mismatch'):
+            self.safety.push_packet(packet,goal=self.req,mono=.01)
+        self.assertEqual(self.safety.active_goal,self.req)
+        self.assertEqual(self.safety.packet,self.packet)
+        self.safety.push_packet(packet,goal=req,mono=.01)
+        result=self.safety.tick(10.01,mono=.01)
+        self.assertEqual(result['state'],'allowed',result)
+        self.assertEqual(result['request'],req)
+        self.safety.command('cancel',dict(task_id=req['task_id'],goal_revision=req['goal_revision']))
+        later=copy.deepcopy(packet)
+        later['sequence_id']+=1
+        later['packet_binding']=fingerprint({k:v for k,v in later.items() if k!='packet_binding'})
+        with self.assertRaisesRegex(ValueError,'cancelled_goal_revision'):
+            self.safety.push_packet(later,goal=req,mono=.02)
+        self.assertIsNone(self.safety.active_goal)
 
 
     def test_independent_gate_derives_its_own_motion_not_packet_feedback(self):

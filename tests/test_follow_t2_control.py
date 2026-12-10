@@ -13,7 +13,8 @@ from runtime.control import ControlLoop
 from runtime.decision import DecisionBuffer
 from runtime.follow import FollowRunner
 from runtime.follow_decision import FollowDecisionWorker
-from tests.decision_fixtures import follow_client, follow_search, observation
+from decision.vlm.t2.online import observation_options
+from tests.decision_fixtures import follow_client, observation
 
 
 class ControlT2Tests(unittest.TestCase):
@@ -24,7 +25,7 @@ class ControlT2Tests(unittest.TestCase):
         self.choice='P0'
         def infer(request):
             return request.infer(client_factory=follow_client(self.choice))
-        self.worker=FollowDecisionWorker(follow_search,inference=infer,buffer=DecisionBuffer(max_frames=16,slot_bytes=32768))
+        self.worker=FollowDecisionWorker(observation_options,inference=infer,buffer=DecisionBuffer(max_frames=16,slot_bytes=32768))
         from tests.test_follow_recovery import candidate_observation
         from decision.vlm.t2.target import reference
         obs=candidate_observation(10.)
@@ -69,7 +70,7 @@ class ControlT2Tests(unittest.TestCase):
         while self.worker.snapshot()['inflight'] and time.monotonic()<deadline:time.sleep(.01)
         self.control._update_follow(stamp)
 
-    def test_initial_selection_search_and_reacquisition_keep_same_owner(self):
+    def test_visual_wait_does_not_interrupt_continuous_tracking(self):
         self.feed(0,12);self.drain(11.1)
         self.assertEqual(self.follow_states[-1]['status'],'running')
         self.assertEqual(self.follow_states[-1]['target_identity'],['tracker_session',7,'a'])
@@ -80,17 +81,9 @@ class ControlT2Tests(unittest.TestCase):
         first_revision=self.control.request['goal_revision']
         self.choice='A'
         self.feed(12,34);self.drain(13.3)
-        self.assertIn(self.follow_states[-1]['status'],('running','searching'))
-        self.feed(34,82);self.drain(18.1)
-        self.assertEqual(self.follow_states[-1]['status'],'searching')
-        self.assertTrue(self.pauses)
-        self.assertIsNone(self.control.request)
-        self.choice='P0'
-        self.feed(82,105);self.drain(20.4)
-        if self.follow_states[-1]['status']!='running':
-            self.feed(105,118);self.drain(21.7)
         self.assertEqual(self.follow_states[-1]['status'],'running')
-        self.assertGreater(self.control.request['goal_revision'],first_revision)
+        self.assertFalse(self.pauses)
+        self.assertEqual(self.control.request['goal_revision'],first_revision)
         self.assertEqual(self.control.request['request_id'],'call')
 
     def test_raw_rgb_selection_can_start_bound_3d_track(self):
@@ -107,43 +100,6 @@ class ControlT2Tests(unittest.TestCase):
         self.assertEqual(self.follow_states[-1]['status'],'running')
         self.assertEqual(self.follow_states[-1]['target_identity'],['tracker_session',7,'a'])
 
-    def test_search_pose_is_checked_again_at_current_map_and_deadline(self):
-        from tests.navigation_fixtures import asset,bundle
-        from perception.environment.layers import GridSnapshot,load_config as env_config
-        from perception.environment.scene import assemble_scene
-        self.control.asset=asset();self.control.scene=bundle()
-        self.control.follow_search_anchor=[2.,2.]
-        choice=dict(kind='approach',pose=[2.5,2.,0.])
-        request=self.control._follow_search_request(self.handle,choice,'source',10.,12.)
-        self.assertIsNotNone(request)
-        self.assertEqual(request['search_bounds']['radius_m'],1.5)
-        self.assertEqual(request['valid_until_s'],12.)
-        cells=np.zeros((60,60),np.int8);cells[20,25]=-1
-        scene=self.control.scene
-        changed=GridSnapshot(copy.deepcopy(scene.geometry.metadata),dict(occupancy=cells))
-        self.control.scene=assemble_scene(changed,clock_domain='synthetic',settings=env_config()['scene'])
-        self.assertIsNone(self.control._follow_search_request(self.handle,choice,'source',10.,12.))
-        self.assertIsNone(self.control._follow_search_request(self.handle,choice,'source',13.,12.))
-
-    def test_pending_rotation_waits_for_stationary_evidence_then_uses_current_position(self):
-        from unittest.mock import patch
-        from tests.navigation_fixtures import asset,bundle
-        self.control.asset=asset();self.control.scene=bundle()
-        self.control.rows=[]
-        self.control.controller.geometry=self.geometry
-        self.control.controller.motion={}
-        self.control.follow_pending=None
-        self.control.follow_search_choice=(dict(kind='rotate',pose=[1.5,2.,.5]),'source',10.4)
-        with patch('navigation.control.shadow.observed_feedback',return_value={'status':'valid'}):
-            self.control._update_follow(10.)
-        self.assertIsNotNone(self.control.follow_search_choice)
-        self.assertFalse(self.goals)
-        self.assertEqual(self.follow_states[-1]['reason'],'follow_search_waiting_for_stationary')
-        with patch('navigation.control.shadow.observed_feedback',
-                   return_value={'status':'valid','stationary_evidence':{}}):
-            self.control._update_follow(10.)
-        self.assertIsNone(self.control.follow_search_choice)
-        self.assertEqual(self.goals[-1]['goal'],[2.,2.,.5])
 
     def test_waiting_owner_loss_stops_worker(self):
         self.control.commands.follow_owner_valid=lambda _:False

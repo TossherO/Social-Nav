@@ -165,13 +165,14 @@ def inspect(config_path, *, motion_path=None, motion_profile=None, vehicle_profi
         from navigation.planning.backend import POSE_SEARCH_ABI
 
         specs = {
-            'dwa': (settings['dwa_library'], [DWA_PREDICTION_SYMBOL]),
             'collision': (settings['collision_library'], ['sn_collision_batch_stream']),
             'lio': ('outputs/runtime/build/localization/libsocial_nav_lio.so', ['sn_lio_create', 'sn_lio_step']),
             'roll': ('outputs/runtime/build/localization/libsocial_nav_roll.so', ['sn_roll_create', 'sn_roll_step']),
             'reference': ('outputs/runtime/build/planning/libsocial_nav_pose_search.so',
                           ['social_nav_pose_abi_version', 'social_nav_pose_plan_v2', 'social_nav_pose_score_v2']),
         }
+        if settings['dwa_ranking_backend']=='cuda':
+            specs['dwa'] = (settings['dwa_library'], [DWA_PREDICTION_SYMBOL])
         if motion is not None and motion['allow_in_place_rotation']:
             specs['reference'][1].append('social_nav_pose_supports_differential_arcs')
         check('flat_map_kernels', lambda: probe(sys.executable,

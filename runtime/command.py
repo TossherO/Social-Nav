@@ -65,6 +65,8 @@ class AgentState:
             if self.goal_evidence is not None:
                 self.goal_evidence.key=self.goal_evidence.since=self.goal_evidence.last=None
             if self.control is not None:
+                if self.control.get('goal_association') in ('tracking', 'recovered'):
+                    self.control['goal_association'] = 'waiting'
                 self.control.update(map_binding=None,scene_binding=None,agent_mapped_pose=None,
                     goal_observation=None,idle_feedback=None,manual_preview=None,feedback={},route_progress=None,
                     reason=fault.reason,planning_status='unavailable',planning_reason=fault.reason,
@@ -81,7 +83,8 @@ class AgentState:
 
     def publish_control(self, packet, localization=None, *, map_binding=None, cancelled_request=None, idle_feedback=None,
                         manual_preview=None, reference_observation=None, control_observation=None,
-                        agent_mapped_pose=None, environment_epoch=0, environment_fault=None, route_progress=None):
+                        agent_mapped_pose=None, environment_epoch=0, environment_fault=None, route_progress=None,
+                        goal_association=None):
         value = dict(request=copy.deepcopy(packet.get('request')), stamp_s=packet['stamp_s'], clock_domain=packet['clock_domain'],
             scene_binding=packet.get('scene_binding'), feedback=copy.deepcopy(packet.get('feedback') or {}),
             reason=packet.get('reason'), reference_accepted=packet.get('result_accepted', False),
@@ -95,6 +98,7 @@ class AgentState:
         value['control_observation'] = copy.deepcopy(control_observation)
         value['agent_mapped_pose'] = copy.deepcopy(agent_mapped_pose)
         value['route_progress'] = copy.deepcopy(route_progress)
+        value['goal_association'] = goal_association
         value.update(environment_epoch=environment_epoch,environment_fault=environment_fault)
         proposal=packet.get('proposal') or {}
         value['planning_status']=proposal.get('status')
@@ -404,6 +408,9 @@ class CommandInbox:
         if kind=='goal' and 'route_waypoints' in value:
             raise ValueError('route_goal_requires_agent_owner')
         with self.lock:
+            epoch = self._sync_serial_link_locked()
+            if kind == 'goal' and epoch is not None and not epoch % 2:
+                raise ValueError('chassis_serial_reconnecting')
             if len(self.pending)>=64:raise RuntimeError('Command inbox is full')
             if self.follow_observer is not None:
                 if kind=='goal':
@@ -468,6 +475,18 @@ class CommandInbox:
             self._operator_cancel_locked(chassis)
         return dict(accepted=True,execution_feedback=False)
 
+    def _sync_serial_link_locked(self):
+        epoch = getattr(self.safety, 'serial_link_epoch', None)
+        if type(epoch) is not int:
+            return None
+        if epoch == getattr(self, 'serial_link_epoch', 0):
+            return epoch
+        self.serial_link_epoch = epoch
+        if epoch > 1 and (self.agent_owner is not None or self.direct_goal_owner is not None or
+                          self.follow_observer is not None):
+            self._operator_cancel_locked(self.session.status().get('chassis') or {})
+        return epoch
+
     def _operator_cancel_locked(self, chassis):
         owner=self.agent_owner
         target=self.direct_goal_owner
@@ -528,6 +547,15 @@ class CommandInbox:
         if not direct_rviz_goal(request):return False
         with self.lock:
             return self.direct_goal_owner == request and self.agent_owner is None
+
+    def owned_goal_context(self, request):
+        if request is None or request.get('mode') != 'mapped':
+            return None
+        with self.lock:
+            owner = self.agent_owner or {}
+            if (not owner.get('held') and all(owner.get(k) == request[k]
+                    for k in ('request_id', 'task_id', 'goal_revision'))):
+                return owner.get('goal_context')
 
     def retire_direct_goal(self, request):
         """Order retirement before any replacement admitted by the inbox."""
@@ -598,6 +626,7 @@ class CommandInbox:
         if kind=='goal':
             value=self._bind_passage_keepouts(value)
         with self.lock:
+            self._sync_serial_link_locked()
             if len(self.pending)>=64:raise RuntimeError('Command inbox is full')
             state=self.agent_state.snapshot()
             control=state.get('control') or {}
@@ -631,8 +660,16 @@ class CommandInbox:
                             value['task_id']!=owner['task_id'] or value['goal_revision']<=owner['goal_revision']):
                         raise ValueError('previous_agent_goal_not_completed_or_preempted')
                 if value['mode']!='mapped':raise ValueError('Agent execution requires a mapped goal')
+                mapped = control.get('agent_mapped_pose') or {}
+                binding = mapped.get('map_binding') or {}
+                goal_context = None
+                if (binding.get('valid') is True and binding == control['map_binding'] and
+                        all(binding.get(k) is not None for k in ('map_id', 'map_frame', 'map_revision', 'association_session'))
+                        and type(binding.get('association_generation')) is int):
+                    goal_context = {k: copy.deepcopy(mapped[k]) for k in ('clock_domain', 'local_identity', 'map_binding')}
                 self.agent_owner=dict(request_id=value['request_id'],task_id=value['task_id'],
-                                      goal_revision=value['goal_revision'],arm_revision=chassis.get('arm_revision'))
+                                      goal_revision=value['goal_revision'],arm_revision=chassis.get('arm_revision'),
+                                      goal_context=goal_context)
                 self.live_goal_revisions[value['task_id']]=value['goal_revision']
             else:
                 owner=self.agent_owner
@@ -982,7 +1019,7 @@ class CommandInbox:
         else:self.agent_owner=None
         return target
 
-    def follow_goal(self, handle, request):
+    def follow_goal(self, handle, request, *, packet=None):
         # Control and safety compare this exact issued request. Both have the
         # map's fixed passage segments, including when the goal is in odom.
         request=validate('goal',request)
@@ -997,7 +1034,9 @@ class CommandInbox:
                 chassis=self.session.status().get('chassis') or {}
                 if (chassis.get('state')!='armed' or not chassis.get('status_fresh') or
                         chassis.get('arm_revision')!=owner['arm_revision']):return False
-            self.safety.command('goal',request);owner['internal_revision']=request['goal_revision']
+            if packet is None:self.safety.command('goal',request)
+            else:self.safety.packet(packet,goal=request)
+            owner['internal_revision']=request['goal_revision']
             return True
 
     def follow_owner_valid(self, handle):
@@ -1084,7 +1123,11 @@ class CommandInbox:
             return request
 
     def drain(self):
-        with self.lock:items=list(self.pending);self.pending.clear();return items
+        with self.lock:
+            self._sync_serial_link_locked()
+            items = list(self.pending)
+            self.pending.clear()
+            return items
 
     def _send_agent_state(self, connection, *, live, with_image, with_follow_candidates):
         state = self.agent_state.snapshot(with_image=with_image,with_follow_candidates=with_follow_candidates)
@@ -1131,6 +1174,7 @@ class CommandInbox:
                         reply=self.operator_cancel(request['value'])
                     elif request['kind']=='arm':
                         with self.lock:
+                            self._sync_serial_link_locked()
                             reply=self.session.handle('arm',request['value'])
                             if reply.get('accepted') and request['value']['enabled']:
                                 self.operator_rearm_required=False

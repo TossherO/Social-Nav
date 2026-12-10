@@ -39,6 +39,20 @@ class LiveIntentTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'live_navigation_state_unavailable'):self.inbox.agent_live('goal',self.goal)
         self.assertEqual(self.sent,[])
 
+    def test_serial_disconnect_retires_owned_goal_before_rearming(self):
+        self.inbox.safety.serial_link_epoch = 1
+        self.inbox.agent_live('goal', self.goal)
+        self.assertEqual(self.inbox.drain(), [('goal', self.goal)])
+        self.inbox.safety.serial_link_epoch = 2
+        pending = self.inbox.drain()
+        self.assertEqual(pending[0][0], 'operator_cancel')
+        self.assertEqual(pending[0][1]['target'], dict(task_id='task', goal_revision=1))
+        self.assertIsNone(self.inbox.agent_owner)
+        self.assertTrue(self.inbox.operator_rearm_required)
+        self.inbox.safety.serial_link_epoch = 3
+        self.assertEqual(self.inbox.drain(), [])
+        self.assertEqual(self.sent[-1], ('operator_cancel', {}))
+
     def test_goals_do_not_override_another_owner_or_unfinished_goal(self):
         self.control['request']=dict(request_id='manual')
         with self.assertRaisesRegex(ValueError,'another_goal_is_active'):self.inbox.agent_live('goal',self.goal)
@@ -131,6 +145,55 @@ class LiveIntentTests(unittest.TestCase):
 
 
 class LiveRouteProgressTests(unittest.TestCase):
+    def test_association_pause_requires_new_evidence_and_preserves_route_progress(self):
+        from decision.agent.core.route import validate_route_progress
+        from runtime.control import GoalAssociation, RouteProgress
+
+        binding = dict(valid=True, map_id='map-id', map_frame='map', map_revision=0,
+                       association_session='map-session', association_generation=1)
+        context = dict(clock_domain='runtime_live', local_identity=['s', 0, 'odom'], map_binding=binding)
+        request = dict(route_waypoints=[[0., 0.], [1., 0.]], route_context=context, route_after_stamp_s=10.)
+        progress = RouteProgress(request)
+        gate = GoalAssociation(context)
+        start = dict(context, pose=[0., 0., 0.], stamp_s=10.1, association_stamp_s=10.1)
+        progress.observe(start, 10.1)
+        row = dict(session_id='s', generation=0, frame_id='odom', health=0, stamp_s=10.2, status='LOCAL_ONLY')
+        self.assertEqual(gate.update(start, row, now=10.2, mono=1., environment_fault=None), 'waiting')
+        row.update(stamp_s=10.7, status='PRIOR_ASSOCIATED')
+        self.assertEqual(gate.update(start, row, now=10.7, mono=1.5, environment_fault=None), 'waiting')
+        new_binding = dict(binding, association_generation=2)
+        recovered = dict(start, map_binding=new_binding, pose=[1., 0., 0.], stamp_s=10.8,
+                         association_stamp_s=10.7)
+        self.assertEqual(gate.update(recovered, row, now=10.8, mono=1.6, environment_fault=None), 'recovered')
+        progress.resume(gate.context)
+        progress.observe(recovered, 10.8, final_criteria=True)
+        report = progress.snapshot()
+        proof = dict(route_visits=report['visits'], route_map_bindings=report['map_bindings'],
+                     context=report['context'], handle={}, frame_id='map', stamp_s=10.8, source='runtime_live_observer')
+        for visit in proof['route_visits']:
+            visit['handle'] = {}
+        self.assertEqual([v['map_binding']['association_generation'] for v in proof['route_visits']], [1, 2])
+        self.assertEqual(validate_route_progress(progress.route, proof)['status'], 'met')
+        self.assertEqual(validate_route_progress(progress.route, dict(proof, route_map_bindings=None))['status'], 'unproven')
+        from navigation.planning.inputs import request_status
+        scene = SimpleNamespace(record=dict(clock_domain='runtime_live', session_id='s', generation=0,
+                                            frame_id='odom', prior=new_binding))
+        planned = dict(request, mode='mapped', goal=[1., 0.])
+        self.assertIsNone(request_status(planned, scene, 10.8, 'runtime_live'))
+        scene.record['prior'] = dict(new_binding, map_id='other-map')
+        self.assertEqual(request_status(planned, scene, 10.8, 'runtime_live'), 'route_context_unavailable')
+
+        for fault in ('timeout', 'local_reset', 'map_change'):
+            with self.subTest(fault=fault):
+                gate = GoalAssociation(context)
+                self.assertEqual(gate.update(None, row, now=10.7, mono=1., environment_fault=None), 'waiting')
+                later_row = dict(row, generation=1) if fault == 'local_reset' else row
+                incoming = (dict(recovered, map_binding=dict(new_binding, map_id='another-map'))
+                            if fault == 'map_change' else recovered)
+                mono = 3. if fault == 'timeout' else 1.2
+                self.assertEqual(gate.update(incoming, later_row, now=10.8, mono=mono, environment_fault=None), 'failed')
+                self.assertEqual(gate.update(recovered, row, now=10.8, mono=mono, environment_fault=None), 'failed')
+
     def test_waypoints_require_ordered_fresh_pose_and_final_stop_criteria(self):
         from runtime.control import RouteProgress
 
@@ -165,6 +228,36 @@ class LiveRouteProgressTests(unittest.TestCase):
 
 
 class LiveCompletionTests(unittest.TestCase):
+    def test_live_goal_survives_reported_association_recovery_but_not_disarm(self):
+        from tests.test_agent import ScriptedFeedback
+
+        nav = ScriptedFeedback()
+        nav.scope = 'live'
+        initial = dict(valid=True, map_id='map-id', map_frame='map', map_revision=0,
+                       association_session='map-session', association_generation=1)
+        nav.state.update(scope='live', chassis_state='armed', chassis_status_fresh=True,
+                         localization_status='valid', map_binding=initial, status='running')
+        events = []
+        skill = NavigationSkill(nav, None, 'task', lambda event, _: events.append(event))
+        handle = dict(call_id='goal', task_id='task', goal_revision=1)
+        skill.record.update(status='running', handle=handle)
+        nav.state.update(handle=handle, map_binding=dict(valid=False), goal_association='waiting')
+        skill.tick()
+        self.assertTrue(skill.record['association_waiting'])
+        self.assertEqual(skill.record['handle'], handle)
+        self.assertFalse(skill.record['context_lost'])
+        recovered = dict(initial, association_generation=2)
+        nav.state.update(map_binding=recovered, goal_association='recovered')
+        skill.tick()
+        self.assertFalse(skill.record['association_waiting'])
+        self.assertEqual(skill.context['map_binding'], recovered)
+        self.assertEqual(skill.record['handle'], handle)
+        self.assertEqual(events, ['navigation_association_waiting', 'navigation_association_recovered'])
+        nav.state.update(chassis_state='disarmed', goal_association='waiting')
+        skill.tick()
+        self.assertEqual(skill.record['reason'], 'chassis_disarmed_or_status_unavailable')
+        self.assertEqual(skill.record['status'], 'stopping')
+
     def test_live_route_arrival_requires_bound_visits_and_final_dwell(self):
         from decision.agent import CONFIG_DIR
         from decision.agent.adapters.shadow import RuntimeLiveNavigation

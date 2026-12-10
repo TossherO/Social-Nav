@@ -42,7 +42,7 @@ class ClockWatch:
         return 'clock_stalled' if mono-self.advanced>self.timeout else None
 
 
-def observed_feedback(rows,scene,geometry,motion,*,now,continuation_evidence=False):
+def observed_feedback(rows,scene,geometry,motion,*,now,continuation_evidence=False,follow_restart_reverse_span_m=0.):
     """Latest causal algorithm-pose estimate; never raw ROS odometry or cmd_vel."""
     out=dict(status='unavailable',source='causal_algorithm_poses_not_chassis_feedback',
         stamp_s=None,pose=None,velocity=None,clock_domain=scene.record['clock_domain'],
@@ -54,7 +54,8 @@ def observed_feedback(rows,scene,geometry,motion,*,now,continuation_evidence=Fal
             not 0<=now-stamp<=motion['state_max_age_s']):return dict(out,reason='localization_invalid_or_stale')
     # This is a motion-estimation context, not a fabricated grid observation.
     context=SimpleNamespace(record={**scene.record,'as_of':stamp})
-    estimate=estimate_motion(past,context,geometry,motion,continuation_evidence=continuation_evidence)
+    estimate=estimate_motion(past,context,geometry,motion,continuation_evidence=continuation_evidence,
+                             follow_restart_reverse_span_m=follow_restart_reverse_span_m)
     if estimate['status']!='valid':return dict(out,reason=estimate.get('reason','motion_unavailable'))
     if abs(estimate['velocity'][1])>motion['max_initial_lateral_mps']:
         return dict(out,reason='lateral_motion_outside_model')
@@ -70,6 +71,8 @@ def observed_feedback(rows,scene,geometry,motion,*,now,continuation_evidence=Fal
         result['recent_longitudinal_direction'] = estimate['recent_longitudinal_direction']
     if 'progress_before_bounded_drift' in estimate:
         result['progress_before_bounded_drift'] = estimate['progress_before_bounded_drift']
+    if 'bounded_reverse_travel_m' in estimate:
+        result['bounded_reverse_travel_m'] = estimate['bounded_reverse_travel_m']
     if 'direction_source_binding' in estimate:
         result.update(direction_source_binding=estimate['direction_source_binding'],
                       direction_window_s=estimate['direction_window_s'])
@@ -142,8 +145,11 @@ class DwaShadowController(_ShadowOutput):
                 except (ValueError,KeyError,TypeError):pass
             self.clear()
         else:
+            follow_restart_span=(self.controller.goal_settings['follow_restart_reverse_span_m']
+                                 if self.commissioning is None and request.get('completion_policy')=='continuous' else 0.)
             feedback=observed_feedback(rows,scene,self.geometry,self.motion,now=now,
-                                       continuation_evidence=self.commissioning is None)
+                                       continuation_evidence=self.commissioning is None,
+                                       follow_restart_reverse_span_m=follow_restart_span)
             if self.commissioning is not None:
                 try:
                     proposal=self._commissioning_proposal(request,scene,feedback,now,clock_domain)
@@ -156,7 +162,7 @@ class DwaShadowController(_ShadowOutput):
                         active=True,geometry=self.geometry,asset=self.asset,planning=self.controller.planning)
                 if self.goal_stop_hold.update(request, scene, diagnostic if hold_goal else None, self.asset):
                     reason='direct_goal_holding'
-                    self.controller.clear()
+                    self.controller.clear(keep_progress=True)
                 else:
                     proposal=self.controller.command(request,scene,feedback,result,now=now,clock_domain=clock_domain,
                         dt=self.settings['period_s'] if dt is None else dt)

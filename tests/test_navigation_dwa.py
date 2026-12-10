@@ -658,6 +658,7 @@ class DwaTests(unittest.TestCase):
                 model=PeopleModel(tracked_scene([track(3.6,y,velocity)]),self.cfg['people'])
                 approaching,detour,pace=profile.interaction(model,[],self.geometry,.05,10.,.1)
                 self.assertEqual((approaching,detour),(active,offset))
+                self.assertEqual(profile.crossing,velocity[1]!=0.)
                 self.assertEqual(pace is not None,limit)
                 if pace is not None:
                     self.assertGreater(pace,0.)
@@ -733,9 +734,8 @@ class DwaTests(unittest.TestCase):
         cells = np.zeros((20, 20), np.int8)
         cells[5, 6] = 100
         cells[5, 8] = -1
-        points = np.array([[0., .5, .55, 0.], [.1, .65, .55, 0.], [.2, .85, .55, 0.], [.3, -.1, .55, 0.]])
-        np.testing.assert_array_equal(self.controller._coarse_clear(points, grid(cells), np.zeros((1, 2)),
-                                                                    per_pose=True),
+        poses = np.array([[.5, .55, 0.], [.65, .55, 0.], [.85, .55, 0.], [-.1, .55, 0.]])
+        np.testing.assert_array_equal(self.controller._coarse_free_poses(poses, grid(cells), np.zeros((1, 2))),
                                       [True, False, False, False])
 
     def test_retained_people_overflow_keeps_a_bounded_enclosing_circle(self):

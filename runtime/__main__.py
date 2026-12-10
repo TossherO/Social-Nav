@@ -386,7 +386,9 @@ def _run(args, resources, handles):
     reference = resources['reference'] = ReferenceRuntime(planning,motion,geometry,
         worker_factory=lambda *parts:Worker(*parts,metrics=metrics,
             initial_asset=asset))
-    batch=DeviceDwaBatch(device=device,library=ROOT/settings['dwa_library'],metrics=metrics)
+    cuda_ranking=settings['dwa_ranking_backend']=='cuda'
+    batch=DeviceDwaBatch(device=device,library=ROOT/settings['dwa_library'],metrics=metrics,
+                        ranking_enabled=cuda_ranking)
     shadow=shadow_config(period_s=settings['control_period_s'])
     controller=DwaShadowController(planning,motion,geometry,asset=asset,device_batch=batch,settings=shadow,
                                    execution=args.execute,commissioning=commissioning)
@@ -453,19 +455,13 @@ def _run(args, resources, handles):
         camera_client=CameraPairClient(camera_socket)
         from .follow_decision import FollowDecisionWorker
         from decision.agent.adapters.runtime import FollowAgentFrame
-        from navigation.search import follow_candidates
+        from decision.vlm.t2.online import observation_options
         def publish_agent_frame(handle,scene,pixels,association,camera_info,*,image_metadata=None,bound_candidates=None,reid_observation=None):
             frame=FollowAgentFrame(scene,pixels,association,geometry,camera_info,image_metadata=image_metadata,
                                   bound_candidates=bound_candidates,reid_observation=reid_observation,metrics=metrics)
             commands.agent_state.offer_follow_frame(frame,handle)
-        def search_factory(source,context):
-            value=context or {}
-            return follow_candidates(source,asset,geometry,value.get('last'),anchor=value.get('anchor'),
-                                     margin=planning['safety_margin_m'],planning=planning,
-                                     continuation=value.get('continuation'),local_reid=value.get('local_reid',False),
-                                     loss=value.get('loss'))
         reid_options=dict(reid_weights=args.t2_reid_weights,reid_device=device) if args.t2_backend=='reid' else {}
-        follow_decision = resources['follow_decision'] = FollowDecisionWorker(search_factory,metrics=metrics,image_policy=det_cfg['image_association'],
+        follow_decision = resources['follow_decision'] = FollowDecisionWorker(observation_options,metrics=metrics,image_policy=det_cfg['image_association'],
                                              camera_calibration=args.camera_calibration,publish_agent_frame=publish_agent_frame,
                                              backend=args.t2_backend,camera_client=camera_client,
                                              record_directory=output/'t2_requests' if args.record_t2_requests else None,

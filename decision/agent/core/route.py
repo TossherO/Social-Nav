@@ -48,6 +48,15 @@ def validate_route_progress(route, proof):
     if not isinstance(visits,list) or len(visits)!=len(points):
         return dict(status='unproven',reason='ordered_waypoint_evidence_incomplete')
     context=proof.get('context') or {};last=None
+    binding = context.get('map_binding')
+    bindings = proof.get('route_map_bindings') or [binding]
+    if (not isinstance(bindings, list) or bindings[-1] != binding or
+            len(bindings) > 1 and (not isinstance(binding, dict) or
+                any(not isinstance(b, dict) or b.get('valid') is not True or
+                    any(b.get(k) != binding.get(k) for k in ('map_id','map_frame','map_revision','association_session'))
+                    for b in bindings))):
+        return dict(status='unproven',reason='route_evidence_context_invalid')
+    binding_index = 0
     end_stamp=proof.get('stamp_s')
     if (not points or not isinstance(proof.get('handle'),dict) or not proof.get('frame_id') or
             not proof.get('source') or not context.get('clock_domain') or
@@ -58,13 +67,15 @@ def validate_route_progress(route, proof):
         if not isinstance(visit,dict):
             return dict(status='unproven',reason='waypoint_evidence_invalid',index=index)
         stamp=visit.get('stamp_s');pose=visit.get('pose')
+        while binding_index < len(bindings) and visit.get('map_binding') != bindings[binding_index]:
+            binding_index += 1
         tolerance=.2 if index in (0,len(points)-1) or index in route.get('checkpoint_waypoint_indices',()) else .5
         if (visit.get('index')!=index or visit.get('handle')!=proof.get('handle') or
                 visit.get('waypoint')!=point or visit.get('frame_id')!=proof.get('frame_id') or
                 visit.get('source')!=proof.get('source') or
                 visit.get('clock_domain')!=context.get('clock_domain') or
                 visit.get('local_identity')!=context.get('local_identity') or
-                visit.get('map_binding')!=context.get('map_binding') or
+                binding_index==len(bindings) or
                 type(stamp) not in (int,float) or not math.isfinite(stamp) or
                 last is not None and stamp<=last or stamp>end_stamp or
                 np.shape(pose)!=(3,) or not np.isfinite(pose).all() or
@@ -170,8 +181,8 @@ def reference_crosses_blockage(path, position, tolerance):
     return bool(np.any(np.linalg.norm(nearest-point,axis=1)<=tolerance))
 
 
-def waypoint_occupancy_diagnostics(inputs, points, margin):
-    """Check waypoint cells and yaw-independent necessary footprint, not route segments."""
+def waypoint_occupancy_diagnostics(inputs, points, margin, *, rolling_config=None):
+    """Check waypoint occupancy and the terminal cell used by long rolling routes."""
     from ..tools.spatial import sample,se2
     from navigation.planning.footprint import goal_obstruction
     grid=inputs['global_grid'];points=np.asarray(points,dtype=float)
@@ -219,5 +230,29 @@ def waypoint_occupancy_diagnostics(inputs, points, margin):
                                                     else current_body or 'not_proven_blocked'),
                          prior_override_by_current=bool(local_clear and (static=='occupied' or static_body=='occupied')),
                          reason=reason))
+    # Short legs can fall back to a direct guide. Longer legs need a passable
+    # terminal cell in either the static or current guide costmap.
+    if (rolling_config is not None and geometry is not None and not any(row['reason'] for row in rows)
+            and np.linalg.norm(points[-1] - points[-2]) > rolling_config['reference']['rolling_horizon_m']):
+        from navigation.planning.costmap import build_costmap
+        from navigation.planning.inputs import cell_of
+
+        def guide_cell(snapshot, position):
+            costs, clearance = build_costmap(
+                snapshot, geometry.inscribed_radius, rolling_config, return_clearance=True)
+            x, y = cell_of(snapshot, position)
+            required = (geometry.inscribed_radius + rolling_config['safety_margin_m']
+                        + math.sqrt(2) * snapshot.metadata['resolution'])
+            return dict(passable=bool(costs[y, x] < 253),
+                        clearance_m=round(float(clearance[y, x]), 3),
+                        required_clearance_m=round(required, 3))
+
+        guide=guide_cell(grid,points[-1])
+        if (not guide['passable'] and local_points is not None and local_valid[-1]
+                and local_values[-1]==0):
+            guide['current_local']=guide_cell(local,local_points[-1])
+        if not guide['passable'] and not guide.get('current_local',{}).get('passable'):
+            rows[-1]['reason']='route_terminal_insufficient_guide_clearance'
+        rows[-1]['rolling_guide']=guide
     return dict(waypoints=rows,scope='waypoint_only_not_full_footprint_or_planned_path',
                 full_footprint_checked=False,route_checked=False)

@@ -185,6 +185,16 @@ def ordered_route_issue(request):
     return None
 
 
+def same_association_lineage(previous, current):
+    fields = ('map_id', 'map_frame', 'map_revision', 'association_session')
+    return (isinstance(previous, dict) and isinstance(current, dict)
+            and previous.get('valid') is True and current.get('valid') is True
+            and all(previous.get(k) is not None and current.get(k) == previous[k] for k in fields)
+            and type(previous.get('association_generation')) is int
+            and type(current.get('association_generation')) is int
+            and current['association_generation'] >= previous['association_generation'])
+
+
 def request_status(request,scene,now,clock):
     """Optional task-policy lifecycle and expiry; manual goals remain explicit."""
     r=scene.record
@@ -199,7 +209,13 @@ def request_status(request,scene,now,clock):
         fields=('valid','map_id','map_frame','map_revision','association_session','association_generation')
         expected=dict(clock_domain=r['clock_domain'],local_identity=[r[k] for k in ('session_id','generation','frame_id')],
                       map_binding={key:r['prior'].get(key) for key in fields})
-        if context!=expected or not r['prior'].get('valid'):
+        # Dispatch still requires the exact observation. An owned live route
+        # can resume on a verified newer association to the same map, while
+        # its actual planner and safety packets still use the current scene.
+        recovered = (clock == 'runtime_live' and 'route_after_stamp_s' in request and isinstance(context, dict) and
+                     all(context.get(k) == expected[k] for k in ('clock_domain', 'local_identity')) and
+                     same_association_lineage(context.get('map_binding') or {}, expected['map_binding']))
+        if (context!=expected and not recovered) or not r['prior'].get('valid'):
             return 'route_context_unavailable'
     if 'route_waypoints' in request and 'route_after_stamp_s' in request:
         stamp=request['route_after_stamp_s']

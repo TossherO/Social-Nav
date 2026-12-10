@@ -46,7 +46,7 @@ def candidate_set(scene):
                 candidates=[dict(id=0, pose=[4., 2., 0.], motion='forward', geometry='unknown')])
 
 
-def two_person_window(start=10., *, include_predicted=False, predict_last=False):
+def two_person_window(start=10., *, include_predicted=False, predict_last=False, second_y=2.5):
     buffer = DecisionBuffer(max_frames=16, slot_bytes=32768)
     try:
         for i in range(12):
@@ -54,7 +54,7 @@ def two_person_window(start=10., *, include_predicted=False, predict_last=False)
             row, arrays, association, scene = observation(stamp)
             if predict_last and i == 11:
                 row['tracks'][0].update(state='predicted', last_observed_stamp_s=round(stamp - .1, 1))
-            row['tracks'].append(dict(track(4., 2.5, id='b', stamp=stamp), lifecycle_generation=7, state='observed'))
+            row['tracks'].append(dict(track(4., second_y, id='b', stamp=stamp), lifecycle_generation=7, state='observed'))
             row.pop('input_fingerprint')
             row['input_fingerprint'] = fingerprint(row)
             association['perception_input_fingerprint'] = row['input_fingerprint']

@@ -159,7 +159,7 @@ class FollowReid:
         return 0 < elapsed and math.dist(position, prior_position) <= (
             self.policy.position_slack_m + elapsed * self.policy.max_person_speed_mps)
 
-    def step(self, pixels, candidate_record, *, track_positions):
+    def step(self, pixels, candidate_record, *, track_positions, locked_track=None):
         stamp = candidate_record['rgb_stamp_ns']
         if type(stamp) is not int or stamp <= 0:
             self.interrupt()
@@ -178,12 +178,12 @@ class FollowReid:
             self.interrupt()
         self.last_stamp = stamp
         try:
-            return self._match(pixels, candidate_record, track_positions, result, stamp)
+            return self._match(pixels, candidate_record, track_positions, result, stamp, locked_track)
         except Exception:
             self.interrupt()
             raise
 
-    def _match(self, pixels, candidate_record, track_positions, result, stamp):
+    def _match(self, pixels, candidate_record, track_positions, result, stamp, locked_track):
         policy = self.policy
         candidates = candidate_record['candidates']
         association_available = candidate_record['association_status'] == 'complete'
@@ -235,6 +235,9 @@ class FollowReid:
         identity = tuple(track['identity'])
         lifecycle = track['lifecycle_generation']
         key = identity, lifecycle
+        if locked_track is not None and key != locked_track:
+            self.interrupt()
+            return dict(result, reason='other_track_while_locked')
         if not self._plausible(position, stamp, self.last_supported):
             self.interrupt()
             return dict(result, reason='position_inconsistent')

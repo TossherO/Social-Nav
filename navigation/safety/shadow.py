@@ -338,7 +338,7 @@ class ShadowSafety:
                 self.commissioning_window.stop()
             self.wake.set()
 
-    def push_packet(self,packet,*,mono=None):
+    def push_packet(self,packet,*,mono=None,goal=None):
         if packet.get('packet_binding')!=fingerprint({k:v for k,v in packet.items() if k!='packet_binding'}):raise ValueError('shadow_packet_binding_invalid')
         if packet.get('executable') is not False or packet.get('task_completed') is not False:raise ValueError('invalid_shadow_scope')
         with self.lock:
@@ -353,7 +353,12 @@ class ShadowSafety:
                 p=value.get('proposal') or {}
                 return value.get('reason'),p.get('status'),p.get('trajectory_binding')
             changed=event_key(self.packet)!=event_key(packet)
-            self.last_packet=key;self.packet=copy.deepcopy(packet);self.packet_received=time.monotonic() if mono is None else mono
+            accepted=copy.deepcopy(packet)
+            if goal is not None:
+                if window is not None or goal_request(goal)!=accepted['request']:
+                    raise ValueError('goal_packet_mismatch')
+                if self.active_goal!=goal:self.command('goal',goal)
+            self.last_packet=key;self.packet=accepted;self.packet_received=time.monotonic() if mono is None else mono
             # Identical heartbeats refresh the watchdog but do not race the
             # periodic tick into two checks of the same proposal every period.
             if changed:self.wake.set()

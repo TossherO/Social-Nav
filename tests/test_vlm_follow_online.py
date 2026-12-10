@@ -157,27 +157,15 @@ class FollowOnlineTests(unittest.TestCase):
         person['confirmed']=False
         self.assertFalse(model_eligible(person,include_predicted=True))
 
-    def test_search_marker_uses_planar_map_pose_when_map_is_tilted(self):
-        import io
-        import math
-        import numpy as np
-        from PIL import Image
-        from decision.vlm.t2.online import _draw_search
-        from decision.vlm.scene_inputs import bev_xy
-        angle=math.pi/3
-        transform=np.array([[math.cos(angle),0,math.sin(angle),0],
-                            [0,1,0,0],[-math.sin(angle),0,math.cos(angle),2],
-                            [0,0,0,1]])
-        window=dict(scene=dict(localization=dict(world_from_lidar=transform.tolist()),
-                               prior=dict(map_from_local=np.eye(4).tolist())),
-                    fields=dict(e=[-4,4,-4,4]))
-        out=io.BytesIO();Image.new('RGB',(1280,576),'white').save(out,format='PNG')
-        choices={'A':dict(kind='observation',candidate=dict(kind='approach',pose=[2,0,0]))}
-        rendered=Image.open(io.BytesIO(_draw_search(out.getvalue(),window,choices)))
-        x,y=bev_xy(2,0,window['fields']['e'])
-        self.assertNotEqual(rendered.getpixel((round(x)-8,round(y)+8)),(255,255,255))
-        old_x,old_y=bev_xy(1+2*math.sin(angle),0,window['fields']['e'])
-        self.assertEqual(rendered.getpixel((round(old_x),round(old_y))),(255,255,255))
+    def test_online_visual_assessments_have_no_motion_targets(self):
+        from decision.vlm.t2.online import observation_options
+        from types import SimpleNamespace
+        scene=SimpleNamespace(record=self.window['scene'])
+        prepared=prepare(self.window,self.images,'red jacket',observation_options(scene,None))
+        choices=prepared['choices']
+        self.assertEqual([choices[label]['candidate']['kind'] for label in ('A','B','C')],
+                         ['wait','visual_only','lost'])
+        self.assertTrue(all(choices[label]['candidate']['pose'] is None for label in ('A','B','C')))
 
     def test_single_request_and_source_bound_reference(self):
         prepared=prepare(self.window,self.images,'red jacket',self.search)

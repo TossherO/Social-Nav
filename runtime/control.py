@@ -42,6 +42,46 @@ def route_context_matches(request, mapped):
     return mapped is not None and context is not None and all(mapped.get(k)==v for k,v in context.items())
 
 
+class GoalAssociation:
+    """Pause an owned map goal while a healthy local session reacquires its map."""
+
+    def __init__(self, context):
+        self.context = context
+        self.lost_at = None
+        self.lost_stamp = None
+        self.status = 'tracking'
+
+    def update(self, mapped, row, *, now, mono, environment_fault):
+        from navigation.planning.inputs import same_association_lineage
+
+        context = self.context
+        identity = [row.get(k) for k in ('session_id', 'generation', 'frame_id')]
+        if (self.status == 'failed' or identity != context['local_identity'] or row.get('health') != 0
+                or not 0 <= now - row['stamp_s'] <= .5):
+            self.status = 'failed'
+            return self.status
+        if self.lost_at is not None and mono - self.lost_at >= 2.:
+            self.status = 'failed'
+            return self.status
+        if (row.get('status') in ('LOCAL_ONLY', 'ASSOCIATING') or mapped is None or environment_fault):
+            if self.lost_at is None:
+                self.lost_at = mono
+                self.lost_stamp = row['stamp_s']
+            self.status = 'waiting'
+            return self.status
+        before, after = context['map_binding'], mapped['map_binding']
+        if (mapped['clock_domain'] != context['clock_domain'] or mapped['local_identity'] != identity or
+                not same_association_lineage(before, after)):
+            self.status = 'failed'
+        elif self.lost_at is not None and mapped['association_stamp_s'] <= self.lost_stamp:
+            return self.status
+        elif self.lost_at is not None or after != before:
+            self.context = dict(context, map_binding=after)
+            self.lost_at = self.lost_stamp = None
+            self.status = 'recovered'
+        return self.status
+
+
 class RouteProgress:
     """Record consecutive visits from the current mapped localization for one live intent."""
     def __init__(self, request):
@@ -49,6 +89,8 @@ class RouteProgress:
 
         self.request = request
         self.request_binding = fingerprint(request)
+        self.context = request['route_context']
+        self.map_bindings = [self.context['map_binding']]
         self.route = dict(waypoints=request['route_waypoints'],
                           checkpoint_waypoint_indices=request.get('route_checkpoint_indices',[]))
         self.visits = []
@@ -64,7 +106,8 @@ class RouteProgress:
     def observe(self, mapped, now, *, final_criteria=False):
         from decision.agent.core.route import record_route_visit
 
-        if (not route_context_matches(self.request,mapped) or self.final_leg != final_criteria or
+        if (mapped is None or any(mapped.get(k) != v for k, v in self.context.items())
+                or self.final_leg != final_criteria or
                 mapped['stamp_s']<=self.request['route_after_stamp_s']):
             return
         session_id,generation,frame_id = mapped['local_identity']
@@ -74,8 +117,15 @@ class RouteProgress:
             source='runtime_live_observer')
         record_route_visit(self.route,self.visits,None,state,self.index,.2 if self.index==0 or self.final_leg else .5)
 
+    def resume(self, context):
+        self.context = context
+        binding = context['map_binding']
+        if binding != self.map_bindings[-1]:
+            self.map_bindings.append(binding)
+
     def snapshot(self):
-        return dict(request_binding=self.request_binding,visits=self.visits)
+        return dict(request_binding=self.request_binding, visits=self.visits,
+                    context=self.context, map_bindings=self.map_bindings)
 
 
 def manual_preview_path(reference, request):
@@ -122,8 +172,6 @@ class ControlLoop:
         self.follow_target=None
         self.manual_follow=False
         self.follow_decision=follow_decision
-        self.follow_search_anchor=None;self.follow_search_choice=None
-        self.follow_search_intent=None
         self.follow_passage=None
         if commands.follow_enabled:
             from .follow import FollowRunner
@@ -295,6 +343,7 @@ class ControlLoop:
             bag_shadow=None if self.session is None else self.session.bag_shadow
             active_shadow_goal=None
             route_progress=None
+            association_request=goal_association=None
             with torch.cuda.stream(stream):
                 while not self.done.is_set():
                     while True:
@@ -333,8 +382,6 @@ class ControlLoop:
                             if self.follow_decision is not None:self.follow_decision.stop()
                             self.follow_pending=None
                             self.follow_target=None
-                            self.follow_search_anchor=self.follow_search_choice=None
-                            self.follow_search_intent=None
                             self._clear_follow_passage()
                         if self.request is not None:
                             self.safety.command('cancel',{k:self.request[k] for k in ('task_id','goal_revision')})
@@ -371,8 +418,6 @@ class ControlLoop:
                             self.follow_pending=value
                             self.follow_target=None
                             self.manual_follow=value.get('manual',False)
-                            self.follow_search_anchor=self.follow_search_choice=None
-                            self.follow_search_intent=None
                             self.follow_passage=None
                             if 'follow_passage' in value['intent']:
                                 from .follow_passage import FollowPassage
@@ -400,8 +445,6 @@ class ControlLoop:
                                 with self.lock:self.follow.clear()
                             if self.follow_decision is not None:self.follow_decision.stop()
                             self.follow_pending=None
-                            self.follow_search_anchor=self.follow_search_choice=None
-                            self.follow_search_intent=None
                             self._clear_follow_passage()
                             operator_cancel=kind=='operator_cancel'
                             if operator_cancel:
@@ -427,8 +470,6 @@ class ControlLoop:
                                 if self.follow_decision is not None:self.follow_decision.stop()
                                 self.follow_pending=None
                                 self.follow_target=None
-                                self.follow_search_anchor=self.follow_search_choice=None
-                                self.follow_search_intent=None
                                 self._clear_follow_passage()
                                 self.commands.agent_state.publish_follow(dict(status='preempted',handle=old.get('handle'),reason='operator_goal'))
                             self.request=value;self.reference.invalidate('goal_changed');self.controller.clear()
@@ -511,10 +552,27 @@ class ControlLoop:
                     preview_request=None if preview is None or self.request is not None else preview['request']
                     mapped_pose=agent_mapped_pose(self.scene,self.rows[-1],self.controller.geometry,now,
                         self.scene_settings['max_association_age_s'],self.clock_domain) if self.commands.agent_state.goal_evidence is not None else None
+                    if association_request is not self.request:
+                        association_request = self.request
+                        context = self.commands.owned_goal_context(self.request)
+                        goal_association = GoalAssociation(context) if context is not None else None
+                    association_status = association_fault = None
+                    if goal_association is not None:
+                        prior_status = goal_association.status
+                        prior_context = goal_association.context
+                        association_status = goal_association.update(
+                            mapped_pose, self.rows[-1], now=now, mono=mono, environment_fault=environment_fault)
+                        if association_status in ('waiting', 'failed'):
+                            association_fault = 'goal_association_' + association_status
+                        if prior_status != association_status or prior_context is not goal_association.context:
+                            self.reference.invalidate('goal_association_' + association_status)
+                            self.controller.clear()
                     if self.request is None or 'route_waypoints' not in self.request:
                         route_progress=None
                     elif route_progress is None or route_progress.request is not self.request:
                         route_progress=RouteProgress(self.request)
+                    if route_progress is not None and association_status == 'recovered':
+                        route_progress.resume(goal_association.context)
                     shadow_request=None if bag_shadow is None or self.request is not None or preview_request is not None else bag_shadow.select(
                         self.scene if environment_fault is None else None,self.rows[-1],now=now,
                         clock_domain=self.clock_domain,planning=self.reference.planning)
@@ -525,11 +583,15 @@ class ControlLoop:
                             self.controller.controller.clear()
                     planning_request=self.request or preview_request or shadow_request
                     route_index=0
-                    route_fault=None
+                    route_fault=association_fault
                     if planning_request is not None and 'route_waypoints' in planning_request:
                         too_early=route_progress is not None and now<planning_request['route_after_stamp_s']
-                        if too_early or not route_context_matches(planning_request,mapped_pose):
-                            route_fault='route_context_unavailable'
+                        route_context = (planning_request.get('route_context') if route_progress is None
+                                         else route_progress.context)
+                        matching = (mapped_pose is not None and route_context is not None and
+                                    all(mapped_pose.get(k) == v for k, v in route_context.items()))
+                        if route_fault is not None or too_early or not matching:
+                            route_fault=route_fault or 'route_context_unavailable'
                             if self.reference.latest is not None:self.reference.invalidate(route_fault)
                         elif route_progress is not None:
                             route_progress.observe(mapped_pose,now)
@@ -540,7 +602,7 @@ class ControlLoop:
                         self.session.publish_observation(self.scene,self.rows[-1],goal_intent=self.request or shadow_request,
                             token=token,commissioning_clock=(now,mono) if environment_fault is None else None)
                     target=getattr(self,'follow_target',None)
-                    follow_key=(target if target is not None and planning_request is not None and
+                    follow_key=(target[0] if target is not None and planning_request is not None and
                                 planning_request['request_id']==target[0] and
                                 planning_request.get('completion_policy')=='continuous' else None)
                     preview_key=None if preview_request is None else (preview['owner'],preview_request['request_id'],
@@ -575,13 +637,9 @@ class ControlLoop:
                         control_request=None
                     if follow_key is not None and control_request is not None:
                         control_request=ready_request
-                        if control_request is not None and not self.commands.follow_goal(self.follow.handle,control_request):
+                        if control_request is not None and not self.commands.follow_owner_valid(self.follow.handle):
                             self.reference.invalidate('follow_owner_lost_before_handover')
                             control_request=None
-                        elif (control_request is not None and self.follow_passage is not None and
-                                self.follow_passage.phase=='resume_guard' and
-                                control_request.get('allow_follow_goal_adjustment') is False):
-                            self.follow_passage.resume_goal_issued=True
                     control_reference = available_reference if control_request is not None else None
                     if tracing:
                         ready_mono=time.monotonic()
@@ -594,6 +652,18 @@ class ControlLoop:
                             goal_diagnostic=shadow_request is None and (route_progress is None or route_progress.final_leg),
                             hold_goal=direct_goal)
                     if tracing:control_compute_end=time.monotonic();control_cpu_ms=1000*(time.thread_time()-control_cpu)
+                    paired=False
+                    if follow_key is not None and control_request is not None:
+                        paired=self.commands.follow_goal(self.follow.handle,control_request,packet=packet)
+                        if paired:
+                            if (self.follow_passage is not None and self.follow_passage.phase=='resume_guard' and
+                                    control_request.get('allow_follow_goal_adjustment') is False):
+                                self.follow_passage.resume_goal_issued=True
+                        else:
+                            self.reference.invalidate('follow_owner_lost_before_handover')
+                            control_reference=None
+                            packet=self.controller.step(None,self.scene,list(self.rows),None,now=now,
+                                clock_domain=self.clock_domain,dt=dt,reason='follow_owner_lost_before_handover')
                     route_evidence=None
                     if route_progress is not None and route_fault is None:
                         diagnostic=packet.get('recorded_goal_diagnostic') or {}
@@ -606,7 +676,7 @@ class ControlLoop:
                         bag_shadow.note_result(shadow_request,status['status'],status['reason'],
                             proposal=packet.get('proposal'),control_reason=packet.get('reason'))
                     control_observation=self.reference.note_control(packet)
-                    self.safety.packet(packet)
+                    if not paired:self.safety.packet(packet)
                     self.record('control',packet);self.count+=1
                     if tracing:
                         r=None if self.scene is None else self.scene.record
@@ -684,7 +754,7 @@ class ControlLoop:
                         reference_observation=reference_observation if self.request is not None else None,
                         control_observation=control_observation,
                         agent_mapped_pose=mapped_pose,environment_epoch=environment_epoch,environment_fault=environment_fault,
-                        route_progress=route_evidence)
+                        route_progress=route_evidence,goal_association=association_status)
                     if self.display is not None:
                         self.display.navigation(self.controller.controller.result,available_reference,
                             display_request,self.scene,self.rows[-1],packet,
@@ -701,11 +771,10 @@ class ControlLoop:
             local=self.follow is not None and getattr(getattr(self,'follow_decision',None),'backend',None)=='reid'
             last=None if self.follow is None else (
                 self.follow.reid_last_evidence if local else self.follow.last_evidence)
-            context=dict(last=copy.deepcopy(last),anchor=copy.deepcopy(self.follow_search_anchor))
+            context=dict(last=copy.deepcopy(last))
             if local:context.update(self.follow.reid_context())
             passage=getattr(self,'follow_passage',None)
             if passage is not None and passage.guard_active:
-                context['reid_search_suppressed']=True
                 if passage.phase=='observing' and passage.continuous:
                     person=passage.person
                     context.update(reid_track=[person['identity'],person['lifecycle_generation']],
@@ -731,7 +800,6 @@ class ControlLoop:
         self.reference.invalidate('follow_passage_retired')
         self.controller.clear()
         self.follow_target=self.follow_pending=None
-        self.follow_search_anchor=self.follow_search_choice=self.follow_search_intent=None
         last=self.follow_context()['last']
         self._clear_follow_passage()
         self.follow_decision.stop()
@@ -758,7 +826,6 @@ class ControlLoop:
         self.controller.clear()
         self.cancelled_request=target
         self.follow_target=self.follow_pending=None
-        self.follow_search_anchor=self.follow_search_choice=self.follow_search_intent=None
         self.follow_decision.stop()
         with self.lock:
             passage.begin_observation(observer,self.follow)
@@ -941,111 +1008,13 @@ class ControlLoop:
             self.reference.cancel(self.request);self.request=None;self.controller.controller.clear()
         self.cancelled_request=target
 
-    def _checked_follow_search_pose(self,choice,now,*,fixed=False):
-        from navigation.search import check_last_position,check_pose,current_search_pose
-        if fixed:
-            check=check_last_position(self.scene,self.asset,self.controller.controller.geometry,choice['pose'],
-                self.reference.planning,now=now,clock_domain=self.clock_domain)
-            if 'check' in choice and choice['check'].get('map_context')!=check['map_context']:
-                raise ValueError('follow_last_position_map_changed')
-            return choice['pose']
-        inputs=self._follow_inputs(self.scene)
-        if self.follow_search_anchor is None:
-            self.follow_search_anchor=list(inputs['pose'][:2])
-        target=current_search_pose(choice,inputs['pose'])
-        check=check_pose(inputs,target,now=now,clock_domain=self.clock_domain,
-                         anchor=self.follow_search_anchor,margin=self.reference.planning['safety_margin_m'])
-        return target if check['valid'] else None
-
-    def _follow_search_request(self, handle, choice, binding, now, valid_until, *, fixed=False):
-        if choice.get('kind')=='wait' or now>valid_until:return None
-        target=self._checked_follow_search_pose(choice,now,fixed=fixed)
-        if target is None:return None
-        self.follow.revision_floor+=1
-        map_id=self.asset.manifest['snapshot_id']
-        request=dict(task_id='follow:'+handle['call_id'],request_id=handle['call_id'],
-            goal_revision=self.follow.revision_floor,mode='mapped',frame_id=self.asset.snapshot.metadata['frame_id'],
-            target_reference='base_link',goal=target,goal_behavior='stop',
-            completion_policy='goal',clock_domain=self.clock_domain,
-            valid_until_s=valid_until,
-            local_identity=[self.scene.record[k] for k in ('session_id','generation','frame_id')],
-            map_snapshot_id=map_id)
-        if fixed:
-            request['follow_last_evidence_binding']=choice['last_evidence_binding']
-        else:
-            request['search_bounds']=dict(anchor_xy_m=copy.deepcopy(self.follow_search_anchor),radius_m=1.5,
-                                          map_snapshot_id=map_id,loss_binding=binding)
-        return request
-
-    def _renew_reid_search(self, handle, action, now):
-        from navigation.planning.continuity import context_binding
-
-        active=getattr(self,'follow_search_intent',None)
-        if active is None or active['continuation']['intent_id']!=action['continuation']['intent_id']:
-            if 'continuation_id' in action['candidate']:
-                raise ValueError('follow_reid_search_intent_inactive')
-            return False
-        request=active['request']
-        scene=self.scene.record
-        if (active['continuation']!=action['continuation'] or now>request['valid_until_s'] or
-                action['valid_until_s']<request['valid_until_s'] or self.asset is None or
-                request['map_snapshot_id']!=self.asset.manifest['snapshot_id'] or
-                request['local_identity']!=[scene[k] for k in ('session_id','generation','frame_id')] or
-                context_binding(request,self.scene,self.asset)!=active['context'] or
-                action['candidate'].get('continuation_id')!=active['continuation']['intent_id'] or
-                self._checked_follow_search_pose(action['candidate'],now,fixed=True)!=request['goal']):
-            raise ValueError('follow_reid_search_renewal_unavailable')
-        request=dict(request,valid_until_s=action['valid_until_s'])
-        if getattr(self,'manual_follow',False):self._publish_follow_preview(handle,request)
-        else:self.request=request
-        active['request']=request
-        active['scene_binding']=scene['input_fingerprint']
-        return True
-
-    def _reid_search_stop_reason(self, active, now):
-        from navigation.planning.continuity import context_binding, goal_binding
-
-        request=active['request']
-        if now>request['valid_until_s']:
-            return 'follow_reid_search_observation_expired'
-        failure=getattr(self.reference,'failure',None)
-        if failure is not None and failure.get('goal_binding')==goal_binding(request):
-            return failure['reason']
-        if self.scene is None:
-            return 'follow_search_scene_unavailable'
-        if context_binding(request,self.scene,self.asset)!=active['context']:
-            return 'follow_reid_search_context_changed'
-        if now-self.scene.record['as_of']>self.reference.planning['max_geometry_age_s']:
-            return 'geometry_future_or_stale'
-        binding=self.scene.record['input_fingerprint']
-        if binding!=active['scene_binding']:
-            try:
-                self._checked_follow_search_pose(dict(pose=request['goal']),now,fixed=True)
-            except (ValueError,KeyError,TypeError) as error:
-                return str(error)
-            active['scene_binding']=binding
-        return None
-
-    def _follow_rotation_ready(self, now):
-        from navigation.control.shadow import observed_feedback
-        if self.scene is None:return False
-        feedback=observed_feedback(list(self.rows),self.scene,self.controller.geometry,self.controller.motion,now=now)
-        return feedback['status']=='valid' and 'stationary_evidence' in feedback
-
-    def _wait_reid(self, handle):
-        if (self.follow.policy is not None or self.follow_search_choice is not None or
-                getattr(self,'follow_search_intent',None) is not None or
-                self.request is not None and self.request.get('request_id')==handle['call_id'] or
-                getattr(self,'manual_follow',False)):
+    def _hold_follow_motion(self, handle):
+        if getattr(self,'follow_target',None) is not None or (self.request is not None and
+                                               self.request.get('request_id')==handle['call_id']):
             self._pause_follow(handle)
-        with self.lock:
-            if self.follow.policy is not None:self.follow.policy.cancel()
-            self.follow.policy=self.follow.request=None
-        self.follow_search_choice=None
-        self.follow_search_intent=None
+            self.follow.reid_motion_paused=True
 
     def _update_follow(self, now):
-        from decision.vlm.project_config import load_config
         worker=getattr(self,'follow_decision',None)
         pending=self.follow_pending
         handle=pending['handle'] if pending is not None else self.follow.handle
@@ -1064,9 +1033,6 @@ class ControlLoop:
             if passage is not None and passage.phase!='completed':
                 mapped=self._follow_passage_mapped(now)
                 passage.update_proximity(mapped,self.controller.geometry)
-                if passage.guard_active and (self.follow_search_choice is not None or
-                                             self.follow_search_intent is not None):
-                    self._wait_reid(handle)
             outcome=worker.poll()
             action=None
             if outcome is not None:
@@ -1074,10 +1040,6 @@ class ControlLoop:
                 if outcome.get('transient'):
                     search_reason=outcome.get('reason',outcome['error'])
                     self.record('reference',dict(event='follow_t2_input_unavailable',reason=search_reason))
-                    if local:
-                        if self.follow.policy is None:self._wait_reid(handle)
-                        else:
-                            with self.lock:self.follow.reid_camera_state='awaiting_image'
                     outcome=None
                 elif outcome.get('error'):raise ValueError('follow_t2_'+outcome.get('reason',outcome['error']))
             if outcome is not None and local:
@@ -1086,21 +1048,14 @@ class ControlLoop:
                     source_stamp_s=source['stamp_s'],rgb_stamp_ns=source['rgb_stamp_ns'],
                     scene_binding=source['scene_binding'],candidate_binding=source['binding'],
                     reid_model=evidence.get('reid_model'),reid_model_sha256=evidence['reid_model_sha256'],
-                    selection=evidence['decision'],loss=evidence['loss'],
-                    search_choice=evidence['selected'],timing=outcome['timing']))
+                    selection=evidence['decision'],camera_state=evidence['camera_state'],timing=outcome['timing']))
                 try:
                     with self.lock:action=self.follow.apply_reid(handle,evidence,self.scene,now=now)
-                    if passage is not None and passage.guard_active and action['operation']=='search':
-                        action=dict(operation='wait',reason='follow_passage_waiting')
                 except (ValueError,KeyError,TypeError) as error:
                     search_reason=str(error)
-                    if search_reason in ('follow_reid_source_invalid_or_expired','follow_reid_source_history_unavailable'):
-                        if self.follow.policy is None:self._wait_reid(handle)
-                        else:
-                            with self.lock:self.follow.reid_camera_state='awaiting_image'
-                    else:
-                        self._wait_reid(handle)
-                    worker.interrupt_reid()
+                    if search_reason not in ('follow_reid_source_invalid_or_expired','follow_reid_source_history_unavailable'):
+                        action=dict(operation='wait',reason=search_reason)
+                        worker.interrupt_reid()
                     self.record('reference',dict(event='follow_t2_rejected',reason=search_reason,
                         request_binding=evidence['binding'],source_stamp_s=source['stamp_s'],apply_stamp_s=now))
                 self.metrics.trace('t2_result_applied',measurement_stamp_s=source['stamp_s'],
@@ -1113,13 +1068,14 @@ class ControlLoop:
                     source_stamp_s=prepared['source_stamp_s'],raw_content=result.get('raw_content'),
                     selection=result.get('selection'),
                     clock_domain=prepared['clock_domain'],scene_binding=prepared['scene_binding'],
-                    window_binding=prepared['window_binding'],search_binding=prepared['search_binding'],
+                    window_binding=prepared['window_binding'],observation_binding=prepared['observation_binding'],
                     choices=copy.deepcopy(prepared['choices']),images=copy.deepcopy(outcome['window']['images']),
                     status=result.get('status'),reason=result.get('reason'),timing=result.get('timing')))
-                if result.get('status')!='complete':raise ValueError('follow_t2_'+str(result.get('reason','unavailable')))
                 try:
-                    with self.lock:
-                        action=self.follow.apply_t2(handle,prepared,result,outcome['window'],self.scene,now=now)
+                    if result.get('status')=='complete':
+                        with self.lock:
+                            action=self.follow.apply_t2(handle,prepared,result,outcome['window'],self.scene,now=now)
+                    else:search_reason=result.get('reason','follow_t2_result_unavailable')
                 except ValueError as error:
                     self.metrics.trace('t2_result_applied',measurement_stamp_s=prepared['source_stamp_s'],
                                        apply_stamp_s=now,accepted=False,reason=str(error))
@@ -1129,55 +1085,16 @@ class ControlLoop:
                 else:
                     self.metrics.trace('t2_result_applied',measurement_stamp_s=prepared['source_stamp_s'],
                                        apply_stamp_s=now,accepted=True)
-            if action is not None and action['operation']=='plan':
-                if local and getattr(self,'follow_search_intent',None) is not None:
-                    self._pause_follow(handle)
-                self.follow_pending=None;self.follow_search_anchor=self.follow_search_choice=None
-                self.follow_search_intent=None
-            elif action is not None and action['operation']=='continue':
+            if action is None or action['operation']=='continue':
                 action=None
-            elif action is not None and action['operation']=='wait':
-                search_reason=action['reason']
-                self._wait_reid(handle)
-            elif action is not None and action['operation']=='search':
-                if local:
-                    continuation=action['continuation'];old=self.follow_search_choice
-                    search_reason=action['reason']
-                    try:
-                        renewed=continuation is not None and self._renew_reid_search(handle,action,now)
-                    except (ValueError,KeyError,TypeError) as error:
-                        renewed=True
-                        search_reason=str(error)
-                        self._wait_reid(handle);worker.interrupt_reid()
-                        self.record('reference',dict(event='follow_search_rejected',reason=search_reason))
-                    if not renewed:
-                        if old is None or len(old)!=4 or old[3]!=continuation:self._wait_reid(handle)
-                        self.follow_search_choice=(action['candidate'],action['search_binding'],action['valid_until_s'],continuation)
-                else:
-                    self._pause_follow(handle)
-                    deadline=outcome['window']['stamp_s']+load_config()['tasks']['follow']['decision_deadline_s']
-                    self.follow_search_choice=(action['candidate'],action['search_binding'],deadline)
-                if not local and self.follow_search_anchor is None:
-                    try:self.follow_search_anchor=list(self._follow_inputs(self.scene)['pose'][:2])
-                    except (ValueError,KeyError,TypeError):pass
+                if self.follow.policy is not None:
+                    with self.lock:
+                        action=self.follow.update_reid(self.scene,now=now)
+            if (passage is not None and passage.guard_active and action is not None and
+                    action.get('phase')=='approaching_last_goal'):
+                action=dict(operation='wait',reason='follow_passage_waiting')
+            if action is not None and action['operation']=='plan':
                 self.follow_pending=None
-            if action is None and self.follow.policy is not None:
-                with self.lock:
-                    action=(self.follow.update_reid(self.scene,now=now) if local else
-                            self.follow.update(self.scene,now=now))
-            if action is not None and action['operation']=='stop':
-                if not local and action.get('reason') not in ('follow_track_lost','follow_track_continuity_lost',
-                        'follow_visual_confirmation_expired','follow_visual_occlusion_expired'):
-                    raise ValueError(action.get('reason','follow_stopped'))
-                if local:
-                    search_reason=action.get('reason')
-                    self._wait_reid(handle);worker.interrupt_reid()
-                else:
-                    self._pause_follow(handle)
-                    with self.lock:self.follow.policy=None;self.follow.request=None
-                    self.follow_search_choice=None
-                action=None
-            if action is not None and action['operation']=='plan':
                 request=action['request']
                 if passage is not None and passage.guard_active:
                     if mapped is None:
@@ -1187,16 +1104,11 @@ class ControlLoop:
                         request=passage.guard(request,self.scene,self.asset,self.controller.geometry,mapped,
                                               navigation_grid(self.asset))
                     if request is None:
-                        if self.request is not None:
-                            self._pause_follow(handle)
-                        self.follow_search_anchor=self.follow_search_choice=self.follow_search_intent=None
+                        self._hold_follow_motion(handle)
                         self.commands.agent_state.publish_follow(dict(status='running',handle=handle,
                             reason='follow_passage_waiting',passage=passage.status(now)))
                         return
                 target=(handle['call_id'],tuple(action['target_identity']),action.get('target_generation'))
-                old_target=getattr(self,'follow_target',None)
-                if old_target is not None and target!=old_target:
-                    self._pause_follow(handle)
                 if passage is not None:
                     request=passage.bind_motion(request,self.follow.revision_floor)
                     self.follow.revision_floor=max(self.follow.revision_floor,request['goal_revision'])
@@ -1207,44 +1119,17 @@ class ControlLoop:
                     self.request=request
                 status=dict(status='running',handle=handle,target_identity=action['target_identity'],
                             target_generation=action.get('target_generation'),reason=action.get('reason'))
-                if local:status['visual_stamp_ns']=self.follow.reid_last_evidence['rgb_stamp_ns']
+                status['visual_stamp_ns']=self.follow.reid_last_evidence['rgb_stamp_ns']
+                status['phase']=action.get('phase')
                 if passage is not None:status['passage']=passage.status(now)
                 self.commands.agent_state.publish_follow(status)
                 return
-            active=getattr(self,'follow_search_intent',None)
-            if local and active is not None:
-                reason=self._reid_search_stop_reason(active,now)
-                if reason is not None:
-                    self._wait_reid(handle);worker.interrupt_reid()
-                    search_reason=reason
-            if self.follow.policy is None and self.follow_search_choice is not None:
-                choice,binding,valid_until,*intent=self.follow_search_choice
-                if now>valid_until:
-                    self.follow_search_choice=None
-                    self.record('reference',dict(event='follow_search_rejected',reason='search_observation_expired'))
-                elif choice.get('kind')=='rotate' and not self._follow_rotation_ready(now):
-                    search_reason='follow_search_waiting_for_stationary'
-                    if action is not None and action['operation']=='search':
-                        self.record('reference',dict(event='follow_search_deferred',reason=search_reason,as_of=now))
-                else:
-                    self.follow_search_choice=None
-                    try:request=self._follow_search_request(handle,choice,binding,now,valid_until,fixed=local)
-                    except (ValueError,KeyError,TypeError) as error:
-                        request=None;self.record('reference',dict(event='follow_search_rejected',reason=str(error)))
-                    if request is not None:
-                        if local:
-                            from navigation.planning.continuity import context_binding
-                            self.follow_search_intent=dict(continuation=intent[0],request=request,
-                                scene_binding=self.scene.record['input_fingerprint'],
-                                context=context_binding(request,self.scene,self.asset))
-                        if getattr(self,'manual_follow',False):
-                            self._publish_follow_preview(handle,request)
-                        else:
-                            if not self.commands.follow_goal(handle,request):raise ValueError('follow_owner_arming_or_agent_heartbeat_lost')
-                            self.request=request;self.reference.invalidate('follow_search_goal');self.controller.controller.clear()
-            if self.follow.policy is None and self.request is not None and self.request.get('request_id')==handle['call_id']:
-                if not self.commands.follow_goal(handle,self.request):
-                    raise ValueError('follow_owner_arming_or_agent_heartbeat_lost')
+            if action is not None:
+                search_reason=action.get('reason')
+                was_paused=self.follow.reid_motion_paused
+                self._hold_follow_motion(handle)
+                if local and not was_paused and self.follow.reid_motion_paused and self.follow.reid_track_conflict:
+                    worker.interrupt_reid()
             status='starting' if pending is not None else 'searching'
             report=dict(status=status,handle=handle,reason=search_reason,last_evidence=self.follow_context()['last'])
             if passage is not None:report['passage']=passage.status(now)
@@ -1263,8 +1148,7 @@ class ControlLoop:
             if target is not None:self.cancelled_request=target
             if worker is not None:worker.stop()
             with self.lock:self.follow.clear()
-            self.follow_pending=None;self.follow_search_anchor=self.follow_search_choice=None
-            self.follow_search_intent=None
+            self.follow_pending=None
             self.commands.agent_state.publish_follow(dict(status='failed' if target is not None else 'preempted',
                 handle=handle,reason=reason,cancelled_request=target,last_evidence=last_evidence,
                 recovery_available=False))

@@ -357,6 +357,13 @@ class IndoorGoalTests(unittest.TestCase):
         self.nav.state.update(origin_pose=[5.8, 53.4, 0.], stopped=False, stop_measurement_stamp_s=10.3)
         session.tick()
         self.assertIsNone(session.state['assisted_passage']['ready_arm_revision'])
+        self.nav.state.update(stopped=True, stop_measurement_stamp_s=10.35, chassis_state='unavailable',
+                              chassis_status_fresh=False, chassis_reason='chassis_serial_reconnecting')
+        session.tick()
+        self.assertEqual(session.state['assisted_passage']['phase'], 'waiting')
+        self.assertIsNone(session.state['assisted_passage']['ready_arm_revision'])
+        self.assertIn('正在重连', operator_status(session, self.nav.snapshot())['operator_instruction'])
+        self.nav.state.update(chassis_state='disarmed', chassis_status_fresh=True, chassis_reason=None)
         self.nav.state.update(stopped=True, stop_measurement_stamp_s=10.4)
         session.tick()
         self.assertEqual(session.state['assisted_passage']['ready_arm_revision'], 4)

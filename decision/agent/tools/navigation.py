@@ -431,13 +431,50 @@ class NavigationSkill:
         self._emit('navigation_association_recovered')
         return True
 
+    def _observe_live_association(self, feedback, current):
+        """Apply the control loop's recovery result for this exact goal."""
+        r = self.record
+        status = feedback.get('goal_association')
+        active = (not r['context_lost'] and r['status'] in ('running', 'blocked') and
+                  r['handle'] is not None and feedback.get('handle') == r['handle'] and
+                  not feedback.get('input_stale') and feedback.get('localization_status') == 'valid' and
+                  feedback.get('status') not in ('preempted', 'interrupted') and
+                  feedback.get('source') == self.initial.get('source') and
+                  all(current[k] == self.context[k] for k in ('clock_domain', 'local_identity')))
+        if active and status == 'waiting':
+            if not r['association_waiting']:
+                self._clear_blockage()
+                self.last_stamp = None
+                r.update(association_waiting=True, association_epoch=r['association_epoch'] + 1,
+                         status='running', reason=None)
+                self._emit('navigation_association_waiting')
+            return False
+        was_waiting = r['association_waiting']
+        r['association_waiting'] = False
+        if active and status == 'recovered' and (was_waiting or current != self.context):
+            self.context = current
+            self.last_stamp = None
+            if not was_waiting:
+                r['association_epoch'] += 1
+                self._clear_blockage()
+            self._emit('navigation_association_recovered')
+            return True
+        if status == 'failed' and active:
+            r['context_lost'] = True
+            self.cancel(reason='spatial_context_changed')
+            self._emit('navigation_context_lost')
+            return False
+        return None
+
     def tick(self, *, allow_disarmed_idle=False):
         r = self.record
         try:
             feedback = self.navigation.tick()
         except (OSError, EOFError, ValueError) as error:
             if r['association_waiting']:
-                r['association_waiting']=False;self.navigation.waiting_for_association=False
+                r['association_waiting']=False
+                if self.navigation.scope=='manual':
+                    self.navigation.waiting_for_association=False
             if r['connected']:
                 r['connected'] = False
                 if r['handle'] is not None and r['status'] != 'stopping':
@@ -466,7 +503,8 @@ class NavigationSkill:
                 self.cancel(reason=r['reason'])
             self._emit('navigation_interrupted')
         current = spatial_context(feedback)
-        association=self._wait_for_manual_association(feedback,current)
+        association=(self._observe_live_association(feedback,current) if self.navigation.scope=='live'
+                     else self._wait_for_manual_association(feedback,current))
         if association is not None:return association
         if (feedback.get('environment_fault') and not r['context_lost'] and not feedback.get('input_stale')
                 and feedback.get('localization_status')=='valid'
@@ -585,6 +623,8 @@ class NavigationSkill:
                 proof['route_start_stamp_s']=feedback['route_start_stamp_s']
             if feedback.get('route_count') is not None:
                 proof['route_visits']=copy.deepcopy(feedback.get('route_visits'))
+                if self.navigation.scope == 'live':
+                    proof['route_map_bindings'] = copy.deepcopy(feedback.get('route_map_bindings'))
             if self.navigation.scope == 'live':
                 r['pending_completion'] = proof
                 r.update(status='holding',reason='goal_arrival_hold')

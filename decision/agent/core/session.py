@@ -1290,7 +1290,11 @@ class AgentSession:
                 return dict(status='refused',reason='route_does_not_include_ordered_user_checkpoints')
         from navigation.planning.inputs import load_config
         from navigation.planning.reference import planning_config
-        waypoint_check=waypoint_occupancy_diagnostics(inputs,points,float(planning_config(load_config())['safety_margin_m']))
+        planning=planning_config(load_config())
+        rolling=planning if (self.navigation.scope in ('live','manual') and
+                             'rolling_horizon_m' in planning['reference']) else None
+        waypoint_check=waypoint_occupancy_diagnostics(inputs,points,float(planning['safety_margin_m']),
+                                                      rolling_config=rolling)
         distinct=len({tuple(point) for point in points.tolist()})
         review_threshold=max(3,len(requirement.get('checkpoints',[]))+2)
         guidance = None
@@ -1301,7 +1305,12 @@ class AgentSession:
         blocked=next((item['reason'] for item in waypoint_check['waypoints'] if item['reason']),None)
         if blocked:
             result=dict(status='refused',reason=blocked,diagnostics=waypoint_check)
-            if guidance is not None:result.update(distinct_waypoints=distinct,guidance=guidance)
+            if blocked=='route_terminal_insufficient_guide_clearance' and replacing:
+                result['guidance']='末点附近的空闲范围不足以接入滚动规划。请保留原终点并说明受阻。'
+            elif blocked=='route_terminal_insufficient_guide_clearance':
+                result['guidance']=('末点附近的空闲范围不足以接入滚动规划。若末点是区域内自选坐标，'
+                                    '请在同一区域的空闲内部重选，只修改末点。若用户指定了具体位置，请保留该要求并说明受阻。')
+            elif guidance is not None:result.update(distinct_waypoints=distinct,guidance=guidance)
             return result
         if distinct>review_threshold and not (isinstance(waypoint_reason,str) and waypoint_reason.strip()):
             return dict(status='refused',reason='route_waypoints_review_required',distinct_waypoints=distinct,

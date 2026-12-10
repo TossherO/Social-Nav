@@ -57,7 +57,9 @@ sensor_input_timeout_s: 2.0
 startup_timeout_s: 60.0
 # 结束时完成清理和保存的最长等待时间，单位为秒。
 finalization_timeout_s: 60.0
-# DWA CUDA 原生库路径。
+# 普通 DWA 候选推演和评分后端，可选 cpu 或 cuda。
+dwa_ranking_backend: cpu
+# 仅启用 CUDA 候选评分时加载。
 dwa_library: outputs/runtime/build/dwa/libsocial_nav_dwa_cuda.so
 # 碰撞检查 CUDA 原生库路径。
 collision_library: outputs/runtime/build/planning/libsocial_nav_collision_cuda.so

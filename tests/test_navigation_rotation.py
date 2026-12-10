@@ -91,6 +91,23 @@ class RotationTests(unittest.TestCase):
         self.assertTrue(braking['approach_brake'])
         self.assertEqual(braking['velocity'],[0.,0.])
 
+    def test_established_pivot_continues_through_bounded_longitudinal_drift(self):
+        motion=dict(self.motion,minimum_command_speeds=dict(forward_mps=.1,reverse_mps=.1,angular_rps=.2))
+        controller=DwaController(self.cfg,motion,self.geometry)
+        reference=self.reference()
+        drift=dict(self.feedback,pose=[2.,2.,.10],velocity=[-.02,.25],reverse_motion_evidence=True)
+        waiting=controller.command(self.req,self.scene,drift,reference,now=10.,clock_domain='synthetic')
+        self.assertEqual(waiting['velocity'],[0.,0.])
+        controller.clear()
+        started=controller.command(self.req,self.scene,self.feedback,reference,now=10.,clock_domain='synthetic')
+        self.assertGreater(started['velocity'][1],0.)
+        continued=controller.command(self.req,self.scene,drift,reference,now=10.,clock_domain='synthetic')
+        self.assertEqual(continued['velocity'][0],0.)
+        self.assertGreater(continued['velocity'][1],started['velocity'][1])
+        faster_drift=dict(drift,velocity=[-.05,.25])
+        stopped=controller.command(self.req,self.scene,faster_drift,reference,now=10.,clock_domain='synthetic')
+        self.assertEqual(stopped['velocity'],[0.,0.])
+
     def test_unknown_between_free_endpoint_footprints_blocks_rotation(self):
         cells=np.zeros((60,60),np.int8);cells[23,23]=-1
         scene=bundle(cells);a=[2.,2.,0.];b=[2.,2.,np.pi/2]

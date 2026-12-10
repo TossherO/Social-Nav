@@ -21,6 +21,76 @@ from navigation.planning.motion import load_motion_config
 from tests.chassis_fixtures import frame
 
 class SerialOwnerLossTests(unittest.TestCase):
+    def test_serial_reopen_rejects_previous_link_authorizations(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / 'chassis'
+            link = Path(folder) / 'controller'
+
+            def attach():
+                master, slave = pty.openpty()
+                tty.setraw(slave)
+                link.symlink_to(os.ttyname(slave))
+                os.close(slave)
+                os.set_blocking(master, False)
+                return master
+
+            master = attach()
+            driver = ChassisProcess(link, output, load_motion_config(), recover_serial=True)
+            mode = 3
+            buffered = bytearray()
+
+            def pump(duration, epoch, *, arm=False):
+                nonlocal mode
+                commands = []
+                deadline = time.monotonic() + duration
+                while time.monotonic() < deadline:
+                    now = time.monotonic()
+                    driver.channel.send(json.dumps(dict(
+                        mono=now, arm=arm, arm_revision=epoch + int(arm), allowed=arm, serial_link_epoch=epoch,
+                        units=[20, 0] if arm else [0, 0], expires_mono=now + .1)).encode())
+                    try:
+                        buffered.extend(os.read(master, 4096))
+                    except OSError:
+                        pass
+                    while len(buffered) >= 12:
+                        _, _, v, w, mode, _, _, _, _ = struct.unpack('>2B2hBhBBB', buffered[:12])
+                        del buffered[:12]
+                        commands.append((v, w, mode))
+                    try:
+                        os.write(master, frame(mode=mode))
+                    except OSError:
+                        pass
+                    time.sleep(.02)
+                return commands
+
+            try:
+                pump(1.5, 1)
+                self.assertEqual(driver.serial_link.value, 1)
+                self.assertIn((20, 0, 1), pump(1.5, 1, arm=True))
+                link.unlink()
+                os.close(master)
+                master = None
+                deadline = time.monotonic() + 2.
+                while driver.serial_link.value != 2 and time.monotonic() < deadline:
+                    time.sleep(.02)
+                self.assertEqual(driver.serial_link.value, 2)
+                self.assertTrue(driver.process.is_alive())
+                master = attach()
+                buffered.clear()
+                mode = 3
+                stale = pump(1.5, 1, arm=True)
+                self.assertEqual(driver.serial_link.value, 3)
+                self.assertTrue(stale)
+                self.assertEqual(set(stale), {(0, 0, 3)})
+                self.assertEqual(set(pump(.35, 3)), {(0, 0, 3)})
+                self.assertTrue(json.loads((output/'status.json').read_text())['serial_ready'])
+                # Explicit operator arming normally carries a new arm revision.
+                self.assertIn((20, 0, 1), pump(1.5, 3, arm=True))
+            finally:
+                driver.close()
+                if master is not None:
+                    os.close(master)
+
     def test_owner_killed_after_motion_cannot_stop_a_controller_without_watchdog(self):
         # This emulator deliberately holds the last command forever: it models
         # one possible controller, not the behavior of the real wheelchair.
@@ -95,7 +165,7 @@ class SerialOwnerLossTests(unittest.TestCase):
 
 
 class SerialPacingTests(unittest.TestCase):
-    def test_read_would_block_is_not_feedback_but_disconnect_remains_fatal(self):
+    def test_read_distinguishes_would_block_from_disconnect(self):
         with patch('navigation.control.chassis.os.read', side_effect=BlockingIOError):
             self.assertIsNone(_read_available(5))
         with patch('navigation.control.chassis.os.read', return_value=b''):

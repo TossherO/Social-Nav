@@ -60,7 +60,7 @@ class TrialConfigTests(unittest.TestCase):
         for name in ('navigation_motion', 'normal', 'trial'):
             self.assertEqual(load_motion_config(profile=name), daily)
         self.assertEqual(daily['stationary_min_window_s'], .2)
-        self.assertEqual(daily['stationary_position_span_m'], .01)
+        self.assertEqual(daily['stationary_position_span_m'], .02)
         self.assertEqual(daily['stationary_yaw_span_rad'], .01)
         self.assertTrue({'collision_backend','collision_library'}.isdisjoint(daily))
         self.assertTrue({'performance_reference','performance_profile','parameter_provenance'}.isdisjoint(daily))
@@ -217,6 +217,9 @@ class PreflightTests(unittest.TestCase):
                 return 'outside this test'
 
             with patch.object(preflight, 'probe', side_effect=probe), patch.object(preflight.shutil, 'which', return_value=None):
+                report = preflight.inspect(root/'absent.yaml', runtime_path=config)
+                self.assertFalse(any(c['name'] == 'library_abi:'+library.name for c in report['checks']))
+                config.write_text(yaml.safe_dump({'dwa_library': str(library), 'dwa_ranking_backend': 'cuda'}))
                 for symbol, status in (('sn_dwa_predict_people_risk', 'error'), (DWA_PREDICTION_SYMBOL, 'ok')):
                     with self.subTest(symbol=symbol):
                         subprocess.run(['gcc', '-x', 'c', '-', '-shared', '-fPIC', '-o', str(library)],

@@ -66,7 +66,7 @@ def _apply_command(engine, arm, chassis, kind, value, *, vehicle_limits=None):
 
 def _run(control,pose_fd,output_fd,buffer_fd,owner,slots,slot_bytes,scene_overrun,planning,motion,geometry,clock_domain,
          asset_path,navigation_window,shadow_settings,chassis_fd=None,trace_timing=False,commissioning=None,vehicle_limits=None,
-         asset_identity=None,ramp_polygons=(),passage_keepout_segments=(),parking_polygons=()):
+         asset_identity=None,ramp_polygons=(),passage_keepout_segments=(),parking_polygons=(),serial_link=None):
     signal.signal(signal.SIGINT,signal.SIG_IGN)
     os.environ['CUDA_VISIBLE_DEVICES']=''
     from navigation.safety.shadow import ShadowSafety,chassis_authorization
@@ -94,6 +94,18 @@ def _run(control,pose_fd,output_fd,buffer_fd,owner,slots,slot_bytes,scene_overru
                         execution=chassis is not None,commissioning=commissioning)
     clock={};stopping=threading.Event();cpu_start=time.process_time()
     handled_overrun=0
+    handled_link=0
+
+    def sync_serial_link():
+        nonlocal handled_link
+        if serial_link is None:
+            return None
+        epoch = serial_link.value
+        if epoch != handled_link:
+            if epoch > 1:
+                _apply_command(engine, arm, chassis, 'operator_cancel', {})
+            handled_link = epoch
+        return epoch
 
     def invalidate_overrun():
         # Called under the engine lock, before accepting a replacement or authorizing motion.
@@ -153,13 +165,25 @@ def _run(control,pose_fd,output_fd,buffer_fd,owner,slots,slot_bytes,scene_overru
                                 if engine.active_goal is not None:engine.wake.set()
                             elif kind=='invalidate_scene':engine.invalidate_scene(message['reason'])
                             elif kind=='packet':
+                                goal = message.get('goal')
+                                if goal is not None:
+                                    epoch = sync_serial_link()
+                                    if epoch is not None and (not epoch % 2 or message.get('serial_link_epoch') != epoch):
+                                        continue
                                 previous=engine.packet
-                                engine.push_packet(message['packet'])
+                                engine.push_packet(message['packet'],goal=goal)
                                 if (engine.packet is not previous and engine.packet['reason']=='direct_goal_holding' and
                                         (previous is None or previous['reason']!='direct_goal_holding')):
                                     # Retire any CPU check that began before the zero request arrived.
                                     engine.scene_epoch+=1
                             elif kind=='command':
+                                epoch = sync_serial_link()
+                                value = message['value']
+                                if epoch is not None and message['command'] in ('arm', 'goal'):
+                                    enabling = isinstance(value, dict) and value.get('enabled') is True
+                                    if message['command'] == 'goal' or enabling:
+                                        if not epoch % 2 or message.get('serial_link_epoch') != epoch:
+                                            continue
                                 _apply_command(engine,arm,chassis,message['command'],message['value'],vehicle_limits=vehicle_limits)
                     except (ValueError,KeyError,TypeError) as error:
                         with engine.lock:
@@ -200,6 +224,7 @@ def _run(control,pose_fd,output_fd,buffer_fd,owner,slots,slot_bytes,scene_overru
                     if engine.guard is previous_guard:previous_guard.last_target=previous_target
                     result.update(state='stop_request',velocity=[0.,0.],reason='safety_scene_backpressure')
                 if chassis is not None:
+                    epoch = sync_serial_link()
                     current=result if result is not None and result.get('scene_epoch')==engine.scene_epoch else None
                     if current is not None and current['state']=='allowed':
                         latest=engine.rows[-1] if engine.rows else None
@@ -216,6 +241,10 @@ def _run(control,pose_fd,output_fd,buffer_fd,owner,slots,slot_bytes,scene_overru
                             current.update(state='stop_request',velocity=[0.,0.],reason=reason)
                     packet=chassis_authorization(current,arm=arm,emergency=engine.emergency,
                         manual=engine.manual,active_goal=engine.active_goal,clock_domain=clock_domain)
+                    if epoch is not None:
+                        packet['serial_link_epoch'] = epoch
+                        if not epoch % 2:
+                            packet.update(arm=False, allowed=False, units=[0, 0])
                     window=engine.commissioning_window
                     if window is not None:
                         if (not arm['enabled'] or window.stopped or not current or
@@ -269,7 +298,7 @@ class SafetyProcess:
                     raise ValueError('Chassis output requires confirmed live vehicle parameters')
                 from navigation.control.chassis import ChassisProcess
                 if commissioning is None:
-                    self.chassis=ChassisProcess(chassis_port,chassis_output,motion)
+                    self.chassis=ChassisProcess(chassis_port,chassis_output,motion,recover_serial=True)
                 else:
                     self.chassis=ChassisProcess(chassis_port,chassis_output,motion,commissioning=commissioning,vehicle_limits=vehicle_limits)
                 startup.callback(self.chassis.close)
@@ -289,7 +318,7 @@ class SafetyProcess:
                 None if asset is None else asset.navigation_window,settings,
                 None if self.chassis is None else DupFd(self.chassis.channel.fileno()),trace_timing,commissioning,vehicle_limits,
                 asset_identity,getattr(asset,'ramp_polygons',()),getattr(asset,'passage_keepout_segments',()),
-                getattr(asset,'parking_polygons',())),daemon=True)
+                getattr(asset,'parking_polygons',()),getattr(self.chassis,'serial_link',None)),daemon=True)
             self.ready=False;self.pending={}
             self.scene_sequence=0;self.scenes_dropped=0
             self.send_lock=threading.Lock()
@@ -340,8 +369,23 @@ class SafetyProcess:
         self._send(dict(kind='scene',shared_scene=description,scene_sequence=self.scene_sequence))
         return True
     def invalidate_scene(self,reason):self._send(dict(kind='invalidate_scene',reason=reason))
-    def packet(self,packet):self._send(dict(kind='packet',packet=packet))
-    def command(self,kind,value):self._send(dict(kind='command',command=kind,value=value))
+    def packet(self,packet,*,goal=None):
+        message=dict(kind='packet',packet=packet)
+        if goal is not None:
+            message.update(goal=goal,serial_link_epoch=self.serial_link_epoch)
+        self._send(message)
+    @property
+    def serial_link_epoch(self):
+        link = getattr(self.chassis, 'serial_link', None)
+        return None if link is None else link.value
+
+    def command(self,kind,value):
+        message = dict(kind='command',command=kind,value=value)
+        if kind == 'goal':
+            message['serial_link_epoch'] = self.serial_link_epoch
+        elif kind == 'arm':
+            message['serial_link_epoch'] = value.get('serial_link_epoch')
+        self._send(message)
     def close(self):
         if self.process.is_alive():
             try:self._send(None)

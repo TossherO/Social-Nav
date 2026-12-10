@@ -568,20 +568,24 @@ class RuntimeLiveNavigation(RuntimeShadowNavigation):
             request_binding = fingerprint(self.request)
             context = spatial_context(result)
             current = (match and not result['input_stale'] and not result.get('environment_fault') and
-                route.get('request_binding')==request_binding and self.request['route_context']==context)
+                route.get('request_binding')==request_binding and
+                route.get('context', self.request['route_context'])==context)
             visits = copy.deepcopy(route.get('visits') or []) if current else []
+            map_bindings = copy.deepcopy(route.get('map_bindings')) if current else None
             for visit in visits:
                 visit['handle'] = copy.deepcopy(self.handle)
             count = len(self.request['route_waypoints'])
             route_status = dict(route_index=min(len(visits),count-1),route_count=count,
                                 route_visited_count=len(visits) if current else None,
-                                route_visits=visits,route_start_stamp_s=visits[0]['stamp_s'] if visits else None)
+                                route_visits=visits, route_map_bindings=map_bindings,
+                                route_start_stamp_s=visits[0]['stamp_s'] if visits else None)
             arrival = arrival and evidence.get('request_binding')==request_binding
             if arrival:
                 definition = dict(waypoints=self.request['route_waypoints'],
                                   checkpoint_waypoint_indices=self.request['route_checkpoint_indices'])
                 proof = dict(route_visits=visits, handle=self.handle, stamp_s=result['stamp_s'],
-                    frame_id=result.get('origin_frame_id'), source='runtime_live_observer', context=context)
+                    frame_id=result.get('origin_frame_id'), source='runtime_live_observer', context=context,
+                    route_map_bindings=map_bindings)
                 arrival = validate_route_progress(definition,proof)['status']=='met'
         failed_follow=bool(self.follow_active and follow.get('status')=='failed')
         cancellation=control.get('cancelled_request') or {}
@@ -633,7 +637,8 @@ class RuntimeLiveNavigation(RuntimeShadowNavigation):
                       idle_stop_observation=bool(idle and stopped and enabled and not result['input_stale']),
                       stop_reason=follow.get('reason') if failed_follow else None,
                       chassis_state=chassis.get('state'),chassis_status_fresh=chassis.get('status_fresh') is True,
-                      chassis_arm_revision=chassis.get('arm_revision'),goal_idle=goal_idle,
+                      chassis_arm_revision=chassis.get('arm_revision'),chassis_reason=chassis.get('reason'),goal_idle=goal_idle,
+                      goal_association=control.get('goal_association') if match else None,
                       follow_passage_observer=copy.deepcopy(passage_observer),
                       planning_status=control.get('planning_status'),planning_reason=control.get('planning_reason'),
                       planning_observation=planning,

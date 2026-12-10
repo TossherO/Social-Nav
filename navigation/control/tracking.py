@@ -75,7 +75,8 @@ class GoalStopHold:
     def __init__(self, settings, motion, *, max_gap_s):
         self.dwell_s = settings['goal_dwell_s']
         self.max_gap_s = min(max_gap_s, settings['observation_max_age_s'])
-        self.position_limit = settings['goal_position_tolerance_m'] + motion['stationary_position_span_m']
+        position_noise = motion.get('pose_position_noise_m', motion['stationary_position_span_m'])
+        self.position_limit = settings['goal_position_tolerance_m'] + position_noise
         self.yaw_limit = settings['goal_yaw_tolerance_rad'] + motion['stationary_yaw_span_rad']
         self.clear()
 

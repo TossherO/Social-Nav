@@ -57,7 +57,7 @@ class SensorCoverage:
 
 # Detection uses person centres. The scan's near limit represents returns
 # retained by the online deskewing chain.
-# Bag support and modelling limits are documented in 行人动态避障离线评测.md.
+# See the system runbook for simulation and recorded-data evaluation.
 DETECTION_COVERAGE = SensorCoverage(1.35, (-125., 125.), x_bounds_m=(-4.8, 14.4), lateral_limit_m=9.6)
 BACKGROUND_COVERAGE = SensorCoverage(1., (-125., 135.), far_m=20.)
 FLOOR_Z = -.95

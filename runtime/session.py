@@ -180,6 +180,13 @@ class InteractiveSession:
             with self.lock:
                 if value['enabled'] and self.handoff_arm_inhibited:
                     raise ValueError('Destination floor handoff pending. Keep the chassis disarmed until the Agent allows manual arming.')
+                epoch = getattr(self.safety, 'serial_link_epoch', None)
+                if value['enabled'] and type(epoch) is int:
+                    chassis = self._chassis_status() or {}
+                    if not (chassis.get('status_fresh') and chassis.get('serial_ready') and
+                            chassis.get('serial_link_epoch') == epoch):
+                        raise ValueError('chassis_serial_reconnecting')
+                    value = dict(value, serial_link_epoch=epoch)
                 self.safety.command('arm', value)
             return dict(accepted=True, execution_feedback=False)
         raise ValueError('Unknown interactive session command')
@@ -423,6 +430,10 @@ class InteractiveSession:
         age = None if type(stamp) not in (int, float) else time.monotonic() - stamp
         chassis['status_age_s'] = age
         chassis['status_fresh'] = age is not None and 0 <= age <= .5
+        epoch = getattr(self.safety, 'serial_link_epoch', None)
+        if type(epoch) is int and (chassis.get('serial_link_epoch') != epoch or not chassis.get('serial_ready')):
+            chassis.update(state='unavailable', reason='chassis_serial_reconnecting', status_fresh=False)
+            return chassis
         if not chassis['status_fresh']:
             chassis.update(reported_state=chassis.get('state'), state='unavailable', reason='chassis_status_stale')
         return chassis

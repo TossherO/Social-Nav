@@ -12,6 +12,8 @@ def runtime_settings(path):
     """Partial machine overrides inherit current transport/display defaults."""
     defaults=yaml.safe_load((ROOT/'configs/runtime.yaml').read_text())
     settings=merge_config(defaults,yaml.safe_load(Path(path).read_text()))
+    if settings['dwa_ranking_backend'] not in ('cpu', 'cuda'):
+        raise ValueError('dwa_ranking_backend must be cpu or cuda')
     profile=settings.get('observation_vehicle_profile')
     if profile is not None and (not isinstance(profile,str) or not profile.strip()):
         raise ValueError('observation_vehicle_profile must be a vehicle profile path or null')

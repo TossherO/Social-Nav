@@ -65,6 +65,61 @@ def controlled_scene_reader_run(*arguments):
 
 
 class SafetyIsolationTests(unittest.TestCase):
+    def test_serial_epoch_changes_disarm_safety_and_reject_delayed_arm(self):
+        import json
+        import multiprocessing as mp
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        class FakeChassis:
+            def __init__(self, *args, **kwargs):
+                self.channel, self.remote = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+                self.remote.settimeout(.2)
+                self.process = SimpleNamespace(is_alive=lambda: True)
+                self.serial_link = mp.get_context('spawn').Value('Q', 1)
+
+            def close(self):
+                self.channel.close()
+                self.remote.close()
+
+        fixture = shadow_inputs()
+        fixture.geometry.assumed = False
+        motion = dict(fixture.motion, parameters_assumed=False,
+            execution_max_longitudinal_speed_mps=fixture.motion['max_forward_mps'],
+            execution_max_angular_rps=fixture.motion['max_angular_rps'])
+        incoming, producer = socket.socketpair()
+        with patch('navigation.control.chassis.ChassisProcess', FakeChassis):
+            safety = SafetyProcess(incoming, fixture.config, motion, fixture.geometry, clock_domain='runtime_live',
+                                   chassis_port='synthetic', chassis_output='unused')
+        incoming.close()
+        self.addCleanup(producer.close)
+        self.addCleanup(safety.close)
+
+        def receive(predicate):
+            deadline = time.monotonic() + 8.
+            while time.monotonic() < deadline:
+                try:
+                    packet = json.loads(safety.chassis.remote.recv(65536))
+                except TimeoutError:
+                    continue
+                if predicate(packet):
+                    return packet
+            self.fail('Expected serial authorization did not arrive')
+
+        safety.command('arm', dict(enabled=True, serial_link_epoch=1))
+        receive(lambda p: p['serial_link_epoch'] == 1 and p['arm'])
+        safety.chassis.serial_link.value = 2
+        self.assertFalse(receive(lambda p: p['serial_link_epoch'] == 2)['arm'])
+        safety.chassis.serial_link.value = 3
+        safety.command('arm', dict(enabled=True, serial_link_epoch=1))
+        for _ in range(3):
+            packet = receive(lambda p: p['serial_link_epoch'] == 3)
+            self.assertFalse(packet['arm'])
+            self.assertFalse(packet['allowed'])
+        safety.command('arm', dict(enabled=True, serial_link_epoch=3))
+        self.assertFalse(receive(lambda p: p['serial_link_epoch'] == 3 and p['arm'])['allowed'])
+        self.assertTrue(safety.process.is_alive())
+
     def test_pool_startup_failure_closes_the_acquired_chassis(self):
         from types import SimpleNamespace
         from unittest.mock import patch
@@ -176,12 +231,13 @@ class SafetyIsolationTests(unittest.TestCase):
         from navigation.control.shadow import DwaShadowController, load_config as shadow_config
         from navigation.planning.planner import Planner
         from navigation.planning.continuity import reference_envelope
+        from navigation.safety.config import MAX_CHASSIS_AUTHORIZATION_S, load_safety_config
 
         class Alive:
             def is_alive(self):return True
 
         class FakeChassis:
-            def __init__(self,*_):
+            def __init__(self,*_,**_options):
                 self.channel,self.remote=socket.socketpair(socket.AF_UNIX,socket.SOCK_DGRAM)
                 self.remote.setblocking(False);self.process=Alive()
             def close(self):self.channel.close();self.remote.close()
@@ -238,7 +294,9 @@ class SafetyIsolationTests(unittest.TestCase):
             fresh=next_authorization(lambda x:x.get('allowed') and
                 (x.get('diagnostics') or {}).get('pose_velocity_estimate',{}).get('stamp_s')==stamp,.14)
             self.assertLess(fresh['mono']-receipt,.14)
-            self.assertLessEqual(fresh['expires_mono'],receipt+.15+.005)
+            expiry_limit = receipt + load_safety_config(navigation_execution=True)['feedback_max_age_s'] + .005
+            self.assertLessEqual(fresh['expires_mono'],expiry_limit)
+            self.assertLessEqual(fresh['expires_mono'],fresh['mono']+MAX_CHASSIS_AUTHORIZATION_S)
             timing=fresh['diagnostics']
             self.assertLessEqual(receipt,timing['localization_received_mono'])
             self.assertLessEqual(timing['localization_received_mono'],timing['decision_complete_mono'])
@@ -256,7 +314,8 @@ class SafetyIsolationTests(unittest.TestCase):
             checked=next_authorization(lambda x:x.get('allowed') and x['diagnostics'].get('scene_stamp_s')==stamp,.12)
             self.assertLess(checked['mono']-published,.12)
             self.assertLessEqual(published,checked['diagnostics']['scene_received_mono'])
-            self.assertLessEqual(checked['expires_mono'],receipt+.15+.005)
+            self.assertLessEqual(checked['expires_mono'],expiry_limit)
+            self.assertLessEqual(checked['expires_mono'],checked['mono']+MAX_CHASSIS_AUTHORIZATION_S)
             # The source pose then stops: the previous authorization cannot be
             # kept alive by heartbeats or by the scheduler wake.
             stale=next_authorization(lambda x:not x.get('allowed') and x['mono']>checked['expires_mono'],.5)

@@ -437,6 +437,8 @@ class RollingReferenceTests(unittest.TestCase):
         self.stamp+=.1
         self.update(cells=hit,velocity=(.65,0.))
         self.assertIsNone(self.tick()['result'])
+        withdrawn=next(event for event in self.reference.drain_events() if event['event']=='reference_withdrawn')
+        self.assertEqual(withdrawn['prefix_rejection'],'prefix_shorter_than_stopping_travel')
 
     def note_control(self,reference,**proposal):
         return self.reference.note_control(dict(request=self.route,scene_binding=self.scene.record['input_fingerprint'],

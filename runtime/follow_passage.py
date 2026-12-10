@@ -157,12 +157,9 @@ class FollowPassage:
             return
         source=evidence['source']
         decision=evidence['decision']
-        loss=evidence['loss']
         stamp=source['rgb_stamp_ns']
         if (not bound(evidence) or evidence['task']!=self.observer['handle'] or
                 evidence['reference_id']!=self.intent['reference']['reference_id'] or
-                evidence['search'] is not None or evidence['selected'] is not None or
-                evidence['continuation'] is not None or
                 decision['rgb_stamp_ns']!=stamp or source['association_status']!='complete'):
             raise ValueError('follow_passage_person_evidence_invalid')
         fresh_source(source,scene,runner.history,now)
@@ -174,12 +171,12 @@ class FollowPassage:
         key=self.person['identity'],self.person['lifecycle_generation']
         selected=next((item for item in source['candidates'] if item['id']==decision['candidate_id']),None)
         track=None if selected is None else selected['track']
-        if (decision['status'] in ('same','recovered') and loss['state']=='confirmed' and track is not None and
+        if (decision['status'] in ('same','recovered') and evidence.get('camera_state')=='visual' and track is not None and
                 (decision['identity'],decision['lifecycle_generation'])==key and
                 (track['identity'],track['lifecycle_generation'])==key):
             self.camera_state='visual'
             self.confirmed=copy.deepcopy(evidence)
-        elif (decision['status']=='unconfirmed' and loss['state']=='tracking' and
+        elif (decision['status']=='unconfirmed' and
               evidence.get('camera_state') in ('out_of_view','visual_recheck') and
               evidence.get('camera_track')==list(key)):
             self.camera_state=evidence['camera_state']

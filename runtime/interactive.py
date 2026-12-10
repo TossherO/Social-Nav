@@ -192,6 +192,8 @@ def session_notice(status, *, selected=False, candidate=False, commissioning=Fal
         if commissioning:
             return ('ready', 'VELOCITY TEST | Map localization ready.\nStart the segment in the velocity test panel.\nCancel or Exit stops this session.', False)
         chassis = status.get('chassis') or {}
+        if chassis.get('reason') == 'chassis_serial_reconnecting':
+            return ('chassis_serial_reconnecting', '底盘串口中断，正在等待重新连接。\n连接恢复后需手动使能。', True)
         if status.get('handoff_arm_inhibited'):
             if chassis.get('state') in ('checking_stationary','arming','armed'):
                 return ('handoff_disarm_required', 'Destination localization ready. Press Cancel (s) to disarm for the floor handoff.', True)
