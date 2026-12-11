@@ -190,6 +190,7 @@ def request_context(value):
             previous=''
             labels={'static_reference_map':'标注地图','current_rgb_observation':'当前 RGB',
                     'trajectory_global_overview':'全局轨迹地图','target_or_robot_local_map':'历史局部地图',
+                    'target_or_robot_navigation_crop':'当前导航地图附近放大图',
                     'target_or_robot_static_crop':'静态地图附近放大图',
                     'historical_elevator_rgb':'历史乘梯 RGB','current_elevator_rgb':'当前乘梯 RGB',
                     'standard_start_reference_rgb':'标准起点历史 RGB','standard_start_reference_lidar':'标准起点历史雷达图',

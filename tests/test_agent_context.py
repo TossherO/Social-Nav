@@ -417,19 +417,23 @@ class AgentContextTests(unittest.TestCase):
     def test_query_map_static_crop_does_not_hide_prior_or_weaken_local_candidate_check(self):
         from perception.environment.layers import GridSnapshot
         geometry=VehicleGeometry([[-.1,-.1],[.1,-.1],[.1,.1],[-.1,.1]],np.eye(4),source='fixture')
-        cells=np.full((100,140),-1,np.int8);cells[40,40]=100
+        prior_cells=self.fixture.grid.layers['occupancy'].copy()
+        prior_cells[48:52,48:52]=100
+        prior=GridSnapshot(self.fixture.grid.metadata,dict(occupancy=prior_cells))
+        cells=np.full((100,140),-1,np.int8);cells[40,40]=100;cells[48:52,48:52]=0
         local=GridSnapshot(dict(self.fixture.grid.metadata,frame_id='odom',snapshot_id='local'),dict(occupancy=cells))
-        inputs=dict(global_grid=self.fixture.grid,scene=None,local_grid=local,local_grid_observation_id='obs',
+        inputs=dict(global_grid=prior,scene=None,local_grid=local,local_grid_observation_id='obs',
                     local_grid_map_from_local=np.eye(4).tolist(),pose=[4.,4.,0.],stamp_s=10.,
                     clock_domain=self.fixture.nav.clock_domain,geometry=geometry)
         self.fixture.nav.spatial_inputs=lambda:inputs
         self.session.prompt()
         default=self.session.spatial_view
-        self.assertEqual(default.record['local_source'],'static_prior_only')
+        self.assertEqual(default.record['local_source'],'current_navigation_overlay')
+        self.assertEqual(default.record['image_roles'][1],'target_or_robot_navigation_crop')
         self.assertTrue(default.record['local_grid_present'])
         pixels=np.asarray(Image.open(io.BytesIO(default.images[1])))
-        self.assertFalse(np.any(np.all(pixels==[130,151,168],axis=2)))
-        self.assertTrue(np.any(np.all(pixels==[246,246,239],axis=2)))
+        self.assertTrue(np.any(np.all(pixels==[130,151,168],axis=2)))
+        self.assertTrue(np.any(np.all(pixels==[208,239,243],axis=2)))
         default_candidate=self.session.call('check_candidate',pose=[4.,4.,0.],view_id=default.record['view_id'])
         self.assertEqual(default_candidate['local_footprint']['status'],'occupied')
         self.assertEqual(default_candidate['static_footprint']['status'],'free')
@@ -447,7 +451,7 @@ class AgentContextTests(unittest.TestCase):
         self.fixture.nav.state['stamp_s']=10.2;inputs['stamp_s']=10.2
         self.session.prompt()
         self.assertEqual(self.session.spatial_view.record['local_bounds'],[2.,2.,6.,6.])
-        self.assertEqual(self.session.spatial_view.record['local_source'],'static_prior_only')
+        self.assertEqual(self.session.spatial_view.record['local_source'],'current_navigation_overlay')
 
     def test_navigation_checks_final_orientation_not_only_model_candidate(self):
         from perception.environment.layers import GridSnapshot

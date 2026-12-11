@@ -246,13 +246,6 @@ class VehicleExecutionConfigTests(unittest.TestCase):
                     drive.observe(decode_feedback(frame(velocity=linear,angular=angular)),10.01)
                     self.assertEqual(drive.state,'armed' if accepted else 'disarmed',(written,linear,angular))
 
-    def test_legacy_speed_field_migrates_without_changing_its_value(self):
-        p=self.profile();p['execution_max_planar_speed_mps']=p.pop('execution_max_longitudinal_speed_mps')
-        _,motion,_=self.load(p)
-        self.assertEqual(motion['execution_max_longitudinal_speed_mps'],.1)
-        p['execution_max_longitudinal_speed_mps']=.2
-        with self.assertRaisesRegex(ValueError,'Conflicting'):self.load(p)
-
     def test_unconfirmed_profile_and_invalid_limits_are_rejected(self):
         for field in ('motion_confirmed','protocol_confirmed'):
             p=self.profile();p['verification'][field]=False

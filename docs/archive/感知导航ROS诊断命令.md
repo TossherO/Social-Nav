@@ -377,41 +377,7 @@ rostopic echo -n 1 /perception/people/rgb_associations
 
 ### 导航ROS诊断
 
-<details>
-<summary>展开ROS影子规划、安全节点与旧负载对照</summary>
-
-需要已有感知话题、同一master与时钟；仅发布私有影子建议。
-
-```bash
-source perception/scripts/ros1_env.sh
-STATIC_MAP=/path/to/static_environment_map
-# 终端1：默认DWA；无图目标可省略静态包。
-python -B -m navigation.planning online --geometry historical \
-  --static-map "$STATIC_MAP" --shadow --collision-backend cuda
-```
-
-```bash
-# 终端2：独立安全诊断。
-source perception/scripts/ros1_env.sh
-STATIC_MAP=/path/to/static_environment_map
-python -B -m navigation.safety.shadow --geometry historical \
-  --static-map "$STATIC_MAP" --collision-backend cpu
-```
-
-```bash
-rostopic pub -1 /navigation/planning/goal std_msgs/String \
-  'data: "{\"request_id\":\"manual-1\",\"task_id\":\"manual\",\"goal_revision\":1,\"mode\":\"local\",\"frame_id\":\"odom\",\"target_reference\":\"base_link\",\"goal\":[2.0,1.0],\"goal_behavior\":\"pass_through\"}"'
-```
-
-```bash
-rostopic pub -1 /navigation/planning/cancel std_msgs/String \
-  'data: "{\"task_id\":\"manual\",\"goal_revision\":1}"'
-```
-
-旧`navigation.planning.integration`曾用于ROS话题链的全负载与故障注入诊断，已在转入实机阶段时移出活跃源码。原脚本保存在`outputs/navigation/history/live_transition/source_records.zip`，仅供追溯；当前带目标测试使用`runtime`或RViz交互入口，不继续维护该旧命令。
-
-
-</details>
+早期曾通过 ROS 话题运行独立的影子规划与安全节点。这两个入口已退役。当前有目标的影子回放和离线诊断见[系统运行手册](../系统运行手册.md#导航离线查询与仿真)。更早的 `navigation.planning.integration` 全负载与故障注入脚本归档于 `outputs/navigation/history/live_transition/source_records.zip`。
 
 ### PIN与旧地图
 

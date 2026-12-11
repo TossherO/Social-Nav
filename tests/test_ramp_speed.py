@@ -115,12 +115,11 @@ class RampSpeedTests(unittest.TestCase):
         self.assertLessEqual(self.speed(packet, 1), .2)
         self.assertNotIn('start_minimum_mps', packet['ramp_speed'])
 
-    def test_ramp_side_detection_requires_static_occupancy_and_clearance(self):
+    def test_ramp_side_detection_uses_scan_support_even_when_box_overlaps_ramp(self):
         self.asset.ramp_polygons = (np.array([[1., 2.], [5., 2.], [5., 3.], [1., 3.]]),)
         snapshot = self.asset.snapshot
         snapshot.metadata.update(origin_xy=[0., 0.], resolution=.1)
-        cells = snapshot.layers['occupancy']
-        cells[15, 20] = cells[18, 25] = 100
+        snapshot.layers['ground_z'] = np.zeros((64, 64), dtype=np.float32)
         filter_ = RampRailFilter(self.asset, .5)
         association = dict(valid=True, map_id=snapshot.metadata['map_id'],
                            map_frame=snapshot.metadata['frame_id'], local_session_id='test',
@@ -128,15 +127,22 @@ class RampSpeedTests(unittest.TestCase):
                            map_from_local=np.eye(4).tolist())
         row = dict(session_id='test', generation=0, frame_id='odom')
         boxes = np.array([
-            [2.05, 1.55, .8, .3, .3, 1.6, 0., .8],  # entirely outside and on static occupancy
-            [2.55, 1.85, .8, .3, .5, 1.6, 0., .8],  # protrudes into the ramp
-            [3.05, 1.55, .8, .3, .3, 1.6, 0., .8],  # outside on free ground
-            [3.05, 2.55, .8, .3, .3, 1.6, 0., .8],  # inside the ramp
+            [2., 1.95, .8, .5, .6, 1.6, 0., .8],  # rail and one stray return on the ramp
+            [3., 1.95, .8, .5, .6, 1.6, 0., .8],  # rail alongside separate upright returns
+            [4., 1.95, .8, .5, .6, 1.6, 0., .8],  # insufficient scan support
+            [5.15, 1.95, .8, .5, .6, 1.6, 0., .8],  # rail extends beyond ramp endpoint
         ])
-        np.testing.assert_array_equal(filter_.mask(boxes, np.eye(4), association, row, 10.),
-                                      [False, True, True, True])
+        def rail(x, count):
+            return np.column_stack((x+np.linspace(-.07, .07, count), np.full(count, 1.86),
+                                    np.linspace(.66, .70, count)))
+
+        points = np.vstack([rail(2., 30), [2., 2.13, .8],
+                            rail(3., 30), [3., 2.15, .82], [3., 2.15, 1.26],
+                            rail(4., 5), rail(5.15, 30)])
+        np.testing.assert_array_equal(filter_.mask(boxes, np.eye(4), association, row, 10., points),
+                                      [False, True, True, False])
         stale = dict(association, measurement_stamp_s=9.)
-        self.assertTrue(filter_.mask(boxes, np.eye(4), stale, row, 10.).all())
+        self.assertTrue(filter_.mask(boxes, np.eye(4), stale, row, 10., points).all())
 
     def test_contact_limits_both_gears_until_the_entire_footprint_leaves(self):
         for gear, entry, rear_overlap, clear in ((1, 2.45, 3.65, 4.25), (-1, 3.65, 2.45, 1.85)):

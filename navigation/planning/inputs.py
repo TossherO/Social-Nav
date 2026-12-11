@@ -1,4 +1,5 @@
 """Configuration, immutable geometry inputs, and explicit request references."""
+import copy
 from pathlib import Path
 import numpy as np
 import yaml
@@ -6,6 +7,7 @@ from perception.environment.scene import SceneInputs
 from perception.environment.storage import StaticEnvironmentMap
 from perception.detection_tracking.inference.geometry import validate_transform
 from .backend import DEFAULT_COMFORT_CLEARANCE_M, DEFAULT_COMFORT_CLEARANCE_WEIGHT, ROOT
+from .map_keepout import SEGMENT_FIELDS, request_segments
 from .people import DEFAULT_COMFORT
 
 
@@ -234,6 +236,34 @@ def request_status(request,scene,now,clock):
         until=request['valid_until_s']
         if type(until) not in (int,float) or not np.isfinite(until) or now>until:return 'request_expired'
     return None
+
+
+def goal_request(value, *, allow_local_approach=False):
+    """Validate the wire envelope; the existing planner checks geometry and frames."""
+    if not isinstance(value,dict):raise ValueError('Goal must be a JSON object')
+    if 'use_local_approach' in value and (not allow_local_approach or value['use_local_approach'] is not True):
+        raise ValueError('Local approach is reserved for manual previews')
+    if 'map_keepout_circle' in value:
+        if value.get('mode')!='mapped':
+            raise ValueError('A map keepout circle requires a mapped goal')
+        validate_map_keepout_circle(value['map_keepout_circle'])
+    if any(field in value for field in SEGMENT_FIELDS):
+        if value.get('mode')!='mapped':
+            raise ValueError('Map keepout segments require a mapped goal')
+        request_segments(value)
+    if 'allow_follow_goal_adjustment' in value and (type(value['allow_follow_goal_adjustment']) is not bool or
+            value.get('completion_policy')!='continuous'):
+        raise ValueError('Follow goal adjustment requires a boolean and a continuous goal')
+    for key in ('request_id','task_id','frame_id'):
+        if not isinstance(value.get(key),str) or not value[key]:raise ValueError('Missing '+key)
+    if type(value.get('goal_revision')) is not int or value['goal_revision']<0:raise ValueError('Invalid goal_revision')
+    if value.get('mode') not in ('mapped','local') or value.get('target_reference')!='base_link':
+        raise ValueError('Online goals require mapped/local mode and base_link reference')
+    point=np.asarray(value.get('goal'),float)
+    if point.shape not in ((2,),(3,)) or not np.isfinite(point).all():raise ValueError('Invalid goal')
+    if value['mode']=='mapped' and not value.get('map_snapshot_id'):raise ValueError('Missing map_snapshot_id')
+    return copy.deepcopy(value)
+
 
 
 def load_input(*, scene=None, static_map=None, catalog=None, navigation_window=None, raw_map=False):

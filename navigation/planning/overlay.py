@@ -145,8 +145,8 @@ def native_reference_overlay_cells(prior, local, raw, local_from_map, *, people_
     source_window = map_evidence_window(raw.metadata, raw.layers)
     if source_window is None:
         return None
-    from perception.environment.flat_map import (CURRENT_HIT, GROUND_DROP, LOCAL_FREE, PARKING_FREE,
-                                                 PARKING_UNKNOWN, PENDING, RETAINED, parking_cleared)
+    from perception.environment.flat_map import (CURRENT_HIT, GROUND_DROP, PARKING_FREE, PARKING_UNKNOWN,
+                                                 PENDING, RETAINED, confirmed_local_free, parking_cleared)
     from perception.environment.person_objects import observed_objects
 
     evidence = raw.layers[MAP_EVIDENCE_LAYER]
@@ -165,7 +165,7 @@ def native_reference_overlay_cells(prior, local, raw, local_from_map, *, people_
     old = prior.layers['occupancy'][y, x]
     hit = (states == CURRENT_HIT) | (states == RETAINED) | (states == GROUND_DROP)
     cleared = parking_cleared(states)
-    free = ((old == -1) & (states == LOCAL_FREE)) | (states == PARKING_FREE)
+    free = ((old == -1) & confirmed_local_free(states)) | (states == PARKING_FREE)
     pending = (old != 100) & (states == PENDING)
     _preserve_static_free(pending, prior, y, x, raw, flat_prior)
     pending |= states == PARKING_UNKNOWN

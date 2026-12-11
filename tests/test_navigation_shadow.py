@@ -9,7 +9,7 @@ import yaml
 from perception.environment.context import fingerprint
 from navigation.control.config import DEFAULT_CONTROL_CONFIG
 from navigation.control.dwa import load_config as dwa_config
-from navigation.control.shadow import DwaShadowController,ClockWatch,load_config as shadow_config,observed_feedback,publisher
+from navigation.control.shadow import DwaShadowController,ClockWatch,load_config as shadow_config,observed_feedback
 from navigation.control.tracking import load_config as tracking_config
 from navigation.safety.shadow import ShadowSafety
 from navigation.planning.planner import Planner
@@ -397,11 +397,6 @@ class ShadowTests(unittest.TestCase):
         f=observed_feedback(self.rows+[future],self.scene,self.geometry,self.motion,now=10.)
         self.assertEqual(f['velocity'],[0.,0.]);self.assertEqual(f['stamp_s'],10.);self.assertIn('source_binding',f)
         self.assertEqual(observed_feedback(self.rows[-1:],self.scene,self.geometry,self.motion,now=10.)['status'],'unavailable')
-
-    def test_output_cannot_be_remapped_to_a_chassis_topic(self):
-        ros=Mock();ros.resolve_name.return_value='/cmd_vel'
-        with self.assertRaises(ValueError):publisher(ros,'/navigation/shadow/velocity',object)
-        ros.Publisher.assert_not_called()
 
     def test_map_reassociation_invalidates_a_proposal_even_with_fresh_local_geometry(self):
         from tests.navigation_fixtures import asset

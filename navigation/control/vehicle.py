@@ -172,13 +172,7 @@ def _select_vehicle_profile(geometry, profile, motion, *, require_execution, com
     if require_execution and profile.get('controller') is None:
         raise ValueError('Execution requires explicit tested controller wire and feedback fields')
     if require_execution:
-        # Existing deployed profiles used a misleading planar name for this
-        # same longitudinal-only check. Do not silently accept contradictions.
         bound=profile.get('execution_max_longitudinal_speed_mps')
-        legacy=profile.get('execution_max_planar_speed_mps')
-        if bound is None:bound=legacy
-        elif legacy is not None and legacy!=bound:
-            raise ValueError('Conflicting execution speed bounds')
         minimum = max(limits['max_forward_mps'], limits['max_reverse_mps'])
         if EXECUTION_REVERSE_SPEED_FIELD in profile:
             reverse = profile[EXECUTION_REVERSE_SPEED_FIELD]
@@ -204,8 +198,7 @@ def _select_vehicle_profile(geometry, profile, motion, *, require_execution, com
             selected['commissioning_baseline'][EXECUTION_REVERSE_SPEED_FIELD] = selected.pop(EXECUTION_REVERSE_SPEED_FIELD)
         if FEEDBACK_REVERSE_SPEED_FIELD in controller:
             selected['commissioning_baseline'][FEEDBACK_REVERSE_SPEED_FIELD] = controller.pop(FEEDBACK_REVERSE_SPEED_FIELD)
-        # Older vehicle snapshots stored the commissioning boundary with the live guard settings.
-        baseline_forward = profile.get('commissioning_baseline_forward_mps', profile.get('forward_braking_sweep_above_mps'))
+        baseline_forward = profile.get('commissioning_baseline_forward_mps')
         if baseline_forward is not None:
             if not _positive_limit(baseline_forward) or baseline_forward > limits['max_forward_mps']:
                 raise ValueError('Invalid commissioning baseline forward speed')

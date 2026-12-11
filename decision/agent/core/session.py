@@ -46,7 +46,6 @@ class AgentSession:
         self.reference_catalog = catalog
         self.trajectory = Trajectory()
         self.requested_bounds = None
-        self.requested_static_crop = False
         self.candidate_checks = []
         self.candidate_source = None
         self.candidate_space = None
@@ -155,7 +154,7 @@ class AgentSession:
         self.saved_follow_references.clear()
         self.follow_preview_stage = None
         self.follow_reference_reuse_unsupported = False
-        self.requested_bounds=None;self.requested_static_crop=False
+        self.requested_bounds=None
         self.route_preview=None;self.candidate_checks=[];self.candidate_source=self.candidate_space=None
         self.trajectory=Trajectory()
         if self.memory is not None:self.memory.invalidate(**spatial_context(state))
@@ -520,7 +519,6 @@ class AgentSession:
             self.follow_loss = None
         self.observation = self.spatial_view = None
         self.requested_bounds = None
-        self.requested_static_crop = False
         self._clear_candidates()
         if goal['requirement'].get('wait_after'):
             self._wait_for_continue(goal['requirement']['wait_after'],after_goal=goal_id)
@@ -583,7 +581,6 @@ class AgentSession:
         if self.memory is not None:
             self.memory = EvidenceMemory()
         self.observation = self.spatial_view = self.requested_bounds = None
-        self.requested_static_crop = False
         self._clear_candidates()
         self._enter_current_stage()
         return dict(status='recorded', goals=self.task_goals.snapshot(),
@@ -597,7 +594,6 @@ class AgentSession:
         inputs = self.navigation.spatial_inputs()
         result = self._build_map(inputs,bounds,static_crop=True)
         self.requested_bounds = copy.deepcopy(bounds)
-        self.requested_static_crop = True
         return result
 
     def check_candidate(self, pose, view_id, point_ids=None):
@@ -755,8 +751,8 @@ class AgentSession:
                 self._clear_candidates()
                 self.input_status['maps'] = 'localization_invalid_or_stale'
                 return
-            # Keep an explicitly requested crop while its source observation is
-            # unchanged; otherwise regenerate both current maps from the source.
+            # Keep a query's static result for its source observation. Later
+            # observations use the live grid within the same requested bounds.
             try:
                 inputs = self.navigation.spatial_inputs()
                 source = self._sync_candidates(inputs)
@@ -767,7 +763,7 @@ class AgentSession:
                             self.spatial_view.record.get('candidate_preview') == preview and
                             self.spatial_view.record.get('route_preview') == self.route_preview):
                         return
-                self._build_map(inputs,self.requested_bounds,static_crop=self.requested_static_crop)
+                self._build_map(inputs,self.requested_bounds)
                 self.input_status['maps'] = None
             except (OSError,ValueError,KeyError) as error:
                 self.spatial_view = None
@@ -1192,7 +1188,6 @@ class AgentSession:
             self.spatial_view = self.observation = None
             self.presented_completion = None
             self.requested_bounds = None
-            self.requested_static_crop = False
             self._clear_candidates()
         return dict(result,camera_view=camera_view) if camera_view is not None else result
 
@@ -1374,7 +1369,6 @@ class AgentSession:
             current['selected']['route_dispatched_stamp_s']=state['stamp_s']
             self.spatial_view=self.observation=None
             self.requested_bounds=None
-            self.requested_static_crop=False
             self._clear_candidates()
         return result
 
@@ -1883,7 +1877,6 @@ class AgentSession:
             self.follow_loss = None
             self.spatial_view = None
             self.requested_bounds = None
-            self.requested_static_crop = False
             self._clear_candidates()
             self.task_goals = TaskGoals(self.catalog,floor_catalogs=self.task_goals.floor_catalogs,
                                         live_elevator=self.navigation.scope=='live',
@@ -1907,7 +1900,7 @@ class AgentSession:
         self.observation=self.spatial_view=None
         if goal['requirement'].get('stage_type') == 'follow':
             self.follow_reference = self.follow_loss = None
-        self.requested_bounds=None;self.requested_static_crop=False
+        self.requested_bounds=None
         self.presented_completion=None;self._clear_candidates()
         self._history('user',dict(event='subtask_skipped',goal_id=goal_id))
         self.conversation.notice('subtask_skipped',goal_id=goal_id,operator='user',completed=False)

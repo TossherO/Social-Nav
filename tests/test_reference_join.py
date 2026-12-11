@@ -250,11 +250,31 @@ class ReferenceJoinTests(unittest.TestCase):
         self.req=dict(self.req,goal=[2.5,2.,0.])
         reference=self.reference([[2.,2.,0.],self.req['goal']])
         start=advance(self.req['goal'],[-.5,.5],1.).tolist()
-        output=self.step(reference,start,[.1,-.1])
-        self.assertEqual(output['status'],'candidate',output)
-        self.assertEqual(output['reference_join'],'translation_connection')
-        self.assertGreater(output['reference_join_distance_m'],self.controller.goal_settings['goal_position_tolerance_m'])
-        self.assertGreater(output['certification']['reference_join_sweep_ms'],0.)
+        tolerance=self.controller.goal_settings['goal_position_tolerance_m']
+        original=self.controller.sweep.check
+        for state in ('free','unknown','occupied'):
+            with self.subTest(state=state):
+                self.controller.clear()
+                checked=[]
+
+                def check_connector(grid,geometry,poses,*args,**kwargs):
+                    if (np.allclose(poses[0],start) and
+                            np.linalg.norm(poses[-1,:2]-poses[0,:2])>tolerance):
+                        checked.append(poses)
+                        if state!='free':return dict(status=state)
+                    return original(grid,geometry,poses,*args,**kwargs)
+
+                with patch.object(self.controller.sweep,'check',side_effect=check_connector):
+                    output=self.step(reference,start,[.1,-.1])
+                self.assertTrue(checked)
+                if state=='free':
+                    self.assertEqual(output['status'],'candidate',output)
+                    self.assertEqual(output['reference_join'],'translation_connection')
+                    self.assertGreater(output['reference_join_distance_m'],tolerance)
+                else:
+                    self.assertNotEqual(output.get('reference_join'),'translation_connection')
+                    self.assertEqual(output['velocity'],[0.,0.])
+                    self.assertTrue(output['reference_replan_required'])
 
     def terminal_arc(self, gear, sign, *, angle=.24, angular_acceleration=.4):
         motion = dict(self.inputs.motion, allow_in_place_rotation=True, allow_reverse=True,
@@ -356,11 +376,31 @@ class ReferenceJoinTests(unittest.TestCase):
         self.req=dict(self.req,goal=[2.,2.,np.pi/2])
         reference=self.reference([[2.,2.,0.],[2.,2.,.4],[2.,2.,np.pi/2]])
         offset = self.controller.goal_settings['goal_position_tolerance_m']*2/3
-        output=self.step(reference,[2.+offset,2.,.12])
-        self.assertEqual(output['reference_join'],'recertified_rotation')
-        self.assertEqual(output['velocity'][0],0.)
-        self.assertGreater(output['velocity'][1],0.)
-        self.assertGreater(output['certification']['reference_join_sweep_ms'],0.)
+        start=[2.+offset,2.,.12]
+        original=self.controller.sweep.check
+        for state in ('free','unknown','occupied'):
+            with self.subTest(state=state):
+                self.controller.clear()
+                checked=[]
+
+                def check_rotation(grid,geometry,poses,*args,**kwargs):
+                    if (np.allclose(poses[0],start) and np.allclose(poses[:,:2],start[:2]) and
+                            np.isclose(poses[-1,2],self.req['goal'][2])):
+                        checked.append(poses)
+                        if state!='free':return dict(status=state)
+                    return original(grid,geometry,poses,*args,**kwargs)
+
+                with patch.object(self.controller.sweep,'check',side_effect=check_rotation):
+                    output=self.step(reference,start)
+                self.assertTrue(checked)
+                if state=='free':
+                    self.assertEqual(output['reference_join'],'recertified_rotation')
+                    self.assertEqual(output['velocity'][0],0.)
+                    self.assertGreater(output['velocity'][1],0.)
+                else:
+                    self.assertEqual(output['reason'],'reference_join_rotation_'+state)
+                    self.assertEqual(output['velocity'],[0.,0.])
+                    self.assertTrue(output['reference_replan_required'])
 
     def test_stalled_rotation_anchor_requests_fresh_reference_after_two_zero_targets(self):
         self.req=dict(self.req,goal=[2.,2.,.3])

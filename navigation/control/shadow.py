@@ -12,10 +12,6 @@ from navigation.planning.motion import estimate_motion,identity
 from .config import load_control_section
 from .tracking import GoalStopHold, goal_feedback
 
-TOPICS=dict(observation='/navigation/shadow/observation',proposal='/navigation/shadow/proposal',
-    state='/navigation/shadow/state',velocity='/navigation/shadow/velocity',override='/navigation/shadow/override')
-
-
 def load_config(path=None, *, period_s=None):
     cfg = load_control_section('shadow', path)
     if period_s is not None:
@@ -194,9 +190,3 @@ class DwaShadowController(_ShadowOutput):
                     self.motion['commissioning_stop_response'], *axis_velocity)
         proposal['trajectory_binding']=fingerprint(proposal)
         return proposal
-
-
-def publisher(rospy,topic,message_type,**options):
-    """Fixed private outputs; refuse remapping a shadow stream to robot topics."""
-    if rospy.resolve_name(topic)!=topic:raise ValueError('Shadow output remapping is not allowed: '+topic)
-    return rospy.Publisher(topic,message_type,**options)

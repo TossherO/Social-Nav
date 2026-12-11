@@ -108,7 +108,7 @@ def visual_inputs(state, observation, spatial_view, reference, keyframes, status
         maps = current(spatial_view.record,'view_id',spatial_view.record['source_stamp_s'])
         maps['local_source'] = spatial_view.record['local_source']
     legend=dict(coordinates='地图坐标单位为米；横轴向右为正，纵轴向上为正，车体 yaw 从 +x 逆时针为正。',
-        occupancy='浅色表示静态先验空闲，深色表示静态先验占据，灰色表示未知；不代表当前障碍已排除。',
+        occupancy='附近放大图有当前导航栅格时，青色表示融合后空闲，蓝黑色表示当前导航占据，蓝灰色表示当前导航未知。未覆盖区域及静态图沿用浅色为空闲、深灰为占据、灰色为未知，均属于静态先验。',
         annotations='红色 P 为标注点，绿色 R 及边界为标注区域；名称和正式身份在标注目录中。',
         robot='橙色空心圆的圆心为 base_link，箭头指向车头，轮廓按地图比例绘制。蓝色为实测定位轨迹。',
         camera='局部图中的紫色标记和两条线表示相机位置及近似水平视野，不证明实际可见或没有遮挡。',

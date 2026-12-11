@@ -9,8 +9,8 @@ import numpy as np
 import yaml
 
 from perception.environment.flat_map import (
-    CURRENT_HIT, RETAINED, FlatMapEnvironment, FlatPrior, HARD, MANUAL_FREE, PARKING_FREE,
-    PARKING_UNKNOWN, PENDING, STATIC_FREE,
+    CURRENT_HIT, RETAINED, FlatMapEnvironment, FlatPrior, HARD, LOCAL_FREE, MANUAL_FREE, PARKING_FREE,
+    PARKING_UNKNOWN, PENDING, REMEMBERED_FREE, STATIC_FREE, _project, warm_projection,
 )
 from perception.environment.layers import GridSnapshot, load_config
 from perception.environment.scene import SceneInputs, assemble_scene
@@ -66,7 +66,36 @@ class FlatEnvironmentTest(unittest.TestCase):
         self.config = load_config()
         self.config['window_m'] = 4.
 
-    def test_parking_ground_revokes_only_approved_prior_and_clearance_stays_live(self):
+    def test_projection_combines_static_and_local_free_support_within_one_cell(self):
+        warm_projection()
+        shape = (1, 2)
+        transform = np.eye(4)
+        transform[0, 3] = .05
+        hard = np.zeros(shape, bool)
+        measured = np.array([[True, False]])
+        manual = np.zeros(shape, bool)
+        dates = np.array([[1., np.nan]])
+        floor = np.zeros(shape, np.float32)
+        trusted = np.ones(shape, bool)
+        dynamic = np.array([[0, LOCAL_FREE]], np.uint8)
+
+        def project(combine):
+            return _project(np.zeros(2), 1, .1, transform, (0., .12, 1.8), np.zeros(2), .1,
+                            hard, measured, manual, dates, floor, trusted, dynamic,
+                            np.full(shape, 2.), combine)
+
+        self.assertEqual(project(False)[0][0, 0], 0)
+        source, times, raw, *_ = project(True)
+        self.assertEqual((source[0, 0], times[0, 0], raw[0, 0]), (STATIC_FREE, 1., -1))
+        dynamic[0, 1] = 0
+        self.assertEqual(project(True)[0][0, 0], 0)
+        dynamic[0, 1] = CURRENT_HIT
+        self.assertEqual(project(True)[0][0, 0], CURRENT_HIT)
+        hard[0, 0] = True
+        dynamic[0, 1] = LOCAL_FREE
+        self.assertEqual(project(True)[0][0, 0], HARD)
+
+    def test_parking_ground_revokes_only_approved_prior_and_retains_confirmed_clearance(self):
         from navigation.planning.footprint import VehicleGeometry
         from navigation.planning.inputs import load_config as load_planning
         from perception.environment.footprint_evidence import prepare_footprint_evidence
@@ -109,23 +138,26 @@ class FlatEnvironmentTest(unittest.TestCase):
             return update(engine, stamp, surface+rays, origins=origins)
 
         check(with_rays(2.15, heights[:3]), -1, PARKING_UNKNOWN, 'unknown')
-        cleared = with_rays(2.2, heights[3:])
+        cleared = with_rays(2.7, heights[3:])
         check(cleared, 0, PARKING_FREE, 'free')
         self.assertEqual(cell(cleared, .65, field='navigation_source_stamp'), 2.15)
-        check(update(engine, 2.3), -1, PARKING_UNKNOWN, 'unknown')
-        check(update(engine, 2.71), -1, PARKING_UNKNOWN, 'unknown')
-        check(update(engine, 2.8, surface+[[.65, .05, -.4]]), 100, CURRENT_HIT, 'occupied')
-        check(update(engine, 2.9, surface), 100, RETAINED, 'occupied')
-        check(with_rays(3.1, heights[3:]), -1, PARKING_UNKNOWN, 'unknown')
-        unavailable = update(engine, 3.2, valid=False)
+        check(update(engine, 2.8), 0, PARKING_FREE, 'free')
+        update(engine, 3.0, sensor_x=-1.75)
+        returned = update(engine, 3.21)
+        check(returned, 0, PARKING_FREE, 'free')
+        self.assertEqual(cell(returned, .65, field='navigation_source_stamp'), 2.15)
+        check(update(engine, 3.3, surface+[[.65, .05, -.4]]), 100, CURRENT_HIT, 'occupied')
+        check(update(engine, 3.4, surface), 100, RETAINED, 'occupied')
+        check(with_rays(3.6, heights[3:]), -1, PARKING_UNKNOWN, 'unknown')
+        unavailable = update(engine, 3.7, valid=False)
         self.assertEqual(unavailable.metadata['geometry_status'], 'GROUND_UNAVAILABLE')
-        check(update(engine, 3.3, generation=1), -1, PARKING_UNKNOWN, 'unknown')
-        check(update(FlatMapEnvironment(asset, self.config), 3.3), 100, 0, 'occupied')
+        check(update(engine, 3.8, generation=1), -1, PARKING_UNKNOWN, 'unknown')
+        check(update(FlatMapEnvironment(asset, self.config), 3.8), 100, 0, 'occupied')
         engine.reset()
         check(update(engine, 2.0), 100, 0, 'occupied')
         self.assertEqual(asset.snapshot.layers['occupancy'][20, 26], 100)
 
-    def test_parking_with_known_obstacle_heights_requires_rays_at_the_measured_edges(self):
+    def test_parking_with_known_obstacle_heights_retains_a_low_probe(self):
         def parked(layers):
             layers['occupancy'][20, 26] = 100
             for name, height in (('obstacle_min_z', .65), ('obstacle_max_z', 1.25)):
@@ -138,9 +170,9 @@ class FlatEnvironmentTest(unittest.TestCase):
         asset.parking_binding = 'approved-parking'
         engine = FlatMapEnvironment(asset, self.config)
 
-        def scan(stamp, heights, hit=False):
-            points = [[.64, .05, -1.], [.66, .05, -1.]]
-            origins = [[0., .05, 0.]]*2
+        def scan(stamp, heights=(), *, ground=True, hit=False):
+            points = [[.64, .05, -1.], [.66, .05, -1.]] if ground else []
+            origins = [[0., .05, 0.]]*len(points)
             points.extend([[1.75, .05, z-1.] for z in heights])
             origins.extend([[0., .05, z] for z in heights])
             if hit:
@@ -148,13 +180,16 @@ class FlatEnvironmentTest(unittest.TestCase):
                 origins.append([0.,.05,.65])
             return update(engine, stamp, points, origins=origins)
 
-        self.assertEqual(cell(scan(2., self.collision_heights()), .65), -1)
-        self.assertEqual(cell(scan(2.1, [.65]), .65), -1)
-        self.assertEqual(cell(scan(2.2, [1.25], hit=True), .65), 100)
-        self.assertEqual(cell(scan(2.45, [1.25]), .65), -1)
-        cleared = scan(2.5, [.65])
+        self.assertEqual(cell(scan(2., [.65, 1.25]), .65), -1)
+        self.assertEqual(cell(scan(2.1, [.68], ground=False), .65), -1)
+        cleared = scan(2.65)
         self.assertEqual(cell(cleared, .65), 0)
-        self.assertEqual(cell(cleared, .65, field='navigation_source_stamp'), 2.45)
+        self.assertEqual(cell(cleared, .65, field='navigation_source_stamp'), 2.1)
+        self.assertEqual(cell(scan(2.69), .65), 0)
+        self.assertEqual(cell(scan(2.7, [.68]), .65), 0)
+        self.assertEqual(cell(scan(2.75, [.68], hit=True), .65), 100)
+        self.assertEqual(cell(scan(3.1), .65), -1)
+        self.assertEqual(cell(scan(3.2, [.68]), .65), 0)
 
     def test_native_evidence_uses_full_asset_indices_and_survives_scene_recording(self):
         static = flat_asset(width=44).snapshot
@@ -361,15 +396,15 @@ class FlatEnvironmentTest(unittest.TestCase):
             self.assertEqual(status['valid'],people is None)
 
     def test_t3_view_route_checks_people_at_destination_and_other_hits_along_route(self):
-        from unittest.mock import Mock
         from navigation.planning.footprint import VehicleGeometry
         from navigation.planning.inputs import load_config as load_planning
+        from navigation.planning.motion import load_motion_config
         from runtime.seating import SeatingWorker
 
         asset = flat_asset()
         engine = FlatMapEnvironment(asset,self.config)
         geometry = VehicleGeometry([[-.06,-.06],[.06,-.06],[.06,.06],[-.06,.06]],np.eye(4),source='test')
-        worker = SeatingWorker(geometry,load_planning(),{},asset=asset)
+        worker = SeatingWorker(geometry,load_planning(),load_motion_config(),asset=asset)
         for stamp, endpoint, other_hit, expected in (
                 (2.,-1.45,False,None),
                 (2.1,-.65,False,'seating_view_current_path_occupied'),
@@ -380,11 +415,15 @@ class FlatEnvironmentTest(unittest.TestCase):
                 points.append([-1.18,.05,.20])
             grid = update(engine,stamp,points,people=people)
             scene = assemble_scene(grid,clock_domain='runtime_live',people=people,settings=self.config['scene'])
-            goal = [endpoint,.05,0.]
-            planner = Mock()
-            planner.query.return_value = dict(status='path_found',path=[[0.,.05,0.],goal],
+            current = scene.verify_navigation(asset=asset, check_asset=True)
+            route = dict(status='path_found',path=[[0.,.05,0.],[endpoint,.05,0.]],
                 reference_overlay={'status':'valid'},local_check={'status':'free'})
-            self.assertEqual(worker._mapped_view_route(planner,{},scene,stamp,goal),expected)
+            with self.subTest(stamp=stamp):
+                if expected is None:
+                    worker._audit_view(scene,route,current,np.eye(3))
+                else:
+                    with self.assertRaisesRegex(ValueError, expected):
+                        worker._audit_view(scene,route,current,np.eye(3))
 
     def test_static_hard_manual_unknown_and_checked_asset(self):
         asset = flat_asset()
@@ -487,6 +526,38 @@ class FlatEnvironmentTest(unittest.TestCase):
         last = self.scan_heights(engine,2.4,crossings=(1.2,))
         self.assertEqual(cell(last,1.15),-1)
         self.assertNotEqual(cell(last,1.15,field='navigation_source'), PENDING)
+
+    def test_confirmed_unknown_cell_stays_free_until_new_obstacle_or_association(self):
+        from navigation.planning.overlay import reference_overlay
+        from perception.environment.footprint_evidence import prepare_footprint_evidence
+
+        asset = flat_asset()
+        engine = FlatMapEnvironment(asset, self.config)
+        static = GridSnapshot(dict(asset.snapshot.metadata, shape=[40, 40]), asset.snapshot.layers)
+        surface = [[1.14, .05, -1.], [1.16, .05, -1.]]
+        heights = self.collision_heights()
+        points = surface+[[1.75, .05, z-1.] for z in heights]
+        origins = [[0., .05, 0.]]*len(surface)+[[0., .05, z] for z in heights]
+
+        first = update(engine, 2., points, origins=origins)
+        self.assertEqual(cell(first, 1.15), 0)
+        update(engine, 2.3, sensor_x=-1.75)
+        remembered = update(engine, 3.)
+        self.assertEqual(remembered.layers['map_evidence'][20, 31], REMEMBERED_FREE)
+        self.assertEqual(cell(remembered, 1.15, field='navigation_source_stamp'), 2.)
+        scene = assemble_scene(remembered, clock_domain='runtime_live', settings=self.config['scene'])
+        local = scene.verify_navigation(asset=asset, check_asset=True)
+        self.assertEqual(cell(local, 1.15, field='occupancy'), 0)
+        footprint = [[1.12,.02], [1.18,.02], [1.18,.08], [1.12,.08]]
+        self.assertEqual(prepare_footprint_evidence(scene, asset).status(footprint, 0.), 'free')
+        revised, _ = reference_overlay(static, local, remembered, np.eye(3), scene)
+        self.assertEqual(cell(revised, 1.15, field='occupancy'), 0)
+
+        hit = update(engine, 3.1, [[1.15, .05, -.4]])
+        self.assertEqual(cell(hit, 1.15), 100)
+        self.assertEqual(cell(update(engine, 3.8), 1.15), -1)
+        self.assertEqual(cell(update(engine, 4., points, origins=origins), 1.15), 0)
+        self.assertEqual(cell(update(engine, 4.1, generation=1), 1.15), -1)
 
     def locked_heights(self, *, asset=None, x=.65):
         self.config['obstacle_ttl_s'] = .3

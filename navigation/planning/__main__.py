@@ -30,19 +30,6 @@ def main(argv=None):
     plan.add_argument('--task-id', default='manual_query'); plan.add_argument('--goal-revision', type=int, default=0)
     plan.add_argument('--request-id', default='manual_query')
     run = commands.add_parser('replay'); run.add_argument('--manifest', required=True)
-    online=commands.add_parser('online',help='ROS planning-only grid/pose/goal input and timed Path output')
-    online.add_argument('--geometry',choices=['historical'],required=True)
-    online.add_argument('--config');online.add_argument('--motion-config')
-    online.add_argument('--runtime-config', help='Explicit override for the planning reference settings')
-    online.add_argument('--motion-profile')
-    online.add_argument('--environment-config');online.add_argument('--static-map');online.add_argument('--catalog')
-    online.add_argument('--grid-topic',default='/perception/environment/grid')
-    online.add_argument('--state-topic',default='/localization/state')
-    online.add_argument('--people-topic',default='/perception/people/json')
-    online.add_argument('--shadow',action='store_true',help='Publish private tracking proposals for the independent shadow gate; never chassis commands')
-    online.add_argument('--shadow-config')
-    online.add_argument('--collision-backend',choices=['cpu','cuda'])
-    online.add_argument('--dwa-config')
     route=commands.add_parser('route',help='Plan one explicitly selected mixed-route leg')
     route.add_argument('--route',required=True);route.add_argument('--segment',required=True)
     route.add_argument('--scene');route.add_argument('--static-map');route.add_argument('--catalog');route.add_argument('--anchor-scene')
@@ -75,14 +62,6 @@ def main(argv=None):
         return
     config = load_config(args.config)
     geometry = VehicleGeometry.historical(config['geometry_reference'])
-    if args.command=='online':
-        from .online import run
-        from .motion import load_motion_config
-        motion=load_motion_config(args.motion_config,profile=args.motion_profile)
-        if args.collision_backend:motion['collision_backend']=args.collision_backend
-        from .reference import load_config as reference_config
-        settings=reference_config(args.runtime_config, planning_path=args.config)
-        run(args,config,motion,geometry,settings);return
     planner = Planner(config, geometry)
     if args.command == 'replay':
         rows = replay(args.manifest, args.output, planner)

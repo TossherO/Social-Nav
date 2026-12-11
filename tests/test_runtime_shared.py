@@ -11,7 +11,7 @@ class BufferTests(unittest.TestCase):
         import json
         import tempfile
         from pathlib import Path
-        from navigation.planning.online import planning_scene
+        from navigation.safety.shadow import planning_scene
         from perception.environment.layers import load_config
         from perception.environment.scene import SceneInputs
         from runtime.planning_record import PlanningRecorder

@@ -155,7 +155,7 @@ class VisualContextTests(unittest.TestCase):
         inputs=dict(global_grid=self.grid,scene=None,local_grid=local,local_grid_observation_id='obs',
                     local_grid_map_from_local=np.eye(4).tolist(),geometry=geometry,sensors=sensors,
                     pose=[4.,4.,0.],stamp_s=10.,clock_domain='synthetic')
-        view=SpatialView.build(self.session.catalog,inputs)
+        view=SpatialView.build(self.session.catalog,inputs,static_crop=True)
         self.assertEqual(view.record['local_source'],'static_prior_only')
         self.assertTrue(view.record['local_grid_present'])
         self.assertEqual(view.record['local_observation_id'],'obs')

@@ -22,6 +22,8 @@ LOCAL_FREE, CURRENT_HIT, STATIC_FREE, MANUAL_FREE, HARD, RETAINED, PENDING = ran
 MAX_ASSOCIATION_AGE_S = .6
 GROUND_DROP = 8
 PARKING_UNKNOWN, PARKING_FREE = 9, 10
+REMEMBERED_FREE = 11
+PARKING_PROBE_OFFSET_M = .03
 # Extra vertical half-extent of the projected collision column, in metres.
 COLLISION_COLUMN_PAD_M = .12
 # Maximum span between the ray observations used to release one obstacle cell.
@@ -76,6 +78,10 @@ def parking_cleared(evidence):
     return (evidence == PARKING_UNKNOWN) | (evidence == PARKING_FREE)
 
 
+def confirmed_local_free(evidence):
+    return (evidence == LOCAL_FREE) | (evidence == REMEMBERED_FREE) | (evidence == PARKING_FREE)
+
+
 class _HitBands:
     """Sparse measured height intervals on the fixed floor lattice."""
 
@@ -116,13 +122,13 @@ class _HitBands:
 
 @njit(nogil=True, cache=True)
 def _ray_columns(endpoints, origins, selected, floor, origin, resolution, lower, upper, layers,
-                 offsets, hit_heights, prior_index, prior_heights, targets):
-    """Measure this scan's full-column coverage and crossings of actual hit heights."""
+                 offsets, hit_heights, parking_index, parking_heights, targets):
+    """Measure column coverage, live hit-band boundaries and parking probe heights."""
     height, width = floor.shape
     coverage = np.zeros((height, width), np.uint64)
     layer_scale = layers/(upper-lower)
     crossed = np.zeros(hit_heights.shape, np.bool_)
-    prior_crossed = np.zeros(prior_heights.shape, np.bool_)
+    parking_crossed = np.zeros(len(parking_heights), np.bool_)
     for index in selected:
         end = endpoints[index]
         start = origins[0 if len(origins) == 1 else index]
@@ -156,13 +162,12 @@ def _ray_columns(endpoints, origins, selected, floor, origin, resolution, lower,
                             crossed[row, 0] = True
                         if low_z-1e-6 <= top <= high_z+1e-6:
                             crossed[row, 1] = True
-                    if prior_index.size:
-                        row = prior_index[iy, ix]
+                    if targets[iy, ix] & 4:
+                        row = parking_index[iy, ix]
                         if row >= 0:
-                            for edge in range(2):
-                                level = prior_heights[row, edge]
-                                if low_z-1e-6 <= level <= high_z+1e-6:
-                                    prior_crossed[row, edge] = True
+                            level = parking_heights[row]
+                            if low_z-1e-6 <= level <= high_z+1e-6:
+                                parking_crossed[row] = True
                     if targets[iy, ix] & 1:
                         first = min(layers-1, max(0, math.floor((lo-lower)*layer_scale)))
                         last = min(layers-1, math.floor((hi-lower)*layer_scale))
@@ -177,7 +182,7 @@ def _ray_columns(endpoints, origins, selected, floor, origin, resolution, lower,
             if not (0 <= ix < width and 0 <= iy < height):
                 break
             enter = leave
-    return coverage, crossed, prior_crossed
+    return coverage, crossed, parking_crossed
 
 
 @njit(cache=True)
@@ -192,7 +197,7 @@ def _floor_projection(transform, altitude):
 
 @njit(nogil=True, cache=True)
 def _project(origin, size, resolution, transform, reference, prior_origin, prior_resolution,
-             hard, measured, manual, dates, floor, floor_surveyed, dynamic, dynamic_time):
+             hard, measured, manual, dates, floor, floor_surveyed, dynamic, dynamic_time, combine_free_support):
     """Project a full local collision column using positive-area overlap."""
     state = np.zeros((size, size), np.uint8)
     times = np.full((size, size), np.nan)
@@ -268,9 +273,12 @@ def _project(origin, size, resolution, transform, reference, prior_origin, prior
                     elif flag == PENDING:
                         waiting = True
                     approved |= manual[yy, xx]
-                    free &= (measured[yy, xx] or manual[yy, xx]) and abs(floor[yy, xx]-z) <= STATIC_GROUND_TOLERANCE_M
-                    local_free &= flag == LOCAL_FREE
-                    if flag == LOCAL_FREE:
+                    static_free = ((measured[yy, xx] or manual[yy, xx])
+                                   and abs(floor[yy, xx]-z) <= STATIC_GROUND_TOLERANCE_M)
+                    live_free = flag == LOCAL_FREE or flag == PARKING_FREE or flag == REMEMBERED_FREE
+                    free &= static_free or (combine_free_support and live_free)
+                    local_free &= live_free
+                    if live_free:
                         oldest_local = min(oldest_local, dynamic_time[yy, xx])
                     if measured[yy, xx]:
                         oldest = min(oldest, dates[yy, xx])
@@ -336,7 +344,8 @@ def has_measured_floor_reference(metadata, asset):
     return altitude is not None
 
 
-def _project_window(meta, model, transform, altitude, config, replay_fixed, dynamic, dynamic_time):
+def _project_window(meta, model, transform, altitude, config, replay_fixed, dynamic, dynamic_time,
+                    *, combine_free_support=True):
     if not _project.signatures:
         warm_projection()
     stamp = meta['stamp_s']
@@ -346,11 +355,10 @@ def _project_window(meta, model, transform, altitude, config, replay_fixed, dyna
     hard = model.occupancy == 100
     if meta.get('parking_binding'):
         hard &= ~parking_cleared(dynamic)
-        dynamic = np.where(dynamic == PARKING_FREE, LOCAL_FREE, dynamic).astype(np.uint8, copy=False)
     return _project(np.asarray(meta['origin_xy']), meta['shape'][0], meta['resolution'],
                     transform, (altitude, config['min_obstacle_height_m'], config['max_height_m']),
                     model.origin, model.resolution, hard, measured, manual,
-                    model.dates, floor, model.trusted, dynamic, dynamic_time)
+                    model.dates, floor, model.trusted, dynamic, dynamic_time, combine_free_support)
 
 
 def _available_floor(model,stamp,replay_fixed):
@@ -442,7 +450,9 @@ class FlatMapEnvironment:
         parking = getattr(asset, 'parking_mask', None)
         self.parking_revoked = np.zeros_like(parking) if parking is not None and parking.any() else None
         self.parking_keys = np.flatnonzero(parking) if self.parking_revoked is not None else None
-        self.parking_heights = None
+        self.parking_confirmed_at = (np.full(len(self.parking_keys), -np.inf)
+                                     if self.parking_keys is not None else None)
+        self.parking_probe_heights = None
         if self.parking_keys is not None:
             layers = getattr(asset, 'navigation_snapshot', asset.snapshot).layers
             if 'obstacle_min_z' in layers and 'obstacle_max_z' in layers:
@@ -450,8 +460,8 @@ class FlatMapEnvironment:
                 inside = ((low >= config['min_obstacle_height_m']) & (high <= config['max_height_m'])
                           & (low <= high))
                 floor = self.model.floor[parking]
-                self.parking_heights = np.where(inside[:, None], np.column_stack((low+floor, high+floor)),
-                                                np.nan).astype(np.float32)
+                probe = floor+low+np.minimum(PARKING_PROBE_OFFSET_M, (high-low)/2)
+                self.parking_probe_heights = np.where(inside, probe, np.nan).astype(np.float32)
         self.parking_last_stamp = None
         self.no_long_obstacle = getattr(asset, 'no_long_obstacle_mask', None)
         self.reset()
@@ -461,7 +471,7 @@ class FlatMapEnvironment:
         self.history = None
         self.bands = None
         self.parking_ray_at = None
-        self.parking_edges_at = None
+        self.parking_probe_at = None
         self.previous_view = None
 
     close = reset
@@ -483,25 +493,26 @@ class FlatMapEnvironment:
         dates = self.parking_ray_at
         blocked_cells = blocked[y, x]
         dates[:, rows[blocked_cells]] = -np.inf
-        if self.parking_edges_at is not None:
-            self.parking_edges_at[rows[blocked_cells]] = -np.inf
+        if self.parking_probe_at is not None:
+            self.parking_probe_at[rows[blocked_cells]] = -np.inf
         free_at = np.full(len(rows), -np.inf)
         if coverage is not None:
             visible = grounded[y, x] & ~blocked_cells
             rays = coverage[y, x]
             row, column = np.nonzero(
                 ((rays[None, :] >> np.arange(self.ray_height_layers, dtype=np.uint64)[:, None]) & 1)
-                & visible)
+                & visible & ~historical)
             dates[row, rows[column]] = stamp
             oldest = dates[:, rows].min(axis=0)
             current = rays != 0
-            if self.parking_edges_at is not None:
-                row, edge = np.nonzero(crossed & visible[:, None])
-                self.parking_edges_at[rows[row], edge] = stamp
-                oldest[historical] = self.parking_edges_at[rows[historical]].min(axis=1)
-                current[historical] = crossed[historical].any(axis=1)
-            clear = visible & current & (oldest >= stamp-OBSTACLE_CLEAR_WINDOW_S)
+            clear = visible & current & ~historical & np.isfinite(oldest)
             free_at[clear] = oldest[clear]
+        if self.parking_probe_at is not None:
+            if crossed is not None:
+                self.parking_probe_at[rows[crossed & historical & ~blocked_cells]] = stamp
+            probe_at = self.parking_probe_at[rows]
+            clear_probe = historical & grounded[y, x] & ~blocked_cells & np.isfinite(probe_at)
+            free_at[clear_probe] = probe_at[clear_probe]
         return free_at
 
     def _grounded(self, observed, model):
@@ -512,7 +523,7 @@ class FlatMapEnvironment:
         occupancy, floor = model.occupancy, _available_floor(model,stamp,self.fixed)
         shape = floor.shape
         times = self.history[(slice(None), *window)]
-        latest, previous, streak_start, ordinary_hit, locked_until, cutoff, drop_time, transient_time = times
+        latest, previous, streak_start, ordinary_hit, locked_until, cutoff, drop_time, transient_time, free_time = times
         timing = self.obstacle_timing
         ttl = config['obstacle_ttl_s']
         short_ttl = min(ttl, config.get('dynamic', {}).get('transient_ttl_s', .2))
@@ -615,23 +626,23 @@ class FlatMapEnvironment:
         clear_column = ~(hit | obscured)
         bands.records['crossed_at'][rows[obscured[band_y, band_x]]] = -np.inf
         coverage = None
-        prior_index = np.empty((0, 0), np.int32)
-        prior_heights = np.empty((0, 2), np.float32)
-        prior_crossed = None
+        parking_index = np.empty((0, 0), np.int32)
+        parking_heights = np.empty(0, np.float32)
+        parking_crossed = None
         if parking is not None:
             py, px = np.nonzero(parking)
             keys = (py+window[0].start)*bands.width + px+window[1].start
             parking_rows = self.parking_keys.searchsorted(keys)
             historical = np.zeros(len(keys), bool)
-            if self.parking_heights is not None:
-                prior_heights = self.parking_heights[parking_rows]
-                historical = np.isfinite(prior_heights).all(axis=1)
+            if self.parking_probe_heights is not None:
+                parking_heights = self.parking_probe_heights[parking_rows]
+                historical = np.isfinite(parking_heights)
                 if not self.fixed:
                     historical &= model.dates[py, px] <= stamp
-                prior_index = np.full(shape, -1, np.int32)
-                prior_index[py[historical], px[historical]] = np.flatnonzero(historical)
-                if self.parking_edges_at is None:
-                    self.parking_edges_at = np.full(self.parking_heights.shape, -np.inf)
+                parking_index = np.full(shape, -1, np.int32)
+                parking_index[py[historical], px[historical]] = np.flatnonzero(historical)
+                if self.parking_probe_at is None:
+                    self.parking_probe_at = np.full(self.parking_probe_heights.shape, -np.inf)
         if origins is not None and len(endpoints):
             if not _ray_columns.signatures:
                 _warm_rays()
@@ -646,10 +657,12 @@ class FlatMapEnvironment:
             supported = model.trusted | grounded
             targets = (grounded & clear_column).astype(np.uint8)
             targets[band_y, band_x] |= 2
-            coverage, crossed, prior_crossed = _ray_columns(endpoints, origins, selected, floor, origin,
+            if parking_index.size:
+                targets[py[historical], px[historical]] |= 4
+            coverage, crossed, parking_crossed = _ray_columns(endpoints, origins, selected, floor, origin,
                                             model.resolution, lower, upper, self.ray_height_layers,
-                                            offsets, bands.records['height'][rows], prior_index,
-                                            prior_heights, targets)
+                                            offsets, bands.records['height'][rows], parking_index,
+                                            parking_heights, targets)
             # Keep separate source stamps for both measured edges of each
             # hit band. A pass exclusively above or below an edge cannot clear it.
             band_index, edge = np.nonzero(crossed)
@@ -696,6 +709,11 @@ class FlatMapEnvironment:
         observed_at = np.where(latest_active | hit, latest, ordinary_hit)
         observed_at = np.maximum(observed_at, np.where(transient_active, transient_time, -np.inf))
         observed_at[state == LOCAL_FREE] = stamp
+        free_time[(state == LOCAL_FREE) & (occupancy == -1)] = stamp
+        free_time[hit | drops] = -np.inf
+        remembered = (state == 0) & ~occluded & np.isfinite(free_time)
+        state[remembered] = REMEMBERED_FREE
+        observed_at[remembered] = free_time[remembered]
         if parking is not None:
             revoked = self.parking_revoked[window]
             occupied = hit | transient_hit | retained | transient_active | drops
@@ -706,10 +724,15 @@ class FlatMapEnvironment:
             cleared = revoked & ~occupied
             state[cleared] = PARKING_UNKNOWN
             free_at = self._parking_free(coverage, py, px, parking_rows, historical,
-                                         prior_crossed, grounded, blocked, stamp)
-            free = revoked[py, px] & np.isfinite(free_at)
+                                         parking_crossed, grounded, blocked, stamp)
+            # Keep confirmed clearance across scans. A new obstacle or floor
+            # drop invalidates it, while temporary masking only hides it.
+            confirmed_at = np.maximum(self.parking_confirmed_at[parking_rows], free_at)
+            confirmed_at[(hit | drops)[py, px]] = -np.inf
+            self.parking_confirmed_at[parking_rows] = confirmed_at
+            free = revoked[py, px] & ~blocked[py, px] & np.isfinite(confirmed_at)
             state[py[free], px[free]] = PARKING_FREE
-            observed_at[py[free], px[free]] = free_at[free]
+            observed_at[py[free], px[free]] = confirmed_at[free]
         return state, np.maximum(observed_at, drop_time), mask_points, owners, transient_count
 
     def _lifecycle(self, meta):
@@ -737,7 +760,7 @@ class FlatMapEnvironment:
                     association_binding=fingerprint(meta['association']),
                     max_association_age_s=min(MAX_ASSOCIATION_AGE_S, self.config['association_max_age_s']),
                     static_map=static_binding(self.asset), projected_floor_z=altitude,
-                    replay_fixed_map=self.fixed)
+                    replay_fixed_map=self.fixed, combine_free_support=True)
 
     def update(self, points, pose, stamp, identity, *, frame, association, scan_duration=None,
                ray_origins=None, localization_source=None, sensor_frame=None,
@@ -780,11 +803,12 @@ class FlatMapEnvironment:
             # A replay rewind must not reuse evidence from a later scan.
             if self.parking_last_stamp is not None and stamp < self.parking_last_stamp:
                 self.parking_revoked.fill(False)
+                self.parking_confirmed_at.fill(-np.inf)
             self.parking_last_stamp = stamp
             meta['parking_binding'] = self.asset.parking_binding
         if self.history is None:
             shape = self.model.floor.shape
-            self.history = np.full((8, *shape), -np.inf)
+            self.history = np.full((9, *shape), -np.inf)
             bins = math.ceil((config['max_height_m']-config['min_obstacle_height_m'])/self.model.resolution)
             self.bands = _HitBands(shape[1], bins)
         if explicit_origins:
@@ -872,7 +896,8 @@ def verify_mapped_grid(raw, *, stamp, association, clock_domain, now=None, asset
     age = proof['max_association_age_s']
     measured = assoc.get('measurement_stamp_s')
     replay_fixed = proof['replay_fixed_map']
-    if (proof.get('method') != METHOD or type(replay_fixed) is not bool
+    combine_free_support = proof.get('combine_free_support', False)
+    if (proof.get('method') != METHOD or type(replay_fixed) is not bool or type(combine_free_support) is not bool
             or (replay_fixed and clock_domain != 'runtime_bag')
             or type(age) not in (int,float) or not 0 < age <= MAX_ASSOCIATION_AGE_S
             or proof['source_snapshot_id'] != meta['snapshot_id'] or proof['as_of'] != stamp
@@ -883,15 +908,17 @@ def verify_mapped_grid(raw, *, stamp, association, clock_domain, now=None, asset
             or not 0 <= (stamp if now is None else now)-measured <= age):
         raise ValueError('navigation_prior_future_or_stale')
     evidence_window = map_evidence_window(meta, layers)
+    remembered_free = False
     if evidence_window is not None:
         evidence = layers[MAP_EVIDENCE_LAYER]
         if (meta['geometry_status'] != 'OBSERVED' or assoc.get('stamp_s') != stamp
                 or (assoc.get('local_session_id'), assoc.get('local_generation'), assoc.get('local_frame')) !=
                    (meta['session_id'], meta['generation'], meta['frame_id'])):
             raise ValueError('Map evidence association binding mismatch')
-        if (np.any((evidence > PARKING_FREE) | ((evidence >= STATIC_FREE) & (evidence <= HARD))) or
-                (not meta.get('parking_binding') and np.any(evidence > GROUND_DROP))):
+        if (np.any((evidence > REMEMBERED_FREE) | ((evidence >= STATIC_FREE) & (evidence <= HARD))) or
+                (not meta.get('parking_binding') and np.any(parking_cleared(evidence)))):
             raise ValueError('Invalid map evidence code')
+        remembered_free = bool(meta.get('parking_binding')) or np.any(evidence == REMEMBERED_FREE)
     cells = layers['occupancy']
     size = cells.shape[0]
     if (cells.dtype != np.int8 or cells.shape != (size,size) or not 0 < size <= 600
@@ -914,12 +941,11 @@ def verify_mapped_grid(raw, *, stamp, association, clock_domain, now=None, asset
     occupied = current | hard | retained
     dated = local_free | current | static_free | retained
     pending = layers[EXPIRY_LAYER]
-    oldest_free = stamp-OBSTACLE_CLEAR_WINDOW_S if meta.get('parking_binding') else stamp
     if (np.any(source > PENDING) or np.any((cells != -1) & (cells != 0) & (cells != 100))
             or not np.array_equal(nav, np.where(occupied,100,np.where(free,0,-1)))
             or not np.array_equal(np.isfinite(times), dated)
             or np.any((cells == 100) & ~occupied)
-            or np.any(local_free & ((cells != 0) | (times < oldest_free)))
+            or np.any(local_free & ((cells != 0) | ((times < stamp) & (not remembered_free))))
             or np.any(current & ((times != stamp) | ~layers['current_obstacle_hits']))
             or np.any(layers['current_obstacle_hits'] & ~occupied)
             or np.any(layers['ground_conflict'] & ~occupied)
@@ -955,11 +981,16 @@ def verify_mapped_grid(raw, *, stamp, association, clock_domain, now=None, asset
             dynamic = np.zeros(crop.floor.shape, np.uint8)
         if meta.get('parking_binding') and np.any(parking_cleared(dynamic) & ~asset.parking_mask[window]):
             raise ValueError('Parking clearance outside approved occupancy')
-        # Use a marker for parking evidence to verify where an older local-free
-        # timestamp is permitted. The native layer stores only the state.
-        dates_unused = np.where(dynamic == PARKING_FREE, -np.inf, stamp)
+        if np.any((dynamic == REMEMBERED_FREE) & (crop.occupancy != -1)):
+            raise ValueError('Remembered free evidence outside prior unknown cells')
+        # The native layer stores only states. Mark the sources that can carry
+        # an older time so the projection still checks the time of fresh cells.
+        older = (dynamic == PARKING_FREE) | (dynamic == REMEMBERED_FREE)
+        dates_unused = np.where(older, -np.inf, stamp)
+        # Archived scenes reproduce the projection used when they were recorded.
         expected, dates, raw_expected, pending_expected, floor, surveyed, hit_expected, conflict_expected = (
-            _project_window(meta, crop, transform, altitude, config, replay_fixed, dynamic, dates_unused))
+            _project_window(meta, crop, transform, altitude, config, replay_fixed, dynamic, dates_unused,
+                            combine_free_support=combine_free_support))
         if (not np.array_equal(hard, expected == HARD)
                 or np.any((cells == 0) & (expected == HARD))
                 or np.any(local_free & (dates == stamp) & (times != stamp))
@@ -993,7 +1024,7 @@ def _warm_rays():
     f32, f64, i64 = types.float32, types.float64, types.int64
     _ray_columns.compile((_readonly(f32,2),_readonly(f32,2),_readonly(i64,1),_readonly(f32,2),
                           _readonly(f64,1),f64,f64,f64,i64,_readonly(types.int32,1),_readonly(f32,2),
-                          _readonly(types.int32,2),_readonly(f32,2),_readonly(types.uint8,2)))
+                          _readonly(types.int32,2),_readonly(f32,1),_readonly(types.uint8,2)))
     _ray_columns.disable_compile()
 
 
@@ -1007,5 +1038,5 @@ def warm_projection():
     mask = _readonly(types.bool_,2)
     _project.compile((_readonly(f64,1),i64,f64,_readonly(f64,2),types.UniTuple(f64,3),
                       _readonly(f64,1),f64,mask,mask,mask,_readonly(f64,2),_readonly(f32,2),
-                      mask,_readonly(types.uint8,2),_readonly(f64,2)))
+                      mask,_readonly(types.uint8,2),_readonly(f64,2),types.bool_))
     _project.disable_compile()

@@ -6,8 +6,8 @@ import math
 NORTH_DOOR_ID = 'p-02-2'
 RIDGE_ID = 'a-06'
 PASSAGE_IDS = (NORTH_DOOR_ID, RIDGE_ID)
-NORTH_DOOR_MAP_SNAPSHOT_ID = 'manual_static:b8391571060f93f6c81286ecbdbdc49d69c1a809401704fe03359e6359428416'
-NORTH_DOOR_LOCALIZATION_MAP_ID = 'roll:4a1c3e6674a848c46ecf7698fd2dc91effe627fa556042bd1c59f7ed402634af'
+NORTH_DOOR_MAP_SNAPSHOT_ID = 'manual_static:0f0d22a9a599a731cadc233612fbb648b2e2b2301c5ec5d9232e57189366e030'
+NORTH_DOOR_LOCALIZATION_MAP_ID = 'roll:2e8d086411f6b4fde54bce4a9a4af77ce51b1addd4f7eb268ff65d2bb8d4dc74'
 # The mapped traversals go outside toward +Y. The line reaches into both
 # sides of the doorway, so its length does not represent the free width.
 NORTH_DOOR_SEGMENT = ((6.856744352388038, 16.374496169825928), (9.856744352388038, 16.374496169825928))

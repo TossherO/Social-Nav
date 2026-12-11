@@ -5,6 +5,14 @@ import numpy as np
 from .geometry import corners_xy, transform_boxes, validate_transform
 
 
+SIDE_WIDTH_M = .25
+END_EXTENSION_M = .25
+RAIL_HEIGHT_M = (.60, .95)
+GROUND_RETURN_HEIGHT_M = .12
+MIN_RAIL_RETURNS = 20
+MAX_OTHER_RETURNS = 1
+
+
 class RampRailFilter:
     def __init__(self, asset, max_association_age_s):
         self.grid = asset.snapshot
@@ -16,9 +24,13 @@ class RampRailFilter:
             low, high = projected.min(axis=0), projected.max(axis=0)
             length, width = high - low
             if length >= 2 * width > 0:
-                self.flanks.append((axes, low, high))
+                start, end = low[0]-END_EXTENSION_M, high[0]+END_EXTENSION_M
+                self.flanks.extend((
+                    (axes, np.array([start, low[1]-SIDE_WIDTH_M]), np.array([end, low[1]])),
+                    (axes, np.array([start, high[1]]), np.array([end, high[1]+SIDE_WIDTH_M])),
+                ))
 
-    def mask(self, boxes, local_from_lidar, association, row, stamp):
+    def mask(self, boxes, local_from_lidar, association, row, stamp, points):
         keep = np.ones(len(boxes), dtype=bool)
         meta = self.grid.metadata
         measured = association.get('measurement_stamp_s')
@@ -35,24 +47,40 @@ class RampRailFilter:
         except (KeyError, ValueError):
             return keep
 
-        cells = self.grid.layers['occupancy']
-        resolution = meta['resolution']
-        indices = np.floor((map_boxes[:, :2] - meta['origin_xy']) / resolution).astype(int)
-        inside = ((indices >= 0) & (indices < np.asarray(cells.shape[::-1]))).all(axis=1)
-        for i in np.flatnonzero(inside):
-            x, y = indices[i]
-            if cells[y, x] != 100:
-                continue
+        ground = self.grid.layers.get('ground_z')
+        if ground is None:
+            return keep
+        xyz = np.asarray(points)[:, :3]
+        for i, box in enumerate(boxes):
             corners = corners_xy(map_boxes[i])
+            flanks = []
             for axes, low, high in self.flanks:
                 footprint = corners @ axes.T
-                lower, upper = footprint.min(axis=0), footprint.max(axis=0)
-                if lower[0] < low[0] or upper[0] > high[0]:
-                    continue
-                side_gap = max(low[1] - upper[1], lower[1] - high[1])
-                # Leave at least one static-grid cell between the box and the
-                # ramp, and only consider fixtures immediately beside it.
-                if resolution <= side_gap <= .50:
-                    keep[i] = False
-                    break
+                if (footprint.max(axis=0) >= low).all() and (footprint.min(axis=0) <= high).all():
+                    flanks.append((axes, low, high))
+            if not flanks:
+                continue
+
+            c, s = np.cos(box[6]), np.sin(box[6])
+            delta = xyz - box[:3]
+            in_box = (np.abs(c*delta[:, 0]+s*delta[:, 1]) <= box[3]/2)
+            in_box &= (np.abs(-s*delta[:, 0]+c*delta[:, 1]) <= box[4]/2)
+            in_box &= (np.abs(delta[:, 2]) <= box[5]/2)
+            returns = xyz[in_box] @ mapped[:3, :3].T + mapped[:3, 3]
+            indices = np.floor((returns[:, :2]-meta['origin_xy'])/meta['resolution']).astype(int)
+            if len(returns) < MIN_RAIL_RETURNS or (
+                    (indices < 0) | (indices >= np.asarray(ground.shape[::-1]))).any():
+                continue
+            x, y = indices.T
+            heights = returns[:, 2]-ground[y, x]
+            if not np.isfinite(heights).all():
+                continue
+            elevated = heights > GROUND_RETURN_HEIGHT_M
+            plausible_height = (heights >= RAIL_HEIGHT_M[0]) & (heights <= RAIL_HEIGHT_M[1])
+            rail = np.zeros(len(returns), dtype=bool)
+            for axes, low, high in flanks:
+                xy = returns[:, :2] @ axes.T
+                rail |= plausible_height & ((xy >= low) & (xy <= high)).all(axis=1)
+            keep[i] = (np.count_nonzero(rail) < MIN_RAIL_RETURNS or
+                       np.count_nonzero(elevated & ~rail) > MAX_OTHER_RETURNS)
         return keep

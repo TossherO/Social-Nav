@@ -15,7 +15,7 @@ from navigation.commissioning import control_test as panel
 from navigation.control.commissioning import CommissioningPlan, CommissioningWindow, MAX_HOLD_S, ramp_target
 from navigation.kinematics import velocity_step
 from navigation.planning.motion import load_motion_config
-from navigation.planning.online import goal_request
+from navigation.planning.inputs import goal_request
 from navigation.safety.shadow import ShadowSafety
 
 

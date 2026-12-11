@@ -126,7 +126,7 @@ def _run(wire):
                 session, generation = frame.pose_identity
                 row = dict(session_id=session, generation=generation, frame_id=frame.world_frame)
                 detection_mask = lambda boxes, transform: rail_filter.mask(
-                    boxes, transform, packet['association'], row, frame.stamp_s)
+                    boxes, transform, packet['association'], row, frame.stamp_s, frame.points)
             started = monotonic()
             people = pipeline.step(frame, detection_mask=detection_mask)
             del frame, arrays

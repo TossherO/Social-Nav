@@ -63,7 +63,6 @@ def parser():
     p.add_argument('--agent-seating',action='store_true',help='Enable stopped RGB/BEV pose proposals for T3')
     p.add_argument('--agent-execution',action='store_true',help='Allow owned Agent goal intents through the existing safety path; requires manual arming')
     p.add_argument('--handoff-arm-token',help=argparse.SUPPRESS)
-    p.add_argument('--no-image',action='store_true',help='Compatibility flag: the core never loads YOLO; disallows optional VLM image preparation')
     p.add_argument('--runtime-config',default=str(ROOT/'configs/runtime.yaml'))
     p.add_argument('--environment-update-hz',type=float,help='Override the environment update rate without changing observation age limits')
     p.add_argument('--environment-window-m',type=float,help='Override the square local environment window in metres')
@@ -134,7 +133,7 @@ def _runtime_inputs(args):
         raise ValueError('--agent-execution requires --execute and --agent-observations')
     if args.handoff_arm_token is not None and not (args.handoff_arm_token and args.live and args.agent_execution):
         raise ValueError('--handoff-arm-token requires live Agent execution')
-    if args.agent_follow_candidates and (not args.agent_observations or args.no_image):
+    if args.agent_follow_candidates and not args.agent_observations:
         raise ValueError('--agent-follow-candidates requires --agent-observations and RGB input')
     if args.t2_backend and not args.agent_follow_candidates:
         raise ValueError('--t2-backend requires --agent-follow-candidates')
@@ -150,11 +149,9 @@ def _runtime_inputs(args):
         from decision.vlm.t2.hosted import follow_settings
         args.t2_backend,args.t2_reid_weights=follow_settings(args.t2_backend,weights=args.t2_reid_weights,
                                                             raw_rgb=args.t2_raw_rgb)
-    if args.agent_seating and (not args.agent_observations or args.no_image or not args.live):
+    if args.agent_seating and (not args.agent_observations or not args.live):
         raise ValueError('--agent-seating requires live agent observations with RGB')
     if args.chassis_port and not args.execute:raise ValueError('--chassis-port requires --execute')
-    if args.record_decision_inputs and args.no_image:
-        raise ValueError('--record-decision-inputs explicitly enables VLM image preparation; remove --no-image')
     if args.gpu is not None:os.environ['CUDA_VISIBLE_DEVICES']=str(args.gpu)
     os.environ.setdefault('OMP_NUM_THREADS','2');os.environ.setdefault('OPENBLAS_NUM_THREADS','1')
     from .config import runtime_settings

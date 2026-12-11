@@ -141,10 +141,10 @@ bash scripts/t2_bag_replay.sh --bag /path/to/navigation.bag \
 确认会话有当前 RGB、局部扫描地图、有效定位和本车轮廓。在运行观察进程的机器上为 `gpt-6.1-terra` 配置凭证，例如在私有文件 `configs/agent_api.local.json` 的 `openai_api_key_file` 字段填写密钥文件路径。外层 Agent 选用 Qwen 时，桌边选点同样需要这份 GPT 配置。[托管凭证设置](技术实现-Agent长程导航.md#服务配置与思考模式)
 
 ```bash
-bash scripts/interactive.sh observe --agent-observations --agent-seating --floor floor1
+bash scripts/interactive.sh observe --agent-observations --agent-seating --floor floor1_outdoors
 ```
 
-在 Agent 中说明要靠近的对象、位置和朝向，例如“停到这张桌子的右侧，车头朝桌边”。如果模型提出观测位，按已接受的导航目标到位并停稳，等待新图再选点。遇到足迹或路径拒绝时查看运行时记录的原因。最终用停稳后的画面检查实际位置与指令是否一致。[在线选点与接近](技术实现-T3桌边停靠.md#在线选点与接近)
+小圆桌 3 的测试使用一楼室内外拼接预设。Agent 窗口选择这次观察会话，由会话加载配套标注。可输入“停到小圆桌3旁边，车头朝向桌面”。如果模型提出观测位，用手柄行驶到位并停稳，等待新图再选点。最终到达停靠位后，以任务监控的完成状态和停稳后的画面为准。遇到足迹或路径拒绝时，可在运行目录的 `seating/` 中复查对应的 RGB、俯视图和 `proposal.json`。[在线选点与接近](技术实现-T3桌边停靠.md#在线选点与接近)
 
 ## 自动录制传感器 bag
 

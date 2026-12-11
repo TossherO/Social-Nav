@@ -324,7 +324,7 @@ class GoalObservationEvidence:
 
 
 def validate(kind,value):
-    from navigation.planning.online import goal_request
+    from navigation.planning.inputs import goal_request
     if kind=='goal':return goal_request(value)
     if kind=='cancel':
         if (not isinstance(value,dict) or set(value)!={'task_id','goal_revision'} or not isinstance(value['task_id'],str) or
@@ -632,7 +632,7 @@ class CommandInbox:
             raise ValueError('Invalid manual preview envelope')
         owner=value['owner'];request=value['request']
         if request is not None:
-            from navigation.planning.online import goal_request
+            from navigation.planning.inputs import goal_request
             request=goal_request(request,allow_local_approach=True)
             validate_agent_route(request,preview=True)
             if (request.get('mode')!='mapped' or request['request_id'].split(':',1)[0]!=owner):

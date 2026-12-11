@@ -312,7 +312,7 @@ def render(catalog, global_grid, bounds, pose, *, local_grid=None, map_from_loca
                 if kind=='points' and item.get('pose') is None:
                     continue
                 legend.append(item['display_id']+' '+item.get('name',item.get('description','')))
-    captions = (['Pale: prior free | cyan: observed free | dark: occupied | grey: unknown',
+    captions = (['Pale: prior free | cyan: navigation free | dark: occupied | grey: unknown',
                  'Orange robot | blue trail | red P/people | green R'] if local_grid is not None else
                 ['Pale: prior free | dark: prior occupied | grey: unknown',
                  'Orange robot | blue trail | red P | green R'])
@@ -593,9 +593,8 @@ class SpatialView:
         pose = inputs.get('pose')
         scene = inputs.get('scene')
         local = transform = None
-        if scene is not None:
-            scene.verify()
-            local = scene.geometry
+        if scene is not None and scene.record['geometry']['status'] == 'valid':
+            local = scene.verify_navigation()
             if local.metadata['frame_id'] != catalog.value['frame_id']:
                 if pose is None or inputs.get('local_pose') is None:
                     raise ValueError('Local map needs a measured map transform')
@@ -639,9 +638,11 @@ class SpatialView:
                         max(bounds[2],float(high[0])),max(bounds[3],float(high[1]))]
         if global_grid.metadata['frame_id'] != catalog.value['frame_id']:
             raise ValueError('Map view and annotation coordinate frames differ')
+        navigation_crop = not static_crop and local is not None
         images = (render(catalog,global_grid,full,pose,geometry=inputs.get('geometry'),size=None,trajectory=trajectory,compact=True),
                   render(catalog,global_grid,bounds,pose,
-                         geometry=inputs.get('geometry'),local_view=True,sensors=inputs.get('sensors'),static_crop=True,
+                         local_grid=local if navigation_crop else None,map_from_local=transform,
+                         geometry=inputs.get('geometry'),local_view=True,sensors=inputs.get('sensors'),static_crop=static_crop,
                          candidate_preview=candidate_preview,route_preview=route_preview,compact=True))
         record = dict(catalog_fingerprint=catalog.fingerprint,map_condition=catalog.condition,
             frame_id=catalog.value['frame_id'],target_reference='base_link',units=dict(position='metres',angle='radians'),
@@ -654,7 +655,8 @@ class SpatialView:
             global_binding=layer_binding(global_grid),local_binding=None if local is None else layer_binding(local),
             local_observation_id=inputs.get('local_grid_observation_id') if scene is None else scene.record['observation_id'],
             map_from_local=None if transform is None else transform.tolist(),
-            local_source='static_prior_only',local_grid_present=local is not None,
+            local_source='current_navigation_overlay' if navigation_crop else 'static_prior_only',
+            local_grid_present=local is not None,
             candidate_preview=copy.deepcopy(candidate_preview),
             route_preview=copy.deepcopy(route_preview),
             annotations=catalog.annotations(),
@@ -665,7 +667,8 @@ class SpatialView:
             trajectory=dict(segment_count=len(trajectory),sample_count=sum(len(s['samples']) for s in trajectory),
                             source_binding=fingerprint(trajectory),scope='measured_poses_only_not_planned_route',
                             older_samples_discarded=trajectory_truncated,sampling_interval_s=trajectory_sample_interval_s),
-            image_roles=['trajectory_global_overview','target_or_robot_static_crop'],
+            image_roles=['trajectory_global_overview','target_or_robot_navigation_crop' if navigation_crop
+                         else 'target_or_robot_static_crop'],
             image_sha256=[hashlib.sha256(i).hexdigest() for i in images])
         record['view_id'] = fingerprint(record)
         return cls(record,images).verify()

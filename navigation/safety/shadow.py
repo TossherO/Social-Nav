@@ -1,18 +1,26 @@
-"""Independent ROS shadow gate: private TwistStamped only, never chassis control."""
-import argparse
+"""Independent safety evaluation and bounded chassis authorization."""
 from collections import OrderedDict,deque
 import copy
-import json
 import threading
 import time
 import numpy as np
 from perception.environment.context import fingerprint
-from perception.environment.scene import SceneInputs,snapshot_from_message
-from navigation.control.shadow import ClockWatch,TOPICS,load_config,observed_feedback,publisher
-from navigation.planning.online import goal_request,planning_scene
+from perception.environment.scene import SceneInputs,assemble_scene
+from navigation.control.shadow import ClockWatch,load_config,observed_feedback
+from navigation.planning.inputs import goal_request
 from navigation.planning.continuity import goal_binding,context_binding
 from .config import MAX_CHASSIS_AUTHORIZATION_S
 from .guard import LocalSafety
+
+
+def planning_scene(snapshot,*,clock_domain,settings,people=None):
+    scene=assemble_scene(snapshot,clock_domain=clock_domain,settings=settings,people=people)
+    scene.record['scope']='people_ros_planning' if people is not None else 'geometry_only_ros_planning'
+    scene.record['input_fingerprint']=fingerprint({k:v for k,v in scene.record.items() if k!='input_fingerprint'})
+    # assemble_scene has just bound these bytes; consumers verify at their own
+    # acceptance boundary, rather than hashing all layers twice during assembly.
+    return scene
+
 
 
 def chassis_authorization(result, *, arm, emergency, manual, active_goal, clock_domain):
@@ -560,74 +568,3 @@ class ShadowSafety:
             out.update(velocity=[0.,0.],state='stop_request',reason=str(error))
         out['timing_ms']['total']=(time.perf_counter()-began)*1000
         return out
-
-
-def main():
-    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--geometry',choices=['historical'],required=True)
-    parser.add_argument('--config');parser.add_argument('--motion-config');parser.add_argument('--motion-profile');parser.add_argument('--shadow-config')
-    parser.add_argument('--static-map');parser.add_argument('--environment-config')
-    parser.add_argument('--grid-topic',default='/perception/environment/grid');parser.add_argument('--state-topic',default='/localization/state')
-    parser.add_argument('--people-topic',default='/perception/people/json')
-    parser.add_argument('--collision-backend',choices=['cpu','cuda'])
-    args=parser.parse_args()
-    from navigation.planning.inputs import load_config as planning_config
-    from navigation.planning.motion import load_motion_config
-    from navigation.planning.footprint import VehicleGeometry
-    from perception.environment.storage import StaticEnvironmentMap
-    from perception.environment.layers import load_config as environment_config
-    import rospy
-    from std_msgs.msg import String
-    from geometry_msgs.msg import TwistStamped
-    from social_nav_environment.msg import EnvironmentGrid
-    from rospy.numpy_msg import numpy_msg
-    from social_nav_localization.msg import LocalizationState
-    from perception.mapping_localization.ros.context_node import state_row
-    planning=planning_config(args.config);motion=load_motion_config(args.motion_config,profile=args.motion_profile);settings=load_config(args.shadow_config)
-    if args.collision_backend:motion['collision_backend']=args.collision_backend
-    geometry=VehicleGeometry.historical(planning['geometry_reference']);rospy.init_node('social_nav_shadow_safety')
-    clock='ros_sim_time' if rospy.get_param('/use_sim_time',False) else 'ros_time'
-    asset=StaticEnvironmentMap(args.static_map) if args.static_map else None
-    safety=ShadowSafety(planning,motion,geometry,clock_domain=clock,settings=settings,asset=asset,scene_settings=environment_config(args.environment_config)['scene'])
-    state_pub=publisher(rospy,TOPICS['state'],String,queue_size=1)
-    velocity_pub=publisher(rospy,TOPICS['velocity'],TwistStamped,queue_size=1)
-    def consume(callback,value):
-        try:callback(value)
-        except (ValueError,KeyError,TypeError) as error:rospy.logwarn_throttle(2.,'Rejected shadow input: %s',error)
-    def decode(callback,message):consume(lambda value:callback(json.loads(value)),message.data)
-    subscribers=[rospy.Subscriber(args.grid_topic,numpy_msg(EnvironmentGrid),lambda m:consume(safety.push_grid,snapshot_from_message(m)),queue_size=1,buff_size=16*1024*1024),
-        rospy.Subscriber(args.state_topic,LocalizationState,lambda m:consume(safety.push_state,state_row(m)),queue_size=128),
-        rospy.Subscriber(TOPICS['observation'],String,lambda m:decode(safety.push_record,m),queue_size=4),
-        rospy.Subscriber(TOPICS['proposal'],String,lambda m:decode(safety.push_packet,m),queue_size=1),
-        rospy.Subscriber(args.people_topic,String,lambda m:decode(safety.push_people,m),queue_size=32),
-        rospy.Subscriber('/navigation/planning/goal',String,lambda m:decode(lambda v:safety.command('goal',v),m),queue_size=16),
-        rospy.Subscriber('/navigation/planning/cancel',String,lambda m:decode(lambda v:safety.command('cancel',v),m),queue_size=16),
-        rospy.Subscriber(TOPICS['override'],String,lambda m:decode(lambda v:safety.command('override',v),m),queue_size=8)]
-    def emit(row):
-        message=TwistStamped();message.header.stamp=rospy.Time.from_sec(row['stamp_s']);message.header.seq=row['sequence_id']
-        # Commands use longitudinal body speed, not odom-frame X velocity.
-        message.header.frame_id='base_link'
-        message.twist.linear.x,message.twist.angular.z=row['velocity'];velocity_pub.publish(message)
-        state_pub.publish(String(data=json.dumps(row,ensure_ascii=False,allow_nan=False)))
-    shutdown_sent=False
-    def stop():
-        nonlocal shutdown_sent
-        if shutdown_sent:return
-        shutdown_sent=True
-        emit(dict(sequence_id=safety.sequence+1,stamp_s=rospy.Time.now().to_sec(),velocity=[0.,0.],state='stop_request',
-            reason='node_shutdown',clock_domain=clock,executable=False,task_completed=False,execution_feedback=False,
-            scope='ROS_shadow_hypothetical_actuator_response'))
-        time.sleep(.05)  # Best effort flush while rospy transports are still open.
-    rospy.on_shutdown(stop)
-    deadline=time.monotonic()
-    try:
-        while not rospy.is_shutdown():
-            safety.wake.wait(timeout=max(0.,deadline-time.monotonic()));safety.wake.clear()
-            mono=time.monotonic()
-            emit(safety.tick(rospy.Time.now().to_sec(),mono=mono,clock_now=lambda:rospy.Time.now().to_sec()))
-            deadline=mono+settings['period_s']
-    finally:
-        stop()
-        for subscriber in subscribers:subscriber.unregister()
-
-
-if __name__=='__main__':main()
