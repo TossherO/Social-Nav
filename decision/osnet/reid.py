@@ -159,7 +159,7 @@ class FollowReid:
         return 0 < elapsed and math.dist(position, prior_position) <= (
             self.policy.position_slack_m + elapsed * self.policy.max_person_speed_mps)
 
-    def step(self, pixels, candidate_record, *, track_positions, locked_track=None):
+    def step(self, pixels, candidate_record, *, track_positions, locked_track=None, occluded=False):
         stamp = candidate_record['rgb_stamp_ns']
         if type(stamp) is not int or stamp <= 0:
             self.interrupt()
@@ -177,6 +177,9 @@ class FollowReid:
         if stamp - self.last_stamp > self.policy.max_gap_s * 1e9:
             self.interrupt()
         self.last_stamp = stamp
+        if occluded:
+            self.interrupt()
+            return dict(result, reason='foreground_occlusion')
         try:
             return self._match(pixels, candidate_record, track_positions, result, stamp, locked_track)
         except Exception:

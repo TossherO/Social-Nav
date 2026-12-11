@@ -18,6 +18,7 @@ class FollowRunner:
         self.reid_last_evidence=None
         self.reid_camera_stamp_ns=self.reid_camera_state=self.reid_camera_box=None
         self.reid_motion_paused=self.reid_track_lost=False
+        self.reid_motion_fixed=False
         self.reid_track_conflict=self.reid_pending_visual=None
         self.reid_map_identity=None
         self.revision_floor=0
@@ -99,15 +100,18 @@ class FollowRunner:
                 reference.get('goal_id')!=self.handle['goal_id']):
             raise ValueError('follow_handle_reference_mismatch')
         rgb=reference.get('rgb_stamp_s')
+        previous_rgb=self.policy.last_visual
         if (type(rgb) not in (int,float) or not 0<=now-rgb<=max_age_s or
-                rgb<=self.policy.last_visual):
+                previous_rgb is not None and rgb<=previous_rgb):
             raise ValueError('follow_visual_result_expired_or_out_of_order')
         key,generation=self.history.validate(reference,scene,now=now)
         changed=(key,generation)!=(self.policy.target,self.policy.tracked_generation)
         self.policy.apply_validated_follow_reference(reference,key,generation,scene,self.history)
         self.reference=copy.deepcopy(reference)
         self.occluded_since=None
-        if changed:self.trace.clear()
+        if changed:
+            self.request=self.last_evidence=None
+            self.trace.clear()
 
     def apply_t2(self, handle, prepared, result, window, scene, *, now, deadline_s=None):
         """Apply a VLM identity or visibility assessment to the current follow task."""
@@ -222,12 +226,16 @@ class FollowRunner:
             generation=track['lifecycle_generation']
             same_track=self.policy is not None and (key,generation)==(self.policy.target,self.policy.tracked_generation)
             if self.policy is not None:
+                lost=self.reid_track_lost
                 self._current_reid_support(scene,now=now)
+                if self.reid_track_lost and not lost:
+                    self.reid_stamp_ns=stamp_ns
+                    return self.update_reid(scene,now=now)
                 if not same_track and not self.reid_track_lost:
                     self.reid_stamp_ns=stamp_ns
                     return self.update_reid(scene,now=now)
             if (not same_track or self.reid_track_lost) and (
-                    state!='recovered' and (not same_track or self.reid_track_conflict is not None) or
+                    state!='recovered' or
                     type(decision.get('confirmation_count')) is not int or
                     decision['confirmation_count']<2):
                 raise ValueError('follow_reid_initial_confirmation_unavailable')
@@ -327,6 +335,7 @@ class FollowRunner:
                                             binding=proof['binding'],now=now)
         if result['operation']!='plan':
             raise ValueError(result['reason'])
+        policy.last_visual=visual['rgb_stamp_s']
         self.handle,self.policy=copy.deepcopy(handle),policy
         self.t2_active=True
         self.reid_map_identity=map_identity
@@ -409,18 +418,21 @@ class FollowRunner:
         visual=self.reid_camera_state in ('visual','visual_only','visual_recheck') and (
             self.reid_camera_stamp_ns is not None and 0<=now-self.reid_camera_stamp_ns/1e9<VISUAL_HOLD_S)
         # The fixed request uses a fresh navigation lease, without refreshing person evidence.
-        request=dict(self.request,valid_until_s=record['as_of']+self.planning['max_geometry_age_s'])
+        request=dict(self.request,valid_until_s=record['as_of']+self.planning['max_geometry_age_s'],
+                     allow_follow_goal_adjustment=False)
         action=dict(operation='plan',request=request,target_identity=last['identity'],
                     target_generation=last['lifecycle_generation'])
         return self._reid_motion(action,'holding_visual_goal' if visual else 'approaching_last_goal')
 
     def _reid_motion(self, action, phase):
         request=action['request']
-        if self.reid_motion_paused:
+        fixed=request.get('allow_follow_goal_adjustment') is False
+        if self.reid_motion_paused or fixed!=self.reid_motion_fixed:
             revision=max(self.revision_floor,self.policy.revision)+1
             self.policy.revision=self.revision_floor=request['goal_revision']=revision
             if self.policy.request is not None:self.policy.request['goal_revision']=revision
             self.reid_motion_paused=False
+        self.reid_motion_fixed=fixed
         self.request=copy.deepcopy(request)
         return dict(action,reason='follow_reid_'+phase,phase=phase)
 
@@ -462,6 +474,7 @@ class FollowRunner:
         self.reid_last_evidence=None
         self.reid_camera_stamp_ns=self.reid_camera_state=self.reid_camera_box=None
         self.reid_motion_paused=self.reid_track_lost=False
+        self.reid_motion_fixed=False
         self.reid_track_conflict=self.reid_pending_visual=None
         self.reid_map_identity=None
         self.revision_floor=0

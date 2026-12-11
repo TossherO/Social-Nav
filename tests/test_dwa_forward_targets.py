@@ -4,6 +4,7 @@ from unittest.mock import patch
 import numpy as np
 
 from navigation.control.dwa import DwaController
+from navigation.control.shadow import observed_feedback
 from navigation.kinematics import advance
 from navigation.planning.continuity import reference_envelope
 from navigation.safety.guard import LocalSafety
@@ -413,6 +414,40 @@ class DwaForwardTargetTests(unittest.TestCase):
         self.use_path([[2., 2., 0.], [3.4, 2., 0.]])
         self.controller.clear()
         self.assertEqual(self.command(feedback, bounded_reverse_travel_m=.008)['sampling']['choices'], [[0., 0.]])
+
+    def test_follow_restart_checks_the_retreat_before_recent_deceleration(self):
+        self.fixture.req['completion_policy'] = 'continuous'
+        self.use_path([[2., 2., 0.], [3.4, 2., 0.]])
+        for recent_speed, paused_before_drift in ((.04, False), (.006, False), (.04, True)):
+            with self.subTest(recent_speed=recent_speed, paused_before_drift=paused_before_drift):
+                self.controller.clear()
+                rows = []
+                for i in range(22, -1, -1):
+                    age = i / 10.
+                    earlier_reversal = max(0., age - (.7 if paused_before_drift else .3))
+                    offset = recent_speed * min(age, .3) + .09 * earlier_reversal
+                    rows.append(dict(stamp_s=10. - age, health=0, session_id='test', generation=0,
+                        frame_id='odom', position=[2. + offset, 2., 0.], quaternion_xyzw=[0., 0., 0., 1.]))
+                fixture = self.fixture
+                feedback = observed_feedback(rows, fixture.scene, fixture.geometry, self.controller.motion, now=10.,
+                    follow_restart_reverse_span_m=self.controller.goal_settings['follow_restart_reverse_span_m'])
+                self.assertAlmostEqual(feedback.get('velocity_raw', feedback['velocity'])[0], -recent_speed)
+                self.assertTrue(feedback['reverse_motion_evidence'])
+                result = self.controller.command(fixture.req, fixture.scene, feedback, fixture.reference,
+                                                 now=10., clock_domain='synthetic', dt=.1)
+                self.assertEqual(result['status'], 'candidate', result)
+                if paused_before_drift:
+                    self.assertAlmostEqual(feedback['bounded_reverse_travel_m'], .012)
+                    self.assertEqual(result['velocity'], [.10, 0.])
+                    self.assertLess(self.controller.result['trajectory']['points'][1][1], 2.)
+                    gate = LocalSafety(fixture.geometry, self.controller.motion, .05, simulation=True)
+                    checked = gate.gate(result, fixture.req, fixture.scene, feedback,
+                                        now=10., clock_domain='synthetic', dt=.1)
+                    self.assertEqual(checked['state'], 'allowed', checked)
+                else:
+                    self.assertNotIn('bounded_reverse_travel_m', feedback)
+                    self.assertEqual(result['sampling']['choices'], [[0., 0.]])
+                    self.assertEqual(result['velocity'], [0., 0.])
 
     def test_bounded_drift_above_stopped_speed_only_adds_straight_minimum_target(self):
         for gear in (1, -1):

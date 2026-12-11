@@ -319,8 +319,13 @@ class CompositionTests(unittest.TestCase):
         binding = observe_table().record['map_binding']
         self.nav.state.update(map_binding=binding, idle_stop_observation=True)
         self.nav.value = {}
-        self.nav.client = SimpleNamespace(exchange=lambda _, request:
-                                          dict(accepted=True, selection_id=request['selection_id']))
+        def exchange(kind, request):
+            if kind == 'agent_seating_recheck':
+                proposal = self.nav.value['seating']
+                self.assertEqual(request['request_binding'], proposal['request_binding'])
+                return dict(proposal, accepted=True, geometry_stamp_s=self.nav.state['stamp_s'])
+            return dict(request, accepted=True)
+        self.nav.client = SimpleNamespace(exchange=exchange)
         self.session.skill.context = spatial_context(self.nav.state)
         self.session.record_task([dict(goal_id='seat', kind='skill', stage_type='seating', target_id='',
                                        description='面向桌沿停靠')])
@@ -329,14 +334,13 @@ class CompositionTests(unittest.TestCase):
         self.assertEqual(self.session.observe_scene()['status'], 'available')
         self.nav.state['pose'] = obs.record['base_pose']
         context = self.session.context()
-        result = self.session.call('start_local_task', _context=context, goal_id='seat', task_type='seating',
-                                   target_description='面前桌沿', table_roi=[.1,.2,.8,.6])
+        result = self.session.call('start_local_task', _context=context, goal_id='seat', task_type='seating')
         self.assertEqual(result['status'], 'selecting', result)
         self.nav.value['seating'] = dict(status='selected', selection_id=result['selection_id'],
-            observation_binding=context['observation_binding'], local_identity=['test',0,'odom'],
-            clock_domain='synthetic', map_binding=binding, geometry_stamp_s=self.nav.state['stamp_s'],
-            candidate_id=1, candidate_binding='table_view', source_stamp_s=obs.record['rgb']['stamp_s'],
-            pose=[4.,4.,0.], mapped_edge=dict(endpoints_xy_m=[[4.4,3.],[4.4,5.]], interior_yaw_rad=0.))
+            source_observation_binding=context['observation_binding'], local_identity=['test',0,'odom'],
+            clock_domain='synthetic', map_binding=binding, geometry_stamp_s=self.nav.state['stamp_s']-5.,
+            task_binding=self.session.seating_pending['task_binding'], sequence=1,
+            request_binding='table_view', source_stamp_s=obs.record['rgb']['stamp_s'], pose=[4.,4.,0.])
         with patch.object(self.session, 'check_candidate', return_value=dict(status='available',
                           static_footprint=dict(status='free'), local_footprint=dict(status='free'))):
             self.session.tick()
@@ -347,22 +351,34 @@ class CompositionTests(unittest.TestCase):
         self.session.tick()
         self.session.tick()
         self.assertEqual(self.session.skill.record['status'], 'held')
+        self.nav.state['seating_stop_since_s'] = self.nav.state['stamp_s']
+        self.assertEqual(self.session.observe_scene()['status'], 'available')
+        self.assertIn('current_rgb', self.session.prompt()['current_state']['completion_evidence']['missing'])
         self.nav.tick()
         stopped = self.nav.observe()
         self.assertEqual(self.session.observe_scene()['status'], 'available')
         self.nav.state['pose'] = stopped.record['base_pose']
         facts = self.session.prompt()['current_state']['completion_evidence']
         self.assertEqual(facts['missing'], [])
-        self.assertAlmostEqual(facts['table_selection']['measured_front_gap_m'], .2)
-        self.session.call('complete_subtask', _context=self.session.context(), goal_id='seat',
-                          evidence='实测车头距桌沿二十厘米，图像中仍为目标桌')
+        self.assertEqual(facts['table_selection']['source_stamp_s'], obs.record['rgb']['stamp_s'])
+        context = self.session.context()
+        self.nav.t += 6.
+        self.nav.tick()
+        self.assertGreater(self.nav.state['stamp_s']-facts['rgb']['source_stamp_s'], 3.)
+        with patch.dict(self.nav.state, seating_stop_since_s=self.nav.state['stamp_s']):
+            result = self.session.call('complete_subtask', _context=context, goal_id='seat',
+                                       evidence='车头朝向目标桌')
+            self.assertEqual(result['status'], 'unproven')
+            self.assertIn('current_rgb', result['missing'])
+        self.session.call('complete_subtask', _context=context, goal_id='seat',
+                          evidence='当前停稳画面中车头朝向目标桌，停靠侧没有椅子')
         self.assertEqual(self.session.state['status'], 'succeeded')
 
     def test_unavailable_skill_cannot_complete_or_be_relabelled_navigation(self):
         goal = dict(goal_id='seat', kind='skill', stage_type='seating', target_id='', description='桌边停靠')
         self.session.call('record_task', goals=[goal, point_goal('elevator')])
         self.assertEqual(self.session.call('start_local_task',goal_id='seat',task_type='seating')['reason'],
-                         'seating_description_required')
+                         'stage_skill_not_available')
         self.assertEqual(self.session.call('start_local_task',goal_id='seat',task_type='seating',
             target_description='桌边')['reason'],'stage_skill_not_available')
         self.assertEqual(self.session.call('start_local_task',goal_id='seat',task_type='follow',

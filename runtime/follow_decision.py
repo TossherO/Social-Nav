@@ -99,6 +99,8 @@ class FollowDecisionWorker:
         self.lock=threading.Lock();self.queue=queue.Queue(1)
         self.epoch=0;self.task=None;self.result=None;self.inflight=False
         self.error=None;self.reference=None;self.crop=None
+        self.last_vlm_rgb_ns=None
+        self.last_vlm_error=None
         self.next_preview_stamp=None
         self.closed=False
         self.publish_agent_frame=publish_agent_frame
@@ -125,6 +127,7 @@ class FollowDecisionWorker:
             self.epoch+=1;self.task=dict(handle=copy.deepcopy(handle),description=description.strip(),
                                         reid_activation=reid_activation)
             self.result=None;self.error=None;self.reference=copy.deepcopy(reference);self.crop=crop
+            self.last_vlm_rgb_ns=self.last_vlm_error=None
             self.reid_interrupted=False
             self.buffer.reset()
 
@@ -133,6 +136,7 @@ class FollowDecisionWorker:
             self.epoch+=1;self.task=None;self.result=None;self.error=None
             self.reference=self.crop=None
             self.reid_interrupted=False
+            self.last_vlm_rgb_ns=self.last_vlm_error=None
 
     def invalidate_observations(self):
         with self.lock:
@@ -196,6 +200,8 @@ class FollowDecisionWorker:
             if self.backend=='reid':
                 status.update(reid_model=copy.deepcopy(self.reid_model),
                               reid_model_sha256=self.reid_model['sha256'] if self.reid_model else None)
+            else:
+                status['last_vlm_error']=self.last_vlm_error
             return status
 
     def _publish_agent_observation(self, item, entry, pixels, **options):
@@ -210,6 +216,12 @@ class FollowDecisionWorker:
                 self.agent_frame_error = None
         except (ValueError,KeyError,TypeError) as error:
             self.agent_frame_error = type(error).__name__
+
+    def publish_confirmed_vlm(self, outcome, confirmation):
+        frame=outcome.get('agent_frame')
+        if frame is not None and outcome['prepared']['binding']==confirmation['t2_request_binding']:
+            item,entry,pixels,options=frame
+            self._publish_agent_observation(item,entry,pixels,vlm_observation=confirmation,**options)
 
     def _work_reid(self,item):
         from .follow_reid import current_candidates, current_track_positions, measured_camera_state
@@ -275,14 +287,21 @@ class FollowDecisionWorker:
             target=context.get('reid_track')
             key=None if target is None else (tuple(target[0]),target[1])
             locked=key if not context.get('reid_track_lost') and observed is not None and key in observed else None
-            decision=self.reid.step(pixels,source,track_positions=positions,locked_track=locked)
-            stage='input'
             association_tracks=entry['association']['result']['tracks']
-            confirmed=decision['status'] in ('same','recovered')
             pose=scene.record['localization'].get('world_from_lidar')
             sensor_xy=None if pose is None else (pose[0][3],pose[1][3])
-            camera_state='visual' if confirmed else measured_camera_state(
-                source,decision,observed,association_tracks,context,positions,sensor_xy) or 'unseen'
+            camera_state=measured_camera_state(source,observed,association_tracks,context,positions,sensor_xy)
+            decision=self.reid.step(pixels,source,track_positions=positions,locked_track=locked,
+                                    occluded=camera_state=='conflict')
+            stage='input'
+            confirmed=decision['status'] in ('same','recovered')
+            if confirmed:
+                camera_state='visual'
+            elif camera_state=='detector_dropout' and decision['reason']=='awaiting_confirmation':
+                camera_state='visual_recheck'
+            elif camera_state=='unseen' and decision['reason'] in ('appearance_without_track','awaiting_confirmation'):
+                camera_state='visual_only'
+            camera_state=camera_state or 'unseen'
             if self.publish_agent_frame is not None:
                 self._publish_agent_observation(item,entry,pixels,bound_candidates=source,
                     reid_observation=dict(confirmed_candidate_id=decision['candidate_id'] if confirmed else None,
@@ -349,6 +368,7 @@ class FollowDecisionWorker:
                 continue
             try:
                 stage='input'
+                agent_frame=None
                 with self.buffer.consume(lease) as read:
                     entries=lease['entries']
                     stamp=entries[-1]['people']['stamp_s']
@@ -377,13 +397,22 @@ class FollowDecisionWorker:
                         reference_image=item['crop'],reference=item['reference'],task=item['task']['handle'],
                         jpeg_quality=self.jpeg_quality)
                     if self.publish_agent_frame is not None:
-                        # The Agent retains only its owned current frame after the lease is released.
+                        # Retain this image until the control thread accepts the identity.
                         entry=entries[-1]
                         pixels=read(entry['buffer'])['rgb'].copy()
                         if self.metrics is not None:
                             self.metrics.transfer('host_copy',pixels.nbytes,'agent_follow_rgb')
                         options=dict(image_metadata=entry['image_metadata']) if self.raw_rgb else {}
-                        self._publish_agent_observation(item,entry,pixels,**options)
+                        source={key:item[key] for key in ('epoch','preview','task','scene','reid_interrupt_revision')}
+                        image={key:entry[key] for key in ('association','image_metadata')}
+                        agent_frame=(source,image,pixels,options)
+                rgb_ns=window['sources'][-1]['rgb_input']['rgb_stamp_ns']
+                with self.lock:
+                    if item['epoch']!=self.epoch or self.task is None:
+                        raise ValueError('follow_t2_request_retired')
+                    if self.last_vlm_rgb_ns is not None and rgb_ns<=self.last_vlm_rgb_ns:
+                        raise ValueError('follow_t2_request_source_not_new')
+                    self.last_vlm_rgb_ns=rgb_ns
                 stage='inference'
                 if self.recorder is not None:
                     if self.backend=='hosted':
@@ -394,12 +423,30 @@ class FollowDecisionWorker:
                         prepared=prepared,transport_body=transport_body))
                 request=FollowRequest(prepared)
                 if self.metrics is not None:self.metrics.trace('t2_request_start',measurement_stamp_s=stamp)
-                result=self.inference(request)
+                try:
+                    result=self.inference(request)
+                except Exception as error:
+                    result=dict(status='unavailable',reason='t2_inference_'+type(error).__name__,
+                                raw_content=None,request_binding=prepared['binding'],backend=self.backend)
+                else:
+                    if not isinstance(result,dict):
+                        result=dict(status='unavailable',reason='t2_inference_result_invalid',
+                                    raw_content=result if isinstance(result,str) else None,
+                                    request_binding=prepared['binding'],backend=self.backend)
+                    elif result.get('status')=='complete':
+                        try:
+                            request.accept(result)
+                        except (ValueError,KeyError,TypeError):
+                            result=dict(result,status='unavailable',reported_status='complete',
+                                        reason='t2_inference_result_binding_invalid')
+                    elif result.get('status')!='unavailable':
+                        result=dict(result,status='unavailable',reported_status=result.get('status'),
+                                    reason='t2_inference_result_invalid')
                 if self.metrics is not None:self.metrics.trace('t2_request_done',measurement_stamp_s=stamp)
                 if self.recorder is not None:self.recorder.submit(prepared['binding'],'result',result)
-                if result.get('status')=='complete':
-                    request.accept(result)
                 outcome=dict(handle=item['task']['handle'],prepared=prepared,window=window,result=result)
+                if result['status']=='complete' and result.get('choice',{}).get('kind')=='person':
+                    outcome['agent_frame']=agent_frame
             except Exception as error:
                 outcome=dict(handle=item['task']['handle'],error=type(error).__name__,
                              transient=stage=='input' and isinstance(error,(ValueError,KeyError,TypeError)))
@@ -407,8 +454,10 @@ class FollowDecisionWorker:
                 self.inflight=False
                 if item['epoch']!=self.epoch or self.task is None:continue
                 self.result=outcome
-                if not outcome.get('transient') and (outcome.get('error') or outcome.get('result',{}).get('status')!='complete'):
-                    self.error=outcome.get('error') or outcome['result'].get('reason','t2_request_failed')
+                if 'result' in outcome:
+                    self.last_vlm_error=None if result['status']=='complete' else result.get('reason','t2_request_failed')
+                elif outcome.get('error') and not outcome.get('transient'):
+                    self.error=outcome['error']
 
     def close(self):
         self.closed=True;self.stop()

@@ -401,6 +401,19 @@ class LocalFollowRuntimeTests(unittest.TestCase):
         self.assertEqual(action['phase'],'tracking_3d')
         self.assertEqual(follow.reid_last_evidence,original)
         self.worker.observation_factory.assert_not_called()
+        self.assertEqual(follow.policy.last_visual,original['rgb_stamp_s'])
+
+        self.worker.stop()
+        self.handle=resumed
+        self.begin()
+        follow.reid_reference_id=self.reference['reference_id']
+        for step in (1,2):
+            returning_stamp=round(now+.1*step,2)
+            returned=self.feed(returning_stamp,apply=False,associated=True,position=[4.,3.])
+            evidence=self.worker.poll()['local']
+            action=follow.apply_reid(resumed,evidence,returned,now=returning_stamp)
+            self.assertEqual(action['phase'],'tracking_3d')
+        self.assertEqual(follow.policy.last_visual,evidence['source']['rgb_stamp_s'])
 
     def test_passage_observer_cannot_reacquire_a_broken_continuity_proof(self):
         self.feed(10.1, associated=True)
@@ -540,6 +553,37 @@ class LocalFollowRuntimeTests(unittest.TestCase):
         self.feed(10.6)
         self.assertEqual(self.states[-1]['phase'], 'tracking_3d')
 
+    def test_foreground_track_cannot_become_target_by_similar_appearance(self):
+        self.feed(10.1)
+        self.feed(10.2)
+        for stamp in (10.3,10.4):
+            self.feed(stamp,missing=True,competitor=[3.4,2.],competitor_matched=True)
+            self.assertIsNone(self.control.request)
+            self.assertEqual(self.states[-1]['reason'],'follow_reid_pedestrian_occlusion')
+            self.assertEqual(self.events[-1]['selection']['confirmation_count'],0)
+        self.assertEqual(self.control.follow.policy.target,('tracker_session',7,'a'))
+        self.feed(10.5)
+        self.assertIsNone(self.control.request)
+        self.feed(10.6)
+        self.assertEqual(self.states[-1]['phase'],'tracking_3d')
+
+    def test_same_track_recovery_needs_two_new_images_after_unseen_loss(self):
+        self.feed(10.1)
+        self.feed(10.2)
+        accepted=self.states[-1]['visual_stamp_ns']
+        self.feed(10.3,submit=False,missing=True)
+        fixed=copy.deepcopy(self.control.request)
+        self.feed(10.4)
+        self.assertEqual(self.events[-1]['selection']['reason'],'awaiting_confirmation')
+        self.assertEqual(self.states[-1]['visual_stamp_ns'],accepted)
+        self.assertEqual(self.control.request['goal_revision'],fixed['goal_revision'])
+        self.assertFalse(self.control.request['allow_follow_goal_adjustment'])
+        self.feed(10.5)
+        self.assertEqual(self.states[-1]['phase'],'tracking_3d')
+        self.assertGreater(self.states[-1]['visual_stamp_ns'],accepted)
+        self.assertGreater(self.control.request['goal_revision'],fixed['goal_revision'])
+        self.assertNotIn('allow_follow_goal_adjustment',self.control.request)
+
     def test_track_generation_cannot_change_without_another_visual_lock(self):
         self.feed(10.1)
         self.feed(10.2)
@@ -587,10 +631,14 @@ class LocalFollowRuntimeTests(unittest.TestCase):
         issued=copy.deepcopy(self.control.request)
         self.feed(10.5, missing=True, associated=True)
         self.assertEqual(self.states[-1]['phase'],'holding_visual_goal')
+        fixed=copy.deepcopy(self.control.request)
+        self.assertGreater(fixed['goal_revision'],issued['goal_revision'])
+        self.assertFalse(fixed['allow_follow_goal_adjustment'])
         self.feed(10.6, lost=True, missing=True, associated=True)
         self.assertEqual(self.states[-1]['phase'],'approaching_last_goal')
-        for check in ('request_id','goal_revision','goal'):
-            self.assertEqual(issued[check],self.control.request[check])
+        for check in ('request_id','goal_revision','goal','allow_follow_goal_adjustment'):
+            self.assertEqual(fixed[check],self.control.request[check])
+        self.assertEqual(self.control.request['goal'],issued['goal'])
         self.assertFalse(self.pauses)
         self.assertGreater(self.control.request['valid_until_s'],issued['valid_until_s'])
         self.feed(10.8, associated=True, position=[4.7,2.])
@@ -618,7 +666,8 @@ class LocalFollowRuntimeTests(unittest.TestCase):
         self.feed(10.3, lost=True, missing=True, associated=True)
         self.assertIsNone(self.control.request)
         self.assertEqual(previews[-1]['goal'],first['goal'])
-        self.assertEqual(previews[-1]['goal_revision'],first['goal_revision'])
+        self.assertGreater(previews[-1]['goal_revision'],first['goal_revision'])
+        self.assertFalse(previews[-1]['allow_follow_goal_adjustment'])
         self.feed(10.4, ambiguous=True, associated=True)
         self.assertFalse(self.pauses)
         self.assertEqual(previews[-1]['goal'],first['goal'])

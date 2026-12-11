@@ -214,7 +214,8 @@ def freeze_window(observations, candidate_path, output, *, current_only=False):
     output=Path(output)
     if any(output.resolve().is_relative_to(p.resolve()) for p in paths):raise ValueError('Do not write into source observations')
     output.mkdir(parents=True,exist_ok=False)
-    task=load_config()['tasks']['seating']; extent=task['window_extent_m']
+    task = load_config()['tasks']['seating']['candidate_experiment']
+    extent = task['window_extent_m']
     selected=selection_context(context,current['world_from_lidar'],candidates['candidates'],task['adjustment_gate'])
     images=[]; sources=[]
     used=list(zip(paths,rows))[-1:] if current_only else list(zip(paths,rows))
@@ -404,7 +405,8 @@ def freeze_scan(observation_directory,candidate_path,output):
         from .geometry import footprint_world,model_context,selection_context
         context=candidates['context']
         if 'sampling_policy' in context:
-            selection=selection_context(context,pose,candidates['candidates'],load_config()['tasks']['seating']['adjustment_gate'])
+            gate = load_config()['tasks']['seating']['candidate_experiment']['adjustment_gate']
+            selection = selection_context(context, pose, candidates['candidates'], gate)
         geometry_fields=model_context(context,pose,candidates['candidates'],
             include_approach=selection is not None and selection['mode']=='adjust_nearby_pose')
         a,b=np.array(context['edge']['observed_segment_xy']);normal=np.array(context['edge']['estimated_interior_normal_xy'])

@@ -30,7 +30,7 @@ def navigation_ros_master(navigation):
 
 
 def follow_observation(scene,pixels,association,geometry,camera_info,*,image_metadata=None,
-                       bound_candidates=None,reid_observation=None,fast_png=False):
+                       bound_candidates=None,reid_observation=None,vlm_observation=None,fast_png=False):
     """Expose the exact frame and associations already prepared by the T2 worker."""
     from decision.vlm.t2.target import candidates,raw_candidates
     from ..tools.sensors import sensor_context
@@ -53,6 +53,8 @@ def follow_observation(scene,pixels,association,geometry,camera_info,*,image_met
     source=dict(kind='t2_window_current_rgb')
     if reid_observation is not None:
         source['reid']=reid_observation
+    if vlm_observation is not None:
+        source['vlm']=vlm_observation
     return Observation.from_scene(scene,geometry=geometry,
         rgb=dict(pixels=pixels,stamp_s=stamp,stamp_ns=stamp_ns,frame_id=frame,source=source),
         sensors=sensor_context(geometry,camera_info,rgb_shape=pixels.shape,rgb_frame=frame,rgb_stamp=stamp,rgb_stamp_ns=stamp_ns),
@@ -62,7 +64,7 @@ def follow_observation(scene,pixels,association,geometry,camera_info,*,image_met
 class FollowAgentFrame:
     """One owned RGB frame and its sealed T2 inputs, encoded only on demand."""
     def __init__(self,scene,pixels,association,geometry,camera_info,*,image_metadata=None,
-                 bound_candidates=None,reid_observation=None,metrics=None):
+                 bound_candidates=None,reid_observation=None,vlm_observation=None,metrics=None):
         if not pixels.flags.owndata:
             raise ValueError('Agent follow RGB needs its own storage')
         pixels.setflags(write=False)
@@ -90,6 +92,7 @@ class FollowAgentFrame:
         self.image_metadata = copy.deepcopy(image_metadata)
         self.bound_candidates = copy.deepcopy(bound_candidates)
         self.reid_observation = copy.deepcopy(reid_observation)
+        self.vlm_observation = copy.deepcopy(vlm_observation)
         self.metrics = metrics
         self.lock = threading.Lock()
         self.encoded = None
@@ -100,7 +103,7 @@ class FollowAgentFrame:
                 started=time.monotonic()
                 result=follow_observation(self.scene,self.pixels,self.association,self.geometry,self.camera_info,
                     image_metadata=self.image_metadata,bound_candidates=self.bound_candidates,
-                    reid_observation=self.reid_observation,fast_png=True)
+                    reid_observation=self.reid_observation,vlm_observation=self.vlm_observation,fast_png=True)
                 encoded=base64.b64encode(result.image).decode('ascii')
                 if len(encoded)>1500000:
                     raise ValueError('Agent follow observation exceeds IPC budget')
@@ -126,7 +129,7 @@ class ObservationWorker:
         self.thread = threading.Thread(target=self._work, name='agent-observation', daemon=True)
         self.thread.start()
 
-    def submit(self, scene, pixels, rgb_stamp, rgb_frame, camera_info=None, rgb_stamp_ns=None, *, points=None,clock=None):
+    def submit(self, scene, pixels, rgb_stamp, rgb_frame, camera_info=None, rgb_stamp_ns=None, *, clock=None):
         identity = [scene.record[k] for k in ('session_id', 'generation', 'frame_id')]
         stamp = scene.record['as_of']
         epoch = self.observation_epoch
@@ -135,16 +138,13 @@ class ObservationWorker:
         if (pixels is None or rgb_stamp is None or
                 not 0 <= rgb_age_s(stamp,rgb_stamp,scene.record.get('stamp_ns'),rgb_stamp_ns) <= .15):
             return False
-        # Producer slots are released after submit. Keep RGB and, for seating,
-        # the corresponding scan. The sealed scene retains its CPU safety grid.
+        # Producer slots are released after submit. The sealed scene retains its CPU safety grid.
         image = np.array(pixels, dtype=np.uint8, copy=True)
         if self.metrics:
             self.metrics.transfer('host_copy', image.nbytes, 'agent_rgb_observation')
-        scan=np.array(points[:,:3],copy=True) if self.seating is not None and points is not None else None
-        if scan is not None and self.metrics:self.metrics.transfer('host_copy',scan.nbytes,'seating_observation')
         with self.observation_lock:
             if epoch != self.observation_epoch:return False
-            self.queue.put_nowait((scene, image, rgb_stamp, rgb_frame, copy.deepcopy(camera_info), rgb_stamp_ns,scan,clock,epoch))
+            self.queue.put_nowait((scene, image, rgb_stamp, rgb_frame, copy.deepcopy(camera_info), rgb_stamp_ns,clock,epoch))
             self.next_stamp, self.identity = stamp+1., identity
         return True
 
@@ -160,7 +160,7 @@ class ObservationWorker:
                 item = self.queue.get()
                 if item is None:
                     return
-                scene, image, stamp, frame, camera_info, stamp_ns,scan,clock,epoch = item
+                scene, image, stamp, frame, camera_info, stamp_ns,clock,epoch = item
                 from ..tools.sensors import sensor_context
                 sensors = sensor_context(self.geometry,camera_info,rgb_shape=image.shape,rgb_frame=frame,rgb_stamp=stamp,rgb_stamp_ns=stamp_ns)
                 observation = Observation.from_scene(scene, geometry=self.geometry, rgb=dict(pixels=image, stamp_s=stamp, stamp_ns=stamp_ns, frame_id=frame,
@@ -169,7 +169,7 @@ class ObservationWorker:
                 with self.observation_lock:
                     if epoch!=self.observation_epoch:continue
                     if self.seating is not None:
-                        self.seating.observe(scene,observation,image,scan,camera_info,clock)
+                        self.seating.observe(scene,observation,clock)
                     self.publish(observation.record, observation.image)
         except Exception as error:
             self.error = type(error).__name__
@@ -180,6 +180,9 @@ class ObservationWorker:
         return dict(error=self.error)
 
 
+SEATING_COMMANDS = frozenset(('agent_seating_select', 'agent_seating_cancel', 'agent_seating_recheck'))
+
+
 class RuntimeClient:
     follow_channel = 'shadow'
     state_scope = 'shadow_recommendation_not_execution'
@@ -187,7 +190,7 @@ class RuntimeClient:
         self.path = Path(path)
 
     def exchange(self, kind, value):
-        if kind not in ('agent_state','agent_seating_select','agent_seating_cancel', 'goal', 'cancel','follow_start','follow_finish','follow_cancel','follow_lost'):
+        if kind not in SEATING_COMMANDS and kind not in ('agent_state', 'goal', 'cancel','follow_start','follow_finish','follow_cancel','follow_lost'):
             raise ValueError('Agent runtime client cannot issue override or safety-management commands')
         if kind.startswith('follow_'):
             wire_kind = 'agent_'+self.follow_channel+'_'+kind
@@ -195,7 +198,7 @@ class RuntimeClient:
             wire_kind = 'agent_shadow_'+kind
         else:
             wire_kind = kind
-        result = exchange_request(self.path,wire_kind,value,timeout=.5)
+        result = exchange_request(self.path,wire_kind,value,timeout=2.5 if kind=='agent_seating_recheck' else .5)
         if result.get('executable') is not False or result.get('execution_feedback') is True:
             raise ValueError('Agent client only supports a nonexecuting shadow runtime')
         return result
@@ -247,16 +250,16 @@ class LiveRuntimeClient(RuntimeClient):
             raise ValueError(result.get('error','Idle execution release was not accepted'))
 
     def exchange(self, kind, value):
-        if kind not in ('agent_state','agent_seating_select','agent_seating_cancel', 'goal', 'cancel', 'hold','retarget','cancel_owned','follow_start','follow_finish','follow_cancel','follow_lost','follow_takeover','follow_resume'):
+        if kind not in SEATING_COMMANDS and kind not in ('agent_state', 'goal', 'cancel', 'hold','retarget','cancel_owned','follow_start','follow_finish','follow_cancel','follow_lost','follow_takeover','follow_resume'):
             raise ValueError('Live Agent cannot arm or manage safety')
         if kind == 'agent_state':
             wire_kind = 'agent_live_state'
-        elif kind in ('agent_seating_select','agent_seating_cancel'):
+        elif kind in SEATING_COMMANDS:
             wire_kind = kind
         else:
             wire_kind = 'agent_live_'+kind
-        result = exchange_request(self.path,wire_kind,value,timeout=.5)
-        if result.get('accepted') is False:
+        result = exchange_request(self.path,wire_kind,value,timeout=2.5 if kind=='agent_seating_recheck' else .5)
+        if result.get('accepted') is False and kind not in SEATING_COMMANDS:
             from ..tools.navigation import IntentRejected
             raise IntentRejected(result.get('error', 'Live intent rejected'))
         if result.get('execution_feedback') is True:
@@ -267,7 +270,7 @@ class ManualRuntimeClient(RuntimeClient):
     """Observation and display-only follow channel."""
     follow_channel = 'manual'
     def exchange(self, kind, value):
-        if kind not in ('agent_state','agent_seating_select','agent_seating_cancel','follow_start','follow_cancel','follow_finish','follow_lost'):
+        if kind not in SEATING_COMMANDS and kind not in ('agent_state','follow_start','follow_cancel','follow_finish','follow_lost'):
             raise ValueError('Manual Agent client is read-only')
         return super().exchange(kind,value)
 

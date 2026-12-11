@@ -158,6 +158,7 @@ class NavigationSkill:
                       observation_count=run['count'],current=True)
         if route_index is not None:
             evidence['route_visits']=copy.deepcopy(feedback.get('route_visits') or [])
+            evidence['route_map_bindings']=copy.deepcopy(feedback.get('route_map_bindings'))
         r.update(status='blocked',reason=observation['reason'],blockage=evidence)
         if active is not None:
             return False

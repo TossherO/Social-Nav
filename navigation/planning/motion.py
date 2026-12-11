@@ -242,6 +242,41 @@ def _earlier_longitudinal_motion(rows, boundary, selected, poses, steps, geometr
     return provenance, available_span[0] >= required_span, ongoing_reverse
 
 
+def _bounded_follow_reverse(rows, boundary, selected, poses, steps, geometry, config, limit):
+    """Bound the latest retreat without treating deceleration as a pause."""
+    tolerance = config['reverse_tolerance_mps']
+    pause_window = config['stationary_min_window_s']
+    required_span = limit / tolerance + pause_window
+    earlier = _continuous_history_before(rows, boundary, selected, config['state_max_gap_s'], required_span)
+    selected_start = len(earlier)
+    history = [*earlier, *selected]
+    times = np.asarray([row['stamp_s'] for row in history])
+    history_steps = steps
+    if earlier:
+        earlier_intervals = np.diff(times[:selected_start + 1])
+        earlier_poses = [geometry.measured_pose(row) for row in earlier]
+        earlier_steps = twists([*earlier_poses, poses[0]], earlier_intervals)[:, 0] * earlier_intervals
+        history_steps = np.r_[earlier_steps, steps]
+    reverse_travel = np.r_[0., np.cumsum(np.maximum(0., -history_steps))]
+
+    # Only a sustained interval with little actual backward travel ends the
+    # preceding retreat. Faster backward motion earlier in the segment counts.
+    starts = np.searchsorted(times, times - pause_window + 1e-7, side='right') - 1
+    ends = np.flatnonzero(starts >= 0)
+    quiet = ends[reverse_travel[ends] - reverse_travel[starts[ends]] <=
+                 tolerance * (times[ends] - times[starts[ends]])]
+    start = int(quiet[-1]) if len(quiet) else 0
+    distance = reverse_travel[-1] - reverse_travel[min(start, selected_start)]
+    if distance <= limit and not len(quiet) and times[-1] - times[0] < required_span - 1e-7:
+        return {}
+    evidence = history[min(start, selected_start):]
+    result = dict(direction_source_binding=fingerprint(evidence),
+                  direction_window_s=[float(evidence[0]['stamp_s']), float(evidence[-1]['stamp_s'])])
+    if distance > limit:
+        return dict(result, reverse_motion_evidence=True)
+    return dict(result, bounded_reverse_travel_m=float(distance))
+
+
 def _longitudinal_direction_evidence(rates, dt, config, *, stationary, rows, boundary, selected, poses, geometry,
                                      follow_restart_reverse_span_m=0.):
     """Distinguish bounded sign changes from coherent longitudinal travel."""
@@ -277,15 +312,15 @@ def _longitudinal_direction_evidence(rates, dt, config, *, stationary, rows, bou
     provenance = {}
     sufficient_history = False
     ongoing_reverse = 0.
-    if backward_travel > forward_travel and (not reverse_drawdown or follow_restart):
+    if backward_travel > forward_travel and not reverse_drawdown:
         provenance, sufficient_history, ongoing_reverse = _earlier_longitudinal_motion(
             rows, boundary, selected, poses, steps, geometry, config)
-        if not reverse_drawdown:
-            recent.update(provenance)
-    if (follow_restart and ongoing_reverse <= follow_restart_reverse_span_m and
-            (sufficient_history or backward_travel <= forward_travel or backward_drawdown <= quiet_displacement)):
-        recent['bounded_reverse_travel_m'] = backward_travel
-    if reverse_drawdown or (ongoing_reverse > noise_span and not forward_recovered):
+        recent.update(provenance)
+    if follow_restart and not forward_recovered:
+        recent.update(_bounded_follow_reverse(rows, boundary, selected, poses, steps, geometry, config,
+                                              follow_restart_reverse_span_m))
+    if (recent.get('reverse_motion_evidence') or reverse_drawdown or
+            (ongoing_reverse > noise_span and not forward_recovered)):
         return dict(recent, reverse_motion_evidence=True)
     # A mixed-sign window needs forward recovery of at least half its backward
     # travel. A lone positive sign amidst sustained displacement is insufficient.

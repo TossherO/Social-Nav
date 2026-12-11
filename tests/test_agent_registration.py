@@ -17,7 +17,7 @@ from tests.test_agent_conversation import wire
 
 
 class RegistrationTests(unittest.TestCase):
-    def test_round_table_registration_checks_configured_geometry(self):
+    def test_seating_registration_accepts_named_tables_without_shape_annotations(self):
         from types import SimpleNamespace
         from decision.agent.core.tasks import TaskGoals
 
@@ -25,20 +25,20 @@ class RegistrationTests(unittest.TestCase):
                                   places={'p-03-2': dict(pose=[1., 2.]), 'other': dict(pose=[2., 3.])},
                                   regions={}, require_complete=lambda: None)
         tasks = TaskGoals(catalog)
-        stage = dict(goal_id='g1', stage='seating', description='在小圆桌2旁停靠', table_id='other')
-        with self.assertRaisesRegex(ValueError, 'seating_table_radius_not_configured'):
+        stage = dict(goal_id='g1', stage='seating', description='在指定桌旁停靠', table_id='unknown')
+        with self.assertRaisesRegex(ValueError, 'seating_table_not_annotated'):
             tasks.record([stage])
-        stage['table_id'] = 'p-03-2'
+        stage['table_id'] = 'other'
         requirement = tasks.record([stage])[0]['requirement']
-        self.assertEqual(requirement['table_id'], 'p-03-2')
+        self.assertEqual(requirement['table_id'], 'other')
         self.assertEqual(requirement['target_id'], '')
         from unittest.mock import patch
 
         stub = SimpleNamespace(task_goals=tasks)
         with patch('decision.agent.core.seating.start_selection') as start:
             AgentSession.start_local_task(stub, 'g1', 'seating')
-            self.assertEqual(start.call_args.kwargs, {'table_id': 'p-03-2'})
-            self.assertEqual(start.call_args.args[2:], ('在小圆桌2旁停靠', None))
+            self.assertEqual(start.call_args.kwargs, {'table_id': 'other'})
+            self.assertEqual(start.call_args.args[2:], ('在指定桌旁停靠', None))
             refusal = AgentSession.start_local_task(stub, 'g1', 'seating', table_id='p-03-1')
             self.assertEqual(refusal['reason'], 'seating_use_registered_table')
             self.assertEqual(start.call_count, 1)

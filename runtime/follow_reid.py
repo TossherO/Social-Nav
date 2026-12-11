@@ -39,7 +39,7 @@ def current_track_positions(source, model):
     return positions
 
 
-def measured_camera_state(source, decision, observed, association_tracks, context, positions, sensor_xy):
+def measured_camera_state(source, observed, association_tracks, context, positions, sensor_xy):
     """Separate visual uncertainty from a measured person in front of the lost target."""
     target = context.get('reid_track')
     if target is None or source['association_status'] != 'complete':
@@ -47,13 +47,10 @@ def measured_camera_state(source, decision, observed, association_tracks, contex
     identity, generation = target
     target_key = tuple(identity), generation
     association = association_tracks.get(f'{identity[2]}/g{generation}', {})
-    reason = decision['reason']
     if observed is not None and target_key in observed:
         if association.get('visibility') == 'outside':
             return 'out_of_view'
-        return 'visual_recheck' if reason == 'awaiting_confirmation' else 'detector_dropout'
-    if reason in ('appearance_without_track', 'awaiting_confirmation'):
-        return 'visual_only'
+        return 'detector_dropout'
     if association.get('visibility') == 'outside':
         return 'out_of_view'
     box = association.get('proposal_box')

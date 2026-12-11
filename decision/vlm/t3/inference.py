@@ -109,7 +109,8 @@ def run(directory,base_url,*,prompt_path=None,result_name='remote'):
     output=directory/result_name
     if not result_name or result_name in {'.','..'} or Path(result_name).name!=result_name:raise ValueError('Invalid result name')
     output.mkdir(exist_ok=False)
-    project=load_config();task=project['tasks']['seating']
+    project = load_config()
+    task = project['tasks']['seating']['candidate_experiment']
     prompt=Path(prompt_path or project_path(task['window_prompt'] if 'images' in item else task['prompt'])).read_text()
     if prompt_path is None and 'selection_context' in item:
         from .geometry import selection_context

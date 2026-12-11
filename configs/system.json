@@ -151,9 +151,9 @@
           "path": "decision/vlm/t3", "status": "optional_runtime_selection",
           "entry": "python -B -m decision.vlm.t3 --help",
           "documentation": "docs/decision/技术实现-T3桌边停靠.md",
-          "verification_scope": "causal_table_prior_three_frame_remote_comparison_offline_view_goal_diagnostics_and_synthetic_sensor_to_planner_and_stage_completion",
-          "automatic_table_geometry": false, "table_geometry": "measured_scan_with_agent_rgb_roi", "navigation_integrated": true,
-          "candidate_navigation_preflight": true, "execution_feedback_adapter": true,
+          "online_model": "gpt-6.1-terra", "online_interface": "decision.vlm.t3.direct",
+          "verification_scope": "offline_rgb_bev_pose_selection_and_navigation_interface_tests",
+          "navigation_integrated": true, "pose_navigation_preflight": true, "execution_feedback_adapter": true,
           "physical_completion_verified": false
         }
       },

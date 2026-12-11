@@ -30,6 +30,8 @@ class OnlineDecision:
     def _prepare(self, scene, envelope, fields, images, *, rgb_observation_binding=None):
         settings = load_config()
         task = settings['tasks'][self.task]
+        if self.task == 'seating':
+            task = task['candidate_experiment']
         prompt = project_path(task['prompt']).read_text()
         content = []
         for index, image in enumerate(images):

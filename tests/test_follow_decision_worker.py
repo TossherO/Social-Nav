@@ -217,6 +217,7 @@ class FollowDecisionWorkerTests(unittest.TestCase):
 
     def test_outer_agent_receives_same_t2_candidate_and_returns_to_ordinary_rgb_after_stop(self):
         from decision.agent.adapters.runtime import FollowAgentFrame
+        from decision.vlm.t2.online import selected_reference
         from runtime.command import AgentState
         state=AgentState()
         state.control=dict(clock_domain='synthetic',stamp_s=11.2)
@@ -224,8 +225,8 @@ class FollowDecisionWorkerTests(unittest.TestCase):
         state.reserve_follow_observations(self.handle)
         state.publish_follow(dict(status='starting',handle=self.handle))
         frames=[]
-        def publish(handle,scene,pixels,association,camera_info):
-            frame=FollowAgentFrame(scene,pixels,association,None,camera_info)
+        def publish(handle,scene,pixels,association,camera_info,**options):
+            frame=FollowAgentFrame(scene,pixels,association,None,camera_info,**options)
             frames.append(frame)
             state.offer_follow_frame(frame,handle)
         worker=FollowDecisionWorker(follow_search,buffer=DecisionBuffer(max_frames=16,slot_bytes=32768),
@@ -238,12 +239,24 @@ class FollowDecisionWorkerTests(unittest.TestCase):
                 assoc.update(detector_identity='test',detections=[dict(box=[20.,5.,35.,40.],score=.9,class_id=0)])
                 assoc['result']['tracks']['a/g7']['detection_index']=0
                 worker.submit(row,pixels,association=assoc,scene=scene,image_metadata=None)
-            self.assertEqual(self.wait_result(worker)['result']['choice']['kind'],'person')
+            outcome=self.wait_result(worker)
+            self.assertEqual(outcome['result']['choice']['kind'],'person')
+            self.assertFalse(frames)
             self.assertEqual(state.snapshot()['observation'],{'source':'ordinary'})
+            handle=self.handle
+            ref=selected_reference(outcome['prepared'],outcome['result'],outcome['window'],
+                                   task_id=handle['task_id'],revision=handle['plan_revision'],goal_id=handle['goal_id'])
+            confirmation=dict(call_id=handle['call_id'],target_identity=ref['track']['identity'],
+                              target_generation=ref['track']['lifecycle_generation'],
+                              **{key:ref[key] for key in ('scene_binding','rgb_stamp_ns',
+                                                        'rgb_pixel_sha256','t2_request_binding')})
+            state.publish_follow(dict(status='running',handle=handle,vlm_confirmation=confirmation))
+            worker.publish_confirmed_vlm(outcome,confirmation)
             self.assertIsNone(frames[-1].encoded)
             current=state.snapshot(with_image=True)['observation']
             self.assertEqual(current['follow_candidates']['candidates'][0]['track']['identity'],['tracker_session',7,'a'])
             self.assertEqual(current['follow_candidates']['rgb_stamp_ns'],current['rgb']['stamp_ns'])
+            self.assertEqual(current['rgb']['source']['vlm'],confirmation)
             state.publish_follow(dict(status='stopped',handle=self.handle))
             state.offer_follow_frame(frames[-1],self.handle)
             self.assertEqual(state.snapshot()['observation'],{'source':'ordinary'})

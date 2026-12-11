@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import pty
 import select
+import socket
 import struct
 import tempfile
 import threading
@@ -13,7 +14,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from navigation.control.chassis import ChassisProcess, DriveState, COMMAND_PERIOD_S, _command_due, _read_available
+from navigation.control.chassis import ChassisProcess, DriveState, COMMAND_PERIOD_S, _command_due, _owner, _read_available
 from navigation.control.chassis_protocol import decode_feedback
 from navigation.control.commissioning import CommissioningPlan, ramp_duration
 from navigation.control.telemetry import ChassisTelemetry
@@ -21,6 +22,50 @@ from navigation.planning.motion import load_motion_config
 from tests.chassis_fixtures import frame
 
 class SerialOwnerLossTests(unittest.TestCase):
+    def test_disconnect_during_ownership_check_retries_and_reports_terminal_error(self):
+        from runtime.session import InteractiveSession
+
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / 'chassis'
+            link = Path(folder) / 'controller'
+            first_master, first_slave = pty.openpty()
+            next_master, next_slave = pty.openpty()
+            self.addCleanup(lambda: os.close(first_master) if first_master is not None else None)
+            self.addCleanup(os.close, next_master)
+            first_port, next_port = os.ttyname(first_slave), os.ttyname(next_slave)
+            os.close(first_slave)
+            os.close(next_slave)
+            link.symlink_to(first_port)
+            epoch = SimpleNamespace(value=0)
+            calls = []
+
+            def verify(args, **_):
+                nonlocal first_master
+                calls.append(args[1])
+                if len(calls) == 1:
+                    link.unlink()
+                    os.close(first_master)
+                    first_master = None
+                    link.symlink_to(next_port)
+                    return SimpleNamespace(returncode=1, stdout='')
+                return SimpleNamespace(returncode=0, stdout=f'{os.getpid()} {os.getpid() + 1}')
+
+            # Hand the owner an existing socket while running it in this process.
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as owner_socket, \
+                    patch('navigation.control.chassis.socket.socket', return_value=owner_socket), \
+                    patch('navigation.control.chassis.signal.signal'), patch('subprocess.run', side_effect=verify):
+                _owner(SimpleNamespace(detach=owner_socket.fileno), link, output, load_motion_config(), serial_link=epoch)
+            self.assertEqual(calls, [first_port, next_port])
+            chassis = json.loads((output / 'status.json').read_text())
+            self.assertEqual(chassis['state'], 'unavailable')
+            self.assertFalse(chassis['serial_ready'])
+            self.assertTrue(chassis['serial_owner_stopped'])
+            self.assertIn('Serial port is already in use', chassis['reason'])
+            session = InteractiveSession.__new__(InteractiveSession)
+            session.execute, session.output = True, Path(folder)
+            session.safety = SimpleNamespace(serial_link_epoch=epoch.value)
+            self.assertEqual(session._chassis_status()['reason'], chassis['reason'])
+
     def test_serial_reopen_rejects_previous_link_authorizations(self):
         with tempfile.TemporaryDirectory() as folder:
             output = Path(folder) / 'chassis'

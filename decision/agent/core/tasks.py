@@ -341,8 +341,8 @@ class TaskGoals:
         if 'table_id' in goal:
             if goal.get('stage_type') != 'seating':
                 raise ValueError('table_id is only available for a seating stage')
-            from .seating import round_table_for_catalog
-            round_table_for_catalog(catalog, goal['table_id'])
+            if goal['table_id'] not in catalog.places:
+                raise ValueError('seating_table_not_annotated')
         if goal['kind'] != 'skill' and goal.get('stage_type', 'navigation') != 'navigation':
             raise ValueError('Non-navigation stage types require kind=skill')
         if goal['kind'] == 'skill':

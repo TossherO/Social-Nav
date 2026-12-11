@@ -40,6 +40,19 @@ def record_route_visit(route, visits, handle, state, index, tolerance):
     return True
 
 
+def _route_bindings(reported, current):
+    """Only accept map transitions witnessed by the runtime for this route."""
+    from navigation.planning.inputs import same_association_lineage
+
+    if reported is None:
+        return [current]
+    if not isinstance(reported, list) or not reported or reported[-1] != current:
+        return []
+    if not all(same_association_lineage(a, b) for a, b in zip(reported, reported[1:])):
+        return []
+    return reported
+
+
 def validate_route_progress(route, proof):
     """Verify every saved waypoint measurement belongs to this completed route."""
     if not isinstance(route,dict) or not isinstance(route.get('waypoints'),list):
@@ -48,13 +61,8 @@ def validate_route_progress(route, proof):
     if not isinstance(visits,list) or len(visits)!=len(points):
         return dict(status='unproven',reason='ordered_waypoint_evidence_incomplete')
     context=proof.get('context') or {};last=None
-    binding = context.get('map_binding')
-    bindings = proof.get('route_map_bindings') or [binding]
-    if (not isinstance(bindings, list) or bindings[-1] != binding or
-            len(bindings) > 1 and (not isinstance(binding, dict) or
-                any(not isinstance(b, dict) or b.get('valid') is not True or
-                    any(b.get(k) != binding.get(k) for k in ('map_id','map_frame','map_revision','association_session'))
-                    for b in bindings))):
+    bindings = _route_bindings(proof.get('route_map_bindings'), context.get('map_binding'))
+    if not bindings:
         return dict(status='unproven',reason='route_evidence_context_invalid')
     binding_index = 0
     end_stamp=proof.get('stamp_s')
@@ -92,9 +100,15 @@ def route_attempt_evidence(selected, state, trajectory, blockage):
     start=selected.get('route_dispatched_stamp_s')
     identity=[state.get(key) for key in ('session_id','generation','frame_id')]
     visits=[]
-    observed_visits=(state.get('route_visits') if state.get('handle')==handle else None)
+    report = state if state.get('handle') == handle and state.get('route_visits') else blockage
+    bindings = _route_bindings(report.get('route_map_bindings'), state.get('map_binding'))
+    binding_index = 0
     if blockage.get('handle')==handle:
-        for index,visit in enumerate(observed_visits or blockage.get('route_visits') or []):
+        for index,visit in enumerate(report.get('route_visits') or []):
+            if not isinstance(visit, dict):
+                break
+            while binding_index < len(bindings) and visit.get('map_binding') != bindings[binding_index]:
+                binding_index += 1
             stamp=visit.get('stamp_s')
             pose=visit.get('pose')
             tolerance=.2 if index in (0,len(route['waypoints'])-1) or index in route.get('checkpoint_waypoint_indices',()) else .5
@@ -102,7 +116,7 @@ def route_attempt_evidence(selected, state, trajectory, blockage):
                     visit.get('handle')!=handle or visit.get('waypoint')!=route['waypoints'][index] or
                     visit.get('frame_id')!=selected['frame_id'] or
                     visit.get('source')!=state.get('source') or visit.get('clock_domain')!=state.get('clock_domain') or
-                    visit.get('local_identity')!=identity or visit.get('map_binding')!=state.get('map_binding') or
+                    visit.get('local_identity')!=identity or binding_index == len(bindings) or
                     np.shape(pose)!=(3,) or not np.isfinite(pose).all() or
                     math.dist(pose[:2],route['waypoints'][index])>tolerance or
                     type(stamp) not in (int,float) or not math.isfinite(stamp) or stamp>state['stamp_s'] or
@@ -112,7 +126,8 @@ def route_attempt_evidence(selected, state, trajectory, blockage):
     measured=[]
     if start is not None:
         for segment in trajectory:
-            if segment['local_identity']!=identity or segment['map_binding']!=state.get('map_binding'):
+            if (segment['local_identity']!=identity or segment['clock_domain']!=state['clock_domain'] or
+                    segment['map_binding'] not in bindings):
                 continue
             samples=[sample for sample in segment['samples'] if start<sample['stamp_s']<=state['stamp_s'] and
                      sample.get('source')==state.get('source')]
@@ -120,7 +135,8 @@ def route_attempt_evidence(selected, state, trajectory, blockage):
                 measured.append(dict(segment,samples=samples))
     return dict(handle=copy.deepcopy(handle),route=copy.deepcopy(route),reason=blockage['reason'],
                 failed_index=blockage.get('route_index'),blocked_position=copy.deepcopy(blockage.get('blocked_position')),
-                source_stamp_s=blockage.get('source_stamp_s'),visits=visits,measured_trajectory=measured)
+                source_stamp_s=blockage.get('source_stamp_s'),visits=visits,measured_trajectory=measured,
+                clock_domain=state['clock_domain'],local_identity=identity,route_map_bindings=copy.deepcopy(bindings))
 
 
 def repeated_route_segment(points, origin, attempts, tolerance):
@@ -141,21 +157,36 @@ def repeated_route_segment(points, origin, attempts, tolerance):
     return math.dist(target,old[index])<=tolerance
 
 
-def visited_checkpoints(attempts, checkpoints, checkpoint_met, *, context, handle, current_visits=()):
+def visited_checkpoints(attempts, checkpoints, checkpoint_met, *, context, handle, current_visits=(),
+                        route_map_bindings=None):
     """Count ordered checkpoints from retired calls and, if supplied, the current call."""
-    batches=[]
-    for attempt in attempts:
+    bindings = _route_bindings(route_map_bindings, context['map_binding'])
+    if not bindings:
+        return 0
+    batches=[(current_visits,len(checkpoints),bindings)]
+    # A replacement route may itself recover. Join older calls only at a
+    # witnessed association shared with the following call.
+    for attempt in reversed(attempts):
         old=attempt['handle']
         if handle is None or (current_visits and old==handle):
             continue
-        if all(old.get(k)==handle.get(k) for k in ('task_id','plan_revision','goal_id','task_goal_binding','catalog_fingerprint')):
-            batches.append((attempt['visits'],len(checkpoints)-1))
-    batches.append((current_visits,len(checkpoints)))
+        if not all(old.get(k)==handle.get(k) for k in ('task_id','plan_revision','goal_id','task_goal_binding','catalog_fingerprint')):
+            continue
+        previous = attempt.get('route_map_bindings')
+        if previous is None:  # Older saved attempts recorded only exact-context visits.
+            previous = [bindings[0]]
+        elif (not isinstance(previous,list) or not previous or previous[-1] != bindings[0] or
+              attempt.get('clock_domain')!=context['clock_domain'] or attempt.get('local_identity')!=context['local_identity'] or
+              not _route_bindings(previous, bindings[0])):
+            continue
+        batches.append((attempt['visits'],len(checkpoints)-1,previous))
+        bindings = previous
     index=0
     previous_stamp=None
-    for visits,limit in batches:
+    for visits,limit,bindings in reversed(batches):
         for visit in visits:
-            if any(visit.get(k)!=context[k] for k in ('clock_domain','local_identity','map_binding')):
+            if (any(visit.get(k)!=context[k] for k in ('clock_domain','local_identity')) or
+                    visit.get('map_binding') not in bindings):
                 continue
             stamp=visit['stamp_s']
             if previous_stamp is not None and stamp<=previous_stamp:
@@ -181,7 +212,7 @@ def reference_crosses_blockage(path, position, tolerance):
     return bool(np.any(np.linalg.norm(nearest-point,axis=1)<=tolerance))
 
 
-def waypoint_occupancy_diagnostics(inputs, points, margin, *, rolling_config=None):
+def waypoint_occupancy_diagnostics(inputs, points, margin, *, rolling_config=None, static_guide_cache=None):
     """Check waypoint occupancy and the terminal cell used by long rolling routes."""
     from ..tools.spatial import sample,se2
     from navigation.planning.footprint import goal_obstruction
@@ -237,9 +268,16 @@ def waypoint_occupancy_diagnostics(inputs, points, margin, *, rolling_config=Non
         from navigation.planning.costmap import build_costmap
         from navigation.planning.inputs import cell_of
 
-        def guide_cell(snapshot, position):
-            costs, clearance = build_costmap(
-                snapshot, geometry.inscribed_radius, rolling_config, return_clearance=True)
+        def guide_cell(snapshot, position, cache=None):
+            if cache is None:
+                costs, clearance = build_costmap(snapshot, geometry.inscribed_radius, rolling_config, return_clearance=True)
+            else:
+                from perception.environment.context import fingerprint, layer_binding
+                key = (layer_binding(snapshot), geometry.inscribed_radius, fingerprint(rolling_config))
+                if key not in cache:
+                    cache.clear()
+                    cache[key] = build_costmap(snapshot, geometry.inscribed_radius, rolling_config, return_clearance=True)
+                costs, clearance = cache[key]
             x, y = cell_of(snapshot, position)
             required = (geometry.inscribed_radius + rolling_config['safety_margin_m']
                         + math.sqrt(2) * snapshot.metadata['resolution'])
@@ -247,7 +285,7 @@ def waypoint_occupancy_diagnostics(inputs, points, margin, *, rolling_config=Non
                         clearance_m=round(float(clearance[y, x]), 3),
                         required_clearance_m=round(required, 3))
 
-        guide=guide_cell(grid,points[-1])
+        guide=guide_cell(grid,points[-1],static_guide_cache)
         if (not guide['passable'] and local_points is not None and local_valid[-1]
                 and local_values[-1]==0):
             guide['current_local']=guide_cell(local,local_points[-1])

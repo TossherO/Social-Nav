@@ -6,13 +6,13 @@
 |---|---|
 | T1 群组识别 | 用三帧观察识别行人群组，输出关系和成员。[输入、判据与本地备用推理](技术实现-T1群组识别.md) |
 | T2 行人跟随 | 从 Agent 选人开始，用 VLM 或本地 OSNet 持续核对身份并更新导航目标。[跟随、丢失与恢复](技术实现-T2行人跟随.md) |
-| T3 桌边停靠 | 根据桌沿及车体几何生成候选，选点后核对接近路径和停稳反馈。[候选生成与调用](技术实现-T3桌边停靠.md) |
+| T3 桌边停靠 | 根据停稳时的 RGB、局部俯视图和历史观测直接提出观测位姿或停靠位姿。[选点与到达](技术实现-T3桌边停靠.md) |
 
-模型、后端和 Prompt 由 [project.json](../../decision/vlm/configs/project.json) 登记。外层 Agent 单独使用托管 API 组织长程任务。[Agent 长程导航](技术实现-Agent长程导航.md)
+局部决策配置登记各任务的提示词和 DSPARK 服务设置。在线 T3 的模型和请求参数见桌边停靠专题。外层 Agent 独立选择模型组织长程任务。[局部决策配置](../../decision/vlm/configs/project.json) · [T3 模型请求](技术实现-T3桌边停靠.md#关键帧与模型请求) · [Agent 长程导航](技术实现-Agent长程导航.md)
 
 ## 后端选择
 
-在线推理以及 Prompt、Schema 和语义评测默认使用远程 SGLang＋DSPARK。T2 可显式选择[托管 API 或本地 ReID](技术实现-T2行人跟随.md#观察与后端)。远程服务不可用或 GPU 被占用时，T1 可用 [Transformers＋XGrammar](技术实现-T1群组识别.md#本地备用推理) 并记录切换原因。单次响应出错时按所选后端报错。代码检查与输入准备可离线进行。
+T1 默认使用远程 SGLang＋DSPARK。远程服务不可用或 GPU 被占用时，T1 可用 [Transformers＋XGrammar](技术实现-T1群组识别.md#本地备用推理) 并记录切换原因。T2 可选 DSPARK、[托管 API 或本地 ReID](技术实现-T2行人跟随.md#观察与后端)。在线 T3 使用托管 Responses API 的 `gpt-6.1-terra`。单次响应出错时按所选后端报错。代码检查与输入准备可离线进行。
 
 ## 远程服务启停与访问（默认）
 
@@ -43,19 +43,19 @@ chmod 600 configs/vlm_server.local.json
 python -B -m decision.vlm.server --server-info
 ```
 
-只读查询检查模型列表和 DSPARK 运行信息。查询在线 T2 或 T3 所用实例时，配置须与 `project.json` 的 `deployment.host`、`deployment.port` 和 `model.served_name` 一致。本地隧道可用空 API Key，客户端需要 httpx 和 jsonschema。[查询入口](../../decision/vlm/server.py)
+只读查询检查模型列表和 DSPARK 运行信息。查询所用实例时，配置须与 `project.json` 的 `deployment.host`、`deployment.port` 和 `model.served_name` 一致。本地隧道可用空 API Key，客户端需要 httpx 和 jsonschema。[查询入口](../../decision/vlm/server.py)
 
 通用客户端保留原始响应，检查 JSON 重复字段、结束原因、推理内容和本轮身份映射。流中断时保留已到达的正文。T1 冻结请求可由 `make_body` 生成。[请求构造与响应检查](../../decision/vlm/vlm_api_common.py)
 
 ### T1 与 T3 的内存调用接口
 
-T1 在 `DecisionBuffer.consume()` 租约内用 `observations.render_window()` 生成三帧记录及 PNG 字节，再调用 `GroupsDecision.social(scene, window, images, now=...)`。T3 调用 `SeatingDecision.seating(scene, candidates, now=..., observation=...)`，传入当前场景、同源 RGB 与本次候选。
+T1 在 `DecisionBuffer.consume()` 租约内用 `observations.render_window()` 生成三帧记录及 PNG 字节，再调用 `GroupsDecision.social(scene, window, images, now=...)`。`infer()` 发出请求，`accept()` 检查响应、观察身份与源时间，返回人群关系；失败可用 `discard()` 释放请求。[共用客户端](../../decision/vlm/online.py)
 
-两者均由 `infer()` 发出远程请求，`accept()` 核对 Schema、观察身份及源时间有效期，返回人群关系或局部候选位姿。失败可调用 `discard()` 释放请求。T3 工作器使用采集端源时间与单调时钟估算当前源时间，回放时按播放倍率换算。发起请求和消费响应都以原观察采集时刻计算有效期。[在线选点](技术实现-T3桌边停靠.md#在线选点与接近) · [共用客户端](../../decision/vlm/online.py)
+T3 用 `prepare_direct()` 固定原始观测和俯视图到局部坐标的变换，`request_direct()` 请求一次观测或停靠位姿。工作器用最新场景复核提议，停稳后再取新图。[在线选点](技术实现-T3桌边停靠.md#在线选点与接近)
 
 ## 托管API对照（显式选用）
 
-独立的[托管对照入口](../../decision/vlm/hosted_evaluation.py)复用 Agent 的私有配置、模型和费用账本，支持 T1 和 T3。计划登记冻结输入、三图、Prompt 及摘要，参考答案另存。执行前确认第三方服务可接收这些图像。
+托管对照入口用于复现 T1 群组识别和早期 T3 候选位姿实验。计划登记冻结的三幅图、提示词和摘要，参考答案另存。执行前确认托管服务可接收这些图像。当前 T3 直接选点使用单独的 `direct` 命令。[冻结输入对照入口](../../decision/vlm/hosted_evaluation.py) · [当前 T3 离线复看](技术实现-T3桌边停靠.md#离线复看)
 
 ```bash
 # 只检查计划，不读取API凭证或联网

@@ -603,6 +603,7 @@ def run(scenario, planning, motion, geometry, duration, *, scan_pattern=DEFAULT_
     gates, proposals, budgets = (Counter() for _ in range(3))
     counts = Counter()
     observed_ages, people_ages, evaluated_times = [], [], []
+    plant_feedback = {}
     reacting = [actor for actor in scenario.actors if callable(getattr(actor, 'react', None))]
     began = perf_counter()
     with owner, patch('navigation.planning.reference.time', SimpleNamespace(monotonic=lambda: clock.now)), \
@@ -615,23 +616,23 @@ def run(scenario, planning, motion, geometry, duration, *, scan_pattern=DEFAULT_
         history = -int(np.ceil(warmup_s / DT))
         for index in range(history, 0):
             elapsed = clock.now = round(index * DT, 10)
-            now = CLOCK_OFFSET + elapsed
+            now = round(CLOCK_OFFSET + elapsed, 10)
             previous_pose = advance(pose, velocity, [elapsed])[0]
+            plant_feedback[now] = dict(status='valid', source='synthetic_approach_prehistory',
+                pose=previous_pose.tolist(), velocity=velocity.tolist(), stamp_s=now,
+                local_identity=[scenario.name, 0, ODOM], clock_domain=CLOCK,
+                forward_motion_evidence=bool(velocity[0] > 0.))
             scene = observations.scene(elapsed, previous_pose)
             if scene is None or scenario.initial_speed <= 0.:
                 continue
-            feedback = dict(status='valid', source='synthetic_approach_prehistory',
-                            pose=previous_pose.tolist(), velocity=velocity.tolist(),
-                            stamp_s=now, local_identity=[scenario.name, 0, ODOM],
-                            clock_domain=CLOCK, forward_motion_evidence=True)
-            if not owner.update(request, scene, feedback, asset, now=now):
+            if not owner.update(request, scene, plant_feedback[scene.record['as_of']], asset, now=now):
                 raise AssertionError(owner.reason)
             owner.tick(now=now, clock_domain=CLOCK)
         if scenario.initial_speed > 0.:
             control.safety.last_target = actuation.target.copy()
         for step in range(round(duration / DT) + 1):
             elapsed = clock.now = round(step * DT, 10)
-            now = CLOCK_OFFSET + elapsed
+            now = round(CLOCK_OFFSET + elapsed, 10)
             for actor in reacting:
                 actor.react(elapsed, pose, velocity)
             scene = observations.scene(elapsed, pose)
@@ -643,8 +644,11 @@ def run(scenario, planning, motion, geometry, duration, *, scan_pattern=DEFAULT_
                     and all(np.max(np.abs(event['velocity'])) < .01 for event in actuation.pending)):
                 feedback['stationary_evidence'] = dict(position_span_m=0., yaw_span_rad=0.,
                                                       linear_bound_mps=0., angular_bound_rps=0.)
+            plant_feedback[now] = feedback
             step_start = perf_counter()
-            if not owner.update(request, scene, feedback, asset, now=now):
+            # Reference planning starts at the scan pose. Control still starts
+            # from the plant's current pose and velocity.
+            if not owner.update(request, scene, plant_feedback[scene.record['as_of']], asset, now=now):
                 raise AssertionError(owner.reason)
             status = owner.tick(now=now, clock_domain=CLOCK)
             tick = control.step(request, scene, feedback, now=now, clock_domain=CLOCK, dt=DT,

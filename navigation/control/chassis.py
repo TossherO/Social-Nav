@@ -39,6 +39,25 @@ def _read_available(fd):
     return data
 
 
+def _verify_serial_owner(fd, port):
+    import subprocess
+
+    path = Path(port).resolve()
+    try:
+        owners = subprocess.run(['fuser', str(path)], capture_output=True, text=True)
+    except OSError as error:
+        raise RuntimeError('Could not verify exclusive serial ownership') from error
+
+    # The device node can vanish or be replaced between open and fuser.
+    poller = select.poll()
+    poller.register(fd, select.POLLHUP | select.POLLERR | select.POLLNVAL)
+    opened = os.fstat(fd)
+    if poller.poll(0) or not all(os.path.samestat(opened, os.stat(candidate)) for candidate in (path, port)):
+        raise SerialDisconnected('Serial device changed during its ownership check')
+    if owners.returncode != 0 or set(owners.stdout.split()) != {str(os.getpid())}:
+        raise RuntimeError('Serial port is already in use or ownership cannot be verified')
+
+
 class DriveState:
     """Bounded arming handshake and short-lived CPU safety authorizations."""
     def __init__(self, motion, commissioning=None, *, vehicle_limits=None):
@@ -314,15 +333,17 @@ def _owner(channel_fd, port, output, motion, commissioning=None, vehicle_limits=
                       safety_reason=safety_reason if isinstance(safety_reason, str) else None,
                       velocity_mps_rps=[x/1000. for x in command[:2]], **segment)
 
-    def status():
+    def status(*, final=False):
         nonlocal last_status, status_at
         row = dict(state=state.state, reason=state.reason, arm_revision=state.revision,
                    execution_feedback=False, task_completed=False)
         if serial_link is not None:
             epoch = serial_link.value
-            link_ready = bool(epoch % 2 and state.heartbeat is not None)
+            link_ready = bool(not final and epoch % 2 and state.heartbeat is not None)
             row.update(serial_link_epoch=epoch, serial_ready=link_ready)
-            if not link_ready:
+            if final:
+                row.update(state='unavailable', serial_owner_stopped=True)
+            elif not link_ready:
                 row.update(state='unavailable', reason='chassis_serial_reconnecting')
         if state.commissioning_token is not None:
             row.update(commissioning_token=state.commissioning_token,
@@ -334,7 +355,7 @@ def _owner(channel_fd, port, output, motion, commissioning=None, vehicle_limits=
             recorder.emit('state', **row)
             status_at = 0.
         now = time.monotonic()
-        if now-status_at >= .2:
+        if final or now-status_at >= .2:
             recorder.status(dict(row, status_mono=now, telemetry=recorder.summary()))
             status_at = now
 
@@ -343,13 +364,7 @@ def _owner(channel_fd, port, output, motion, commissioning=None, vehicle_limits=
         fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
         fcntl.ioctl(fd, termios.TIOCEXCL)
         # TIOCEXCL prevents later opens; reject an already open port too.
-        import subprocess
-        try:
-            owners = subprocess.run(['fuser', str(Path(port).resolve())], capture_output=True, text=True)
-        except OSError as error:
-            raise RuntimeError('Could not verify exclusive serial ownership') from error
-        if owners.returncode != 0 or {int(x) for x in owners.stdout.split()} != {os.getpid()}:
-            raise RuntimeError('Serial port is already in use or ownership cannot be verified')
+        _verify_serial_owner(fd, port)
         original = termios.tcgetattr(fd)
         attributes = termios.tcgetattr(fd)
         attributes[:4] = [0, 0, termios.CS8 | termios.CREAD | termios.CLOCAL, 0]
@@ -441,12 +456,12 @@ def _owner(channel_fd, port, output, motion, commissioning=None, vehicle_limits=
                 continue
             break
     except Exception as error:
-        state.stop(type(error).__name__+': '+str(error)); status()
+        state.stop(type(error).__name__+': '+str(error))
     finally:
         if serial_link is not None and serial_link.value % 2:
             serial_link.value += 1
         close_port()
-        try:status()
+        try:status(final=True)
         except OSError:pass
         recorder.close(); channel.close()
 

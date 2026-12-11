@@ -177,7 +177,12 @@ class ControlLoop:
             from .follow import FollowRunner
             self.follow=FollowRunner(reference.planning,controller.geometry)
         self.reference.worker.scene_factory=self._search_scene
-        if initial_goal is not None:self.safety.command('goal',initial_goal)
+        if initial_goal is not None:
+            if type(getattr(safety, 'serial_link_epoch', None)) is int:
+                self.commands.queue_initial_goal(initial_goal)
+                self.request = None
+            else:
+                self.safety.command('goal', initial_goal)
         self.worker=threading.Thread(target=self._work,name='runtime-control',daemon=True);self.worker.start()
 
     def offer(self,scene,device):
@@ -602,7 +607,7 @@ class ControlLoop:
                         self.session.publish_observation(self.scene,self.rows[-1],goal_intent=self.request or shadow_request,
                             token=token,commissioning_clock=(now,mono) if environment_fault is None else None)
                     target=getattr(self,'follow_target',None)
-                    follow_key=(target[0] if target is not None and planning_request is not None and
+                    follow_key=(target if target is not None and planning_request is not None and
                                 planning_request['request_id']==target[0] and
                                 planning_request.get('completion_policy')=='continuous' else None)
                     preview_key=None if preview_request is None else (preview['owner'],preview_request['request_id'],
@@ -1035,6 +1040,8 @@ class ControlLoop:
                 passage.update_proximity(mapped,self.controller.geometry)
             outcome=worker.poll()
             action=None
+            track_was_lost=self.follow.reid_track_lost
+            previous_conflict=self.follow.reid_track_conflict
             if outcome is not None:
                 if outcome.get('handle')!=handle:raise ValueError('follow_t2_handle_changed')
                 if outcome.get('transient'):
@@ -1059,7 +1066,7 @@ class ControlLoop:
                     self.record('reference',dict(event='follow_t2_rejected',reason=search_reason,
                         request_binding=evidence['binding'],source_stamp_s=source['stamp_s'],apply_stamp_s=now))
                 self.metrics.trace('t2_result_applied',measurement_stamp_s=source['stamp_s'],
-                                   apply_stamp_s=now,accepted=action is not None,reason=search_reason)
+                                   apply_stamp_s=now,accepted=search_reason is None,reason=search_reason)
             elif outcome is not None:
                 result=outcome['result'];prepared=outcome['prepared']
                 self.record('reference',dict(event='follow_t2_result',request_binding=prepared['binding'],
@@ -1070,13 +1077,18 @@ class ControlLoop:
                     clock_domain=prepared['clock_domain'],scene_binding=prepared['scene_binding'],
                     window_binding=prepared['window_binding'],observation_binding=prepared['observation_binding'],
                     choices=copy.deepcopy(prepared['choices']),images=copy.deepcopy(outcome['window']['images']),
-                    status=result.get('status'),reason=result.get('reason'),timing=result.get('timing')))
+                    status=result.get('status'),reported_status=result.get('reported_status'),
+                    result_request_binding=result.get('request_binding'),
+                    reason=result.get('reason'),timing=result.get('timing')))
                 try:
                     if result.get('status')=='complete':
                         with self.lock:
                             action=self.follow.apply_t2(handle,prepared,result,outcome['window'],self.scene,now=now)
-                    else:search_reason=result.get('reason','follow_t2_result_unavailable')
+                    else:
+                        search_reason=result.get('reason','follow_t2_result_unavailable')
+                        self.follow.reid_pending_visual=None
                 except ValueError as error:
+                    self.follow.reid_pending_visual=None
                     self.metrics.trace('t2_result_applied',measurement_stamp_s=prepared['source_stamp_s'],
                                        apply_stamp_s=now,accepted=False,reason=str(error))
                     self.record('reference',dict(event='follow_t2_rejected',reason=str(error),
@@ -1084,12 +1096,15 @@ class ControlLoop:
                         current_scene_stamp_s=None if self.scene is None else self.scene.record['as_of']))
                 else:
                     self.metrics.trace('t2_result_applied',measurement_stamp_s=prepared['source_stamp_s'],
-                                       apply_stamp_s=now,accepted=True)
+                                       apply_stamp_s=now,accepted=search_reason is None,reason=search_reason)
             if action is None or action['operation']=='continue':
                 action=None
                 if self.follow.policy is not None:
                     with self.lock:
                         action=self.follow.update_reid(self.scene,now=now)
+            if local and (not track_was_lost and self.follow.reid_track_lost or
+                          previous_conflict is None and self.follow.reid_track_conflict is not None):
+                worker.interrupt_reid()
             if (passage is not None and passage.guard_active and action is not None and
                     action.get('phase')=='approaching_last_goal'):
                 action=dict(operation='wait',reason='follow_passage_waiting')
@@ -1119,17 +1134,24 @@ class ControlLoop:
                     self.request=request
                 status=dict(status='running',handle=handle,target_identity=action['target_identity'],
                             target_generation=action.get('target_generation'),reason=action.get('reason'))
-                status['visual_stamp_ns']=self.follow.reid_last_evidence['rgb_stamp_ns']
+                if local:
+                    status['visual_stamp_ns']=self.follow.reid_last_evidence['rgb_stamp_ns']
+                else:
+                    reference=self.follow.reference
+                    status['vlm_confirmation']=dict(call_id=handle['call_id'],
+                        target_identity=reference['track']['identity'],
+                        target_generation=reference['track']['lifecycle_generation'],
+                        **{key:reference[key] for key in ('scene_binding','rgb_stamp_ns',
+                                                        'rgb_pixel_sha256','t2_request_binding')})
                 status['phase']=action.get('phase')
                 if passage is not None:status['passage']=passage.status(now)
                 self.commands.agent_state.publish_follow(status)
+                if not local and outcome is not None:
+                    worker.publish_confirmed_vlm(outcome,status['vlm_confirmation'])
                 return
             if action is not None:
                 search_reason=action.get('reason')
-                was_paused=self.follow.reid_motion_paused
                 self._hold_follow_motion(handle)
-                if local and not was_paused and self.follow.reid_motion_paused and self.follow.reid_track_conflict:
-                    worker.interrupt_reid()
             status='starting' if pending is not None else 'searching'
             report=dict(status=status,handle=handle,reason=search_reason,last_evidence=self.follow_context()['last'])
             if passage is not None:report['passage']=passage.status(now)

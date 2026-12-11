@@ -130,6 +130,8 @@ class FollowRunnerTests(unittest.TestCase):
         ref['reference_id']=fingerprint({k:v for k,v in ref.items() if k!='reference_id'})
         current=two(10.2);self.runner.observe(current)
         self.runner.retarget(ref,current,now=10.2)
+        self.assertIsNone(self.runner.request)
+        self.assertIsNone(self.runner.last_evidence)
         switched=self.runner.update(current,now=10.2)
         self.assertEqual(switched['target_identity'],['tracker_session',7,'b'])
         np.testing.assert_allclose(switched['request']['goal'],[2.,2.])

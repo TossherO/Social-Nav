@@ -174,7 +174,8 @@ def selected_reference(prepared, result, window, *, task_id, revision, goal_id):
     scene=window['scene'];people=scene['people']['data']
     from navigation.planning.people import stable_identity
     track=next((t for t in people['tracks'] if list(stable_identity(people,t))==choice['identity']),None)
-    rgb_ns=window['sources'][-1]['rgb_input']['rgb_stamp_ns']
+    rgb_input=window['sources'][-1]['rgb_input']
+    rgb_ns=rgb_input['rgb_stamp_ns']
     rgb=rgb_ns/1_000_000_000
     if (track is None or track['state']!='observed' or not track['confirmed'] or
             track['lifecycle_generation']!=choice['lifecycle_generation'] or
@@ -183,6 +184,7 @@ def selected_reference(prepared, result, window, *, task_id, revision, goal_id):
         raise ValueError('T2 person lacks same-source observation')
     ref=dict(task_id=task_id,task_revision=revision,goal_id=goal_id,
         scene_binding=scene['input_fingerprint'],stamp_s=scene['as_of'],rgb_stamp_s=rgb,rgb_stamp_ns=rgb_ns,
+        rgb_pixel_sha256=rgb_input.get('raw_rgb_sha256'),
         clock_domain=scene['clock_domain'],
         local_identity=[scene[k] for k in ('session_id','generation','frame_id')],
         track=dict(identity=choice['identity'],lifecycle_generation=choice['lifecycle_generation'],

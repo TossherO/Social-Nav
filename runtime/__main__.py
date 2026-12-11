@@ -60,7 +60,7 @@ def parser():
     p.add_argument('--t2-reid-weights',help='Local OSNet .onnx (OpenCV CPU) or .engine (TensorRT CUDA) for reid T2')
     p.add_argument('--t2-jpeg-quality',type=int,help='Optional T2 JPEG image quality (1..95)')
     p.add_argument('--t2-raw-rgb',action='store_true',help='Experimental nonexecuting T2 without 2D detection or association')
-    p.add_argument('--agent-seating',action='store_true',help='Enable current RGB/lidar table-edge selection for T3')
+    p.add_argument('--agent-seating',action='store_true',help='Enable stopped RGB/BEV pose proposals for T3')
     p.add_argument('--agent-execution',action='store_true',help='Allow owned Agent goal intents through the existing safety path; requires manual arming')
     p.add_argument('--handoff-arm-token',help=argparse.SUPPRESS)
     p.add_argument('--no-image',action='store_true',help='Compatibility flag: the core never loads YOLO; disallows optional VLM image preparation')
@@ -446,7 +446,9 @@ def _run(args, resources, handles):
         commands.agent_state.enable_goal_observations()
         if args.agent_seating:
             from .seating import SeatingWorker
-            commands.agent_state.seating=resources['seating']=SeatingWorker(geometry,planning,motion,clock_rate=args.rate,asset=asset)
+            commands.agent_state.seating=resources['seating']=SeatingWorker(
+                geometry,planning,motion,clock_rate=args.rate,asset=asset,output=output/'seating',
+                allow_local_approach=not args.execute)
         agent_observer = resources['agent_observations'] = ObservationWorker(commands.agent_state.publish_observation,
             metrics=metrics,geometry=geometry,seating=commands.agent_state.seating)
     if args.agent_follow_candidates:
@@ -456,9 +458,11 @@ def _run(args, resources, handles):
         from .follow_decision import FollowDecisionWorker
         from decision.agent.adapters.runtime import FollowAgentFrame
         from decision.vlm.t2.online import observation_options
-        def publish_agent_frame(handle,scene,pixels,association,camera_info,*,image_metadata=None,bound_candidates=None,reid_observation=None):
+        def publish_agent_frame(handle,scene,pixels,association,camera_info,*,image_metadata=None,bound_candidates=None,
+                                reid_observation=None,vlm_observation=None):
             frame=FollowAgentFrame(scene,pixels,association,geometry,camera_info,image_metadata=image_metadata,
-                                  bound_candidates=bound_candidates,reid_observation=reid_observation,metrics=metrics)
+                                  bound_candidates=bound_candidates,reid_observation=reid_observation,
+                                  vlm_observation=vlm_observation,metrics=metrics)
             commands.agent_state.offer_follow_frame(frame,handle)
         reid_options=dict(reid_weights=args.t2_reid_weights,reid_device=device) if args.t2_backend=='reid' else {}
         follow_decision = resources['follow_decision'] = FollowDecisionWorker(observation_options,metrics=metrics,image_policy=det_cfg['image_association'],
@@ -645,7 +649,7 @@ def _run(args, resources, handles):
             def offer_agent_observation(packet, arrays, people, scene, current_scene, clock):
                 if current_scene is not None:
                     agent_observer.submit(current_scene,arrays.get('rgb'),packet['rgb_stamp'],packet['rgb_frame'],packet['camera_info'],
-                                          packet['rgb_stamp_ns'],points=arrays.get('deskewed'),clock=clock)
+                                          packet['rgb_stamp_ns'],clock=clock)
                 if commands.agent_state.seating is not None and (scene is None or current_scene is not None):
                     commands.agent_state.seating.update_scene(current_scene,clock)
                 if follow_decision is not None:

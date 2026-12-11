@@ -369,20 +369,20 @@ class SafetyProcess:
         self._send(dict(kind='scene',shared_scene=description,scene_sequence=self.scene_sequence))
         return True
     def invalidate_scene(self,reason):self._send(dict(kind='invalidate_scene',reason=reason))
-    def packet(self,packet,*,goal=None):
+    def packet(self,packet,*,goal=None,serial_link_epoch=None):
         message=dict(kind='packet',packet=packet)
         if goal is not None:
-            message.update(goal=goal,serial_link_epoch=self.serial_link_epoch)
+            message.update(goal=goal,serial_link_epoch=serial_link_epoch)
         self._send(message)
     @property
     def serial_link_epoch(self):
         link = getattr(self.chassis, 'serial_link', None)
         return None if link is None else link.value
 
-    def command(self,kind,value):
+    def command(self,kind,value,*,serial_link_epoch=None):
         message = dict(kind='command',command=kind,value=value)
         if kind == 'goal':
-            message['serial_link_epoch'] = self.serial_link_epoch
+            message['serial_link_epoch'] = serial_link_epoch
         elif kind == 'arm':
             message['serial_link_epoch'] = value.get('serial_link_epoch')
         self._send(message)

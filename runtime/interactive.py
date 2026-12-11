@@ -172,7 +172,15 @@ def session_notice(status, *, selected=False, candidate=False, commissioning=Fal
         if commissioning:
             text = 'VELOCITY TEST\n'+text
         return ('waiting_for_initial_pose', text, False)
-    observation = (status or {}).get('observation') or {}
+    status = status or {}
+    chassis = status.get('chassis') or {}
+    if chassis.get('serial_owner_stopped') is True:
+        detail = chassis.get('reason')
+        text = '底盘串口进程已停止。'
+        if detail:
+            text += '\n' + detail
+        return ('chassis_serial_stopped', text, True)
+    observation = status.get('observation') or {}
     row = observation.get('localization') or {}
     if not row:
         return ('initializing', 'Starting perception / waiting for localization...', False)
@@ -191,7 +199,6 @@ def session_notice(status, *, selected=False, candidate=False, commissioning=Fal
     if status.get('live'):
         if commissioning:
             return ('ready', 'VELOCITY TEST | Map localization ready.\nStart the segment in the velocity test panel.\nCancel or Exit stops this session.', False)
-        chassis = status.get('chassis') or {}
         if chassis.get('reason') == 'chassis_serial_reconnecting':
             return ('chassis_serial_reconnecting', '底盘串口中断，正在等待重新连接。\n连接恢复后需手动使能。', True)
         if status.get('handoff_arm_inhibited'):
@@ -214,12 +221,14 @@ def panel_controls(status, *, live, execute, preview_selected, preview_ready, ru
     paused = status.get('pause_requested', status.get('paused', False))
     playback_available = not live and bool(status) and not ended
     shadow = status.get('shadow_navigation') or {}
+    chassis_stopped = (status.get('chassis') or {}).get('serial_owner_stopped') is True
     return dict(adjust=preview_selected, confirm=preview_ready,
                 pause=playback_available and not paused, resume=playback_available and paused,
                 review=not live and bool(status.get('review_available')),
                 shadow_start=not live and bool(shadow.get('available')) and not shadow.get('enabled', False),
                 shadow_stop=not live and bool(shadow.get('enabled')),
-                arm=live and execute and bool(status) and not commissioning and not status.get('handoff_arm_inhibited'),
+                arm=(live and execute and bool(status) and not commissioning and not chassis_stopped
+                     and not status.get('handoff_arm_inhibited')),
                 cancel=runtime_ready or commissioning, exit=True)
 
 
@@ -1098,7 +1107,19 @@ def main(argv=None):
                     runtime = subprocess.Popen(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
             if runtime is not None:
                 if runtime.poll() is not None:
-                    if runtime.returncode: raise RuntimeError('Runtime failed; see '+str(output/'runtime.log'))
+                    if runtime.returncode:
+                        message = 'Runtime failed; see ' + str(output/'runtime.log')
+                        if args.execute and not commissioning:
+                            try:
+                                chassis = json.loads((output/'run/chassis/status.json').read_text())
+                            except (OSError, ValueError):
+                                chassis = {}
+                            if isinstance(chassis, dict) and chassis.get('serial_owner_stopped') is True:
+                                reason = chassis.get('reason')
+                                if reason and reason != 'shutdown':
+                                    show_notice(dict(live=True, chassis=chassis))
+                                    message += '\n底盘串口进程已停止。' + reason
+                        raise RuntimeError(message)
                     break
                 if socket_path.exists():
                     try:

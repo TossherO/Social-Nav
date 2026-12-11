@@ -1,4 +1,4 @@
-"""Prepare and run T3 seating inputs; ROS extraction uses the system interpreter."""
+"""Review direct T3 poses offline or replay historical frozen candidate experiments."""
 import argparse
 import json
 from pathlib import Path
@@ -8,6 +8,16 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
 
+    direct = commands.add_parser('direct', help='Replay direct pose selection from saved RGB scenes',
+                                 description='Prepare the hosted T3 input locally. Use --execute for one API call.')
+    direct.add_argument('--scene', type=Path, nargs='+', required=True,
+                        help='Current scene, optionally preceded by up to two earlier views from the same task')
+    direct.add_argument('--instruction', required=True)
+    direct.add_argument('--vehicle-profile', type=Path, default=Path('configs/wheelchair_vehicle.yaml'))
+    direct.add_argument('--out', type=Path, required=True, help='New review directory')
+    direct.add_argument('--execute', action='store_true', help='Send one hosted request; never submit a navigation goal')
+    direct.add_argument('--api-config', type=Path, help='Private Responses API configuration for --execute')
+
     extract = commands.add_parser('extract', help='Read causal bag observations with the system ROS interpreter')
     extract.add_argument('--run', type=Path, required=True)
     extract.add_argument('--bag', type=Path, required=True)
@@ -16,7 +26,7 @@ def main(argv=None):
     extract.add_argument('--clock-domain', help='Only required for an unspecified legacy source; must match recorded domains')
     extract.add_argument('--scenes', type=Path, nargs='+', help='Same-time current scene, or one per offset, for navigation binding')
 
-    window = commands.add_parser('prepare-window', help='Three causal RGB+BEV panels at -1/-0.5/0 seconds')
+    window = commands.add_parser('prepare-window', help='Prepare three RGB+BEV panels for the frozen candidate experiment')
     window.add_argument('--observations', type=Path, nargs=3, required=True)
     source = window.add_mutually_exclusive_group(required=True)
     source.add_argument('--candidates', type=Path)
@@ -26,7 +36,7 @@ def main(argv=None):
     window.add_argument('--out', type=Path, required=True)
     window.add_argument('--current-only', action='store_true', help='Explicit single-frame ablation')
 
-    run = commands.add_parser('run', help='Call remote DSPARK using frozen input')
+    run = commands.add_parser('run', help='Replay a historical frozen candidate set using DSPARK')
     run.add_argument('--input', type=Path, required=True)
     run.add_argument('--base-url', required=True)
     run.add_argument('--prompt', type=Path)
@@ -62,7 +72,11 @@ def main(argv=None):
 
     args = parser.parse_args(argv)
     # Import only the selected operation: extract must not load Conda-only code.
-    if args.command == 'extract':
+    if args.command == 'direct':
+        from .review import review
+        review(args.scene, args.instruction, args.vehicle_profile, args.out,
+               execute=args.execute, private_config=args.api_config)
+    elif args.command == 'extract':
         from .inputs import extract
         extract(args.run, args.bag, args.out, args.offsets,clock_domain=args.clock_domain,scenes=args.scenes)
     elif args.command == 'prepare-window':
@@ -79,7 +93,7 @@ def main(argv=None):
             from ..project_config import load_config, project_path
             from ..vlm_api_common import read_json
             from .geometry import generate, read_observation, IDENTITY
-            task = load_config()['tasks']['seating']
+            task = load_config()['tasks']['seating']['candidate_experiment']
             policy = read_json(project_path(task['geometry_policy']))
             context, goals, _ = generate(read_json(args.table_prior), args.observations, args.vehicle_reference, policy)
             current = read_observation(args.observations[-1])

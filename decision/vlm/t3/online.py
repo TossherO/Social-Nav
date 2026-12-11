@@ -1,4 +1,4 @@
-"""Prepare a T3 request from current table geometry and source observations."""
+"""DSPARK adapter for candidate-based T3 experiments. Runtime pose selection uses t3.direct."""
 import copy
 import io
 

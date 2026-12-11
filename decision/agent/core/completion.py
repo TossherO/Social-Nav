@@ -76,7 +76,8 @@ def navigation_facts(session, goal, state, selected, proofs, *, require_final_ya
         if goal['requirement']['kind']=='sequence':
             checkpoints=goal['requirement']['checkpoints']
             count=visited_checkpoints(goal.get('route_attempts',[]),checkpoints,session.task_goals.checkpoint_met,
-                                     current_visits=progress['visits'],handle=proof['handle'],context=proof['context'])
+                                     current_visits=progress['visits'],handle=proof['handle'],context=proof['context'],
+                                     route_map_bindings=proof.get('route_map_bindings'))
             checks['sequence_checkpoint_progress']=dict(confirmed_count=count,required_count=len(checkpoints))
             if count!=len(checkpoints):
                 return dict(status='unproven',reason='ordered_user_checkpoint_evidence_incomplete',checks=checks)
@@ -106,7 +107,8 @@ def same_pose(first, second, settings):
             angle_error(first[2],second[2]) <= settings['goal_yaw_tolerance_rad'])
 
 
-def stage_evidence(session, goal):
+def stage_evidence(session, goal, *, presented_seating_rgb=False):
+    # A delayed review can use the frame already shown during the same verified stationary interval.
     req = goal['requirement']
     stage = req.get('stage_type','navigation')
     state = session.navigation.snapshot()
@@ -122,6 +124,7 @@ def stage_evidence(session, goal):
     missing = facts['missing']
     entered = goal.get('entered') or {}
     earliest = entered.get('stamp_s')
+    seating_stop_since = None
     if state.get('input_stale') or state.get('localization_status','valid')!='valid':
         missing.append('fresh_localization')
     if session.navigation.scope=='shadow':
@@ -148,36 +151,26 @@ def stage_evidence(session, goal):
             selection=selected.get('seating')
             if not selection or not same_pose(pose,selected.get('pose'),settings):
                 missing.append('seating_selected_pose')
-            elif table := selection.get('mapped_round_table'):
-                from decision.vlm.t3.geometry import round_clearance
-                geometry=session.navigation.geometry
-                gap=round_clearance(table,geometry.polygon(pose))
-                x,y=table['center_xy_m']
-                yaw_error=angle_error(pose[2],math.atan2(y-pose[1],x-pose[0]))
-                clearance_ok=0 <= gap <= table['target_gap_m']+settings['goal_position_tolerance_m']
-                facts['table_selection']=dict(mapped_round_table=table,footprint_gap_m=gap,
-                                              facing_error_rad=yaw_error,source_stamp_s=selection['source_stamp_s'])
-                if not clearance_ok or yaw_error>settings['goal_yaw_tolerance_rad']:
-                    missing.append('seating_round_table_clearance_or_facing')
             else:
-                import numpy as np
-                edge=selection['mapped_edge']
-                start,end=np.asarray(edge['endpoints_xy_m'])
-                tangent=end-start
-                length=float(np.linalg.norm(tangent))
-                corners=session.navigation.geometry.polygon(pose)-start
-                along=corners@(tangent/length)
-                normal=[math.cos(edge['interior_yaw_rad']),math.sin(edge['interior_yaw_rad'])]
-                gap=float(-max(corners@normal))
-                within=bool(min(along)>=0 and max(along)<=length)
-                facts['table_selection']={k:selection[k] for k in ('candidate_id','candidate_binding','mapped_edge','source_stamp_s')}
-                facts['table_selection'].update(measured_front_gap_m=gap,inside_observed_span=within)
-                if gap<0 or not within:
-                    missing.append('seating_measured_edge_clearance')
+                facts['table_selection']={key: copy.deepcopy(selection[key])
+                    for key in ('source_stamp_s','mapped_round_table')
+                    if key in selection}
+            seating_stop_since = state.get('seating_stop_since_s')
+            stop_episode_valid = (type(seating_stop_since) in (int,float) and
+                                  0<=seating_stop_since<=state['stamp_s'])
+            if not stop_episode_valid:
+                seating_stop_since = None
+            if (not session.observation_stop(state) or state.get('environment_fault') or
+                    'seating_stop_since_s' in state and not stop_episode_valid):
+                missing.append('confirmed_stop')
+            if stop_episode_valid:
+                facts['seating_stop_since_s'] = seating_stop_since
         if proof:
             earliest = proof['stamp_s']
             facts['arrival_stamp_s'] = earliest
             earliest = proof.get('stop_stamp_s',earliest)
+            if seating_stop_since is not None:
+                earliest = max(earliest,seating_stop_since)
             facts['handle'] = proof['handle']
         if req.get('facing') or (req['kind']=='reference' and req.get('target_id') and 'max_distance_m' not in req
                                  and not req.get('semantic_conditions') and not req.get('visual_preferences')):
@@ -241,8 +234,10 @@ def stage_evidence(session, goal):
     rgb_source_matches = (rgb.get('local_identity')==spatial_context(state)['local_identity'] and
                           (state.get('map_binding') is None or rgb.get('map_binding')==state['map_binding']))
     if (rgb and rgb['rgb'].get('status')=='valid' and rgb['clock_domain']==state['clock_domain'] and
-            (stage!='navigation' or rgb_source_matches) and
+            (stage not in ('navigation','seating') or rgb_source_matches) and
             earliest is not None and type(rgb_stamp) in (int,float) and earliest<=rgb_stamp<=state['stamp_s'] and
+            (stage!='seating' or earliest<rgb_stamp and
+             (state['stamp_s']-rgb_stamp<=3. or presented_seating_rgb and seating_stop_since is not None)) and
             (adjustment is None or rgb_stamp>adjustment['review']['source_stamp_s']) and
             (stage=='follow' or same_pose(rgb.get('base_pose'),state.get('pose'),settings))):
         facts['rgb'] = dict(observation_id=rgb['observation_id'],source_stamp_s=rgb_stamp,

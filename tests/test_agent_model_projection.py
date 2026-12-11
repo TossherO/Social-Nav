@@ -150,11 +150,16 @@ class ModelProjectionTests(unittest.TestCase):
             with self.subTest(stage=stage, kind=kind):
                 state = self.state()
                 state['completion_evidence'] = dict(requirement=dict(goal_id='g1', stage_type=stage, kind=kind))
+                if stage == 'seating':
+                    state['seating_start'] = dict(stopped=True)
                 projection = ModelProjection()
                 projection.allow(state)
                 offered = set(projection.available_tools(EXECUTION_TOOLS))
                 self.assertEqual(offered & actions, expected)
-                self.assertTrue(controls <= offered)
+                expected_controls = controls
+                if stage == 'seating':
+                    expected_controls = controls - {'check_candidate', 'complete_subtask', 'set_navigation_monitor'}
+                self.assertTrue(expected_controls <= offered)
                 self.assertNotIn('read_keyframe', offered)
                 self.assertNotIn('record_monitor_review', offered)
 
@@ -180,7 +185,8 @@ class ModelProjectionTests(unittest.TestCase):
         self.assertNotIn('check_candidate', offered)
         self.assertNotIn('navigate', offered)
         tool, = projection.tools(native_tools(['start_local_task']))
-        self.assertEqual(tool['function']['parameters']['properties'], {})
+        self.assertEqual(set(tool['function']['parameters']['properties']), {'target_description'})
+        self.assertEqual(tool['function']['parameters']['required'], [])
         action = projection.validate_action(dict(tool='start_local_task', arguments={}))
         self.assertEqual(action['arguments'], dict(goal_id='g1', task_type='seating'))
 

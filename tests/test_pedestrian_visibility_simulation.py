@@ -1,10 +1,11 @@
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
 from navigation.control.vehicle import load_vehicle_profile
 from navigation.planning.inputs import load_config
-from navigation.planning.motion import load_motion_config
+from navigation.planning.motion import load_motion_config, planning_motion_constraints, reference_start_motion
 from navigation.planning.near_people import NearPeopleMemory
 from navigation.planning.people import PeopleModel
 from perception.environment.flat_map import CURRENT_HIT, LOCAL_FREE, STATIC_FREE
@@ -89,6 +90,36 @@ def test_late_tracker_packet_cannot_rewrite_the_same_scan():
     assert 'person_objects' not in first.geometry.metadata
     assert late.geometry.metadata['person_objects']['objects'][0]['identity'][-1] == '1'
     assert first.geometry.layers['navigation_source'] is late.geometry.layers['navigation_source']
+
+
+def test_delayed_reference_uses_plant_feedback_at_scan_capture():
+    vehicle, motion, _ = load_vehicle_profile(sim.PROFILE, load_motion_config(sim.PROFILE), require_execution=True)
+    motion['collision_backend'] = 'cpu'
+    planning = load_config()
+    planning['motion_constraints'] = planning_motion_constraints(motion)
+    update = sim.ReferenceRuntime.update
+    step = sim.DwaNavigationControl.step
+    delayed_updates = []
+    control_updates = []
+
+    def observe_reference(owner, request, scene, feedback, asset, *, now):
+        stamp = scene.record['as_of']
+        if stamp < now:
+            delayed_updates.append(now)
+            assert feedback['stamp_s'] == stamp
+            assert reference_start_motion(feedback, scene, motion) is not None
+            np.testing.assert_allclose(feedback['pose'], vehicle.pose(scene.record['localization']['world_from_lidar']))
+        return update(owner, request, scene, feedback, asset, now=now)
+
+    def observe_control(control, request, scene, feedback, *, now, **kwargs):
+        control_updates.append(now)
+        assert feedback['stamp_s'] == now
+        return step(control, request, scene, feedback, now=now, **kwargs)
+
+    with patch.object(sim.ReferenceRuntime, 'update', observe_reference), \
+            patch.object(sim.DwaNavigationControl, 'step', observe_control):
+        sim.run(CLEARING, planning, motion, vehicle, .5)
+    assert any(now in control_updates for now in delayed_updates)
 
 
 def test_coasting_does_not_refresh_measurement_and_expired_reacquisition_gets_new_id():

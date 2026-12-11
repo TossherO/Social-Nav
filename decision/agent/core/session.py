@@ -51,6 +51,7 @@ class AgentSession:
         self.candidate_source = None
         self.candidate_space = None
         self.route_preview = None
+        self._static_guide_cache = {}
         self.input_status = dict(rgb='not_provided',maps='not_provided')
         self._applying_context = None
         self.presented_completion = None
@@ -453,12 +454,17 @@ class AgentSession:
         context = self._applying_context
         if not evidence.strip() or not context or not self.valid_context(context):
             return dict(status='refused',reason='current_decision_context_required')
-        facts, proof = stage_evidence(self,goal)
+        facts, proof = stage_evidence(self,goal,presented_seating_rgb=bool(context.get('completion_offer')))
         if not context.get('completion_offer') or facts['missing']:
             return dict(status='unproven',missing=facts['missing'],reason='completion_evidence_unavailable')
-        if context['completion_offer'] != self._offer_identity(goal,proof):
+        if context['completion_offer'] != self._offer_identity(goal,proof,facts):
             return dict(status='unproven',reason='completion_evidence_changed')
-        if goal['requirement'].get('stage_type')=='follow':
+        stage_type=goal['requirement'].get('stage_type')
+        if stage_type=='seating' and (
+                facts['rgb']['input_fingerprint']!=context.get('observation_binding') or
+                not self._current_rgb_context(context,self.observation,self.navigation.snapshot())):
+            return dict(status='unproven',reason='current_post_stop_rgb_required')
+        if stage_type=='follow':
             outcome = self.finish_local_task(goal_id,context.get('observation_id'),evidence)
             if outcome['status']=='stopping' and self.skill.record.get('pending_completion'):
                 self.skill.record['pending_completion']['agent_decision'] = evidence.strip()
@@ -470,14 +476,18 @@ class AgentSession:
         self.monitor.note_review(goal_id,'satisfied',evidence.strip(),source_stamp_s=facts['measurement_stamp_s'])
         checks=dict(facts.get('checks',{}))
         checks.update({k:copy.deepcopy(facts[k]) for k in ('measured_pose','measurement_stamp_s','distance_to_selected_m',
-                      'yaw_error_rad','table_selection','destination_association','completion_region') if k in facts})
+                      'yaw_error_rad','table_selection','destination_association','completion_region',
+                      'seating_stop_since_s') if k in facts})
         self._complete_stage(goal_id,proof,checks,semantic)
         return self._close_after_decision(goal_id,evidence.strip())
 
-    def _offer_identity(self, goal, proof):
-        return fingerprint(dict(binding=goal['binding'],selected=(goal.get('selected') or {}).get('handle'),
+    def _offer_identity(self, goal, proof, facts):
+        offer = dict(binding=goal['binding'],selected=(goal.get('selected') or {}).get('handle'),
                                 proof_handle=proof.get('handle'),arrival_stamp=proof.get('stamp_s') if proof.get('handle') else None,
-                                association=proof.get('association')))
+                                association=proof.get('association'))
+        if goal['requirement'].get('stage_type')=='seating':
+            offer.update(rgb=facts['rgb']['input_fingerprint'], seating_stop_since_s=facts.get('seating_stop_since_s'))
+        return fingerprint(offer)
 
     def _close_after_decision(self, goal_id, evidence):
         self.presented_completion = None
@@ -862,12 +872,15 @@ class AgentSession:
                 if table_roi is not None or table_id not in (None, registered_table):
                     return dict(status='refused',reason='seating_use_registered_table',table_id=registered_table)
                 table_id = registered_table
-                clauses = [requirement['description'], *requirement.get('semantic_conditions', ())]
-                target_description = '；'.join(dict.fromkeys(clauses))
-            if not isinstance(target_description,str) or not target_description.strip():
-                return dict(status='refused',reason='seating_description_required')
+            if target_description is not None and (not isinstance(target_description,str) or not target_description.strip()):
+                return dict(status='refused',reason='seating_description_invalid')
+            clauses = [requirement['description'], *requirement.get('semantic_conditions', ())]
+            if target_description is not None:
+                clauses.append(target_description.strip())
+            if preferences := requirement.get('visual_preferences'):
+                clauses.extend(f'尽量满足：{preference}' for preference in preferences)
             from .seating import start_selection
-            return start_selection(self,current,target_description.strip(),table_roi,table_id=table_id)
+            return start_selection(self,current,'；'.join(dict.fromkeys(clauses)),table_roi,table_id=table_id)
         if table_roi is not None:
             return dict(status='refused',reason='table_roi_only_applies_to_seating')
         if table_id is not None:
@@ -939,11 +952,29 @@ class AgentSession:
                  item['track']['identity']==identity and item['track']['lifecycle_generation']==generation]
         if len(matched)!=1:
             return None
-        # Only active OSNet frames carry this source. A new LiDAR measurement
-        # cannot establish who performed an action in the corresponding RGB.
+        # Verify who was confirmed in the RGB used for this semantic decision.
         source=record['rgb'].get('source')
         reid=source.get('reid') if isinstance(source,dict) else None
-        if reid is not None or 'visual_stamp_ns' in follow:
+        vlm=source.get('vlm') if isinstance(source,dict) else None
+        if vlm is not None or 'vlm_confirmation' in follow:
+            latest=follow.get('vlm_confirmation')
+            call=(follow.get('handle') or {}).get('call_id')
+            if not isinstance(vlm,dict) or not isinstance(latest,dict) or not call:
+                return None
+            if any((proof.get('call_id'),proof.get('target_identity'),proof.get('target_generation'))!=
+                   (call,identity,generation) for proof in (vlm,latest)):
+                return None
+            stamp=record['rgb'].get('stamp_ns')
+            pixels=record['rgb'].get('pixel_sha256')
+            if (not vlm.get('t2_request_binding') or not record.get('scene_binding') or
+                    vlm.get('scene_binding')!=record['scene_binding'] or
+                    type(stamp) is not int or vlm.get('rgb_stamp_ns')!=stamp or
+                    type(latest.get('rgb_stamp_ns')) is not int or not 0<stamp<=latest['rgb_stamp_ns'] or
+                    stamp==latest['rgb_stamp_ns'] and vlm!=latest or
+                    not pixels or vlm.get('rgb_pixel_sha256')!=pixels or
+                    candidates.get('association_status')!='complete'):
+                return None
+        elif reid is not None or 'visual_stamp_ns' in follow:
             stamp=record['rgb'].get('stamp_ns')
             accepted=follow.get('visual_stamp_ns')
             if (not isinstance(reid,dict) or not reid.get('call_id') or
@@ -1294,7 +1325,7 @@ class AgentSession:
         rolling=planning if (self.navigation.scope in ('live','manual') and
                              'rolling_horizon_m' in planning['reference']) else None
         waypoint_check=waypoint_occupancy_diagnostics(inputs,points,float(planning['safety_margin_m']),
-                                                      rolling_config=rolling)
+                                                      rolling_config=rolling, static_guide_cache=self._static_guide_cache)
         distinct=len({tuple(point) for point in points.tolist()})
         review_threshold=max(3,len(requirement.get('checkpoints',[]))+2)
         guidance = None
@@ -1537,6 +1568,7 @@ class AgentSession:
             frozen={}
         frozen.update(handle=copy.deepcopy(record['handle']),current=proven,
                       route_index=feedback.get('route_index'),route_visits=copy.deepcopy(feedback.get('route_visits') or []),
+                      route_map_bindings=copy.deepcopy(feedback.get('route_map_bindings')),
                       cancel_stamp_s=stamp,cancel_context=spatial_context(feedback),
                       cancel_environment_epoch=feedback.get('environment_epoch',0),
                       cancel_association_epoch=record['association_epoch'])
@@ -2032,8 +2064,8 @@ class AgentSession:
             return s
         if self.seating_active is not None:
             seating_viewpoint = 'observation_pose' in self.seating_active
-            from .seating import poll_updates
-            try:poll_updates(self)
+            from .seating import poll_navigation
+            try:poll_navigation(self)
             except (ValueError,KeyError,TypeError,OSError,EOFError) as error:
                 self.stop('needs_clarification','seating_update_unavailable')
                 self._save('seating_update_unavailable',dict(error_type=type(error).__name__))
@@ -2045,11 +2077,11 @@ class AgentSession:
                 try:
                     poll_selection(self)
                 except (ValueError,KeyError,TypeError,OSError,EOFError) as error:
-                    self.seating_pending=None
                     self.stop('needs_clarification','seating_selection_unavailable')
                     self._save('seating_selection_unavailable',dict(error_type=type(error).__name__))
                 return s
-            self.seating_pending=None
+            from .seating import cancel_selection
+            cancel_selection(self)
             if s['status']=='waiting_seating':
                 s.update(status='needs_clarification',reason='seating_navigation_context_lost')
         self._drain_manual_arrival_events()
@@ -2277,7 +2309,7 @@ class AgentSession:
             facts,proof = stage_evidence(self,stage)
             current['completion_evidence'] = facts
             if not facts['missing']:
-                self.presented_completion = self._offer_identity(stage,proof)
+                self.presented_completion = self._offer_identity(stage,proof,facts)
         current['recent_candidate_checks'] = copy.deepcopy(self.candidate_checks)
         current['requirements_registered'] = bool(goals)
         current['robot_context'] = robot_context(self.navigation)
@@ -2300,8 +2332,9 @@ class AgentSession:
                     selection['route'] = {k:selected['route'].get(k) for k in ('waypoints','final_yaw','waypoint_reason')}
             current['selected_goal'] = dict(goal_id=current['next_goal_id'],selection=selection,
                 allowed_orientation_sources=self.task_goals.orientation_sources(requirement,visual_adjustment=after_initial))
-            if requirement.get('stage_type') == 'seating' and requirement.get('table_id') and selection is None:
-                current['seating_start'] = dict(table_id=requirement['table_id'], stopped=self.observation_stop(now))
+            if (requirement.get('stage_type') == 'seating' and self.seating_active is None and
+                    self.seating_pending is None):
+                current['seating_start'] = dict(table_id=requirement.get('table_id'), stopped=self.observation_stop(now))
             if stage.get('route_attempts'):
                 current['selected_goal']['route_attempts'] = [dict(handle=item['handle'],
                     waypoints=item['route']['waypoints'],final_yaw=item['route']['final_yaw'],

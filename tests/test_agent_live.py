@@ -6,6 +6,7 @@ import tempfile
 import threading
 import unittest
 from types import SimpleNamespace
+from unittest.mock import Mock
 from runtime.command import CommandInbox
 from decision.agent.tools.navigation import NavigationSkill
 
@@ -20,6 +21,9 @@ class LiveIntentTests(unittest.TestCase):
         self.inbox.agent_owner=self.inbox.follow_observer=None
         self.inbox.direct_goal_owner=None
         self.inbox.direct_goal_revisions={}
+        self.inbox.serial_goal=None
+        self.inbox.retired_serial_goal_revisions={}
+        self.inbox.initial_goal=None
         self.inbox.live_goal_revisions={}
         self.inbox.operator_rearm_required=False
         self.inbox.operator_cancel_arm_revision=None
@@ -27,7 +31,7 @@ class LiveIntentTests(unittest.TestCase):
         self.inbox.pending=deque()
         self.inbox.route_preempted=False
         self.inbox.session=SimpleNamespace(status=lambda:dict(chassis=self.chassis),note_command=lambda *a:None)
-        self.inbox.safety=SimpleNamespace(command=lambda *a:self.sent.append(a))
+        self.inbox.safety=SimpleNamespace(command=Mock(side_effect=lambda *a, **_:self.sent.append(a)))
         self.inbox.agent_state=SimpleNamespace(snapshot=lambda:dict(control=self.control,received_age_s=.01))
         self.goal=dict(request_id='one',task_id='task',goal_revision=1,mode='mapped',frame_id='map',
                        target_reference='base_link',goal=[1.,2.,0.],map_snapshot_id='static')
@@ -42,6 +46,7 @@ class LiveIntentTests(unittest.TestCase):
     def test_serial_disconnect_retires_owned_goal_before_rearming(self):
         self.inbox.safety.serial_link_epoch = 1
         self.inbox.agent_live('goal', self.goal)
+        self.inbox.safety.command.assert_called_once_with('goal', self.goal, serial_link_epoch=1)
         self.assertEqual(self.inbox.drain(), [('goal', self.goal)])
         self.inbox.safety.serial_link_epoch = 2
         pending = self.inbox.drain()
@@ -52,6 +57,75 @@ class LiveIntentTests(unittest.TestCase):
         self.inbox.safety.serial_link_epoch = 3
         self.assertEqual(self.inbox.drain(), [])
         self.assertEqual(self.sent[-1], ('operator_cancel', {}))
+
+    def test_serial_disconnect_while_sending_does_not_relabel_plain_goal(self):
+        from runtime.safety import SafetyProcess
+
+        safety = SafetyProcess.__new__(SafetyProcess)
+        link = SimpleNamespace(value=1)
+        safety.chassis = SimpleNamespace(serial_link=link)
+        safety._send = Mock()
+        self.inbox.safety = safety
+        self.inbox.session.note_command = lambda *_: setattr(link, 'value', 3)
+        self.inbox.offer('goal', self.goal)
+        self.assertEqual(safety._send.call_args.args[0]['serial_link_epoch'], 1)
+        self.assertIsNone(self.inbox.direct_goal_owner)
+        items = self.inbox.drain()
+        self.assertEqual(items, [('goal', self.goal), ('operator_cancel', {
+            'target': {'task_id': 'task', 'goal_revision': 1}, 'follow_call': None})])
+        self.assertTrue(self.inbox.operator_rearm_required)
+        with self.assertRaisesRegex(ValueError, 'retired_serial_goal_revision'):
+            self.inbox.offer('goal', self.goal)
+
+    def test_retarget_preserves_serial_epoch_across_enqueue(self):
+        safety = self.inbox.safety
+        safety.serial_link_epoch = 1
+        self.inbox.agent_live('goal', self.goal)
+        self.control['request'] = copy.deepcopy(self.goal)
+        self.inbox.session.note_command = lambda *_: setattr(safety, 'serial_link_epoch', 3)
+        retarget = dict(self.goal, goal_revision=2, goal=[2., 3., 0.])
+        self.inbox.agent_live_retarget(dict(previous_revision=1, goal=retarget))
+        safety.command.assert_called_with('goal', retarget, serial_link_epoch=1)
+
+    def test_initial_goal_waits_for_first_link_and_retires_on_disconnect(self):
+        self.inbox.safety.serial_link_epoch = 0
+        self.inbox.queue_initial_goal(self.goal)
+        self.assertEqual(self.inbox.drain(), [])
+        self.assertEqual(self.sent, [])
+        self.inbox.safety.serial_link_epoch = 1
+        self.assertEqual(self.inbox.drain(), [('goal', self.goal)])
+        self.inbox.safety.command.assert_called_once_with('goal', self.goal, serial_link_epoch=1)
+        self.inbox.safety.serial_link_epoch = 3
+        self.assertEqual(self.inbox.drain(), [('operator_cancel', {
+            'target': {'task_id': 'task', 'goal_revision': 1}, 'follow_call': None})])
+        self.assertIsNone(self.inbox.serial_goal)
+
+    def test_deferred_initial_goal_is_not_admitted_after_first_link_disconnects(self):
+        self.inbox.safety.serial_link_epoch = 0
+        self.inbox.queue_initial_goal(self.goal)
+        self.inbox.safety.serial_link_epoch = 3
+        self.assertEqual(self.inbox.drain(), [])
+        self.assertEqual(self.sent, [])
+
+    def test_follow_packet_keeps_admission_epoch_if_status_read_races_reconnect(self):
+        import time
+        from runtime.safety import SafetyProcess
+
+        safety = SafetyProcess.__new__(SafetyProcess)
+        link = SimpleNamespace(value=1)
+        safety.chassis = SimpleNamespace(serial_link=link)
+        safety._send = Mock()
+        self.inbox.safety = safety
+        self.inbox.agent_owner = dict(kind='follow', live=True, request_id='one',
+            internal_task_id='task', internal_revision=0, arm_revision=1, heartbeat_mono=time.monotonic())
+        def chassis_status():
+            link.value = 3
+            return {'chassis': self.chassis}
+        self.inbox.session.status = chassis_status
+        self.assertTrue(self.inbox.follow_goal({'call_id': 'one'}, self.goal, packet={'data': 1}))
+        sent = safety._send.call_args.args[0]
+        self.assertEqual(sent['goal'], self.goal)
+        self.assertEqual(sent['serial_link_epoch'], 1)
 
     def test_goals_do_not_override_another_owner_or_unfinished_goal(self):
         self.control['request']=dict(request_id='manual')
@@ -175,6 +249,40 @@ class LiveRouteProgressTests(unittest.TestCase):
         self.assertEqual([v['map_binding']['association_generation'] for v in proof['route_visits']], [1, 2])
         self.assertEqual(validate_route_progress(progress.route, proof)['status'], 'met')
         self.assertEqual(validate_route_progress(progress.route, dict(proof, route_map_bindings=None))['status'], 'unproven')
+        from decision.agent.core.completion import navigation_facts
+        from decision.agent.core.route import route_attempt_evidence, visited_checkpoints
+        handle = dict(plan_revision=1, call_id='route')
+        proof['handle'] = handle
+        for visit in proof['route_visits']:
+            visit['handle'] = handle
+        points = progress.route['waypoints']
+        state = dict(row, clock_domain='runtime_live', map_binding=new_binding, source=proof['source'],
+                     stamp_s=10.8, origin_stamp_s=10.8, origin_pose=recovered['pose'], origin_frame_id='map',
+                     chassis_state='armed', chassis_status_fresh=True, stop_observation=True, stopped=True)
+        session = SimpleNamespace(navigation=SimpleNamespace(scope='live'), state=dict(revision=1),
+            catalog=SimpleNamespace(value=dict(frame_id='map')), skill=SimpleNamespace(record=dict(handle=handle,status='held')),
+            task_goals=SimpleNamespace(geometry=lambda *_: {}, checkpoint_met=lambda point, xy: point == xy))
+        selected = dict(handle=handle, route=progress.route, frame_id='map')
+        goal = dict(requirement=dict(kind='sequence', checkpoints=points))
+        facts = navigation_facts(session, goal, state, selected, [proof])
+        self.assertEqual(facts['status'], 'available', facts)
+        self.assertEqual(facts['checks']['sequence_checkpoint_progress']['confirmed_count'], 2)
+
+        # A withdrawal freezes visits in their original association. A later call
+        # can count them only if the runtime witnessed a transition to its map.
+        blockage = dict(handle=handle, reason='route_blocked', route_visits=proof['route_visits'][:1],
+                        route_map_bindings=proof['route_map_bindings'])
+        attempt = route_attempt_evidence(selected, state, [], blockage)
+        self.assertEqual(attempt['visits'], blockage['route_visits'])
+        replacement = dict(handle, call_id='replacement')
+        third = dict(new_binding, association_generation=3)
+        def confirmed(chain):
+            return visited_checkpoints([attempt], points, session.task_goals.checkpoint_met,
+                context=dict(context, map_binding=third), handle=replacement, route_map_bindings=chain)
+        self.assertEqual(confirmed([new_binding, third]), 1)
+        self.assertEqual(confirmed([third]), 0)
+        self.assertEqual(confirmed([dict(binding, map_id='other-map'), third]), 0)
+        self.assertEqual(confirmed([dict(binding, association_generation=4), third]), 0)
         from navigation.planning.inputs import request_status
         scene = SimpleNamespace(record=dict(clock_domain='runtime_live', session_id='s', generation=0,
                                             frame_id='odom', prior=new_binding))

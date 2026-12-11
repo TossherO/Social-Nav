@@ -32,10 +32,11 @@ class RollingTerminalClearanceTests(unittest.TestCase):
         occupancy = np.zeros(metadata['shape'], np.int8)
         occupancy[44, 100] = -1
         inputs = dict(global_grid=GridSnapshot(metadata, dict(occupancy=occupancy)), geometry=geometry)
+        cache = {}
 
         def terminal(start, goal):
             return waypoint_occupancy_diagnostics(
-                inputs, [start, goal], margin, rolling_config=planning)['waypoints'][-1]
+                inputs, [start, goal], margin, rolling_config=planning, static_guide_cache=cache)['waypoints'][-1]
 
         blocked = terminal([4.05, 4.05], [10.05, 4.05])
         self.assertEqual(blocked['static_cell'], 'free')
@@ -50,6 +51,20 @@ class RollingTerminalClearanceTests(unittest.TestCase):
         observed = terminal([4.05, 4.05], [10.05, 4.05])
         self.assertIsNone(observed['reason'])
         self.assertTrue(observed['rolling_guide']['current_local']['passable'])
+        from navigation.planning.costmap import build_costmap
+        with patch('navigation.planning.costmap.build_costmap', wraps=build_costmap) as build:
+            inputs['local_grid'].layers['occupancy'][44, 100] = -1
+            self.assertEqual(terminal([4.05, 4.05], [10.05, 4.05])['reason'], blocked['reason'])
+            self.assertEqual(build.call_count, 1)  # Current local grid only.
+            occupancy[44, 100] = 0
+            self.assertIsNone(terminal([4.05, 4.05], [10.05, 4.05])['reason'])
+            self.assertEqual(build.call_count, 2)
+            self.assertIsNone(terminal([4.05, 4.05], [10.05, 4.05])['reason'])
+            self.assertEqual(build.call_count, 2)
+            planning['safety_margin_m'] += .01
+            terminal([4.05, 4.05], [10.05, 4.05])
+            self.assertEqual(build.call_count, 3)
+            self.assertEqual(len(cache), 1)
 
 
 class RouteFeedback(ScriptedFeedback):

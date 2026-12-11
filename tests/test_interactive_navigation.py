@@ -106,6 +106,21 @@ class PlaybackTests(unittest.TestCase):
         self.assertFalse(ended['pause'] or ended['resume'])
         self.assertTrue(controls(dict(paused=True,review_available=True))['review'])
 
+    def test_terminal_chassis_error_takes_precedence_and_disables_arming(self):
+        from runtime.interactive import panel_controls, session_notice
+
+        reason = 'RuntimeError: Serial port is already in use or ownership cannot be verified'
+        status = dict(live=True, chassis=dict(state='unavailable', reason=reason, serial_owner_stopped=True))
+        for observation in ({}, dict(localization=dict(health=0, has_map_pose=True), prior=dict(valid=True))):
+            status['observation'] = observation
+            state, message, is_error = session_notice(status, selected=True)
+            self.assertEqual(state, 'chassis_serial_stopped')
+            self.assertIn(reason, message)
+            self.assertTrue(is_error)
+        controls = panel_controls(status, live=True, execute=True, preview_selected=False,
+                                  preview_ready=False, runtime_ready=True)
+        self.assertFalse(controls['arm'])
+
     def test_region_review_preserves_the_frozen_observation(self):
         from perception.environment.scene import SceneInputs
         from tests.navigation_fixtures import bundle

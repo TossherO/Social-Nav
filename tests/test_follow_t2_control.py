@@ -7,14 +7,18 @@ from types import SimpleNamespace
 
 import numpy as np
 
+from decision.agent.adapters.runtime import FollowAgentFrame, follow_observation
+from decision.agent.core.session import AgentSession
 from navigation.planning.footprint import VehicleGeometry
 from navigation.planning.inputs import load_config
+from runtime.command import AgentState
 from runtime.control import ControlLoop
 from runtime.decision import DecisionBuffer
 from runtime.follow import FollowRunner
 from runtime.follow_decision import FollowDecisionWorker
 from decision.vlm.t2.online import observation_options
 from tests.decision_fixtures import follow_client, observation
+from tests.test_local_follow_runtime import frame
 
 
 class ControlT2Tests(unittest.TestCase):
@@ -99,7 +103,114 @@ class ControlT2Tests(unittest.TestCase):
         self.drain(11.1)
         self.assertEqual(self.follow_states[-1]['status'],'running')
         self.assertEqual(self.follow_states[-1]['target_identity'],['tracker_session',7,'a'])
+        self.assertIsNone(self.follow_states[-1]['vlm_confirmation']['rgb_pixel_sha256'])
 
+    def test_vlm_completion_evidence_matches_only_the_accepted_associated_frame(self):
+        state=AgentState()
+        state.reserve_follow_observations(self.handle)
+        state.publish_follow(dict(status='starting',handle=self.handle))
+        self.control.commands.agent_state=state
+        def publish(_handle,scene,pixels,association,camera_info,**options):
+            state.offer_follow_frame(FollowAgentFrame(scene,pixels,association,self.geometry,camera_info,**options),_handle)
+        self.worker.publish_agent_frame=publish
+        def submit(stamp):
+            people,arrays,association,scene=frame(stamp)
+            self.control.follow.observe(scene)
+            self.control.scene=scene
+            state.publish_control(dict(stamp_s=stamp,clock_domain='synthetic'))
+            return self.worker.submit(people,arrays,scene=scene,image_metadata=None,association=association)
+        for i in range(11):
+            submit(round(10+i/10,1))
+        self.drain(11.)
+        snapshot=state.snapshot(with_image=True)
+        status=snapshot['follow']
+        self.assertEqual(status['status'],'running')
+        matched=SimpleNamespace(record=snapshot['observation'])
+        earlier=SimpleNamespace(observation=matched)
+        self.assertIsNotNone(AgentSession._observed_follow_target(earlier,status))
+        changed=copy.deepcopy(status)
+        changed['vlm_confirmation']['rgb_pixel_sha256']='different_pixels'
+        self.assertIsNone(AgentSession._observed_follow_target(SimpleNamespace(observation=matched),changed))
+        _,arrays,association,scene=frame(11.1)
+        newer=follow_observation(scene,arrays['rgb'],association,self.geometry,None)
+        self.assertIsNone(AgentSession._observed_follow_target(SimpleNamespace(observation=newer),status))
+
+        entered,release=threading.Event(),threading.Event()
+        infer=self.worker.inference
+        def blocked(request):
+            entered.set()
+            release.wait(3.)
+            return infer(request)
+        self.worker.inference=blocked
+        self.assertTrue(submit(11.1))
+        try:
+            self.assertTrue(entered.wait(3.))
+            during=state.snapshot(with_image=True)
+            self.assertEqual(during['observation']['scene_binding'],status['vlm_confirmation']['scene_binding'])
+        finally:
+            release.set()
+        self.drain(11.1)
+        after=state.snapshot(with_image=True)
+        self.assertEqual(after['observation']['scene_binding'],newer.record['scene_binding'])
+        matched=SimpleNamespace(record=after['observation'])
+        latest_status=after['follow']
+        self.assertIsNotNone(AgentSession._observed_follow_target(SimpleNamespace(observation=matched),latest_status))
+        self.assertIsNotNone(AgentSession._observed_follow_target(earlier,latest_status))
+
+        spoofed=SimpleNamespace(observation=SimpleNamespace(record=copy.deepcopy(after['observation'])))
+        spoofed.observation.record['rgb']['source']['vlm']=status['vlm_confirmation']
+        self.assertIsNone(AgentSession._observed_follow_target(spoofed,latest_status))
+        switched=dict(latest_status,target_identity=['tracker_session',7,'b'])
+        self.assertIsNone(AgentSession._observed_follow_target(earlier,switched))
+        self.assertIsNone(AgentSession._observed_follow_target(earlier,dict(latest_status,target_generation=8)))
+        restarted=dict(latest_status,handle=dict(self.handle,call_id='different_call'))
+        self.assertIsNone(AgentSession._observed_follow_target(earlier,restarted))
+
+        state.publish_follow(dict(status='stopped',handle=self.handle))
+        self.assertIsNone(state.snapshot()['follow_frame'])
+
+    def test_vlm_failure_preserves_response_and_only_submits_fresh_images(self):
+        self.feed(0,11)
+        self.drain(11.)
+        accepted=self.follow_states[-1]['vlm_confirmation']
+        successful_inference=self.worker.inference
+        calls=[]
+        def malformed(request):
+            calls.append(request.binding)
+            return dict(status='complete',raw_content='broken response',request_binding='not-this-request')
+        self.worker.inference=malformed
+        self.feed(11,12)
+        self.drain(11.1)
+        failure=self.events[-1][1]
+        self.assertEqual(failure['status'],'unavailable')
+        self.assertEqual(failure['reported_status'],'complete')
+        self.assertEqual(failure['result_request_binding'],'not-this-request')
+        self.assertEqual(failure['raw_content'],'broken response')
+        self.assertEqual(failure['reason'],'t2_inference_result_binding_invalid')
+        self.assertEqual(self.follow_states[-1]['vlm_confirmation'],accepted)
+
+        people,arrays,association,scene=observation(11.2)
+        association['image_input']['rgb_stamp_ns']=11_080_000_000
+        self.control.follow.observe(scene)
+        self.control.scene=scene
+        self.assertTrue(self.worker.submit(people,arrays,scene=scene,association=association,image_metadata=None))
+        self.drain(11.2)
+        self.assertEqual(len(calls),1)
+        self.assertIsNone(self.worker.snapshot()['error'])
+
+        def timeout(_request):
+            raise TimeoutError()
+        self.worker.inference=timeout
+        self.feed(13,14)
+        self.drain(11.3)
+        self.assertEqual(self.worker.snapshot()['last_vlm_error'],'t2_inference_TimeoutError')
+        self.assertEqual(self.follow_states[-1]['vlm_confirmation'],accepted)
+
+        self.worker.inference=successful_inference
+        self.feed(14,15)
+        self.drain(11.4)
+        self.assertIsNone(self.worker.snapshot()['last_vlm_error'])
+        self.assertGreater(self.follow_states[-1]['vlm_confirmation']['rgb_stamp_ns'],accepted['rgb_stamp_ns'])
 
     def test_waiting_owner_loss_stops_worker(self):
         self.control.commands.follow_owner_valid=lambda _:False

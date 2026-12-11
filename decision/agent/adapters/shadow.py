@@ -266,6 +266,7 @@ class RuntimeShadowNavigation:
                             'stopped' if cancelled else 'proposed' if matches else 'pending'), collision=False, goal=None,
                     follow_status=copy.deepcopy(follow) if follow_match else None,
                     execution_feedback=False, executable=False, proposal_cancelled=cancelled,
+                    seating_stop_since_s=value.get('seating_stop_since_s'),
                     localization_status='valid' if loc.get('health') == 0 else 'invalid',
                     environment_fault=p.get('environment_fault'),environment_epoch=p.get('environment_epoch',0),
                     input_stale=not self.connected or value.get('received_age_s') is None or value['received_age_s'] > 1., **spatial)

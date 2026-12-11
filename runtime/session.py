@@ -114,7 +114,7 @@ class InteractiveSession:
             self.command_generation += 1
             self.preview = None
 
-    def handle(self, kind, value):
+    def handle(self, kind, value, *, serial_link_epoch=None):
         if kind == 'record_goal_evidence':
             if (not self.live or self.commissioning is not None or self.planning_recorder is None
                     or not isinstance(value,dict) or set(value)!={'enabled'} or type(value['enabled']) is not bool):
@@ -180,7 +180,9 @@ class InteractiveSession:
             with self.lock:
                 if value['enabled'] and self.handoff_arm_inhibited:
                     raise ValueError('Destination floor handoff pending. Keep the chassis disarmed until the Agent allows manual arming.')
-                epoch = getattr(self.safety, 'serial_link_epoch', None)
+                epoch = serial_link_epoch
+                if epoch is None:
+                    epoch = getattr(self.safety, 'serial_link_epoch', None)
                 if value['enabled'] and type(epoch) is int:
                     chassis = self._chassis_status() or {}
                     if not (chassis.get('status_fresh') and chassis.get('serial_ready') and
@@ -430,6 +432,9 @@ class InteractiveSession:
         age = None if type(stamp) not in (int, float) else time.monotonic() - stamp
         chassis['status_age_s'] = age
         chassis['status_fresh'] = age is not None and 0 <= age <= .5
+        if chassis.get('serial_owner_stopped') is True:
+            chassis['status_fresh'] = False
+            return chassis
         epoch = getattr(self.safety, 'serial_link_epoch', None)
         if type(epoch) is int and (chassis.get('serial_link_epoch') != epoch or not chassis.get('serial_ready')):
             chassis.update(state='unavailable', reason='chassis_serial_reconnecting', status_fresh=False)
