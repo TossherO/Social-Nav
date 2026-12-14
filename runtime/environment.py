@@ -12,7 +12,8 @@ class LatestMapWorker:
         self.thread=threading.Thread(target=self._run,name='runtime-environment',daemon=True)
         self.thread.start()
 
-    def submit(self,observation,*,identity):
+    def submit(self,observation,*,identity,release=None):
+        """Own any input lease until publication, replacement or invalidation."""
         with self.condition:
             self._check()
             if self.stopping:raise RuntimeError('Map worker is closed')
@@ -20,8 +21,16 @@ class LatestMapWorker:
                 self._invalidate()
             self.identity=identity
             self.counts['submitted']+=1
-            if self.pending is not None:self.counts['replaced']+=1
-            self.pending=(self.token,observation);self.condition.notify_all()
+            if self.pending is not None:
+                self._drop_pending()
+                self.counts['replaced']+=1
+            self.pending=(self.token,observation,release);self.condition.notify_all()
+
+    def _drop_pending(self):
+        _, _, release = self.pending
+        self.pending = None
+        if release is not None:
+            release()
 
     def invalidate(self):
         with self.condition:
@@ -29,11 +38,13 @@ class LatestMapWorker:
 
     def _invalidate(self):
         self.token+=1;self.counts['invalidated']+=1
-        if self.pending is not None:self.counts['discarded']+=1
-        self.pending=None;self.result=None
+        if self.pending is not None:
+            self._drop_pending()
+            self.counts['discarded']+=1
+        self.result=None
         # Serialized with publication, so an older in-flight map cannot
         # restore geometry after a failed localization observation.
-        self.publish(None);self.condition.notify_all()
+        self.publish(None,None);self.condition.notify_all()
 
     def latest(self):
         with self.condition:
@@ -49,19 +60,25 @@ class LatestMapWorker:
                 with self.condition:
                     self.condition.wait_for(lambda:self.pending is not None or self.stopping)
                     if self.pending is None:return
-                    token,observation=self.pending;self.pending=None;self.active=True
-                if token!=processed_token:self.reset();processed_token=token
-                result=self.process(observation)
+                    token,observation,release=self.pending;self.pending=None;self.active=True
+                try:
+                    if token!=processed_token:self.reset();processed_token=token
+                    result=self.process(observation)
+                    with self.condition:
+                        if token==self.token:
+                            self.publish(result,observation)
+                            self.result=result
+                            if result is not None:self.counts['published']+=1
+                        else:self.counts['discarded']+=1
+                finally:
+                    del observation
+                    if release is not None:release()
                 with self.condition:
-                    if token==self.token:
-                        self.publish(result)
-                        self.result=result
-                        if result is not None:self.counts['published']+=1
-                    else:self.counts['discarded']+=1
                     self.active=False;self.condition.notify_all()
         except Exception as error:
             with self.condition:
                 self.error=type(error).__name__+': '+str(error)
+                if self.pending is not None:self._drop_pending()
                 self.active=False;self.condition.notify_all()
 
     def flush(self,timeout=50.):

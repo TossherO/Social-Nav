@@ -121,7 +121,7 @@
         "path": "decision/vlm", "status": "partial_online", "config": "decision/vlm/configs/project.json",
         "entry": "python -m decision.vlm.annotation --help",
         "runtime_adapter": {
-          "inputs": "decision/vlm/observations.py", "acceptance": "decision/vlm/navigation.py",
+          "inputs": "decision/vlm/observations.py", "acceptance": "decision/vlm/t1/online.py",
           "recorder": "runtime/decision.py", "record_option": "--record-decision-inputs",
           "image_preparation": "decision/vlm/image_inputs.py", "image_preparation_default": false,
           "verification_scope": "bounded_real_saved_observation_rendering_and_cpu_interface_tests",

@@ -1,4 +1,4 @@
-"""Render two recorded evaluations without rerunning either version."""
+"""Render two saved simulations without rerunning either version."""
 
 import json
 from pathlib import Path
@@ -6,20 +6,6 @@ from pathlib import Path
 import numpy as np
 
 from .near_simulation import FIELDS as SIMULATION_FIELDS
-from .replay_bags import FIELDS as BAG_FIELDS
-
-
-RECORDED_FIELDS = (
-    ('共同支持的控制周期', 'ticks'),
-    ('终点相对起点的位移（m）', 'displacement_m'),
-    ('最近跟踪圆的观测间距（m）', 'track_gap_m'),
-    ('前进指令归零帧', 'command_zero_ticks'),
-    ('最大反馈速度跳变（m/s 每 0.1 s）', 'max_step_mps'),
-    ('实际速度候选', 'velocity_candidates'),
-    ('实际速度评估帧', 'evaluated_ticks'),
-    ('进入速度评估前退出帧', 'early_exit_ticks'),
-    ('实际速度评估 P95（ms）', 'evaluated_p95_ms'),
-)
 
 
 def load(directory):
@@ -30,101 +16,34 @@ def load(directory):
     return dataset
 
 
-def recorded_statistics(frames):
-    rows = [frame['result'] for frame in frames]
-    gaps = [person['observation_gap_m'] for frame in frames for person in frame['people']]
-    evaluated = [row['ms'] for row in rows if row['candidates']]
-    speed = [row['velocity'][0] for row in rows]
-    poses = [row['pose'][:2] for row in rows]
-    return dict(
-        ticks=len(rows), displacement_m=float(np.linalg.norm(np.subtract(poses[-1], poses[0]))),
-        track_gap_m=min(gaps, default=None),
-        command_zero_ticks=sum(abs(row['command'][0]) <= .03 for row in rows),
-        max_step_mps=float(np.max(np.abs(np.diff(speed)), initial=0.)),
-        velocity_candidates=sum(row['candidates'] for row in rows),
-        evaluated_ticks=len(evaluated), early_exit_ticks=len(rows) - len(evaluated),
-        evaluated_p95_ms=float(np.percentile(evaluated, 95)) if evaluated else None,
-    )
-
-
 def matching(old, new, fields):
     for field in fields:
         if old[field] != new[field]:
             raise ValueError(f'Paired evidence differs in {field}')
 
 
-def frame_pairs(old, new, kind):
-    if kind != 'simulation':
-        if kind == 'bag' and len(old) != len(new):
-            raise ValueError('Fixed-feedback traces cover different observations')
-        if not old or not new:
-            raise ValueError('Recorded traces have no common observations')
-        fields = ('t', 'scene_binding', 'packet_binding', 'source_stamp_s', 'scene_stamp_s')
-        fields += ('source_sequence', 'reference_binding') if kind == 'bag' else ('recorded_pose',)
-        for left, right in zip(old, new):
-            matching(left, right, fields)
-        old, new = old[:len(new)], new[:len(old)]
+def frame_pairs(old, new):
     joined = {}
-    side_fields = ('result', 'observation') if kind == 'simulation' else ('result',)
     for label, frames in (('baseline', old), ('updated', new)):
         for frame in frames:
             primary = joined.setdefault(frame['t'], {key: value for key, value in frame.items()
-                                                     if key not in side_fields})
+                                                     if key not in ('result', 'observation')})
             sample = dict(frame['result'])
             if frame['people'] != primary['people']:
                 sample['people'] = frame['people']
-            if kind == 'simulation' and 'observation' in frame:
+            if 'observation' in frame:
                 sample['observation'] = frame['observation']
             primary[label] = sample
     return [joined[stamp] for stamp in sorted(joined)]
 
 
 def pair(old, new):
-    kind = new['kind']
-    matching(old, new, ('kind', 'footprint'))
+    matching(old, new, ('kind', 'footprint', 'fixture', 'group'))
+    frames = frame_pairs(old['frames'], new['frames'])
     left, right = old['audit'], new['audit']
-    frames = frame_pairs(old['frames'], new['frames'], kind)
-    audit = dict(baseline=left, updated=right)
-    overview = None
-    if kind == 'simulation':
-        matching(old, new, ('fixture',))
-        fields, old_metrics, new_metrics = SIMULATION_FIELDS, left, right
-    elif kind == 'bag':
-        matching(left, right, ('bag_fingerprint', 'map_layers_sha256', 'cycles_sha256', 'control_sha256'))
-        fields, old_metrics, new_metrics = BAG_FIELDS, left, right
-        audit['velocity_changed_cycles'] = sum(
-            not np.allclose(frame['baseline']['velocity'], frame['updated']['velocity'], atol=1e-7, rtol=0.)
-            for frame in frames)
-        checked = [frame for frame in frames
-                   if all(frame[side].get('safety_velocity') is not None for side in ('baseline', 'updated'))]
-        audit['comparable_safety_velocity_cycles'] = len(checked)
-        audit['safety_velocity_changed_cycles'] = sum(
-            not np.allclose(frame['baseline']['safety_velocity'], frame['updated']['safety_velocity'],
-                            atol=1e-7, rtol=0.) for frame in checked)
-    else:
-        matching(left, right, ('goal', 'start_t', 'start_pose', 'start_velocity', 'bag_fingerprint',
-                                'cycles_sha256', 'control_sha256', 'map_layers_sha256',
-                                'execution_motion_profile_sha256'))
-        common = len(frames)
-        old_metrics = recorded_statistics(old['frames'][:common])
-        new_metrics = recorded_statistics(new['frames'][:common])
-        fields = RECORDED_FIELDS
-        audit.update(shared_ticks=common, shared_end_bag_s=frames[-1]['t'])
-        overview = f'共同有效范围为 {common} 个控制周期，截止录包时间 {frames[-1]["t"]:.2f} s。'
-    metrics = [dict(label=label, baseline=old_metrics.get(key), updated=new_metrics.get(key))
-               for label, key in fields]
-    return {**new, 'frames': frames, 'audit': audit, 'metrics': metrics, 'overview': overview}
-
-
-def input_paths(audit, root):
-    located = dict(audit)
-    for field in ('bag', 'static_map', 'map_path', 'execution_motion_profile'):
-        if not located.get(field):
-            continue
-        path = Path(located[field])
-        if path.is_relative_to(root):
-            located[field] = path.relative_to(root).as_posix()
-    return located
+    metrics = [dict(label=label, baseline=left.get(key), updated=right.get(key))
+               for label, key in SIMULATION_FIELDS]
+    return {**new, 'frames': frames, 'audit': dict(baseline=left, updated=right), 'metrics': metrics}
 
 
 def count(cases, side):
@@ -150,25 +69,19 @@ def compare(before, after, out):
     old, new = baseline['metadata'], updated['metadata']
     matching(old, new, ('duration_s', 'control_dt_s', 'truth_dt_s', 'pose_library_sha256', 'profile_sha256'))
     matching(old['source_sha256'], new['source_sha256'],
-             tuple(name for name in old['source_sha256'] if name.startswith('evaluation/')
-                   and name != 'evaluation/__main__.py'))
+             ('evaluation/simulate.py', 'evaluation/near_simulation.py'))
+    matching(old, new, ('simulated_sensors',))
+    for dataset in (baseline, updated):
+        scenarios = dataset['scenarios']
+        if not scenarios or len({case['id'] for case in scenarios}) != len(scenarios):
+            raise ValueError('A nonempty set of unique scenarios is required')
+        if any(case['kind'] != 'simulation' or case['group'] not in ('representative', 'regression')
+               or not case['frames'] for case in scenarios):
+            raise ValueError('Only completed simulation traces can be compared')
     previous = {case['id']: case for case in baseline['scenarios']}
-    current = {case['id']: case for case in updated['scenarios']}
-    if any(case['kind'] == 'simulation' for scenarios in (previous, current) for case in scenarios.values()):
-        missing = object()
-        if old.get('simulated_sensors', missing) != new.get('simulated_sensors', missing):
-            raise ValueError('Paired evidence differs in simulated_sensors')
-    if previous.keys() != {case['id'] for case in current.values() if case.get('group') != 'comfort'}:
-        raise ValueError('Before and after must contain matching base scenarios')
-    cases = []
-    for case in current.values():
-        counterpart = previous[case['id'].split('@', 1)[0]]
-        compared = pair(counterpart, case)
-        for side, metadata in (('baseline', old), ('updated', new)):
-            compared['audit'][side] = input_paths(compared['audit'][side], Path(metadata['source_root']))
-        if case.get('group') == 'comfort':
-            compared['source'] += ' 改造前沿用冻结版本配置，改造后使用场景所列舒适度。'
-        cases.append(compared)
+    if previous.keys() != {case['id'] for case in updated['scenarios']}:
+        raise ValueError('Before and after must contain matching scenarios')
+    cases = [pair(previous[case['id']], case) for case in updated['scenarios']]
     aggregates = {
         group: {side: count([case for case in cases if case.get('group') == group], side)
                 for side in ('baseline', 'updated')}
@@ -176,22 +89,12 @@ def compare(before, after, out):
     }
     for case in cases:
         group = case.get('group')
-        if group in aggregates:
-            left, right = (aggregates[group][side] for side in ('baseline', 'updated'))
-            scope = '开发回归' if group == 'regression' else '代表场景'
-            case['overview'] = (f'{scope}共 {left["cases"]} 例。到达 {left["arrivals"]} → {right["arrivals"]} 例，'
-                                f'人车身体接触 {left["body_contacts"]} → {right["body_contacts"]} 例，'
-                                f'墙体接触 {left["wall_contacts"]} → {right["wall_contacts"]} 例。')
-        if group == 'comfort':
-            related = sorted((item for item in cases if item.get('group') == group
-                              and item['audit']['updated']['scenario'] == case['audit']['updated']['scenario']),
-                             key=lambda item: item['comfort'])
-            case['overview'] = '；'.join(
-                f'舒适度 {item["comfort"]:g}，人车净距 {item["audit"]["updated"]["min_person_gap_m"]:.2f} m，'
-                f'沿任务方向前进 {item["audit"]["updated"]["forward_progress_m"]:.2f} m'
-                for item in related) + '。'
-    groups = {'representative': 0, 'comfort': 1, 'recorded': 2, 'bag': 3, 'regression': 4}
-    cases.sort(key=lambda case: groups[case.get('group', case['kind'])])
+        left, right = (aggregates[group][side] for side in ('baseline', 'updated'))
+        scope = '开发回归' if group == 'regression' else '代表场景'
+        case['overview'] = (f'{scope}共 {left["cases"]} 例。到达 {left["arrivals"]} → {right["arrivals"]} 例，'
+                            f'人车身体接触 {left["body_contacts"]} → {right["body_contacts"]} 例，'
+                            f'墙体接触 {left["wall_contacts"]} → {right["wall_contacts"]} 例。')
+    cases.sort(key=lambda case: case['group'] == 'regression')
     encoded = json.dumps(cases, ensure_ascii=False, separators=(',', ':'), allow_nan=False).replace('<', r'\u003c')
     template = Path(__file__).with_name('timeline.html').read_text(encoding='utf-8')
     out.mkdir(parents=True, exist_ok=True)
@@ -206,7 +109,6 @@ def compare(before, after, out):
             timings='控制周期在逻辑时间内为 0.1 s。后台参考和安全指令按下一逻辑周期交付。'
                     '候选统计分开记录有实际速度评估的周期与提前退出的周期。'
                     '耗时以 CPU 墙钟计，各阶段分位数分别统计。',
-            recorded='固定反馈重算使用当时保存的栅格、目标与参考。半闭环对比限双方都在原位姿证据范围的周期。',
         ),
         scenarios=[{key: value for key, value in case.items() if key != 'frames'} for case in cases],
     )

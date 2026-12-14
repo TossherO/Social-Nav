@@ -22,9 +22,14 @@ def distribution(values):
 
 def map_and_goal_timings(trace, input_ready=None):
     first_control = {}
+    control_ages = []
+    previous = None
+    consecutive = max_consecutive = reused = missing = 0
     goals = {}
     first_reference = {}
-    publications = []
+    publications = skipped = 0
+    first_publication = last_publication = None
+    reid_ms, applied_ms = [], []
     queued = {}
     waits = []
     input_to_publish = []
@@ -45,15 +50,34 @@ def map_and_goal_timings(trace, input_ready=None):
             if 'map_thread_cpu_ms' in row:
                 stages['map_thread_cpu_ms'].append(row['map_thread_cpu_ms'])
         elif event == 'map_safety_sent':
-            publications.append(row)
+            if not publications:
+                first_publication = row['monotonic_s']
+            last_publication = row['monotonic_s']
+            publications += 1
             if input_ready is not None and stamp in input_ready:
                 input_to_publish.append(1000 * (row['monotonic_s'] - input_ready[stamp]))
+        elif event == 't2_reid_stable_skipped':
+            skipped += 1
+        elif event == 't2_reid_done':
+            reid_ms.append(1000 * row['elapsed_s'])
+        elif event == 't2_result_applied' and row.get('accepted') and stamp is not None:
+            applied_ms.append(1000 * (row['apply_stamp_s'] - stamp))
         elif event == 'control_cycle':
             for field in ('controller_wall_ms','controller_thread_cpu_ms'):
                 if field in row:stages[field].append(row[field])
             has_goal_trace |= 'goal_key' in row
-            if row.get('scene_binding') is not None:
-                first_control.setdefault(row['scene_binding'], 1000 * (row['now'] - stamp))
+            scene = row.get('scene_binding')
+            if scene is not None and stamp is not None:
+                age = 1000 * (row['now'] - stamp)
+                first_control.setdefault(scene, age)
+                control_ages.append(age)
+                reused += int(scene == previous)
+                consecutive = consecutive + 1 if scene == previous else 1
+                max_consecutive = max(max_consecutive, consecutive)
+                previous = scene
+            else:
+                missing += 1
+                previous = None
             if row.get('goal_key') is not None:
                 goal = (row['reference_epoch'], *row['goal_key'])
                 goals.setdefault(goal, row['goal_checked_mono'])
@@ -62,15 +86,18 @@ def map_and_goal_timings(trace, input_ready=None):
                 if key in goals:
                     first_reference.setdefault(key, 1000 * (row['reference_checked_mono'] - goals[key]))
     hz = None
-    if len(publications) > 1:
-        elapsed = publications[-1]['monotonic_s'] - publications[0]['monotonic_s']
-        if elapsed > 0:
-            hz = (len(publications) - 1) / elapsed
-    return dict(published_maps=len(publications), published_maps_per_wall_s=hz,
+    if publications > 1 and last_publication > first_publication:
+        hz = (publications - 1) / (last_publication - first_publication)
+    return dict(published_maps=publications, published_maps_per_wall_s=hz,
+                t2_reid_stable_skipped=skipped, t2_reid_worker_ms=distribution(reid_ms),
+                t2_accepted_source_age_ms=distribution(applied_ms),
                 has_goal_use_trace=has_goal_trace,
                 input_ready_to_map_sent_ms=distribution(input_to_publish),
                 submit_to_map_start_ms=distribution(waits),
                 map_source_to_first_control_ms=distribution(list(first_control.values())),
+                control_map_age_ms=distribution(control_ages),
+                control_map_reuse=dict(repeated_cycles=reused, maximum_consecutive_uses=max_consecutive,
+                                       no_map_cycles=missing),
                 observed_goal_revisions=len(goals),
                 goal_to_first_available_reference_ms=distribution(list(first_reference.values())),
                 host_stage_timings_ms={name:distribution(values) for name,values in stages.items()})
@@ -129,8 +156,13 @@ def summarize(directory):
     report['reference_timings_ms'] = {k: distribution(v) for k, v in sorted(times.items())}
     report['run_counts'] = summary['counts']
     report['map_scheduling'] = summary.get('map_scheduling')
-    report['trace_loss'] = {name: json.loads((directory / (name + '.summary.json')).read_text())['dropped']
-                            for name in ('timing', 'timing_input')}
+    traces = {name: json.loads((directory / (name + '.summary.json')).read_text())
+              for name in ('timing', 'timing_input')}
+    report['trace_loss'] = {name: row['dropped'] for name, row in traces.items()}
+    report['trace_peak_queued'] = {name: row.get('peak_queued') for name, row in traces.items()}
+    metrics = summary.get('metrics') or {}
+    report['process_resources'] = dict(main=metrics.get('process'), detector=metrics.get('detector_process'),
+                                       input=(summary.get('source_metrics') or {}).get('process'))
     if (directory / 'people.jsonl').is_file():
         detection = defaultdict(list)
         for row in rows(directory, 'people'):

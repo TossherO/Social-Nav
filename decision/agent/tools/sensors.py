@@ -1,5 +1,6 @@
 """Configured sensor geometry and causal pinhole field of view for the Agent."""
 import math
+from functools import lru_cache
 from pathlib import Path
 import numpy as np
 import yaml
@@ -7,18 +8,24 @@ import yaml
 ROOT = Path(__file__).resolve().parents[3]
 
 
+@lru_cache(maxsize=3)
+def _calibration(text):
+    """Key by file contents so replacing a calibration takes effect on the next frame."""
+    return yaml.safe_load(text)
+
+
 def sensor_context(geometry, camera_info=None, *, rgb_shape=None, rgb_frame=None, rgb_stamp=None, rgb_stamp_ns=None):
     result = dict(status='unavailable', reason='vehicle_geometry_unavailable', reference='base_link')
     if geometry is None or geometry.assumed:
         return result
-    vehicle = yaml.safe_load((ROOT/'configs/wheelchair_vehicle.yaml').read_text())
+    vehicle = _calibration((ROOT/'configs/wheelchair_vehicle.yaml').read_text())
     if not isinstance(geometry.source,dict) or geometry.source.get('vehicle_id') != vehicle.get('vehicle_id'):
         return dict(status='unavailable',reason='sensor_calibration_vehicle_identity_mismatch',reference='base_link')
     base_lidar = np.asarray(geometry.base_from_lidar, dtype=float)
     if base_lidar.shape != (4, 4) or not np.isfinite(base_lidar).all():
         return result
-    camera = yaml.safe_load((ROOT/'perception/sensors/calibration/front_camera_lidar.yaml').read_text())
-    imu = yaml.safe_load((ROOT/'perception/sensors/calibration/lidar_imu.yaml').read_text())
+    camera = _calibration((ROOT/'perception/sensors/calibration/front_camera_lidar.yaml').read_text())
+    imu = _calibration((ROOT/'perception/sensors/calibration/lidar_imu.yaml').read_text())
     lidar_camera = np.asarray(camera['camera_optical_to_lidar']['matrix'], dtype=float)
     imu_lidar = np.eye(4)
     imu_lidar[:3,:3] = np.asarray(imu['mapping']['extrinsic_R'],dtype=float).reshape(3,3)

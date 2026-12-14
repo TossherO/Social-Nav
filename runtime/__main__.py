@@ -1,6 +1,6 @@
 """Direct perception/navigation; shadow by default, explicitly armed live tests optional."""
 import argparse
-from collections import Counter, deque
+from collections import Counter
 from contextlib import ExitStack
 import json
 import os
@@ -17,6 +17,7 @@ import yaml
 
 from .transport import Connection,frame_ref
 from .metrics import Metrics
+from .config import add_agent_options, resolve_agent_options, runtime_settings
 
 ROOT=Path(__file__).resolve().parents[1]
 
@@ -49,20 +50,11 @@ def parser():
                    help='Semantic region ID where new obstacles use ordinary retention only')
     p.add_argument('--goal-frame',default='odom');p.add_argument('--coverage');p.add_argument('--record-views',action='store_true')
     p.add_argument('--record-planning',action='store_true',help='Bounded asynchronous planning evidence: 2 Hz maps plus footprint/ground/budget failure snapshots; preserves normal map scheduling')
-    p.add_argument('--trace-timing',action='store_true',help='Bounded scalar timing events, flushed at shutdown; no map/image recording or scheduling change')
+    p.add_argument('--trace-timing',action='store_true',help='Stream timing events in background batches, without maps or images')
     p.add_argument('--replay-live-scheduling', action='store_true',
                    help='Use live detector and map scheduling on a 1x localization bag, including Agent observations')
     p.add_argument('--record-decision-inputs',action='store_true',help='Optional VLM worker: prepare YOLO associations and freeze causal three-frame task windows; no VLM request')
-    p.add_argument('--record-t2-requests',action='store_true',help='Save actual T2 requests and results locally, including RGB images')
-    p.add_argument('--agent-observations',action='store_true',help='Bounded optional Agent RGB/scene outlet; no YOLO, API or chassis output')
-    p.add_argument('--agent-follow-candidates',action='store_true',help='Enable optional continuous T2 follow input and candidate preparation')
-    p.add_argument('--t2-backend',choices=('dspark','hosted','reid'),help='Explicit T2 decision backend; otherwise use the local override or dspark')
-    p.add_argument('--t2-reid-weights',help='Local OSNet .onnx (OpenCV CPU) or .engine (TensorRT CUDA) for reid T2')
-    p.add_argument('--t2-jpeg-quality',type=int,help='Optional T2 JPEG image quality (1..95)')
-    p.add_argument('--t2-raw-rgb',action='store_true',help='Experimental nonexecuting T2 without 2D detection or association')
-    p.add_argument('--agent-seating',action='store_true',help='Enable stopped RGB/BEV pose proposals for T3')
-    p.add_argument('--agent-execution',action='store_true',help='Allow owned Agent goal intents through the existing safety path; requires manual arming')
-    p.add_argument('--handoff-arm-token',help=argparse.SUPPRESS)
+    add_agent_options(p)
     p.add_argument('--runtime-config',default=str(ROOT/'configs/runtime.yaml'))
     p.add_argument('--environment-update-hz',type=float,help='Override the environment update rate without changing observation age limits')
     p.add_argument('--environment-window-m',type=float,help='Override the square local environment window in metres')
@@ -76,32 +68,14 @@ def parser():
     p.add_argument('--shadow-fixed-distance',type=float,
                    help='Hold one recorded-route goal this many metres ahead per shadow activation')
     p.add_argument('--vehicle-profile',help='Explicit measured vehicle geometry, limits and protocol')
-    p.add_argument('--test-person-extraction',action='store_true',
-                   help='Bag only: accept all confidence scores for tracked person point extraction')
     p.add_argument('--execute',action='store_true',help='Enable supervised live hardware output; separate operator arming required')
     p.add_argument('--chassis-port',help='Exclusive serial device, only with --execute')
     p.add_argument('--commissioning-request',help='Frozen live velocity test plan; uses existing hardware arming and safety')
-    p.add_argument('--commands',help='Explicit timed goal/cancel/override list for causal shadow replay')
     p.add_argument('--route',help='Source-bound recorded demonstration route JSON; bag shadow replay only')
     p.add_argument('--route-floor',help='Explicit floor selection within --route; never inferred from the elevator')
-    p.add_argument('--record-scans','--record-environment-scans',action='store_true',default=None)
+    p.add_argument('--record-scans',action='store_true',default=None)
     p.add_argument('--no-record-scans',action='store_false',dest='record_scans')
     return p
-
-
-def load_command_schedule(path):
-    if path is None:
-        return deque()
-    entries = json.loads(Path(path).read_text())
-    if not isinstance(entries, list):
-        raise ValueError('Command schedule must be a list')
-    for entry in entries:
-        if not isinstance(entry, dict) or set(entry) != {'offset_s', 'kind', 'value'}:
-            raise ValueError('Command schedule requires offset_s, kind and value')
-        offset = entry['offset_s']
-        if type(offset) not in (int, float) or not np.isfinite(offset) or offset < 0:
-            raise ValueError('Scheduled offset_s must be finite and nonnegative')
-    return deque(sorted(entries, key=lambda entry: entry['offset_s']))
 
 
 def _runtime_inputs(args):
@@ -126,35 +100,13 @@ def _runtime_inputs(args):
             raise ValueError('Commissioning requires --live --execute --interactive-session --mode localization, --map, --static-map and a confirmed --pose')
         if not args.motion_config or args.motion_profile is not None:
             raise ValueError('Commissioning requires a frozen --motion-config without --motion-profile')
-        if (args.goal is not None or args.commands or args.route or args.agent_observations or args.agent_execution or
+        if (args.goal is not None or args.route or args.agent_observations or args.agent_execution or
                 args.agent_follow_candidates or args.agent_seating or args.source_run):
             raise ValueError('Commissioning is a dedicated fixed-map velocity test session')
-    if args.agent_execution and not (args.execute and args.agent_observations):
-        raise ValueError('--agent-execution requires --execute and --agent-observations')
-    if args.handoff_arm_token is not None and not (args.handoff_arm_token and args.live and args.agent_execution):
-        raise ValueError('--handoff-arm-token requires live Agent execution')
-    if args.agent_follow_candidates and not args.agent_observations:
-        raise ValueError('--agent-follow-candidates requires --agent-observations and RGB input')
-    if args.t2_backend and not args.agent_follow_candidates:
-        raise ValueError('--t2-backend requires --agent-follow-candidates')
-    if args.t2_reid_weights is not None and not args.agent_follow_candidates:
-        raise ValueError('--t2-reid-weights requires --agent-follow-candidates')
-    if args.t2_raw_rgb and (not args.agent_follow_candidates or args.execute or args.agent_execution):
-        raise ValueError('--t2-raw-rgb requires follow candidates and nonexecuting observation')
-    if args.t2_jpeg_quality is not None and (not args.agent_follow_candidates or not 1<=args.t2_jpeg_quality<=95):
-        raise ValueError('--t2-jpeg-quality requires --agent-follow-candidates and quality in 1..95')
-    if args.record_t2_requests and not args.agent_follow_candidates:
-        raise ValueError('--record-t2-requests requires --agent-follow-candidates')
-    if args.agent_follow_candidates:
-        from decision.vlm.t2.hosted import follow_settings
-        args.t2_backend,args.t2_reid_weights=follow_settings(args.t2_backend,weights=args.t2_reid_weights,
-                                                            raw_rgb=args.t2_raw_rgb)
-    if args.agent_seating and (not args.agent_observations or not args.live):
-        raise ValueError('--agent-seating requires live agent observations with RGB')
+    resolve_agent_options(args)
     if args.chassis_port and not args.execute:raise ValueError('--chassis-port requires --execute')
     if args.gpu is not None:os.environ['CUDA_VISIBLE_DEVICES']=str(args.gpu)
     os.environ.setdefault('OMP_NUM_THREADS','2');os.environ.setdefault('OPENBLAS_NUM_THREADS','1')
-    from .config import runtime_settings
     from perception.mapping_localization.configuration import algorithm_config,DEFAULT_CALIBRATION,replay_start
     from perception.sensors.clock_session import check_time_calibration
     source=Path(args.source_run).resolve() if args.source_run else None
@@ -171,8 +123,8 @@ def _runtime_inputs(args):
     if args.live and args.bag:raise ValueError('Select either bag or live input')
     if args.pause_at is not None and (not args.interactive_session or args.live or not np.isfinite(args.pause_at) or args.pause_at<0):
         raise ValueError('--pause-at requires an interactive bag and a finite nonnegative offset')
-    if args.interactive_session and (args.route or args.commands):
-        raise ValueError('Interactive goals cannot share a recorded route or scheduled commands')
+    if args.interactive_session and args.route:
+        raise ValueError('Interactive goals cannot share a recorded route')
     if args.bag_shadow and (args.live or args.execute or not args.interactive_session or
                             mode!='localization' or not args.static_map or args.goal is not None):
         raise ValueError('--bag-shadow requires an interactive fixed-map bag without hardware output or an initial goal')
@@ -182,8 +134,8 @@ def _runtime_inputs(args):
             not np.isfinite(args.shadow_fixed_distance) or args.shadow_fixed_distance <= 0):
         raise ValueError('--shadow-fixed-distance requires --bag-shadow and a positive finite distance')
     if not args.live and not args.bag and not run.get('bag'):raise ValueError('Select --bag, --live or a source run with an original bag')
-    if args.route and (args.live or not args.route_floor or args.goal is not None or args.commands):
-        raise ValueError('--route needs a bag and --route-floor, without --goal or --commands')
+    if args.route and (args.live or not args.route_floor or args.goal is not None):
+        raise ValueError('--route needs a bag and --route-floor, without --goal')
     if args.route and mode!='localization':raise ValueError('Recorded mixed-route replay needs --mode localization')
     if args.route_floor and not args.route:raise ValueError('--route-floor requires --route')
     bag=None if args.live else Path(args.bag or run['bag']).expanduser().resolve()
@@ -206,10 +158,6 @@ def _runtime_inputs(args):
     settings=runtime_settings(args.runtime_config)
     from perception.environment.layers import load_config as environment_config
     env_config=environment_config()
-    if args.test_person_extraction:
-        if bag is None or args.live:
-            raise ValueError('--test-person-extraction requires bag playback')
-        env_config['dynamic']['min_score']=0.
     if args.environment_update_hz is not None:env_config['update_hz']=args.environment_update_hz
     if args.environment_window_m is not None:
         if args.environment_window_m<2*env_config['ground_fit_radius_m'] or args.environment_window_m/env_config['resolution']>600:
@@ -269,7 +217,6 @@ def main():
 def _run(args, resources, handles):
     source, mode, bag, config, settings, env_config, timing = _runtime_inputs(args)
     is_commissioning = args.commissioning_request is not None
-    schedule = load_command_schedule(args.commands)
     from .static_map import load_static_map
     from perception.mapping_localization.surveyed_slope import bind_surveyed_slopes
     asset=load_static_map(args.static_map,args.catalog,ramp_regions=args.ramp_regions,
@@ -334,6 +281,7 @@ def _run(args, resources, handles):
     clock_domain='runtime_live' if args.live else 'runtime_bag'
     output=Path(args.output).resolve();output.mkdir(parents=True,exist_ok=False)
     metrics=Metrics(trace_path=output/'timing.jsonl' if args.trace_timing else None);startup=time.perf_counter();device=torch.device('cuda:0')
+    handles.callback(metrics.write_trace)
     warm_polygon_status()
     det_cfg=detection_config()
     has_ramps=asset is not None and bool(asset.ramp_polygons)
@@ -461,15 +409,14 @@ def _run(args, resources, handles):
                                   bound_candidates=bound_candidates,reid_observation=reid_observation,
                                   vlm_observation=vlm_observation,metrics=metrics)
             commands.agent_state.offer_follow_frame(frame,handle)
-        reid_options=dict(reid_weights=args.t2_reid_weights,reid_device=device) if args.t2_backend=='reid' else {}
         follow_decision = resources['follow_decision'] = FollowDecisionWorker(observation_options,metrics=metrics,image_policy=det_cfg['image_association'],
                                              camera_calibration=args.camera_calibration,publish_agent_frame=publish_agent_frame,
                                              backend=args.t2_backend,camera_client=camera_client,
                                              record_directory=output/'t2_requests' if args.record_t2_requests else None,
-                                             jpeg_quality=None if reid_options else args.t2_jpeg_quality,raw_rgb=args.t2_raw_rgb,
-                                             preview_requested=commands.agent_state.follow_candidates_requested if args.t2_raw_rgb else None,
-                                             **reid_options)
-    first_observation = None
+                                             jpeg_quality=args.t2_jpeg_quality,raw_rgb=args.t2_raw_rgb,
+                                             preview_requested=commands.agent_state.follow_candidates_requested,
+                                             reid_weights=args.t2_reid_weights,reid_device=device)
+        commands.prewarm_follow = follow_decision.prewarm
     state_parent.close()
     parent, child = _socket_pair(handles)
     wire = Connection(parent)
@@ -522,7 +469,7 @@ def _run(args, resources, handles):
                     map_thread_cpu_ms=1000*(time.thread_time()-map_cpu),
                     masked_people_points=capsule.metadata.get('dynamic_filter',{}).get('masked_points',0))
             return current,grid
-    def publish_map(result):
+    def publish_map(result, job):
         if result is None:control_loop.offer(None,None);return
         current,grid=result
         metrics.trace('map_publish_start',measurement_stamp_s=current.record['as_of'],scene_binding=current.record['input_fingerprint'])
@@ -535,9 +482,15 @@ def _run(args, resources, handles):
         metrics.trace('map_safety_sent' if safety_sent else 'map_safety_dropped',
                       measurement_stamp_s=current.record['as_of'],scene_binding=current.record['input_fingerprint'])
         control_loop.offer(current,grid);counts['maps']+=1
+        metrics.add('scan_to_map_publish',time.monotonic()-job['source_mono'])
         if display is not None:display.environment(grid,host=current.geometry)
+        if agent_pipeline:
+            packet, arrays = job['agent_inputs']
+            if current.record['stamp_ns'] != packet['state']['stamp_ns']:
+                raise ValueError('Agent scene does not match the leased scan')
+            offer_agent_observation(packet, arrays, job['people'], current, current)
     archiving=any(source is not None for source in (journal,exporter,decision_recorder))
-    sync_latest_input=_live_agent_scan_queue(args,archiving=archiving)
+    agent_pipeline=_live_agent_scan_queue(args,archiving=archiving)
     previous_interrupt=None;stop_requested=False
     try:
         with tempfile.TemporaryDirectory(prefix='social-nav-runtime-') as tmp:
@@ -550,7 +503,7 @@ def _run(args, resources, handles):
             control_loop = resources['control'] = ControlLoop(reference,controller,batch,safety,main_pose,commands,settings,env_config['scene'],metrics,record,asset=asset,initial_goal=initial_goal,clock_domain=clock_domain,display=display,route_replay=route_replay,planning_recorder=planning_recorder,session=interactive,follow_decision=follow_decision)
             # Archives retain every selected scan and its matching optional inputs.
             # Normal navigation bounds the work queue to the newest pending scan.
-            if not (archiving or agent_observer):
+            if not archiving and (agent_observer is None or agent_pipeline):
                 map_worker = resources['map_worker'] = LatestMapWorker(compute_map,publish_map,reset_map)
             cfg=Path(tmp)/'algorithm.yaml';cfg.write_text(yaml.safe_dump(config))
             command=[settings['input_python'],'-B','-m','runtime.input_worker','--socket-fd',str(child.fileno()),'--pose-fd',str(state_input.fileno()),
@@ -596,8 +549,8 @@ def _run(args, resources, handles):
                 if commissioning is not None or (args.execute and args.record_planning and args.live):
                     row=dict(row,**{key:packet[key] for key in ('source_mono','source_clock_s','producer_complete_mono') if key in packet})
                 record('localization',row)
-            limit_detector = sync_latest_input or args.replay_live_scheduling or args.live
-            same_scan_required = env_config['dynamic']['enabled']
+            limit_detector = args.replay_live_scheduling or args.live
+            same_scan_required = agent_pipeline or env_config['dynamic']['enabled']
             early_map = limit_detector and map_worker is not None and not same_scan_required
             from .scan_inbox import LatestScanInbox,ScanCadence
             map_rate=ScanCadence(env_config['update_hz'],centered=True)
@@ -609,7 +562,7 @@ def _run(args, resources, handles):
                 row=packet['state'];stamp=packet['stamp_s']
                 map_rate.record(row)
                 return dict(points=arrays['deskewed'][:,:3],pose=pose,stamp=stamp,
-                    stamp_ns=row['stamp_ns'],observation_id=packet['observation_id'],
+                    stamp_ns=row['stamp_ns'],observation_id=packet['observation_id'],source_mono=packet['source_mono'],
                     identity=(row['session_id'],row['generation']),people=people,
                     options=dict(frame=row['frame_id'],association=packet['association'],
                         scan_duration=packet['scan_duration_s'],ray_origins=arrays.get('ray_origins'),
@@ -643,7 +596,8 @@ def _run(args, resources, handles):
                 if follow_decision is not None:follow_decision.invalidate_observations()
                 if display is not None:display.clear_environment(row['frame_id'],row['stamp_s'])
 
-            def offer_agent_observation(packet, arrays, people, scene, current_scene, clock):
+            def offer_agent_observation(packet, arrays, people, scene, current_scene):
+                clock=(packet['source_clock_s'],packet['source_mono'])
                 if current_scene is not None:
                     agent_observer.submit(current_scene,arrays.get('rgb'),packet['rgb_stamp'],packet['rgb_frame'],packet['camera_info'],
                                           packet['rgb_stamp_ns'],clock=clock)
@@ -654,11 +608,9 @@ def _run(args, resources, handles):
                         image_metadata=dict(rgb_stamp_ns=packet['rgb_stamp_ns'],rgb_frame=packet['rgb_frame'],
                                             camera_info=packet['camera_info']))
 
-            if map_worker is not None or sync_latest_input:
+            if map_worker is not None:
                 def observe_scan(packet):
-                    nonlocal first_observation
                     metrics.trace('scan_received',measurement_stamp_s=packet['stamp_s'])
-                    if first_observation is None:first_observation=packet['stamp_s']
                     record_localization(packet,dict(packet['state'],clock_domain=clock_domain))
                     row=packet['state']
                     if limit_detector and display is not None:
@@ -687,11 +639,10 @@ def _run(args, resources, handles):
                     if control_loop.error:raise RuntimeError(control_loop.error)
                     continue
                 ref=frame_ref(packet['buffer']);arrays=reader.arrays(ref);began=time.monotonic()
+                leased_to_map=False
+                agent_job=None
                 try:
                     row=dict(packet['state'],clock_domain=clock_domain);stamp=packet['stamp_s'];counts['scans']+=1
-                    if first_observation is None:first_observation=stamp
-                    while schedule and schedule[0]['offset_s']<=stamp-first_observation:
-                        item=schedule.popleft();commands.offer(item['kind'],item['value'])
                     if control_loop.error:raise RuntimeError(control_loop.error)
                     if safety_telemetry.error:raise RuntimeError(safety_telemetry.error)
                     if scan_inbox is None:
@@ -701,8 +652,7 @@ def _run(args, resources, handles):
                     elif packet['_input_epoch']!=input_epoch:
                         detector_reset_count+=1;input_epoch=packet['_input_epoch']
                         detector_rate=ScanCadence(settings['live_detector_hz'])
-                        if sync_latest_input:
-                            reset_map();scene,last_device=None,None
+                        if agent_pipeline:
                             map_rate=ScanCadence(env_config['update_hz'],centered=True)
                     if limit_detector:
                         if not detector_rate.due(row):
@@ -736,12 +686,14 @@ def _run(args, resources, handles):
                     people['stamp_ns']=row['stamp_ns']
                     people['localization_binding']=dict(session_id=row['session_id'],generation=row['generation'],frame_id=row['frame_id'],source=row['source'])
                     record('people',people)
-                    if sync_latest_input and not scan_inbox.current(packet):continue
+                    if agent_pipeline:
+                        # Detection N overlaps map N-1. Drain before committing N
+                        # so T2 pose-only scans cannot overtake a mapped observation.
+                        with metrics.span('agent_previous_map_wait'):
+                            map_worker.flush()
+                        if not scan_inbox.current(packet):continue
                     if early_map and people['health']=='valid':
                         latest_people=(packet['_input_epoch'],people)
-                    if map_worker is not None:
-                        latest=map_worker.latest()
-                        scene,last_device=(None,None) if latest is None else latest
                     if pose is None:
                         # The scan inbox already invalidated asynchronous map work
                         # before making this failed localization observable here.
@@ -754,10 +706,10 @@ def _run(args, resources, handles):
                         if map_worker is None:
                             metrics.trace('map_submit',measurement_stamp_s=stamp)
                             result=compute_map(job)
-                            if sync_latest_input:
-                                if not scan_inbox.submit_if_current(packet,lambda:publish_map(result)):continue
-                            else:publish_map(result)
+                            publish_map(result, job)
                             scene,last_device=result if isinstance(result,tuple) else (None,None)
+                        elif agent_pipeline:
+                            agent_job=job
                         else:
                             scan_inbox.submit_if_current(packet,lambda:queue_map(job,packet['source_mono']))
                         if journal is not None:
@@ -772,10 +724,8 @@ def _run(args, resources, handles):
                             next_export=stamp+1/settings['scene_export_hz']
                     clock=(packet['source_clock_s'],packet['source_mono'])
                     current_scene=scene if scene is not None and scene.record['stamp_ns']==row['stamp_ns'] else None
-                    if agent_observer is not None:
-                        if sync_latest_input:
-                            if not scan_inbox.submit_if_current(packet,lambda:offer_agent_observation(packet,arrays,people,scene,current_scene,clock)):continue
-                        else:offer_agent_observation(packet,arrays,people,scene,current_scene,clock)
+                    if agent_observer is not None and not agent_pipeline:
+                        offer_agent_observation(packet,arrays,people,scene,current_scene)
                     if decision_recorder is not None:
                         decision_recorder.submit(people,arrays,scene=current_scene,
                             image_metadata=dict(rgb_stamp_ns=packet['rgb_stamp_ns'],
@@ -783,6 +733,17 @@ def _run(args, resources, handles):
                     if display is not None:
                         display.submit(arrays['raw'],row,people,rgb=arrays.get('rgb'),rgb_frame=packet['rgb_frame'],
                             clock=clock,association=packet['association'],observe_localization=not limit_detector)
+                    if agent_pipeline:
+                        if agent_job is not None:
+                            # Move the lease only after the last foreground reader.
+                            agent_job['agent_inputs'] = packet, arrays.copy()
+                            metrics.trace('map_submit',measurement_stamp_s=stamp)
+                            leased_to_map = scan_inbox.submit_if_current(packet, lambda: map_worker.submit(
+                                agent_job, identity=(*agent_job['identity'],row['frame_id']),
+                                release=lambda packet=packet:scan_inbox.release(packet)))
+                        elif follow_decision is not None and pose is not None:
+                            scan_inbox.submit_if_current(packet,lambda:follow_decision.submit(
+                                people,arrays,scene=None,image_metadata=None))
                     now=packet['source_clock_s']+(time.monotonic()-packet['source_mono'])*args.rate
                     metrics.add('sensor_ready_to_compute_complete',time.monotonic()-packet['source_mono'])
                     metrics.add('source_observation_age',max(0.,now-stamp))
@@ -790,7 +751,7 @@ def _run(args, resources, handles):
                 finally:
                     arrays.clear()
                     if scan_inbox is None:wire.send(dict(slot=ref.slot,epoch=ref.epoch))
-                    else:scan_inbox.release(packet)
+                    elif not leased_to_map:scan_inbox.release(packet)
             worker.wait(timeout=20)
             if worker.returncode:raise RuntimeError('Native input worker failed: '+str(worker.returncode))
             if map_worker is not None:
@@ -822,6 +783,7 @@ def _run(args, resources, handles):
         for stream in streams.values():stream.close()
         performance=metrics.summary()
         if worker_metrics:=reports.get('detector'):
+            performance['detector_process'] = worker_metrics.get('process')
             performance['stages_ms'].update(worker_metrics['stages_ms'])
             for key in ('transfer_bytes','transfer_calls','events'):
                 performance[key]=dict(Counter(performance[key])+Counter(worker_metrics[key]))
@@ -834,7 +796,8 @@ def _run(args, resources, handles):
             environment_backend='cpu_flat' if asset is not None else 'cpu_flat_local',
             environment_config=env_config,runtime_config=settings,scene_export=reports.get('exporter'),display=reports.get('display'),
             decision_inputs=decision_report,planning_record=reports.get('planning_recorder'),association_delivery=reports.get('associations'),
-            map_scheduling=dict(policy='synchronous_same_scan' if sync_latest_input else 'synchronous_archive') if map_worker is None else dict(map_worker.counts,policy='one_active_one_latest_pending'),
+            map_scheduling=(dict(map_worker.counts,policy='agent_same_scan_pipeline' if agent_pipeline else 'one_active_one_latest_pending')
+                            if map_worker is not None else dict(policy='synchronous_archive' if archiving else 'synchronous_same_scan')),
             scan_scheduling=dict(policy='synchronous_archive') if scan_inbox is None else dict(policy='one_active_one_latest_pending',received=scan_inbox.received,replaced=scan_inbox.replaced),
             main_process_cpu_s=process_cpu_s,run_wall_s=run_wall_s,cleanup_errors=cleanup_errors)
         report['route_replay']=None if route_replay is None else route_replay.summary()

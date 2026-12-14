@@ -1,0 +1,520 @@
+"""Device and shared memory, environment updates and export."""
+
+import dataclasses
+import json
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import numpy as np
+
+from interfaces.shared import BufferFull, SharedArrayPool
+from navigation.control.dwa import DwaController
+from navigation.planning.continuity import reference_envelope
+from navigation.planning.planner import Planner
+from navigation.planning.rollout import segments
+from perception.environment.layers import GridSnapshot, load_config
+from perception.environment.navigation import safety_capsule
+from perception.environment.scene import SceneInputs, assemble_scene
+from perception.environment.shared_scene import ScenePool, read_safety_scene, read_scene
+from runtime.environment import LatestMapWorker
+from runtime.export import materialize_scene
+from runtime.metrics import Metrics
+
+from tests.fixtures import CUDA_COLLISION_LIBRARY
+from tests.fixtures.navigation import bundle, dwa_fixture, dwa_inputs, mapped_scan, surveyed_asset
+from tests.fixtures.scenes import person, rgb
+from tests.fixtures.tracking import object_scene, track, tracked_scene
+
+
+class DeviceBoundaryTests(unittest.TestCase):
+
+    def test_directional_dwa_device_integrates_both_speed_signs_and_reversals(self):
+        import torch
+        if not torch.cuda.is_available():
+            self.skipTest('CUDA unavailable')
+        from navigation.control.device import DeviceDwaBatch
+        from navigation.kinematics import DIRECTIONAL_RATE_AXES, ramp_path
+        from perception.environment.device import DeviceGridSnapshot
+
+        fixture = dwa_inputs()
+        scene = bundle()
+        snapshot = DeviceGridSnapshot.seal(scene.geometry.metadata, {
+            key: torch.tensor(value, device='cuda') for key, value in scene.geometry.layers.items()
+        })
+        batch = DeviceDwaBatch()
+        batch.bind(snapshot)
+        motion = dict(
+            fixture.motion, allow_in_place_rotation=True, max_acceleration_mps2=.3,
+            max_forward_deceleration_mps2=1., max_reverse_acceleration_mps2=.1,
+            max_reverse_deceleration_mps2=.5, max_angular_acceleration_rps2=.4,
+            max_angular_deceleration_rps2=1.,
+        )
+        legacy = {name: value for name, value in motion.items() if name not in DIRECTIONAL_RATE_AXES}
+        cases = [
+            ('forward', motion, [0., 0.], [[.4, .2], [.1, -.5]]),
+            ('reverse', motion, [0., 0.], [[-.3, .5], [-.2, -.2]]),
+            ('forward to reverse', motion, [.3, .2], [[-.3, -.4], [.1, -.1], [0., 0.]]),
+            ('reverse to forward', motion, [-.2, -.3], [[.3, .4], [-.1, .2], [0., 0.]]),
+            ('positive to negative turn', motion, [0., .4], [[0., -.4], [0., 0.]]),
+            ('negative to positive turn', motion, [0., -.4], [[0., .4], [0., 0.]]),
+            ('arc-only turn reversal', dict(motion, allow_in_place_rotation=False, min_turning_radius_m=.8),
+             [.2, .1], [[.3, -.2]]),
+            ('legacy turn reversal', legacy, [0., .4], [[0., -.4]]),
+        ]
+        for name, selected, initial, targets in cases:
+            with self.subTest(case=name):
+                controller = DwaController(fixture.cfg, selected, fixture.geometry)
+                model = controller._model(scene)
+                grid, _, dynamic = model.navigation_grid(scene)
+                start = np.array([2., 2., .15])
+                path = np.array([start, [3., 2., .2]])
+                choices = np.array(targets)
+                ranked, rejected = batch.evaluate(
+                    controller, scene, grid, dynamic, choices, start,
+                    np.asarray(initial), path, segments(path), 0.,
+                )
+                self.assertEqual(rejected, 0)
+                self.assertEqual(len(ranked), len(choices))
+                horizon = controller.settings['prediction_s']
+                steps = max(2, int(np.ceil(horizon / controller.settings['sample_s'])))
+                for index, target in enumerate(choices):
+                    expected, _ = ramp_path(
+                        start, initial, target, selected, horizon, horizon / steps, timed=True,
+                    )
+                    np.testing.assert_allclose(batch.trajectory(index), expected, rtol=0., atol=1e-10)
+
+    def test_unmatched_person_circle_is_preserved_in_gpu_fallback(self):
+        import torch
+        if not torch.cuda.is_available():self.skipTest('CUDA unavailable')
+        from perception.environment.scene import assemble_scene,people_observation
+        from perception.environment.device import DeviceGridSnapshot
+        from navigation.control.device import DeviceDwaBatch
+        fixture = dwa_fixture()
+        current = object_scene([track(4,4)])
+        data=people_observation(current);data['input_fingerprint']='different-source'
+        current=assemble_scene(current.geometry,clock_domain='synthetic',settings=load_config()['scene'],people=data)
+        result=Planner(fixture.cfg,fixture.geometry).query(fixture.req,scene=current,now=10.,clock_domain='synthetic')
+        reference=reference_envelope(result,fixture.req,current,None)
+        metrics=Metrics();batch=DeviceDwaBatch(metrics=metrics)
+        batch.bind(DeviceGridSnapshot.seal(current.geometry.metadata,
+            {k:torch.tensor(v,device='cuda') for k,v in current.geometry.layers.items()}))
+        cpu=DwaController(fixture.cfg,fixture.motion,fixture.geometry)
+        motion=dict(fixture.motion,collision_backend='cuda',collision_library=str(CUDA_COLLISION_LIBRARY))
+        gpu=DwaController(fixture.cfg,motion,fixture.geometry,device_batch=batch)
+        a=cpu.command(fixture.req,current,fixture.feedback,reference,now=10.,clock_domain='synthetic')
+        b=gpu.command(fixture.req,current,fixture.feedback,reference,now=10.,clock_domain='synthetic')
+        self.assertEqual(a['status'],'candidate',a);self.assertEqual(b['status'],a['status'],b)
+        np.testing.assert_allclose(a['velocity'],b['velocity'],atol=1e-10)
+        self.assertEqual(batch.navigation_occupancy[40,40].item(),100)
+        self.assertEqual(current.geometry.layers['occupancy'][40,40],0)
+        self.assertGreater(metrics.summary()['transfer_bytes']['h2d:dwa_person_fallback_grid'],0)
+
+    def test_flat_navigation_keeps_raw_device_evidence_and_matches_cpu_control(self):
+        import torch
+        if not torch.cuda.is_available(): self.skipTest('CUDA unavailable')
+        from perception.environment.device import DeviceGridSnapshot
+        from navigation.control.device import DeviceDwaBatch
+        fixture = dwa_fixture()
+        prior = surveyed_asset()
+        cells=np.zeros((60,60),np.int8);cells[18:23,18:23]=-1
+        config=dict(load_config(),window_m=6.)
+        host=mapped_scan(prior,config=config,cells=cells)
+        current=assemble_scene(host,clock_domain='synthetic',settings=config['scene'])
+        derived=DeviceGridSnapshot.seal(host.metadata,{k:torch.tensor(host.layers[k],device='cuda')
+            for k in ('occupancy','navigation_occupancy')})
+        self.assertEqual(derived.consume()['occupancy'][30,30].item(),-1)
+        self.assertEqual(derived.consume()['navigation_occupancy'][30,30].item(),0)
+        result=Planner(fixture.cfg,fixture.geometry).query(fixture.req,scene=current,asset=prior,now=10.,clock_domain='synthetic')
+        reference=reference_envelope(result,fixture.req,current,prior)
+        cpu=DwaController(fixture.cfg,fixture.motion,fixture.geometry,asset=prior)
+        batch=DeviceDwaBatch();batch.bind(derived)
+        motion=dict(fixture.motion,collision_backend='cuda',collision_library=str(CUDA_COLLISION_LIBRARY))
+        gpu=DwaController(fixture.cfg,motion,fixture.geometry,asset=prior,device_batch=batch)
+        a=cpu.command(fixture.req,current,fixture.feedback,reference,now=10.,clock_domain='synthetic')
+        with torch.cuda.stream(torch.cuda.Stream(priority=-1)):
+            b=gpu.command(fixture.req,current,fixture.feedback,reference,now=10.,clock_domain='synthetic')
+        self.assertEqual(a['status'],'candidate',a);self.assertEqual(b['status'],a['status'],b)
+        np.testing.assert_allclose(a['velocity'],b['velocity'],atol=1e-10)
+
+    def test_dwa_device_batch_preserves_cpu_decisions_and_prediction_samples(self):
+        import torch
+        from perception.environment.device import DeviceGridSnapshot
+        from navigation.control.device import DeviceDwaBatch
+        if not torch.cuda.is_available():self.skipTest('CUDA unavailable')
+        fixture = dwa_fixture()
+        metrics = Metrics()
+        from navigation.planning.people import PeopleModel
+        from perception.environment.context import fingerprint
+        batch=DeviceDwaBatch(metrics=metrics)
+        for velocity in ([0.,0.],[.4,.2],[.95,0.]):
+            feedback=dict(fixture.feedback,velocity=velocity)
+            snapshot=DeviceGridSnapshot.seal(fixture.scene.geometry.metadata,
+                {k:torch.tensor(v,device='cuda') for k,v in fixture.scene.geometry.layers.items()})
+            batch.bind(snapshot)
+            cpu=DwaController(fixture.cfg,fixture.motion,fixture.geometry)
+            motion=dict(fixture.motion,collision_backend='cuda',collision_library=str(CUDA_COLLISION_LIBRARY))
+            gpu=DwaController(fixture.cfg,motion,fixture.geometry,device_batch=batch)
+            a=cpu.command(fixture.req,fixture.scene,feedback,fixture.reference,now=10.,clock_domain='synthetic')
+            with torch.cuda.stream(torch.cuda.Stream(priority=-1)):
+                b=gpu.command(fixture.req,fixture.scene,feedback,fixture.reference,now=10.,clock_domain='synthetic')
+            self.assertEqual(b['status'],a['status'],b)
+            np.testing.assert_allclose(b['velocity'],a['velocity'],atol=1e-10)
+            if a['status']=='candidate':
+                np.testing.assert_allclose(gpu.result['trajectory']['points'],cpu.result['trajectory']['points'],atol=1e-10)
+        first=track(3.5,3.5,(0.,-.6,0.),id='a')
+        covariance=np.eye(10)*.03
+        covariance[0,1]=covariance[1,0]=.01
+        covariance[0,7]=covariance[7,0]=.015
+        first['covariance']=covariance.ravel().tolist()
+        scene=tracked_scene([first,track(4.5,3.5,id='b',velocity=None)])
+        model=PeopleModel(scene,fixture.cfg['people'])
+        social=dict(source='synthetic',stamp_s=10.,clock_domain='synthetic',local_identity=['test',0,'odom'],groups=[[list(k) for k in model.ids]])
+        social['binding']=fingerprint(social);request=dict(fixture.req,social=social)
+        reference=reference_envelope(Planner(fixture.cfg,fixture.geometry).query(request,scene=scene,now=10.,clock_domain='synthetic'),request,scene,None)
+        snapshot=DeviceGridSnapshot.seal(scene.geometry.metadata,{k:torch.tensor(v,device='cuda') for k,v in scene.geometry.layers.items()})
+        batch.bind(snapshot)
+        feedback=dict(fixture.feedback,velocity=[.45,0.])
+        for comfort in (0.,.5,1.):
+            with self.subTest(comfort=comfort):
+                cfg=dict(fixture.cfg,people=dict(fixture.cfg['people'],comfort=comfort))
+                cpu=DwaController(cfg,fixture.motion,fixture.geometry)
+                gpu=DwaController(cfg,motion,fixture.geometry,device_batch=batch)
+                cpu.diagnostics=gpu.diagnostics=True
+                a=cpu.command(request,scene,feedback,reference,now=10.03,clock_domain='synthetic')
+                self.assertEqual(a['status'],'candidate',a)
+                with torch.cuda.stream(torch.cuda.Stream(priority=-1)):
+                    b=gpu.command(request,scene,feedback,reference,now=10.03,clock_domain='synthetic')
+                self.assertEqual(a['status'],b['status'])
+                self.assertEqual(a.get('trajectory_ranking'),b.get('trajectory_ranking'))
+                np.testing.assert_allclose(a['velocity'],b['velocity'],atol=1e-10)
+                np.testing.assert_allclose(
+                    [[row[key] for key in ('index','cost','without_people')] for row in a['sampling']['scores']],
+                    [[row[key] for key in ('index','cost','without_people')] for row in b['sampling']['scores']],atol=1e-10,rtol=0.)
+        self.assertNotIn('h2d:dwa_risk_fields',metrics.summary()['transfer_bytes'])
+        self.assertNotIn('h2d:dwa_groups',metrics.summary()['transfer_bytes'])
+        self.assertGreater(metrics.summary()['transfer_bytes']['d2h:dwa_candidate_summaries'],0)
+
+    def test_flat_map_device_upload_and_explicit_partial_export(self):
+        import torch
+        if not torch.cuda.is_available():self.skipTest('CUDA unavailable')
+        from perception.environment.device import DeviceGridSnapshot
+
+        host=mapped_scan(surveyed_asset(),points=[[2.2,2.35,-.2]])
+        device=DeviceGridSnapshot.seal(host.metadata,{k:torch.tensor(host.layers[k],device='cuda')
+            for k in ('occupancy','current_obstacle_hits')})
+        metrics=Metrics()
+        partial=device.materialize(consumer='safety',fields=['occupancy','current_obstacle_hits'],metrics=metrics)
+        self.assertEqual(set(partial.layers),{'occupancy','current_obstacle_hits'})
+        for name, values in partial.layers.items():
+            np.testing.assert_array_equal(values,host.layers[name])
+        self.assertNotIn('d2h:environment_host_layers',metrics.summary()['transfer_bytes'])
+        self.assertFalse(partial.layers['occupancy'].flags.writeable)
+
+
+class BufferTests(unittest.TestCase):
+    def test_timing_stream_and_repeated_maps(self):
+        from runtime.timing_report import map_and_goal_timings
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'timing.jsonl'
+            metrics = Metrics(max_samples=2, trace_path=path)
+            for i in range(520):
+                metrics.trace('control_cycle', now=i, measurement_stamp_s=i//2*2, scene_binding=str(i//2))
+                metrics.add('step', float(i))
+            metrics.write_trace()
+            report = map_and_goal_timings(map(json.loads, path.read_text().splitlines()))
+            self.assertEqual(report['control_map_age_ms']['n'], 520)
+            self.assertEqual(report['control_map_reuse']['repeated_cycles'], 260)
+            self.assertEqual(report['control_map_reuse']['maximum_consecutive_uses'], 2)
+            self.assertEqual(metrics.summary()['stages_ms']['step']['total_samples'], 520)
+            self.assertEqual(metrics.summary()['stages_ms']['step']['samples'], 2)
+        report = map_and_goal_timings([
+            dict(event='t2_reid_stable_skipped'),
+            dict(event='t2_reid_done', elapsed_s=.012),
+            dict(event='t2_result_applied', accepted=True, measurement_stamp_s=2., apply_stamp_s=2.25)])
+        self.assertEqual(report['t2_reid_stable_skipped'], 1)
+        self.assertEqual(report['t2_reid_worker_ms']['p50'], 12.)
+        self.assertEqual(report['t2_accepted_source_age_ms']['p50'], 250.)
+
+    def test_goal_bag_can_recover_the_exact_grid_used_by_safety(self):
+        import json
+        import tempfile
+        from navigation.safety.shadow import planning_scene
+        from runtime.planning_record import PlanningRecorder
+        from runtime.session import InteractiveSession
+
+        scene=bundle()
+        selected=planning_scene(scene.geometry,clock_domain='runtime_live',settings=load_config()['scene'])
+        with tempfile.TemporaryDirectory() as directory:
+            run=Path(directory)
+            archive=PlanningRecorder(run/'planning')
+            session=InteractiveSession(live=True,safety=None,output=run,planning_recorder=archive)
+            try:
+                session.note_safety_scene(scene)
+                self.assertIsNone(session.status()['goal_recording'])
+                session.handle('record_goal_evidence',{'enabled':True})
+                packet=dict(sequence_id=2,clock_domain='runtime_live',stamp_s=10.,request=None)
+                session.publish_goal_recording(packet,None,None,None,None,{'health':0},stamp_mono=1.)
+                self.assertEqual(session.status()['goal_recording']['sequence_id'],2)
+                session.handle('record_goal_evidence',{'enabled':False})
+                self.assertIsNone(session.status()['goal_recording'])
+            finally:
+                session.close()
+                stats=archive.close()
+            self.assertTrue(stats['complete'],stats)
+            index=json.loads((run/'planning/safety_grids.jsonl').read_text())
+            self.assertNotEqual(selected.record['input_fingerprint'],index['saved_scene'])
+            self.assertEqual(selected.record['geometry']['layer_binding'],index['grid_layer_binding'])
+            restored=SceneInputs.load(run/'planning/scenes'/index['saved_scene'])
+            self.assertEqual(restored.record['geometry'],scene.record['geometry'])
+
+    def test_interrupted_pool_handoff_releases_the_received_descriptor(self):
+        import os
+        import socket
+        import tempfile
+        from runtime.transport import Connection
+        left, right = socket.socketpair()
+        with left, right, tempfile.TemporaryFile() as shared_file:
+            sender, receiver = Connection(left), Connection(right)
+            sender.send_fd(shared_file.fileno())
+            fd = receiver.recv_fd()
+            left.close()
+            with patch.object(receiver, 'recv_fd', return_value=fd), self.assertRaises(EOFError):
+                receiver.recv_array_reader()
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+
+    def test_leases_read_only_and_epoch_reuse(self):
+        pool=SharedArrayPool(1,1024);reader=pool.reader()
+        ref=pool.publish({'xyz':np.arange(18,dtype=np.float32).reshape(6,3)},readers=['gpu','safety'])
+        values=reader.arrays(ref)
+        np.testing.assert_array_equal(values['xyz'],np.arange(18).reshape(6,3))
+        with self.assertRaises(ValueError):values['xyz'][0,0]=9
+        with self.assertRaises(BufferFull):pool.publish({'a':np.ones(3)},readers=['gpu'])
+        pool.release(ref,'gpu')
+        with self.assertRaises(BufferFull):pool.publish({'a':np.ones(3)},readers=['gpu'])
+        pool.release(ref,'safety');values.clear()
+        newer=pool.publish({'a':np.ones(3)},readers=['gpu'])
+        with self.assertRaises(ValueError):reader.arrays(ref)
+        with self.assertRaises(ValueError):pool.release(ref,'gpu')
+        pool.release(newer,'gpu');reader.close();pool.close()
+
+    def test_capacity_and_mutated_descriptor_rejected(self):
+        pool=SharedArrayPool(1,256);reader=pool.reader()
+        with self.assertRaises(BufferFull):pool.publish({'big':np.ones(200)},readers=['x'])
+        ref=pool.publish({'x':np.ones(4)},readers=['x'])
+        bad=dataclasses.replace(ref,content_sha256='wrong')
+        with self.assertRaises(ValueError):reader.arrays(bad)
+        with self.assertRaises(RuntimeError):pool.close()
+        pool.release(ref,'x');reader.close();pool.close()
+
+
+class SharedSceneTests(unittest.TestCase):
+    def test_native_map_evidence_survives_shared_scene_and_recording(self):
+        import tempfile
+        from perception.environment.navigation import navigation_geometry
+
+        asset = surveyed_asset()
+        config = dict(load_config(), window_m=2.)
+        grid = mapped_scan(asset, points=[[2.5,2.5,-.3]], config=config)
+        native = grid.layers['map_evidence']
+        self.assertNotEqual(native.shape, grid.layers['occupancy'].shape)
+        self.assertTrue(native.any())
+        scene = assemble_scene(grid, clock_domain='synthetic', settings=config['scene'])
+        pool = ScenePool(1, 1024*1024)
+        reader = pool.pool.reader()
+        description = pool.publish(scene, 'reference')
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                shared = read_scene(reader, description)
+                shared.save(directory)
+                del shared
+                recorded = SceneInputs.load(directory)
+                self.assertEqual(recorded.record, scene.record)
+                self.assertEqual(recorded.geometry.metadata['map_evidence_window'], grid.metadata['map_evidence_window'])
+                np.testing.assert_array_equal(recorded.geometry.layers['map_evidence'], native)
+                navigation_geometry(recorded, asset=asset, check_asset=True)
+        finally:
+            pool.release(description, 'reference')
+            reader.close()
+            pool.close()
+
+    def test_safety_rejects_changed_shared_bytes_and_keeps_verified_scene(self):
+        from perception.environment.scene import people_observation
+
+        scene=tracked_scene([track()]);pool=ScenePool(1,1024*1024);reader=pool.pool.reader()
+        description=pool.publish(scene,'safety')
+        leased=description
+        try:
+            restored,people=read_safety_scene(reader,description)
+            self.assertEqual(people,people_observation(scene))
+            changed=dict(description,record=dict(description['record'],people={'status':'missing'}))
+            with self.assertRaisesRegex(ValueError,'Scene metadata changed'):
+                read_safety_scene(reader,changed)
+            layer=restored.geometry.layers['occupancy']
+            with self.assertRaises(ValueError):layer.setflags(write=True)
+            ref=description['frame']
+            occupancy=dict(ref.arrays)['geometry/occupancy']
+            offset=ref.slot*pool.pool.slot_bytes+occupancy.offset
+            pool.pool.mapping[offset]^=1
+            with self.assertRaisesRegex(ValueError,'Shared frame contents changed'):
+                read_safety_scene(reader,description)
+            pool.release(description,'safety');leased=None
+            leased=pool.publish(bundle(np.full(layer.shape,100,dtype=layer.dtype)),'safety')
+            self.assertEqual(leased['frame'].slot,ref.slot)
+            self.assertGreater(leased['frame'].epoch,ref.epoch)
+            with self.assertRaisesRegex(ValueError,'Stale, foreign or unsealed'):
+                read_safety_scene(reader,description)
+            # A consumer can retain the accepted scene after the same slot is reused.
+            restored.verify()
+            np.testing.assert_array_equal(layer,scene.geometry.layers['occupancy'])
+        finally:
+            if leased is not None:pool.release(leased,'safety')
+            reader.close();pool.close()
+
+    def test_embedded_people_restore_bound_clock_and_health_without_losing_tracks(self):
+        from perception.environment.scene import assemble_scene,people_observation
+        scene=tracked_scene([track()]);people=people_observation(scene)
+        restored=assemble_scene(scene.geometry,clock_domain=scene.record['clock_domain'],people=people,settings=load_config()['scene'])
+        self.assertEqual(restored.record['people'],scene.record['people'])
+        with self.assertRaises(ValueError):
+            scene.record['people']['status']='missing';people_observation(scene)
+
+    def test_bound_scene_arrays_are_read_only_and_not_serialized(self):
+        scene=bundle();pool=ScenePool(1,1024*1024);reader=pool.pool.reader()
+        description=pool.publish(scene,'reference')
+        restored=read_scene(reader,description)
+        self.assertEqual(restored.record['input_fingerprint'],scene.record['input_fingerprint'])
+        self.assertFalse(restored.geometry.layers['occupancy'].flags.writeable)
+        self.assertNotIn('scene',description)
+        with self.assertRaises(ValueError):restored.geometry.layers['occupancy'][0,0]=100
+        del restored
+        pool.release(description,'reference');reader.close();pool.close()
+
+
+class LatestMapTests(unittest.TestCase):
+    def setup_worker(self,process):
+        self.published=[];self.resets=[]
+        worker=LatestMapWorker(process,lambda result, job:self.published.append(result),lambda:self.resets.append(True))
+        return worker
+
+    def test_one_active_one_latest_pending_keeps_original_observation(self):
+        entered=threading.Event();release=threading.Event()
+        def process(job):
+            if job['stamp']==1:entered.set();self.assertTrue(release.wait(3))
+            return job
+        worker=self.setup_worker(process)
+        released=[]
+        try:
+            worker.submit(dict(stamp=1),identity='a',release=lambda:released.append(1));self.assertTrue(entered.wait(3))
+            worker.submit(dict(stamp=2),identity='a',release=lambda:released.append(2))
+            worker.submit(dict(stamp=3),identity='a',release=lambda:released.append(3))
+            self.assertEqual(released,[2])
+            release.set();worker.flush(3)
+            self.assertEqual(released,[2,1,3])
+            self.assertEqual([r['stamp'] for r in self.published],[1,3])
+            self.assertEqual(worker.counts['replaced'],1);self.assertEqual(len(self.resets),1)
+            self.assertEqual(worker.latest(),dict(stamp=3))
+        finally:release.set();worker.close()
+
+    def test_invalid_pose_and_new_lifecycle_discard_inflight_result(self):
+        for lifecycle_change in (False,True):
+            entered=threading.Event();release=threading.Event()
+            def process(job):
+                if job==1:entered.set();self.assertTrue(release.wait(3))
+                return job
+            worker=self.setup_worker(process)
+            try:
+                worker.submit(1,identity='a');self.assertTrue(entered.wait(3))
+                if not lifecycle_change:worker.invalidate()
+                worker.submit(2,identity='b' if lifecycle_change else 'a')
+                release.set();worker.flush(3)
+                self.assertEqual(self.published,[None,2]);self.assertEqual(len(self.resets),2)
+                self.assertEqual(worker.counts['discarded'],1)
+            finally:release.set();worker.close()
+
+    def test_failure_is_reported_to_owner_and_close(self):
+        def fail(job):raise ValueError('bad map input')
+        released=[]
+        worker=self.setup_worker(fail);worker.submit(1,identity='a',release=lambda:released.append(1))
+        with self.assertRaisesRegex(RuntimeError,'bad map input'):worker.flush(3)
+        self.assertEqual(released,[1])
+        with self.assertRaisesRegex(RuntimeError,'bad map input'):worker.close()
+
+    def test_localization_loss_unpublishes_the_old_map_and_worker_recovers(self):
+        worker=self.setup_worker(lambda job: job)
+        try:
+            worker.submit('old',identity='a');worker.flush(3)
+            self.assertEqual(worker.latest(),'old')
+            worker.invalidate()
+            self.assertIsNone(worker.latest())
+            worker.submit('new',identity='a');worker.flush(3)
+            self.assertEqual(worker.latest(),'new')
+            self.assertEqual(self.published,['old',None,'new'])
+            self.assertEqual(worker.counts['published'],2)
+        finally:worker.close()
+
+    def test_reset_blocks_late_agent_observations_from_the_old_map(self):
+        from runtime.command import AgentState
+        state=AgentState()
+        packet=dict(stamp_s=1.,clock_domain='runtime_live')
+        control=dict(session_id='a',generation=0,frame_id='odom',health=0)
+        old=dict(local_identity=['a',0,'odom'],stamp_ns=1_000_000_000)
+        fault=SimpleNamespace(reason='localization_invalid',stamp_ns=2_000_000_000,frame='odom',identity=('a',0))
+        state.publish_control(packet,control,manual_preview=dict(reference_path=[[0,0],[1,0]]))
+        state.publish_observation(old,b'old')
+        state.invalidate_environment(fault,1)
+        state.publish_control(packet,control)
+        value=state.snapshot(with_image=True)
+        self.assertEqual(value['control']['environment_fault'],fault.reason)
+        self.assertIsNone(value['control']['manual_preview'])
+        self.assertIsNone(value['observation'])
+        state.publish_control(dict(packet,stamp_s=3.),control,environment_epoch=1)
+        state.publish_observation(old,b'late')
+        self.assertIsNone(state.snapshot()['observation'])
+        state.publish_observation(dict(old,stamp_ns=3_000_000_000),b'fresh')
+        self.assertEqual(state.snapshot()['observation']['stamp_ns'],3_000_000_000)
+
+
+class SceneExportTests(unittest.TestCase):
+    def fixture(self):
+        config = dict(load_config(), window_m=6.)
+        asset = surveyed_asset()
+        fused = mapped_scan(asset, config=config, position=(3.,3.,0.), points=[[1.25,.85,-.2]])
+        host = safety_capsule(fused, extra_fields=('last_observed','coverage','ground_support','current_obstacle_hits'))
+        people = dict(person(), localization_binding=dict(session_id='test', generation=0, frame_id='odom'))
+        scene = assemble_scene(host, clock_domain='synthetic', settings=config['scene'],
+                               stamp_ns=10000000000, people=people)
+        missing = {name: array for name, array in fused.layers.items() if name not in host.layers}
+        device = SimpleNamespace(metadata=dict(fused.metadata), owner='source',
+            _layers=dict.fromkeys(fused.layers, SimpleNamespace(device='cuda:0')),
+            materialize=Mock(return_value=GridSnapshot(fused.metadata, missing)))
+        return scene, device, asset, config['scene'], list(missing)
+
+    def assert_source_evidence(self, archived, scene, asset):
+        self.assertEqual(archived.record['stamp_ns'], 10000000000)
+        for field in ('as_of', 'clock_domain', 'observation_id', 'people', 'prior'):
+            self.assertEqual(archived.record[field], scene.record[field])
+        np.testing.assert_array_equal(archived.geometry.layers['current_obstacle_hits'],
+                                      scene.geometry.layers['current_obstacle_hits'])
+        np.testing.assert_array_equal(archived.geometry.layers['navigation_source_stamp'],
+                                      scene.geometry.layers['navigation_source_stamp'])
+        self.assertEqual(archived.verify_navigation(asset=asset,check_asset=True).layers['occupancy'][8,12],100)
+        self.assertIn('ground_z', archived.geometry.layers)
+        self.assertTrue(all(not value.flags.writeable for value in archived.geometry.layers.values()))
+
+    def test_final_review_keeps_bound_layers_and_refuses_a_different_frame(self):
+        scene, device, asset, settings, missing = self.fixture()
+        scene = scene.with_rgb(rgb(), settings)
+        final = materialize_scene(device, scene, consumer='final_review').verify()
+        device.materialize.assert_called_once_with(consumer='final_review', fields=missing, metrics=None)
+        self.assertIs(final.rgb, scene.rgb)
+        self.assert_source_evidence(final, scene, asset)
+        self.assertIs(materialize_scene(device, final, consumer='final_review'), final)
+        device.metadata['stamp_s'] = 10.1
+        with self.assertRaisesRegex(ValueError, 'Scene export/device observation mismatch'):
+            materialize_scene(device, scene, consumer='final_review')
+        self.assertEqual(device.materialize.call_count, 1)

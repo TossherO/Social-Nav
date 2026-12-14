@@ -12,7 +12,8 @@ class PlanningRecorder:
         self.directory=Path(directory);self.directory.mkdir(parents=True,exist_ok=False)
         self.metrics=metrics;self.queue=queue.Queue(8);self.error=None
         self.safety_dropped=0
-        self.written=0;self.dropped=0;self.scenes=set();self.references=set();self.jobs=set();self.replies=set()
+        self.written=self.dropped=0
+        self.scene_count=self.query_count=self.reply_count=0
         self.next_capture=float('-inf');self.worker=threading.Thread(target=self._work,name='planning-record',daemon=True)
         self.worker.start()
 
@@ -35,8 +36,12 @@ class PlanningRecorder:
 
     def _save_scene(self,scene):
         name=scene.record['input_fingerprint']
-        if name not in self.scenes:
-            scene.save(self.directory/'scenes'/name);self.scenes.add(name)
+        # Only the recorder thread writes this new directory. Its files are
+        # the index, so long runs need no growing in-memory collection of IDs.
+        path = self.directory/'scenes'/name
+        if not path.is_dir():
+            scene.save(path)
+            self.scene_count += 1
         return name
 
     def _json(self,path,value):
@@ -66,9 +71,10 @@ class PlanningRecorder:
                     if preview_reference is not None:
                         row['manual_preview_reference_binding']=preview_reference['binding']
                     for envelope in (reference,preview_reference):
-                        if envelope is not None and envelope['binding'] not in self.references:
-                            self._json(self.directory/'references'/(envelope['binding']+'.json'),envelope)
-                            self.references.add(envelope['binding'])
+                        if envelope is not None:
+                            path = self.directory/'references'/(envelope['binding']+'.json')
+                            if not path.is_file():
+                                self._json(path,envelope)
                     if capture:
                         name=self._save_scene(scene);row['saved_scene']=name
                         if device is not None:
@@ -81,22 +87,24 @@ class PlanningRecorder:
                                 with torch.cuda.stream(stream):
                                     grid=device.materialize(consumer='planning_record',metrics=self.metrics)
                                 grid.save(path)
-                    if job is not None and job['job_id'] not in self.jobs:
+                    query_path = self.directory/'queries'/(str(job['job_id'])+'.json') if job is not None else None
+                    if query_path is not None and not query_path.is_file():
                         name=self._save_scene(job['scene'])
                         fields={k:job[k] for k in ('job_id','epoch','request','now','clock_rate','sent_mono')}
                         fields.update((key,job[key]) for key in ('start_motion','fresh_route',
                             'verified_reference_cursor','people_detour','rolling') if key in job)
-                        self._json(self.directory/'queries'/(str(job['job_id'])+'.json'),dict(fields,scene_binding=name))
-                        self.jobs.add(job['job_id'])
-                    if reply is not None and reply[0]['job_id'] not in self.replies:
+                        self._json(query_path,dict(fields,scene_binding=name))
+                        self.query_count += 1
+                    reply_path = self.directory/'replies'/(str(reply[0]['job_id'])+'.json') if reply is not None else None
+                    if reply_path is not None and not reply_path.is_file():
                         original,response=reply;name=self._save_scene(original['scene'])
-                        self._json(self.directory/'replies'/(str(original['job_id'])+'.json'),dict(response,scene_binding=name))
-                        self.replies.add(original['job_id'])
+                        self._json(reply_path,dict(response,scene_binding=name))
+                        self.reply_count += 1
                     output.write(json.dumps(row,allow_nan=False,separators=(',',':'))+'\n');self.written+=1
         except Exception as error:self.error=type(error).__name__+': '+str(error)
 
     def close(self):
         drain_worker(self.worker, self.queue)
-        return dict(written=self.written,dropped=self.dropped,scenes=len(self.scenes),queries=len(self.jobs),
-            replies=len(self.replies),safety_scenes_dropped=self.safety_dropped,error=self.error,
+        return dict(written=self.written,dropped=self.dropped,scenes=self.scene_count,queries=self.query_count,
+            replies=self.reply_count,safety_scenes_dropped=self.safety_dropped,error=self.error,
             complete=self.error is None and self.dropped==0 and self.safety_dropped==0)

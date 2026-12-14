@@ -63,17 +63,16 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:.5em 0 0;background:#eaf0
     <article class="panel"><h2>改造后</h2><canvas id="updated" aria-label="改造后地图"></canvas><div class="status" id="updated-status"></div></article>
   </section>
   <div class="legend">
-    <span id="recorded-person-legend"><i class="dot"></i>行人及近 2.5 秒轨迹</span>
-    <span id="truth-person-legend" hidden><i class="dot truth-dot"></i>行人真值及近 2.5 秒轨迹</span>
-    <span id="measured-person-legend" hidden><i class="dot measured-dot"></i>本检测包有实测的模型位置</span>
-    <span id="historical-person-legend" hidden><i class="dot coasting-dot"></i>只靠历史的模型位置</span>
+    <span id="truth-person-legend"><i class="dot truth-dot"></i>行人真值及近 2.5 秒轨迹</span>
+    <span id="measured-person-legend"><i class="dot measured-dot"></i>本检测包有实测的模型位置</span>
+    <span id="historical-person-legend"><i class="dot coasting-dot"></i>只靠历史的模型位置</span>
     <span><i class="ellipse"></i>选定时距的 90% 模型预测区域，仅供显示</span>
     <span><i class="dash"></i>参考路径</span>
     <span><i class="line"></i>速度建议对应的轨迹</span>
     <span><i class="tile obstacle"></i>占据</span><span><i class="tile free"></i>自由</span><span><i class="tile unknown"></i>未知</span>
   </div>
   <section id="overview" class="overview" hidden><h2>整体结果</h2><p id="overview-text"></p></section>
-  <section id="speed-panel" class="speed" hidden><h2>纵向速度</h2>
+  <section id="speed-panel" class="speed"><h2>纵向速度</h2>
     <p>橙色为改造前，绿色为改造后。实线为仿真反馈，虚线为安全复核后的指令。</p>
     <canvas id="speed" aria-label="改造前后的仿真反馈和指令速度"></canvas>
   </section>
@@ -88,7 +87,6 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:.5em 0 0;background:#eaf0
     <section class="source">
       <h2>输入与范围</h2><p id="source"></p>
       <p id="limits"></p>
-      <p id="counts"></p>
       <details><summary>当前帧记录</summary><pre id="evidence"></pre></details>
       <details id="audit-details"><summary>来源摘要和统计</summary><pre id="audit"></pre></details>
     </section>
@@ -118,14 +116,12 @@ const reasonLabels = {
   waiting_for_person:'等待行人通行'
 };
 let scenario, index = 0, timer = null, view;
-const pictureCache = new Map();
 const translate = reason => reasonLabels[reason] || reason || '—';
 const numeric = (value, digits=2) => Number.isFinite(value) ? value.toFixed(digits) : '—';
 const textValue = value => value == null ? '—' : typeof value === 'number' && !Number.isInteger(value)
   ? value.toFixed(3) : String(value);
 const groups = new Map();
-const groupLabel = {bag:'录包固定反馈', recorded:'录包半闭环', representative:'代表场景',
-  comfort:'舒适度扫描', regression:'开发回归'};
+const groupLabel = {representative:'代表场景', regression:'开发回归'};
 for (const item of scenarios) {
   const name = item.group || item.kind;
   if (!groups.has(name)) {
@@ -140,46 +136,16 @@ for (const item of scenarios) {
   groups.get(name).append(choice);
 }
 
-function bounds() {
-  if (scenario.bounds) return scenario.bounds;
-  const poses = scenario.frames.flatMap(frame => controls.map(key => frame[key]?.pose)).filter(Boolean);
-  if (!poses.length) return scenario.frames[0].map.bounds;
-  const x = poses.map(position => position[0]);
-  const y = poses.map(position => position[1]);
-  return [Math.min(...x)-4, Math.min(...y)-4, Math.max(...x)+4, Math.max(...y)+4];
-}
-
 function selectScenario() {
   stop();
   scenario = scenarios.find(s => s.id === get('scenario').value) || scenarios[0];
-  const representative = scenario.kind === 'bag'
-    ? scenario.frames.findIndex(frame => frame.nearby_people >= 4) : 0;
-  index = Math.max(0, representative);
-  view = bounds();
-  const isBag = scenario.kind === 'bag';
-  const isSimulation = scenario.kind === 'simulation';
-  get('recorded-person-legend').hidden = isSimulation;
-  for (const name of ['truth', 'measured', 'historical']) get(name+'-person-legend').hidden = !isSimulation;
-  get('mode').textContent = isBag ? '真实录包 · 同一记录车姿下重算生产局部控制'
-    : scenario.kind === 'recorded' ? '真实道路与行人 · 仿真反馈半闭环'
-    : '闭环仿真 · 分别应用各自的安全输出';
+  index = 0;
+  view = scenario.bounds;
+  get('mode').textContent = '闭环仿真 · 分别应用各自的安全输出';
   get('source').textContent = scenario.source;
-  get('limits').textContent = isBag
-    ? '录包车姿和行人继续按源时间前进。两侧轨迹是各自的建议，无法据此测得改造后实际最小人距或抵达情况。90% 椭圆来自当前帧的高斯分布，表示位置模型分散程度。'
-    : scenario.kind === 'recorded' ? '两侧车体随各自控制指令变化。灰色虚线框是原录包车姿。底图显示录包栅格，控制器按已验证的导航几何检查。输入仍来自原录包视角，遮挡和探测范围沿用录制证据。'
-    : '人物编号来自仿真真值，用于查看接触与观测记录。匿名背景回波只显示数量。90% 椭圆表示模型分散程度。';
-  const inventory = scenario.inventory;
-  const densityText = inventory ? Object.entries(inventory).filter(([k]) => k.startsWith('density_'))
-    .map(([k,v]) => `${k.slice(8)} ${v} 帧`).join('　') +
-    `。目标、运动反馈及参考均可对应 ${inventory.with_goal_valid_feedback_reference} 帧。`
-    : '';
-  get('counts').textContent = densityText +
-    (Number.isInteger(scenario.audit?.velocity_changed_cycles) ?
-      `速度建议变化 ${scenario.audit.velocity_changed_cycles} 帧。影子安全输出变化 ${scenario.audit.safety_velocity_changed_cycles} 帧，` +
-      `共比较 ${scenario.audit.comparable_safety_velocity_cycles} 帧安全输出。` : '');
+  get('limits').textContent = '人物编号来自仿真真值，用于查看接触与观测记录。匿名背景回波只显示数量。90% 椭圆表示模型分散程度。';
   get('overview').hidden = !scenario.overview;
   get('overview-text').textContent = scenario.overview || '';
-  get('speed-panel').hidden = isBag;
   get('audit-details').hidden = !scenario.audit;
   get('audit').textContent = scenario.audit ? JSON.stringify(scenario.audit, null, 2) : '';
   const table = get('metrics');
@@ -252,15 +218,13 @@ function modelEvidence(person, observation) {
   return person.forecasts?.length ? 'historical' : 'none';
 }
 
-function appearance(context, project, scale, person, horizon, isSimulation, observation) {
+function appearance(context, project, scale, person, horizon, observation) {
   const position = project(person.xy);
-  if (!isSimulation) forecast(context, project, scale, person, horizon, person.xy, '#37769a');
   circle(context, position, Math.max(3, (person.radius || .22)*scale),
-    isSimulation ? '#d4dde4ba' : '#205977cf', isSimulation ? '#374954' : '#ebf4f7');
+    '#d4dde4ba', '#374954');
   context.fillStyle = '#153d52';
   context.font = '11px system-ui';
   context.fillText(String(person.id), position[0]+7, position[1]-7);
-  if (!isSimulation) return;
   const origin = person.forecasts?.find(prediction => prediction.h === 0)?.xy;
   if (!origin) return;
   const source = modelEvidence(person, observation);
@@ -269,28 +233,10 @@ function appearance(context, project, scale, person, horizon, isSimulation, obse
   circle(context, project(origin), 4, color, '#fff');
 }
 
-function paintMap(context, project, frame, scale) {
-  if (frame.map) {
-    const record = frame.map;
-    let png = pictureCache.get(record.image);
-    if (!png) {
-      png = new Image();
-      png.onload = render;
-      png.src = record.image;
-      pictureCache.set(record.image, png);
-    }
-    if (png.complete && png.naturalWidth) {
-      const [x0,y0,x1,y1] = record.bounds;
-      const upper = project([x0,y1]);
-      const lower = project([x1,y0]);
-      context.imageSmoothingEnabled = false;
-      context.drawImage(png, ...upper, lower[0] - upper[0], lower[1] - upper[1]);
-    }
-  } else {
-    const start = project([view[0],view[3]]);
-    context.fillStyle = '#f6f9f8';
-    context.fillRect(...start, (view[2]-view[0])*scale, (view[3]-view[1])*scale);
-  }
+function paintMap(context, project, scale) {
+  const start = project([view[0],view[3]]);
+  context.fillStyle = '#f6f9f8';
+  context.fillRect(...start, (view[2]-view[0])*scale, (view[3]-view[1])*scale);
   for (const [x0,y0,x1,y1] of scenario.walls || []) {
     const corner = project([x0, y1]);
     context.fillStyle = '#4f6571';
@@ -319,17 +265,16 @@ function drawMap(key, frame) {
   const [x0,y0,x1,y1] = view;
   const scale = Math.min((width-padding*2)/(x1-x0), (height-padding*2)/(y1-y0));
   const project = point => [width/2 + (point[0]-(x0+x1)/2)*scale, height/2 - (point[1]-(y0+y1)/2)*scale];
-  paintMap(context, project, frame, scale);
+  paintMap(context, project, scale);
   const current = frame[key];
-  const isSimulation = scenario.kind === 'simulation';
-  const people = isSimulation && !current ? [] : current?.people || frame.people || [];
+  const people = !current ? [] : current?.people || frame.people || [];
   const start = Math.max(0, index - 100);
   const history = scenario.frames.slice(start,index+1).filter(item => frame.t-item.t <= 2.5);
   const vehicleTrail = [];
   const personTrails = new Map(people.map(person => [JSON.stringify(person.identity || person.id), []]));
   for (const past of history) {
     const variant = past[key];
-    if (isSimulation && !variant) continue;
+    if (!variant) continue;
     if (variant?.pose) vehicleTrail.push(variant.pose);
     for (const person of variant?.people || past.people || []) {
       personTrails.get(JSON.stringify(person.identity || person.id))?.push(person.xy);
@@ -339,11 +284,8 @@ function drawMap(key, frame) {
   path(context, project, current?.reference, '#585a6c', 1.8, [6, 4]);
   path(context, project, vehicleTrail, colors[key]+'70', 3);
   path(context, project, current?.proposal, colors[key], 3.3);
-  if (frame.recorded_pose) {
-    path(context, project, vehicle(scenario.footprint, frame.recorded_pose), '#526467', 1.4, [4,3], true);
-  }
   const horizon = Number(get('horizon').value);
-  for (const person of people) appearance(context, project, scale, person, horizon, isSimulation, current?.observation);
+  for (const person of people) appearance(context, project, scale, person, horizon, current?.observation);
   if (current?.pose) {
     const polygon = current.footprint_world || vehicle(scenario.footprint, current.pose);
     path(context, project, polygon, colors[key], 2.3, [], true, colors[key] + '40');
@@ -412,14 +354,12 @@ function status(key, frame) {
   const velocity = current.command || current.velocity || [];
   const work = `速度候选 ${textValue(current.candidates)}　`;
   const performance = document.createElement('p');
-  const isSimulation = scenario.kind === 'simulation';
-  const output = current.command ? (isSimulation ? '下发指令' : '安全指令') : '控制建议';
-  const outputText = isSimulation && !current.command
-    ? '下发指令未知' : `${output} ${numeric(velocity[0])} m/s · ${numeric(velocity[1])} rad/s`;
+  const outputText = !current.command
+    ? '下发指令未知' : `下发指令 ${numeric(velocity[0])} m/s · ${numeric(velocity[1])} rad/s`;
   performance.textContent = `${outputText}　${work}耗时 ${numeric(current.ms)} ms`;
   if (current.command && current.velocity) performance.textContent += `　反馈 ${numeric(current.velocity[0])} m/s`;
   card.append(performance);
-  if (isSimulation) simulationDiagnostics(card, current, current.people || frame.people || []);
+  simulationDiagnostics(card, current, current.people || frame.people || []);
   if (current.guidance?.reason) {
     const details = document.createElement('p');
     details.textContent = translate(current.guidance.reason);
@@ -437,7 +377,6 @@ function status(key, frame) {
 }
 
 function drawSpeed(frame) {
-  if (get('speed-panel').hidden) return;
   const canvas = get('speed');
   const width = canvas.clientWidth, height = canvas.clientHeight, ratio = window.devicePixelRatio || 1;
   canvas.width = Math.round(width * ratio);
@@ -477,30 +416,16 @@ function render() {
     status(key, frame);
   }
   drawSpeed(frame);
-  if (scenario.kind === 'simulation') {
-    get('evidence').textContent = JSON.stringify(Object.fromEntries(controls.map(key => {
-      const current = frame[key];
-      return [key, current ? {
-        observation:current.observation ?? null, issued_command:current.command ?? null,
-        issued_command_timing:current.command_timing ?? null, applied_command:current.applied_command ?? null,
-        applied_command_issue_s:current.applied_command_issue_s ?? null,
-        applied_command_effective_s:current.applied_command_effective_s ?? null,
-        controller_timing_ms:current.timing_ms, guidance:current.guidance
-      } : null];
-    })), null, 2);
-    return;
-  }
-  get('evidence').textContent = JSON.stringify({
-    source_stamp_s:frame.source_stamp_s, scene_stamp_s:frame.scene_stamp_s,
-    scene_binding:frame.scene_binding, packet_binding:frame.packet_binding,
-    reference_binding:frame.reference_binding, reference_stamp_s:frame.reference_stamp_s,
-    current_reference_reason:frame.current_reference_reason,
-    feedback_stamp_s:frame.feedback_stamp_s, nearby_people:frame.nearby_people,
-    evidence_distance_m:frame.evidence_distance_m,
-    forecast_source:frame.people_state?.source, forecast_source_stamp_s:frame.people_state?.source_stamp_s,
-    controller_timing_ms:Object.fromEntries(controls.map(key => [key, frame[key]?.timing_ms])),
-    guidance:Object.fromEntries(controls.map(key => [key, frame[key]?.guidance]))
-  }, null, 2);
+  get('evidence').textContent = JSON.stringify(Object.fromEntries(controls.map(key => {
+    const current = frame[key];
+    return [key, current ? {
+      observation:current.observation ?? null, issued_command:current.command ?? null,
+      issued_command_timing:current.command_timing ?? null, applied_command:current.applied_command ?? null,
+      applied_command_issue_s:current.applied_command_issue_s ?? null,
+      applied_command_effective_s:current.applied_command_effective_s ?? null,
+      controller_timing_ms:current.timing_ms, guidance:current.guidance
+    } : null];
+  })), null, 2);
 }
 
 function jump(position) {

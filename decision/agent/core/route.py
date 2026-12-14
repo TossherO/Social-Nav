@@ -214,10 +214,10 @@ def reference_crosses_blockage(path, position, tolerance):
 
 def waypoint_occupancy_diagnostics(inputs, points, margin, *, rolling_config=None, static_guide_cache=None):
     """Check waypoint occupancy and the terminal cell used by long rolling routes."""
-    from ..tools.spatial import sample,se2
+    from ..tools.spatial import sample_cells,se2
     from navigation.planning.footprint import goal_obstruction
     grid=inputs['global_grid'];points=np.asarray(points,dtype=float)
-    values,valid=sample(grid,points);geometry=inputs.get('geometry')
+    values,valid=sample_cells(grid,*points.T);geometry=inputs.get('geometry')
     local=transform=None
     scene=inputs.get('scene')
     if scene is not None and scene.record['geometry']['status']=='valid':
@@ -235,7 +235,7 @@ def waypoint_occupancy_diagnostics(inputs, points, margin, *, rolling_config=Non
         try:
             inverse=np.linalg.inv(transform)
             local_points=points@inverse[:2,:2].T+inverse[:2,2]
-            local_values,local_valid=sample(local,local_points)
+            local_values,local_valid=sample_cells(local,*local_points.T)
         except np.linalg.LinAlgError:
             local=local_points=None
     names={0:'free',100:'occupied',-1:'unknown'}

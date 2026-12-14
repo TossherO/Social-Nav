@@ -1,14 +1,24 @@
-# AutoDL 服务部署与调用（历史归档）
+# 历史部署记录 · AutoDL 上的 CUDA 13 容器
 
-本文保留此前云端容器／CUDA 13部署方案，仅供追溯。旧原环境安装器及其profile已从当前代码移除，既有便携包和用户结果保持原样；不要按本文操作当前自有服务器或开发环境。当前操作见 [VLM部署与调用](../decision/技术实现-VLM局部决策.md)与 [SGLang服务部署方案](../decision/SGLang服务部署方案.md)。
+**下文仅用于解释旧实验，不能用来安装当前开发机或自有服务器。** 当时的安装器会直接修改容器环境，安装器和配套配置现已从仓库移除。历史便携包和已有结果保留原样。
 
-在Ubuntu 20.04／glibc 2.31的双4090／550驱动设备，通过原生Conda与SGLang 0.5.19源码构建服务环境，按[SGLang服务部署方案](../decision/SGLang服务部署方案.md)执行。下面的安装器与服务包装适用于既有AutoDL／CUDA 13路线，不用于该新环境；客户端及便携包规则仍由本手册维护。
+| 想查什么 | 应读哪一部分 |
+| --- | --- |
+| 连接正在使用的服务 | [现行客户端和请求方式](../decision/技术实现-VLM局部决策.md) |
+| 在 Ubuntu 20.04、glibc 2.31、双 4090 和 550 驱动环境建服务 | [现行 SGLang 源码部署](../decision/SGLang服务部署方案.md) |
+| 追溯旧容器的输入及计时 | 先看下文的客户端与计时说明，再看第 5 至 7 节的测试记录 |
+| 核对旧部署包包含什么 | 第 1 至 4 节记录了镜像、存储和模型准备，第 8 至 10 节是当时的排错与回传方式 |
 
-适用基础镜像：**PyTorch 2.12＋Python 3.12＋CUDA 13.0**。目标服务为冻结的 `Qwen3.8-27B-FP8`，串行、非思考、JSON Schema、每两秒调用一次。普通 AutoDL 容器即可，不需要嵌套 Docker。
+当时用的是普通 AutoDL 容器，基础镜像包含 PyTorch 2.12、Python 3.12 和 CUDA 13.0，无需嵌套 Docker。固定模型为 `Qwen3.8-27B-FP8`，关闭思考，串行调用，每两秒发起一次，响应采用 JSON Schema。
 
 ## 仓库客户端与便携包
 
-本指南是项目 `docs/decision/技术实现-VLM局部决策.md` 的唯一维护源；带部署工具的便携包将它复制为README。下面先区分仓库入口与独立包，后续安装/服务命令均在已解压的便携包根目录执行。
+当时有仓库客户端和独立便携包两套入口。下方的部署路径只在旧包中有效。
+
+<details>
+<summary>展开当时的详细记录</summary>
+
+当时便携包把服务说明复制为 README。以下区分仓库客户端和独立包。历史安装与服务命令的工作目录是解压后的便携包根目录。
 
 仓库内工具统一使用 `decision.vlm` 命令入口，旧 `scripts` VLM 包装已移除。T1渲染/人工审核和源数据字段由 `docs/experiments/JRDB参考.md`维护；T2/T3专用输入、在线VLM状态适配与外层agent仍待实现，不根据静态Schema推断能力完成。
 
@@ -46,7 +56,14 @@ CLI优先于配置；只覆盖rate未指定deadline时，deadline沿用1/rate兼
 
 仅在唯一匹配模型ID存在时允许自动发现，否则明确填写；不静默换服务或付费API。默认忽略环境代理、单连接、不跟随重定向；可信代理须显式 `--proxy`，认证信息不放URL或公开日志。
 
+</details>
+
 ## 请求与计时
+
+当时串行测试逐次等待完整回复。按节拍测试遇到上一个请求尚未返回时，会跳过本次请求。两者的耗时和丢弃数要分别解读。
+
+<details>
+<summary>展开当时的详细记录</summary>
 
 serial测逐个请求完整结果；paced按计划到达，单请求在途，忙时丢弃而不排队。失败立即停止，不重试或修复输出；停止后的未提交任务单独记录。迟到但合法的结果仍统计，是否被机器人接受要由未来身份/任务/TTL适配器决定。
 
@@ -68,7 +85,14 @@ TTFT为第一段最终文本，SSE首事件可能仅含元数据；完整JSON和
 
 重复输入的缓存状态会影响耗时；比较远程与同机调用前，核对实际服务参数及缓存日志。服务未启用缓存报告时，API的 `cached_tokens=0` 不证明没有缓存，不能把首次输入与已缓存输入的差值归因于网络。
 
+</details>
+
 ## 先理解环境边界
+
+**旧安装器会替换容器原有 Python 环境中的依赖。** 保留这些记录只为解释旧镜像的构成。
+
+<details>
+<summary>展开当时的详细记录</summary>
 
 本包按用户选择，**直接修改运行安装脚本的原有 Python 环境，不创建新的虚拟环境**。执行安装后，镜像原来的 PyTorch 2.12 将替换为 **2.13.0＋cu130**，并安装 SGLang **0.5.19** 及其配套依赖，因为该 SGLang 发行元数据要求 `torch==2.13.0`。Python 3.12、宿主机驱动和系统 CUDA Toolkit 不由脚本修改；但 TorchVision、TorchAudio、Transformers 等现有 Python 包可能被替换。不要通过 `--no-deps` 强行保留不兼容的 Torch。
 
@@ -82,7 +106,14 @@ TTFT为第一段最终文本，SSE首事件可能仅含元数据；完整JSON和
 
 安装索引同时包含 PyPI、PyTorch cu130 和 [NVIDIA 官方索引](https://pypi.nvidia.com/cuda-tile/)。2026-10-08 已核对 `cuda-tile==1.6.0rc5` 的 Python 3.12/Linux x86_64 wheel 在 NVIDIA 索引中；PyPI 该版本只有用于获取 wheel 的占位源码包。当前安装器与 `requirements.server.txt`均包含 NVIDIA 索引和此依赖，不需要手动预装、源码编译或改用另一版本。
 
+</details>
+
 ## 1. 租用与存储
+
+旧试验按显存和磁盘容量选择云端容器。下文价格和资源建议只适用于当时。
+
+<details>
+<summary>展开当时的详细记录</summary>
 
 - 推荐先用一张 **4090 48GB** 与原应用作对照，或使用更大显存的兼容 GPU。普通 4090 24GB 不在本包部署范围内。CPU/内存也影响视觉预处理和加载，建议至少 32GB 内存，条件允许选择 64GB。
 - 驱动需要支持 CUDA 13，官方最低驱动主版本为 **580**；这只是最低条件，JIT/PTX/算子仍需真实运行验证。镜像名称不能证明宿主机驱动兼容。[NVIDIA 兼容说明](https://docs.nvidia.com/deploy/cuda-compatibility/minor-version-compatibility.html)
@@ -104,7 +135,14 @@ df -h / /root/autodl-tmp /dev/shm
 
 ZIP 不含模型、账号信息、API Key、完整 JRDB 或旧实验结果。包含 24 个开发窗口、72 张既有渲染图、固定 Prompt、动态 Schema，以及与仓库相同的测速实现。图片含真实行人，仅按数据集许可用于自己的研究测试，不当作可任意公开再分发的素材。
 
+</details>
+
 ## 2. 查看并执行原环境安装
+
+下方是历史容器的安装、离线下载和依赖锁定流程。旧安装器已移除，请勿在开发环境执行。
+
+<details>
+<summary>展开当时的详细记录</summary>
 
 在 AutoDL 基础镜像的 Python 3.12 中执行；以下 `python` 均指同一个原有解释器。如果终端激活了其他环境，先切回期望修改的环境。若镜像设置了 `PYTHONPATH`/`PYTHONHOME`，先在这个终端执行 `unset PYTHONPATH PYTHONHOME`，避免安装目标与实际导入路径不一致，不修改全局 shell 配置。
 
@@ -183,7 +221,14 @@ python deploy.py inspect --out results/environment_offline
 
 离线安装只消除 Python 包下载；模型权重另行上传。服务首次加载/JIT还可能需要工具链或算子缓存，wheel依赖闭包通过不代表所有运行期资源已经就绪。不要把网络依赖诊断或GPU启动成绩写成下载阶段已验证。
 
+</details>
+
 ## 3. 上传并核对模型
+
+这里列出当时上传的模型文件、目录结构与完整性检查。
+
+<details>
+<summary>展开当时的详细记录</summary>
 
 将当前机器的 `/share/public_models/qwen/Qwen3.8-27B-FP8` 整个目录上传到：
 
@@ -220,7 +265,14 @@ python deploy.py inspect \
 
 如果原应用仍在运行，先用 `nvidia-smi` 查清所属进程，再停止你自己的旧服务。脚本不会杀其他进程腾显存，也不会因缺卡自动降级到 CPU。
 
+</details>
+
 ## 4. 启动基线服务
+
+追溯历史性能时，先核对目标模型、服务别名和推理参数。
+
+<details>
+<summary>展开当时的详细记录</summary>
 
 先查看命令，零服务启动：
 
@@ -249,7 +301,14 @@ tail -f results/server_baseline/server.log
 
 首次加载、图捕获或 JIT 可能耗时较长，不计入单请求耗时。脚本前台管理服务，Ctrl+C 只停止自己创建的进程组，无自动重启或失败回退。日志同时记录 `preflight.json`、`launch.json` 和退出时的 `exit.json`；不要只因进程存在就认为服务 ready。
 
+</details>
+
 ## 5. 服务器内测试：先零推理，再三例
+
+当时先检查包内容和服务状态，再分别发送三个场景的请求。
+
+<details>
+<summary>展开当时的详细记录</summary>
 
 新开终端，回到同一个包目录并确认使用与安装/服务相同的 Python 环境。包内 `server_config.json` 预填本地地址和模型别名，API Key 为空；基线只通过本地地址或 SSH 隧道使用，不向公网裸露服务。
 
@@ -284,7 +343,14 @@ python benchmark.py \
 
 忙时丢弃到达样本，不堆积队列。3 例 smoke、24 例 serial 和 24 例 paced 是可分别选择的阶段，并非要求每次全部运行。默认不发送额外 warm-up，避免把重复窗口预热当作真实新图加速。
 
+</details>
+
 ## 6. 自己电脑上的远程调用
+
+旧客户端用自己的服务配置连接云端，配置文件和模型包分开准备。
+
+<details>
+<summary>展开当时的详细记录</summary>
 
 将同一个 ZIP 解压到电脑。可以在独立客户端环境安装包内 `requirements.txt`；只需 `httpx` 和 `jsonschema`，**不要在电脑安装 `requirements.server.txt`**。原有合适的环境也可以直接使用。
 
@@ -314,7 +380,14 @@ python benchmark.py --limit 24 --out results/remote_serial
 
 上述 `python` 指已激活的客户端解释器。使用相同图片/Prompt/Schema/参数，尽量相近时段测本机与远程。基线绑定本地地址，没有 API Key，SSH 提供加密和访问控制；如果改成公网服务，必须另行设计认证和 HTTPS，不能只把监听地址改为 `0.0.0.0`。
 
+</details>
+
 ## 7. 解读与比较结果
+
+以下记录解释当时输出的模型检查文件、请求记录和汇总结果。
+
+<details>
+<summary>展开当时的详细记录</summary>
 
 每次测速输出 `model_check.json`、`settings.json`、`requests.jsonl`、`summary.json`。完整耗时包括客户端图片读取/编码、HTTP、流结束和校验，不含实时检测/跟踪/图像渲染、服务启动或模型加载。TTFT 从 HTTP 请求开始到第一段最终文本，**不是可执行决策返回时间**。
 
@@ -336,7 +409,14 @@ python compare_results.py \
 
 这 24 例只是开发输入，使用 oracle 几何/PID，没有本任务完整人工金标准。格式合法不等于群组语义准确；串行 2 秒内完成也不等于 0.5Hz 实机闭环验收。
 
+</details>
+
 ## 8. 优化与常见问题
+
+下文按显存、启动和请求错误整理了旧环境的排查顺序。
+
+<details>
+<summary>展开当时的详细记录</summary>
 
 先保存可用基线，再一次只改变一项，以新的服务/结果目录记录：
 
@@ -351,7 +431,14 @@ python compare_results.py \
 - `deploy.py inspect` 包版本不一致会返回非零；不是自动修复器。若你主动修改版本，应先更新部署实现和来源约束、重新生成包，而不是改 SHA 绕过检查。
 - 文件 SHA 不一致：重新解压完整包；不要混用不同 ZIP 的 benchmark、common、defaults 或图片。可编辑的连接配置不纳入冻结资产摘要。
 
+</details>
+
 ## 9. 保存环境与回传结果
+
+这里保留当时的镜像保存和结果回传步骤。旧凭证和私有配置不随结果分发。
+
+<details>
+<summary>展开当时的详细记录</summary>
 
 运行正常后停止自己的服务，在 AutoDL 控制台关机并保存系统镜像。不要将 API Token、SSH 私钥或含凭证的下载配置保存在要分享的镜像中。模型和测试包所在数据盘单独保留；新实例需要重新确认驱动/GPU与数据路径，保存镜像并不自动恢复运行中的服务。
 
@@ -361,7 +448,14 @@ python compare_results.py \
 
 新生成部署包中的`README.md`为本指南，`benchmark_guide.md`为通用客户端测速说明；普通测试包则直接使用`README.md`作为测速说明。按用户要求，本项目仅保留当前 AutoDL 完整包，不再保留旧的隔离安装包或增量更新包；云端文件不会自动更新，既有实验结果不清理。
 
+</details>
+
 ## 10. 已上传旧包时如何更新
+
+旧包更新采用独立的临时目录，以免覆盖正在使用的实验材料。
+
+<details>
+<summary>展开当时的详细记录</summary>
 
 上传当前完整的`autodl_sglang_bundle.zip`，先解压到新的临时目录；不要直接覆盖正在使用的旧包目录。只将下列六个公共文件复制到旧目录：`deploy.py`、`installation_profile.json`、`requirements.server.txt`、`README.md`、`manifest.json`、`benchmark_guide.md`。`manifest.json`必须与这些文件一起更新，不能只替换脚本。
 
@@ -384,3 +478,5 @@ python deploy.py install
 确认解释器正确、已保存容器镜像后，再执行第2节的安装命令。只替换文件不会安装依赖、迁移或删除旧虚拟环境；若此前激活了旧服务虚拟环境，应先退出并选择镜像原有 Python，不能仍使用 `/root/socialnav-vlm-env/bin/python`执行新的安装步骤。
 
 这次六文件替换适用于此前提供的原包，并加入了`download`与`install --wheelhouse`入口：测速客户端、24窗口/72图、Prompt和Schema均未变化。如云端改动了公共资产，dry-run会拒绝，不应修改摘要绕过。要使用离线安装，还需上传并解压完整的`autodl_wheelhouse.zip`。安装仍使用新的记录目录，原`results/install`已经存在时不要覆盖。已有结果只保留，不自动重测。
+
+</details>

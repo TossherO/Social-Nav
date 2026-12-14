@@ -7,14 +7,13 @@ import numpy as np
 import cv2
 
 
-def point_owners(points, boxes, config, sensor, plane=None, *, edge_allowed=None, ground_heights=None):
-    """Bounded XY clustering inside weak boxes; no per-cell ground prerequisite."""
+def point_owners(points, boxes, config, sensor, *, ground_heights, edge_allowed=None):
+    """Cluster returns above the supplied per-point ground within each weak box."""
     settings=config['dynamic'];resolution=config['resolution']
     owner=np.full(len(points),-1,np.int32)
     if not len(boxes) or not len(points):
         return owner
     best=np.full(len(points),np.inf)
-    ground=ground_heights if plane is None else points[:,:2]@plane[:2]+plane[2]
     radius=settings['object_radius_limit_m']
     # Leave a conservative margin before applying the original Euclidean gate.
     extent=2*radius
@@ -31,11 +30,8 @@ def point_owners(points, boxes, config, sensor, plane=None, *, edge_allowed=None
         heights=points[candidates,2]
         keep=((abs(local)<=half).all(1)&(distance<=radius)&
               (abs(heights-box[2])<=box[5]/2+settings['padding_m']))
-        if ground is None:
-            keep&=heights>box[2]-box[5]/2+config['min_obstacle_height_m']
-        else:
-            above_ground=heights-ground[candidates]
-            keep&=(above_ground>=config['min_obstacle_height_m'])&(above_ground<=config['max_height_m'])
+        above_ground=heights-ground_heights[candidates]
+        keep&=(above_ground>=config['min_obstacle_height_m'])&(above_ground<=config['max_height_m'])
         indices=np.flatnonzero(keep)
         if len(indices)<settings['min_cluster_points'] or distance[indices].min()>settings['seed_distance_m']:continue
         # Sparse vertical rings must not require 3D point-to-point continuity.
@@ -51,8 +47,8 @@ def point_owners(points, boxes, config, sensor, plane=None, *, edge_allowed=None
         owned=candidates[selected]
         owner[owned]=number;best[owned]=distance[selected]
     growth = settings.get('edge_growth_m', 0.)
-    if growth and edge_allowed is not None and ground is not None and (owner >= 0).any():
-        _grow_edges(points, boxes, owner, ground, config, growth, edge_allowed)
+    if growth and edge_allowed is not None and (owner >= 0).any():
+        _grow_edges(points, boxes, owner, ground_heights, config, growth, edge_allowed)
     return owner
 
 
@@ -88,47 +84,20 @@ def _grow_edges(points, boxes, owner, ground, config, growth, edge_allowed):
         nearby = candidates[improve]
         if not len(nearby):
             continue
-        permitted = edge_allowed(points[nearby], ground[nearby])
+        permitted = edge_allowed(nearby)
         owner[nearby[permitted]] = number
         best[nearby[permitted]] = distances[improve][permitted]
 
 
-def static_edge_permission(prior, transform, stamp, points, ground):
-    """Check time-valid prior free space and ground, away from occupied cells."""
-    from .navigation import STATIC_GROUND_TOLERANCE_M
-
-    allowed = np.zeros(len(points), dtype=bool)
-    layers, meta = prior.layers, prior.metadata
-    names = ('last_observed', 'ground_support', 'ground_z')
-    if not len(points) or any(name not in layers for name in names):
-        return allowed
-    position = points @ transform[:2, :3].T + transform[:2, 3]
-    ij = np.floor((position-meta['origin_xy'])/meta['resolution']).astype(int)
-    occupancy = layers['occupancy']
-    rows = np.flatnonzero(((ij >= 1) & (ij < np.asarray(occupancy.shape[::-1])-1)).all(axis=1))
-    x, y = ij[rows].T
-    seen = layers['last_observed'][y, x]
-    mapped_ground = points[rows, :2] @ transform[2, :2] + ground[rows]*transform[2, 2] + transform[2, 3]
-    accepted = ((occupancy[y, x] == 0) & layers['ground_support'][y, x] & np.isfinite(seen)
-                & (seen <= stamp) & (np.abs(mapped_ground-layers['ground_z'][y, x]) <= STATIC_GROUND_TOLERANCE_M))
-    for dy in (-1, 0, 1):
-        for dx in (-1, 0, 1):
-            accepted &= occupancy[y+dy, x+dx] != 100
-    allowed[rows] = accepted
-    return allowed
-
-
-def extract_current_owners(points, boxes, predicted, config, sensor, plane, edge_allowed, *, ground_heights=None):
+def extract_current_owners(points, boxes, predicted, config, sensor, *, edge_allowed, ground_heights):
     """Use recent predictions only to find a supported core in the current scan."""
     if not predicted.any():
-        return point_owners(points, boxes, config, sensor, plane, edge_allowed=edge_allowed, ground_heights=ground_heights)
+        return point_owners(points, boxes, config, sensor, edge_allowed=edge_allowed, ground_heights=ground_heights)
     observed = np.flatnonzero(~predicted)
-    owners = point_owners(points, boxes[observed], config, sensor, plane,
+    owners = point_owners(points, boxes[observed], config, sensor,
                           edge_allowed=edge_allowed, ground_heights=ground_heights)
     assigned = owners >= 0
     owners[assigned] = observed[owners[assigned]]
-    if edge_allowed is None or (plane is None and ground_heights is None):
-        return owners
 
     predicted_ids = np.flatnonzero(predicted)
     radius = config['dynamic']['object_radius_limit_m']
@@ -136,11 +105,9 @@ def extract_current_owners(points, boxes, predicted, config, sensor, plane, edge
     for box in boxes[predicted_ids]:
         nearby |= (np.abs(points[:, :2]-box[:2]) <= radius).all(axis=1)
     candidates = np.flatnonzero(nearby & ~assigned)
-    ground = (ground_heights[candidates] if plane is None else
-              points[candidates, :2] @ np.asarray(plane[:2]) + plane[2])
-    candidates = candidates[edge_allowed(points[candidates], ground)]
-    core = point_owners(points[candidates], boxes[predicted_ids], config, sensor, plane,
-                        ground_heights=None if ground_heights is None else ground_heights[candidates])
+    candidates = candidates[edge_allowed(candidates)]
+    core = point_owners(points[candidates], boxes[predicted_ids], config, sensor,
+                        ground_heights=ground_heights[candidates])
     matched = core >= 0
     owners[candidates[matched]] = predicted_ids[core[matched]]
     return owners
@@ -191,10 +158,12 @@ def circle_indices(grid, centre, radius):
     high = np.minimum([width,height],np.ceil((centre+radius-origin)/resolution).astype(int))
     if np.any(high<=low):
         return np.empty(0, dtype=np.intp)
-    y,x = np.mgrid[low[1]:high[1],low[0]:high[0]]
-    xy = np.stack((x+.5,y+.5),axis=-1)*resolution+origin
-    gap = np.maximum(abs(xy-centre)-resolution/2,0.)
-    return (y*width+x)[(gap**2).sum(axis=-1)<=radius**2]
+    # Distance to a square cell separates into two one-dimensional terms.
+    x, y = (np.arange(a,b) for a,b in zip(low,high))
+    dx = np.maximum(abs((x+.5)*resolution+origin[0]-centre[0])-resolution/2,0.)
+    dy = np.maximum(abs((y+.5)*resolution+origin[1]-centre[1])-resolution/2,0.)
+    row, col = np.nonzero(dy[:,None]**2 + dx**2 <= radius**2)
+    return y[row]*width+x[col]
 
 
 def circle_view(grid, objects):

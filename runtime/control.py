@@ -780,6 +780,7 @@ class ControlLoop:
             if local:context.update(self.follow.reid_context())
             passage=getattr(self,'follow_passage',None)
             if passage is not None and passage.guard_active:
+                context['reid_stable']=False
                 if passage.phase=='observing' and passage.continuous:
                     person=passage.person
                     context.update(reid_track=[person['identity'],person['lifecycle_generation']],

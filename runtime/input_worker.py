@@ -29,7 +29,7 @@ def main():
     p.add_argument('--playback-fd',type=int)
     p.add_argument('--pause-at',type=float)
     p.add_argument('--origin-gap',type=float,default=.2)
-    p.add_argument('--timing-output',help='Optional bounded scalar timing trace; flushed at shutdown')
+    p.add_argument('--timing-output',help='Stream timing events in background batches')
     args=p.parse_args();wire=Connection(socket.socket(fileno=args.socket_fd));states=Connection(socket.socket(fileno=args.pose_fd))
     stop=threading.Event()
     signal.signal(signal.SIGINT,lambda *_:stop.set())
@@ -49,7 +49,6 @@ def main():
         from .playback import BagPlayback
         playback=BagPlayback(socket.socket(fileno=args.playback_fd),pause_at=args.pause_at)
     pending={};first=None;anchor=None;count=0;cpu_start=time.process_time();positions=deque(maxlen=64)
-    trace_written=False
     def release():
         ack=wire.recv();key=(ack['slot'],ack['epoch']);ref=pending.pop(key)
         pool.release(ref,'gpu')
@@ -146,8 +145,7 @@ def main():
         # The parent terminates the worker after receiving an error. Snapshot
         # timing before notifying it, even if the matcher cannot drain.
         metrics.trace('input_worker_failure',error_type=type(error).__name__,error=str(error)[:240])
-        if args.timing_output:
-            metrics.write_trace();trace_written=True
+        metrics.write_trace()
         wire.send(dict(kind='error',error=type(error).__name__+': '+str(error)));raise
     finally:
         if camera_server is not None:camera_server.close()
@@ -156,7 +154,7 @@ def main():
         finally:
             if playback is not None:playback.close()
             association_channel.close()
-            if not trace_written:metrics.write_trace()
+            metrics.write_trace()
             for ref in pending.values():pool.release(ref,'gpu')
             pool.close();wire.close();states.close();main_pose.close()
 

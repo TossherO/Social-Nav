@@ -11,6 +11,7 @@ from pathlib import Path
 from decision.vlm.annotation.store import perception_view
 from decision.vlm.t2.online import FollowRequest, prepare
 from decision.vlm.observations import render_window
+from decision.vlm.trajectory_inputs import local_scope
 from perception.environment.context import fingerprint
 from .decision import DecisionBuffer
 from .export import drain_worker
@@ -101,12 +102,33 @@ class FollowDecisionWorker:
         self.error=None;self.reference=None;self.crop=None
         self.last_vlm_rgb_ns=None
         self.last_vlm_error=None
-        self.next_preview_stamp=None
+        self.last_preview_stamp=None
         self.closed=False
         self.publish_agent_frame=publish_agent_frame
         self.recorder=FollowRequestRecorder(record_directory) if record_directory is not None else None
         self.agent_frame_error=None
         self.thread=threading.Thread(target=self._work,name='follow-t2',daemon=True);self.thread.start()
+
+    def prewarm(self):
+        """Schedule model setup on the owning thread without acquiring a frame."""
+        with self.lock:
+            if self.closed or self.task is not None or self.inflight or self.warmup_attempted:
+                return False
+            self.warmup_attempted=True
+            self.inflight=True
+            self.queue.put_nowait(dict(warmup=True))
+            return True
+
+    def _encoder(self):
+        if self.reid_encoder is None:
+            from decision.osnet.reid import OsnetEmbedder
+            encoder=OsnetEmbedder(self.reid_weights,device=self.reid_device)
+            self.reid_model=dict(backend=encoder.backend,path=str(encoder.path),sha256=encoder.sha256,
+                onnx_sha256=encoder.onnx_sha256,device=encoder.device,tensorrt_version=encoder.tensorrt_version)
+            self.reid_encoder=encoder
+            if self.metrics is not None:
+                self.metrics.trace('t2_reid_model_loaded',reid_model=self.reid_model)
+        return self.reid_encoder
 
     def begin(self, handle, description, *, reference=None, crop=None, reid_activation=None):
         if not isinstance(handle,dict) or not isinstance(description,str) or not description.strip():
@@ -137,10 +159,12 @@ class FollowDecisionWorker:
             self.reference=self.crop=None
             self.reid_interrupted=False
             self.last_vlm_rgb_ns=self.last_vlm_error=None
+            self.last_preview_stamp=None
+            self.buffer.reset()
 
     def invalidate_observations(self):
         with self.lock:
-            self.epoch+=1;self.result=None;self.next_preview_stamp=None
+            self.epoch+=1;self.result=None;self.last_preview_stamp=None
             self.reid_interrupted=True
             self.buffer.reset()
 
@@ -154,32 +178,47 @@ class FollowDecisionWorker:
 
     def submit(self, people, arrays, *, scene, image_metadata, context=None, association=None):
         if self.closed or not isinstance(people,dict):return False
+        stamp = people['stamp_s']
         with self.lock:
             if self.task is None and self.publish_agent_frame is None:return False
-            epoch=self.epoch
-        previous=self.buffer.scope
-        pushed=self.buffer.push(people,arrays,association,scene=scene,image_metadata=image_metadata,
-                                keep_association_history=True)
-        stamp=people['stamp_s']
-        with self.lock:
-            if epoch!=self.epoch:return False
-            preview=self.task is None
-            if preview and self.preview_requested is not None and not self.preview_requested():return False
-            if previous!=self.buffer.scope:self.next_preview_stamp=None
-            if (not pushed or scene is None or self.error is not None or self.inflight or
-                    self.result is not None):
+            epoch = self.epoch
+            preview = self.task is None
+            single = preview or self.backend == 'reid'
+            busy = self.inflight or self.result is not None
+            # A VLM needs intervening frames even while inference is in flight.
+            # Single-frame users need only the pose history for camera association.
+            if self.error is not None:
                 return False
-            if (preview and association is None and self.preparer is None and
-                    not self.warmup_attempted and scene.record['localization']['status']=='valid'):
-                self.warmup_attempted=True
-                self.inflight=True
-                self.queue.put_nowait(dict(warmup=True))
-                return True
-            if preview and self.next_preview_stamp is not None and stamp<self.next_preview_stamp:return False
-            lease=self.buffer.acquire(latest_only=self.backend=='reid')
+            if preview and local_scope(people) != self.buffer.scope:
+                self.last_preview_stamp = None
+            if preview and self.last_preview_stamp is not None and 0 <= stamp-self.last_preview_stamp < 1.:
+                scene = None
+            if single and busy:
+                scene = None
+            if (scene is not None and not preview and self.backend == 'reid'
+                    and self.reid_epoch == epoch and not self.reid_interrupted):
+                from .follow_reid import can_defer_visual
+
+                if can_defer_visual(people, scene, context):
+                    if self.metrics is not None:
+                        self.metrics.event('t2_reid_stable_skipped')
+                        self.metrics.trace('t2_reid_stable_skipped', measurement_stamp_s=stamp)
+                    scene = None  # Retain pose history without copying RGB or advancing visual time.
+        if preview and scene is not None and self.preview_requested is not None and not self.preview_requested():
+            scene = None
+        # Serialize with reset, but leave poll and snapshot free during array copies.
+        with self.buffer.lock:
+            if epoch != self.epoch:
+                return False
+            pushed = self.buffer.push(people, arrays, association, scene=scene, image_metadata=image_metadata,
+                                      keep_association_history=True, latest_only=single)
+        with self.lock:
+            if not pushed or epoch != self.epoch or self.inflight or self.result is not None or self.error is not None:
+                return False
+            lease=self.buffer.acquire(latest_only=single)
             if lease is None:return False
             self.inflight=True
-            if preview:self.next_preview_stamp=stamp+1.
+            if preview:self.last_preview_stamp=stamp
             value=dict(epoch=self.epoch,preview=preview,task=copy.deepcopy(self.task),reference=copy.deepcopy(self.reference),
                 crop=self.crop,scene=scene,context=copy.deepcopy(context),lease=lease,
                 reid_interrupt_revision=self.reid_interrupt_revision)
@@ -196,7 +235,8 @@ class FollowDecisionWorker:
         with self.lock:
             status=dict(backend=self.backend,active=self.task is not None,inflight=self.inflight,error=self.error,
                         reference_fixed=self.reference is not None,agent_frame_error=self.agent_frame_error,
-                        camera_pair_error=self.camera_client.error if self.camera_client else None)
+                        camera_pair_error=self.camera_client.error if self.camera_client else None,
+                        camera_pair_failures=self.camera_client.failures if self.camera_client else 0)
             if self.backend=='reid':
                 status.update(reid_model=copy.deepcopy(self.reid_model),
                               reid_model_sha256=self.reid_model['sha256'] if self.reid_model else None)
@@ -238,7 +278,6 @@ class FollowDecisionWorker:
             with self.buffer.consume(lease,latest_only=True) as read:
                 entry=lease['entries'][-1]
                 if entry['association'] is None:
-                    if 'rgb' not in dict(entry['buffer'].arrays):raise ValueError('follow_reid_rgb_unavailable')
                     if self.preparer is None:
                         stage='initialization'
                         self.preparer=self.preparer_factory()
@@ -267,16 +306,8 @@ class FollowDecisionWorker:
             stage='matcher'
             if self.reid_epoch!=item['epoch']:
                 if self.reid_factory is None:
-                    from decision.osnet.reid import FollowReid, OsnetEmbedder
-                    if self.reid_encoder is None:
-                        self.reid_encoder=OsnetEmbedder(self.reid_weights,device=self.reid_device)
-                        encoder=self.reid_encoder
-                        self.reid_model=dict(backend=encoder.backend,path=str(encoder.path),sha256=encoder.sha256,
-                                             onnx_sha256=encoder.onnx_sha256,device=encoder.device,
-                                             tensorrt_version=encoder.tensorrt_version)
-                        if self.metrics is not None:
-                            self.metrics.trace('t2_reid_model_loaded',reid_model=self.reid_model)
-                    self.reid=FollowReid(self.reid_encoder,item['crop'],item['reference'],activation=activation)
+                    from decision.osnet.reid import FollowReid
+                    self.reid=FollowReid(self._encoder(),item['crop'],item['reference'],activation=activation)
                 elif activation is not None:
                     self.reid=self.reid_factory(item['crop'],item['reference'],activation=activation)
                 else:self.reid=self.reid_factory(item['crop'],item['reference'])
@@ -329,135 +360,144 @@ class FollowDecisionWorker:
         while True:
             item=self.queue.get()
             if item is None:return
-            if item.get('warmup'):
-                error=None
-                if self.metrics is not None:self.metrics.trace('t2_yolo_warmup_start')
-                try:self.preparer=self.preparer_factory()
-                except Exception as caught:error=type(caught).__name__
-                if self.metrics is not None:self.metrics.trace('t2_yolo_warmup_done',error=error)
-                with self.lock:
-                    self.inflight=False;self.agent_frame_error=error
-                continue
-            lease=item['lease'];outcome=None
-            if item['preview']:
-                error=None
-                try:
-                    with self.buffer.consume(lease,latest_only=True) as read:
-                        entry=lease['entries'][-1]
-                        if entry['association'] is None:
-                            if self.preparer is None:self.preparer=self.preparer_factory()
-                            entry=self.preparer.prepare([entry],lease['association_history'],read)[0]
-                        pixels=read(entry['buffer'])['rgb'].copy()
-                        if self.metrics is not None:
-                            self.metrics.transfer('host_copy',pixels.nbytes,'agent_follow_rgb')
-                        self._publish_agent_observation(item,entry,pixels)
-                except Exception as caught:error=type(caught).__name__
-                with self.lock:
-                    self.inflight=False
-                    if error is not None:self.agent_frame_error=error
-                continue
-            if self.backend=='reid':
-                outcome=self._work_reid(item)
-                with self.lock:
-                    self.inflight=False
-                    if (outcome is not None and item['epoch']==self.epoch and self.task is not None and
-                            item['reid_interrupt_revision']==self.reid_interrupt_revision):
-                        self.result=outcome
-                        if outcome.get('error') and not outcome.get('transient'):
-                            self.error=outcome['error']
-                continue
+            self._process(item)
+            # Drop the previous scene and any large rendered images before blocking.
+            del item
+
+    def _process(self, item):
+        if item.get('warmup'):
+            error=None
+            if self.metrics is not None:self.metrics.trace('t2_yolo_warmup_start')
             try:
-                stage='input'
-                agent_frame=None
-                with self.buffer.consume(lease) as read:
-                    entries=lease['entries']
-                    stamp=entries[-1]['people']['stamp_s']
-                    if self.metrics is not None:self.metrics.trace('t2_prepare_start',measurement_stamp_s=stamp)
-                    if not self.raw_rgb and any(e['association'] is None for e in entries):
-                        if self.preparer is None:
-                            stage='initialization'
-                            self.preparer=self.preparer_factory()
-                            stage='input'
-                        entries=self.preparer.prepare(entries,lease['association_history'],read)
-                        if self.metrics is not None and self.metrics.trace_path is not None:
-                            association=entries[-1]['association']
-                            result=association['result']
-                            self.metrics.trace('t2_rgb_association',measurement_stamp_s=stamp,
-                                rgb_stamp_ns=association['image_input']['rgb_stamp_ns'],
-                                detections=len(association['detections']),matches=result['matches'],
-                                tracks={identity:{key:track[key] for key in
-                                         ('status','compensation','geometry_stamp_s','pose_age_s') if key in track}
-                                        for identity,track in result['tracks'].items()})
-                    window,images=render_window(entries,lease['history'],read,extent=self.extent,
-                        view_binding=self.view,image_preparation=None if self.preparer is None else self.preparer.metadata,
-                        include_predicted=True,raw_rgb=self.raw_rgb,in_memory=True)
-                    if self.metrics is not None:self.metrics.trace('t2_render_done',measurement_stamp_s=stamp)
-                    options=self.observation_factory(item['scene'],item['context'])
-                    prepared=prepare(window,images,item['task']['description'],options,
-                        reference_image=item['crop'],reference=item['reference'],task=item['task']['handle'],
-                        jpeg_quality=self.jpeg_quality)
-                    if self.publish_agent_frame is not None:
-                        # Retain this image until the control thread accepts the identity.
-                        entry=entries[-1]
-                        pixels=read(entry['buffer'])['rgb'].copy()
-                        if self.metrics is not None:
-                            self.metrics.transfer('host_copy',pixels.nbytes,'agent_follow_rgb')
-                        options=dict(image_metadata=entry['image_metadata']) if self.raw_rgb else {}
-                        source={key:item[key] for key in ('epoch','preview','task','scene','reid_interrupt_revision')}
-                        image={key:entry[key] for key in ('association','image_metadata')}
-                        agent_frame=(source,image,pixels,options)
-                rgb_ns=window['sources'][-1]['rgb_input']['rgb_stamp_ns']
-                with self.lock:
-                    if item['epoch']!=self.epoch or self.task is None:
-                        raise ValueError('follow_t2_request_retired')
-                    if self.last_vlm_rgb_ns is not None and rgb_ns<=self.last_vlm_rgb_ns:
-                        raise ValueError('follow_t2_request_source_not_new')
-                    self.last_vlm_rgb_ns=rgb_ns
-                stage='inference'
-                if self.recorder is not None:
-                    if self.backend=='hosted':
-                        from decision.vlm.t2.hosted import hosted_body
-                        transport_body=hosted_body(prepared['body'])
-                    else:transport_body=prepared['body']
-                    self.recorder.submit(prepared['binding'],'request',dict(backend=self.backend,
-                        prepared=prepared,transport_body=transport_body))
-                request=FollowRequest(prepared)
-                if self.metrics is not None:self.metrics.trace('t2_request_start',measurement_stamp_s=stamp)
-                try:
-                    result=self.inference(request)
-                except Exception as error:
-                    result=dict(status='unavailable',reason='t2_inference_'+type(error).__name__,
-                                raw_content=None,request_binding=prepared['binding'],backend=self.backend)
-                else:
-                    if not isinstance(result,dict):
-                        result=dict(status='unavailable',reason='t2_inference_result_invalid',
-                                    raw_content=result if isinstance(result,str) else None,
-                                    request_binding=prepared['binding'],backend=self.backend)
-                    elif result.get('status')=='complete':
-                        try:
-                            request.accept(result)
-                        except (ValueError,KeyError,TypeError):
-                            result=dict(result,status='unavailable',reported_status='complete',
-                                        reason='t2_inference_result_binding_invalid')
-                    elif result.get('status')!='unavailable':
-                        result=dict(result,status='unavailable',reported_status=result.get('status'),
-                                    reason='t2_inference_result_invalid')
-                if self.metrics is not None:self.metrics.trace('t2_request_done',measurement_stamp_s=stamp)
-                if self.recorder is not None:self.recorder.submit(prepared['binding'],'result',result)
-                outcome=dict(handle=item['task']['handle'],prepared=prepared,window=window,result=result)
-                if result['status']=='complete' and result.get('choice',{}).get('kind')=='person':
-                    outcome['agent_frame']=agent_frame
-            except Exception as error:
-                outcome=dict(handle=item['task']['handle'],error=type(error).__name__,
-                             transient=stage=='input' and isinstance(error,(ValueError,KeyError,TypeError)))
+                if self.preparer is None:self.preparer=self.preparer_factory()
+                if self.backend=='reid' and self.reid_factory is None:
+                    from PIL import Image
+                    self._encoder()([Image.new('RGB',(128,256))])
+            except Exception as caught:error=type(caught).__name__
+            if self.metrics is not None:self.metrics.trace('t2_yolo_warmup_done',error=error)
+            with self.lock:
+                self.inflight=False;self.agent_frame_error=error
+            return
+        lease=item['lease'];outcome=None
+        if item['preview']:
+            error=None
+            try:
+                with self.buffer.consume(lease,latest_only=True) as read:
+                    entry=lease['entries'][-1]
+                    if entry['association'] is None:
+                        if self.preparer is None:self.preparer=self.preparer_factory()
+                        entry=self.preparer.prepare([entry],lease['association_history'],read)[0]
+                    pixels=read(entry['buffer'])['rgb'].copy()
+                    if self.metrics is not None:
+                        self.metrics.transfer('host_copy',pixels.nbytes,'agent_follow_rgb')
+                    self._publish_agent_observation(item,entry,pixels)
+            except Exception as caught:error=type(caught).__name__
             with self.lock:
                 self.inflight=False
-                if item['epoch']!=self.epoch or self.task is None:continue
-                self.result=outcome
-                if 'result' in outcome:
-                    self.last_vlm_error=None if result['status']=='complete' else result.get('reason','t2_request_failed')
-                elif outcome.get('error') and not outcome.get('transient'):
-                    self.error=outcome['error']
+                if error is not None:self.agent_frame_error=error
+            return
+        if self.backend=='reid':
+            outcome=self._work_reid(item)
+            with self.lock:
+                self.inflight=False
+                if (outcome is not None and item['epoch']==self.epoch and self.task is not None and
+                        item['reid_interrupt_revision']==self.reid_interrupt_revision):
+                    self.result=outcome
+                    if outcome.get('error') and not outcome.get('transient'):
+                        self.error=outcome['error']
+            return
+        try:
+            stage='input'
+            agent_frame=None
+            with self.buffer.consume(lease) as read:
+                entries=lease['entries']
+                stamp=entries[-1]['people']['stamp_s']
+                if self.metrics is not None:self.metrics.trace('t2_prepare_start',measurement_stamp_s=stamp)
+                if not self.raw_rgb and any(e['association'] is None for e in entries):
+                    if self.preparer is None:
+                        stage='initialization'
+                        self.preparer=self.preparer_factory()
+                        stage='input'
+                    entries=self.preparer.prepare(entries,lease['association_history'],read)
+                    if self.metrics is not None and self.metrics.trace_path is not None:
+                        association=entries[-1]['association']
+                        result=association['result']
+                        self.metrics.trace('t2_rgb_association',measurement_stamp_s=stamp,
+                            rgb_stamp_ns=association['image_input']['rgb_stamp_ns'],
+                            detections=len(association['detections']),matches=result['matches'],
+                            tracks={identity:{key:track[key] for key in
+                                     ('status','compensation','geometry_stamp_s','pose_age_s') if key in track}
+                                    for identity,track in result['tracks'].items()})
+                window,images=render_window(entries,lease['history'],read,extent=self.extent,
+                    view_binding=self.view,image_preparation=None if self.preparer is None else self.preparer.metadata,
+                    include_predicted=True,raw_rgb=self.raw_rgb,in_memory=True)
+                if self.metrics is not None:self.metrics.trace('t2_render_done',measurement_stamp_s=stamp)
+                options=self.observation_factory(item['scene'],item['context'])
+                prepared=prepare(window,images,item['task']['description'],options,
+                    reference_image=item['crop'],reference=item['reference'],task=item['task']['handle'],
+                    jpeg_quality=self.jpeg_quality)
+                if self.publish_agent_frame is not None:
+                    # Retain this image until the control thread accepts the identity.
+                    entry=entries[-1]
+                    pixels=read(entry['buffer'])['rgb'].copy()
+                    if self.metrics is not None:
+                        self.metrics.transfer('host_copy',pixels.nbytes,'agent_follow_rgb')
+                    options=dict(image_metadata=entry['image_metadata']) if self.raw_rgb else {}
+                    source={key:item[key] for key in ('epoch','preview','task','scene','reid_interrupt_revision')}
+                    image={key:entry[key] for key in ('association','image_metadata')}
+                    agent_frame=(source,image,pixels,options)
+            rgb_ns=window['sources'][-1]['rgb_input']['rgb_stamp_ns']
+            with self.lock:
+                if item['epoch']!=self.epoch or self.task is None:
+                    raise ValueError('follow_t2_request_retired')
+                if self.last_vlm_rgb_ns is not None and rgb_ns<=self.last_vlm_rgb_ns:
+                    raise ValueError('follow_t2_request_source_not_new')
+                self.last_vlm_rgb_ns=rgb_ns
+            stage='inference'
+            if self.recorder is not None:
+                if self.backend=='hosted':
+                    from decision.vlm.t2.hosted import hosted_body
+                    transport_body=hosted_body(prepared['body'])
+                else:transport_body=prepared['body']
+                self.recorder.submit(prepared['binding'],'request',dict(backend=self.backend,
+                    prepared=prepared,transport_body=transport_body))
+            request=FollowRequest(prepared)
+            if self.metrics is not None:self.metrics.trace('t2_request_start',measurement_stamp_s=stamp)
+            try:
+                result=self.inference(request)
+            except Exception as error:
+                result=dict(status='unavailable',reason='t2_inference_'+type(error).__name__,
+                            raw_content=None,request_binding=prepared['binding'],backend=self.backend)
+            else:
+                if not isinstance(result,dict):
+                    result=dict(status='unavailable',reason='t2_inference_result_invalid',
+                                raw_content=result if isinstance(result,str) else None,
+                                request_binding=prepared['binding'],backend=self.backend)
+                elif result.get('status')=='complete':
+                    try:
+                        request.accept(result)
+                    except (ValueError,KeyError,TypeError):
+                        result=dict(result,status='unavailable',reported_status='complete',
+                                    reason='t2_inference_result_binding_invalid')
+                elif result.get('status')!='unavailable':
+                    result=dict(result,status='unavailable',reported_status=result.get('status'),
+                                reason='t2_inference_result_invalid')
+            if self.metrics is not None:self.metrics.trace('t2_request_done',measurement_stamp_s=stamp)
+            if self.recorder is not None:self.recorder.submit(prepared['binding'],'result',result)
+            outcome=dict(handle=item['task']['handle'],prepared=prepared,window=window,result=result)
+            if result['status']=='complete' and result.get('choice',{}).get('kind')=='person':
+                outcome['agent_frame']=agent_frame
+        except Exception as error:
+            outcome=dict(handle=item['task']['handle'],error=type(error).__name__,
+                         transient=stage=='input' and isinstance(error,(ValueError,KeyError,TypeError)))
+        with self.lock:
+            self.inflight=False
+            if item['epoch']!=self.epoch or self.task is None:return
+            self.result=outcome
+            if 'result' in outcome:
+                self.last_vlm_error=None if result['status']=='complete' else result.get('reason','t2_request_failed')
+            elif outcome.get('error') and not outcome.get('transient'):
+                self.error=outcome['error']
 
     def close(self):
         self.closed=True;self.stop()

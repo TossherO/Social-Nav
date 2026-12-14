@@ -273,6 +273,8 @@ class RuntimeShadowNavigation:
 
     def _snapshot_options(self, *, with_image):
         options = dict(with_image=with_image)
+        if not with_image and not self.follow_active and getattr(self, 'warm_follow', False):
+            options['warm_follow'] = True
         if self.follow_active and self.handle is not None:
             options['follow_call_id'] = self.handle['call_id']
         if getattr(self, 'want_follow_candidates', False):
@@ -288,6 +290,7 @@ class RuntimeShadowNavigation:
             self.connected = False
             raise
         self.value, self.connected = value, True
+        self.warm_follow = False
         self.t = self.value['control']['stamp_s']-self.first_stamp
         return self.snapshot()
 

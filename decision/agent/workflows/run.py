@@ -22,8 +22,7 @@ def run_simulation(args):
         session = AgentSession(args.instruction, catalog, SimulationNavigation(), store, use_memory=not args.no_memory)
         actor = make_loop(args, session, out/'session.sqlite')
         console = Console() if args.interactive else None
-        driver = SimulationDriver(session.navigation, max_s=args.max_s, fast=bool(args.actions),
-                                  scripted_user_events=args.scripted_user_events)
+        driver = SimulationDriver(session.navigation, max_s=args.max_s, fast=bool(args.actions))
         actor.run(console=console, driver=driver,
                   emit=lambda value: emit(dict(value, simulation_s=session.navigation.t)))
         result = dict(scope='simulation', task=session.state, navigation=session.skill.snapshot(),

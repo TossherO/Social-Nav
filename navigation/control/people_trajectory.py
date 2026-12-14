@@ -20,6 +20,8 @@ class Pace:
 class PeopleTrajectories:
     """First hold a velocity setpoint, then follow the same offset at bounded rates."""
 
+    MAX_OFFSET_FACTOR = 1.5
+
     def __init__(self, path, progress, start, initial, gear, speed, stop, motion, settings,
                  goal_tolerance, response, duration):
         a, delta, length, arc = segments(path)
@@ -35,6 +37,7 @@ class PeopleTrajectories:
         self.start, self.initial, self.gear, self.speed = start, initial, gear, speed
         self.motion, self.settings = motion, settings
         self.goal_tolerance, self.response = goal_tolerance, response
+        self.detour_span = 0.
         self.detour_bounds = None
         self.crossing = False
         _, forward_brake, _, reverse_brake, _, _ = motion_rates(motion)
@@ -90,7 +93,6 @@ class PeopleTrajectories:
         for i, step in enumerate(np.diff(self.time)):
             if i < self.near_steps:
                 step = near_step
-            if i < self.near_steps:
                 target = first_targets
             else:
                 target = self._target(poses[:, i], progress, offsets, speeds)
@@ -119,6 +121,7 @@ class PeopleTrajectories:
 
     def interaction(self, model, groups, geometry, margin, now, cycle_s):
         """The central pace and a previously selected detour use the same rollout."""
+        self.detour_span = 0.
         self.detour_bounds = None
         self.crossing = False
         _, poses, _ = self.roll([Pace(0., self.speed)])
@@ -139,36 +142,51 @@ class PeopleTrajectories:
                 sustained = nearby._subset(~crosses)
                 offset_needed = not crosses.any() or bool(sustained.tracks and not sustained.check(
                     points, geometry, needed_clearance, start_time=now)['valid'])
-                self.crossing = len(model.tracks) == 1 and not groups and bool(crosses[0])
+                self.crossing = len(nearby.tracks) == 1 and not group_conflict and bool(crosses[0])
                 pace_limit = None
                 if offset_needed:
+                    # A person can miss the centre course but enter a side lane.
+                    # Compare predicted positions at matching times, including the
+                    # widest offset offered by candidates().
+                    self.detour_span = float(np.max(abs(geometry.footprint[:, 1])) +
+                                             model.config['body_radius_m'] + needed_clearance)
+                    centres, radii = model.positions(now + self.time)
+                    distance = np.linalg.norm(centres - nominal[:, None, :2], axis=-1)
+                    reach = pad + self.MAX_OFFSET_FACTOR * self.detour_span + radii
+                    corridor = model._subset((distance <= reach).any(axis=0))
                     # The static side envelope is meaningful when track motion
                     # over the rollout fits inside the added passing clearance.
                     displacement = np.linalg.norm(nearby.velocity, axis=1) * self.time[-1]
-                    if np.all(nearby.known & (displacement <= model.planning_clearance_m)):
-                        span = np.max(abs(geometry.footprint[:, 1])) + model.config['body_radius_m'] + needed_clearance
-                        corridor = model.near_path(nominal[:, :2], now, now + self.time[-1], pad + 1.5 * span)
-                        # A neighboring person can rule out the compact route
-                        # even when that person never approaches the reference.
-                        if len(corridor.tracks) == 1:
-                            self.detour_bounds = self._detour_bounds(nominal, sustained, geometry, needed_clearance, now)
+                    if len(corridor.tracks) == 1 and np.all(nearby.known & (displacement <= model.planning_clearance_m)):
+                        self.detour_bounds = self._detour_bounds(nominal, sustained, geometry, needed_clearance, now)
                     # A side maneuver can be revised on later observations
                     # while a stop from the current posture still has time.
                     # Reserve the next control period inside the near horizon.
                     heading = self.gear * np.array([np.cos(self.start[2]), np.sin(self.start[2])])
-                    incoming = model._subset(model.known & (
-                        (model.velocity @ heading) * self.time[-1] < -model.planning_clearance_m))
+                    incoming = corridor._subset(corridor.known & (
+                        (corridor.velocity @ heading) * self.time[-1] < -model.planning_clearance_m))
                     if incoming.tracks:
                         _, brake, _ = self.roll([Pace(0., 0.)])
                         near_horizon = self.settings['prediction_s']
                         recovery_window = min(self.time[-1], 3. * near_horizon)
-                        if incoming.check(np.c_[self.time, brake[0]], geometry, margin,
-                                start_time=now, hard_until=recovery_window)['valid']:
-                            pace_limit = self.brake * max(0., near_horizon - cycle_s)
+                        braking = incoming.check(np.c_[self.time, brake[0]], geometry, margin,
+                                                 start_time=now, hard_until=recovery_window)
+                        if braking['valid']:
+                            # When the incoming path runs through the vehicle
+                            # centre, either side is still plausible. Approach
+                            # more slowly until a pass needs to be committed.
+                            reserve = 0.
+                            if len(incoming.tracks) == 1:
+                                velocity = incoming.velocity[0]
+                                dx,dy = incoming.xy[0] - self.start[:2]
+                                if abs(dx*velocity[1]-dy*velocity[0]) <= np.linalg.norm(velocity)*incoming.radii[0]:
+                                    gap = braking['minimum_forecast_clearance_m']
+                                    reserve = self.response * np.clip(gap / model.planning_clearance_m, 0., 1.)
+                            pace_limit = self.brake * max(0., near_horizon - cycle_s - reserve)
                 return True, offset_needed, pace_limit
         risk_people = model.near_path(nominal[:, :2], now, now + self.time[-1], pad, include_risk=True)
         peak, _ = risk_people.risk(nominal, self.time, geometry, start_time=now)
-        if peak >= .35 and len(model.tracks) == len(risk_people.tracks) == 1 and not groups:
+        if peak >= .35 and len(risk_people.tracks) == 1 and not group_conflict:
             self.crossing = bool(self._crossing_tracks(nominal, risk_people, now)[0])
         speed_limit = None
         if risk_people.tracks:
@@ -206,7 +224,7 @@ class PeopleTrajectories:
         paces.extend(Pace(0., float(speed)) for speed in speeds if speed > 0.)
         if span > 0.:
             slow = speeds[1] if retained_geometry and len(speeds)>1 else speeds[len(speeds)//2]
-            lanes = np.broadcast_to(np.array([span / 3., 2. * span / 3., span, 1.5 * span])[:, None], (4, 2)).copy()
+            lanes = np.broadcast_to(np.array([span / 3., 2. * span / 3., span, self.MAX_OFFSET_FACTOR * span])[:, None], (4, 2)).copy()
             if self.detour_bounds is not None:
                 needed = np.abs(self.detour_bounds)
                 compact = (needed > lanes[0]) & (needed < lanes[2])
@@ -284,7 +302,13 @@ class PeopleTrajectories:
             targets = np.vstack((targets, [v, w]))
             if len(paces) >= limit:
                 break
-        return paces[:max_candidates], targets[:max_candidates]
+        # A common first setpoint can have different continuations. Only
+        # identical setpoints AND identical pace schedules share a rollout.
+        unique = {}
+        for i, (pace, target) in enumerate(zip(paces[:max_candidates], targets)):
+            unique.setdefault((pace, *target), i)
+        indices = list(unique.values())
+        return [paces[i] for i in indices], targets[indices]
 
     def scores(self, paces, targets, poses, model, group_model, groups, geometry, now, margin, previous, prior_target,
                continuation_clear):
@@ -315,7 +339,15 @@ class PeopleTrajectories:
         peak, mean = footprint_risk(poses, self.time, fields, polygons)
         cost = 2. * (peak + mean)
         if model.tracks:
-            cost += _timed_conflicts(poses, self.time, model, now, geometry, margin)
+            braking_s = 2 * settings['prediction_s']
+            conflicts, pressure = _timed_conflicts(poses, self.time, model, now, geometry, margin,
+                braking_s, np.interp(self.progress, self.arc, self.headings), self.gear, self.response)
+            cost += conflicts
+            if pressure:
+                # Exchange forward travel for room to straighten out. A small
+                # turn while braking can still outrank a complete stop.
+                recovery = braking_s * abs(targets[:, 0]) + settings['lookahead_m'] * heading_error[:, self.near_steps]
+                cost += 2 * pressure * model.comfort * settings['path_weight'] * recovery
         side = np.sign([pace.offset_m for pace in paces])
         if self.detour_bounds is not None and side.any():
             ref_xy = np.stack([np.interp(projected, self.arc, self.path[:, axis]) for axis in (0, 1)], axis=-1)
@@ -345,12 +377,62 @@ def short_social_cost(poses, times, model, risk_people, groups, geometry, now):
     return cost
 
 
-def _timed_conflicts(poses, times, model, now, geometry, margin):
-    """Prioritize predictive separation using all current CV tracks and bounded motion."""
+def _oncoming_pressure(delta, velocity, radii, tangent, turn, half_width, margin, comfort, horizon, latency):
+    """Weight recovery by shared lateral motion and exposure before the next correction."""
+    along = velocity @ tangent
+    normal = np.array([-tangent[1], tangent[0]])
+    closing = (delta @ tangent > 0.) & (along * horizon < -comfort)
+    if not closing.any():
+        return 0.
+    drift = (velocity @ normal) * np.sin(turn) * horizon / comfort
+    shared = np.clip(2 * drift - 1., 0., 1.)
+    # A straight approach matters only where the pedestrian's projected line
+    # passes the chair centre and the pedestrian is in the travel corridor.
+    line_distance = abs(delta[:, 0] * velocity[:, 1] - delta[:, 1] * velocity[:, 0]) / np.linalg.norm(velocity, axis=1)
+    separation = np.maximum(line_distance, abs(delta @ normal) - half_width)
+    overlap = np.clip(1. - (separation - radii - margin) / comfort, 0., 1.)
+    approach = np.clip(-along * latency / comfort, 0., 1.)
+    exposure = overlap * approach * np.clip(1. + drift, 0., 1.)
+    return float(np.maximum(shared, exposure)[closing].max())
+
+
+def _timed_conflicts(poses, times, model, now, geometry, margin, braking_s, yaw, gear, response):
+    """Score collisions, optional braking and available room for steering corrections."""
     centre, radius = model.positions(now + times)
     distance = footprint_distances(poses, centre, geometry)
     clearance = np.min(distance - radius - margin, axis=-1)
     conflict = clearance <= 0.
     first = np.min(np.where(conflict, times, np.inf), axis=1)
     urgency = np.maximum(0., times[-1] - first) / times[-1]
-    return np.any(conflict, axis=1) * 4. + 4. * urgency + np.sum(np.maximum(0., -clearance), axis=1)
+    cost = np.any(conflict, axis=1) * 4. + 4. * urgency + np.sum(np.maximum(0., -clearance), axis=1)
+    # Keep the measured position extrapolated to 'now'. Only the optional
+    # short-horizon score considers braking, never the hard collision test.
+    comfort = model.planning_clearance_m
+    travel = np.linalg.norm(model.velocity, axis=1) * braking_s
+    moving = model.known & (travel > comfort)
+    if not moving.any() or not model.comfort:
+        return cost, 0.
+    # For a transverse crossing only compare the braking interval. An
+    # oncoming person who stops may still be in our lane one interval later.
+    tangent = gear * np.array([np.cos(yaw), np.sin(yaw)])
+    along = model.velocity @ tangent
+    incoming = along * braking_s < -comfort
+    horizon = np.where(incoming, 2 * braking_s, braking_s)
+    end = np.searchsorted(times, horizon.max(), side='right')
+    reach = np.linalg.norm(poses[:, :end, :2] - poses[0, 0, :2], axis=-1).max()
+    bound = geometry.radius + radius[0] + margin + comfort + .5 * travel + reach
+    delta = centre[0] - poses[0, 0, :2]
+    near = moving & (np.linalg.norm(delta, axis=1) <= bound)
+    pressure = 0.
+    if near.any():
+        pressure = _oncoming_pressure(
+            delta[near], model.velocity[near], radius[0, near], tangent, poses[0, 0, 2] - yaw,
+            np.max(abs(geometry.footprint[:, 1])), margin, comfort, times[-1], response + max(0., now - model.origin))
+        end = np.searchsorted(times, horizon[near].max(), side='right')
+        t = np.minimum(times[:end], braking_s)
+        slowed = centre[0, near] + (t - .5 * t**2 / braking_s)[:, None, None] * model.velocity[near]
+        gaps = footprint_distances(poses[:, :end], slowed, geometry) - radius[0, near] - margin
+        gaps[:, times[:end, None] > horizon[near]] = np.inf
+        risk = np.clip(1. - gaps.min(axis=2) / comfort, 0., 1.)
+        cost += model.comfort * (risk.max(axis=1) + risk.mean(axis=1))
+    return cost, pressure

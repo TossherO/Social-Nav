@@ -29,6 +29,9 @@ class VehicleGeometry:
         if not (np.all(crosses > 0) or np.all(crosses < 0)):
             raise ValueError('Footprint must be strictly convex and ordered')
         self.source, self.assumed = source, bool(assumed)
+        self.axis_aligned_box = None
+        if len(p) == 4 and np.all((edges == 0).any(axis=1)):
+            self.axis_aligned_box = (*p.min(axis=0), *p.max(axis=0))
         self.radius = float(np.linalg.norm(p, axis=1).max())
         self.inscribed_radius = float(np.min(np.abs(edges[:,0]*p[:,1]-edges[:,1]*p[:,0])/np.linalg.norm(edges,axis=1)))
         self.footprint.flags.writeable=False

@@ -124,7 +124,6 @@ def dense_holdout(seed):
 
 
 CASES = (*REGRESSION, *REPRESENTATIVE, *VISIBILITY_AND_DELAY, dense_holdout(4319), dense_holdout(7027))
-COMFORT_CASES = ('near_comfort', 'two_sided_through')
 FIELDS = (
     ('通过主行人（s）', 'pass_s'), ('任务到达（s）', 'arrival_s'), ('首次降速（s）', 'first_brake_s'),
     ('首个降速指令生效（s）', 'first_brake_effective_s'),

@@ -1,8 +1,4 @@
-"""T3 direct visual pose proposals, offline review and historical experiments.
-
-Run commands with ``python -m decision.vlm.t3``. Imports stay lightweight so
-bag extraction can use the system ROS interpreter without model dependencies.
-"""
+"""Direct T3 pose selection and offline review of saved scenes."""
 
 
 def table_keepout_circle(table):

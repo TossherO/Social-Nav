@@ -15,10 +15,6 @@ def main(argv=None):
     b = commands.add_parser('build'); b.add_argument('--ros-prefix')
     cuda=commands.add_parser('build-cuda',help='Build the standalone CUDA sweep library for an explicit device architecture')
     cuda.add_argument('--arch',required=True)
-    people=commands.add_parser('inspect-people',help='Read-only diagnostic review of recorded shadow people checks')
-    people.add_argument('--run',required=True);people.add_argument('--output',required=True)
-    people.add_argument('--samples',type=int,default=5);people.add_argument('--no-assets',action='store_true')
-    people.add_argument('--compare-config',help='Explicit planning YAML for a same-record people-model comparison')
     plan = commands.add_parser('plan')
     plan.add_argument('--mode', required=True, choices=['static', 'mapped', 'local'])
     plan.add_argument('--static-map'); plan.add_argument('--scene'); plan.add_argument('--catalog')
@@ -48,9 +44,6 @@ def main(argv=None):
     if args.command=='build-cuda':
         from .collision import build_cuda
         print(build_cuda(args.arch));return
-    if args.command=='inspect-people':
-        from .people_review import inspect_people
-        print(json.dumps(inspect_people(args.run,args.output,args.samples,assets=not args.no_assets,compare_config=args.compare_config),ensure_ascii=False));return
     if args.command == 'build': build(args.ros_prefix); return
     if args.command == 'pick':
         from .visualization import pick_endpoints

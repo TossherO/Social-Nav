@@ -24,7 +24,7 @@ _FILES = {
 _TARGET_FIELDS = ('task_id', 'goal_revision', 'request_id')
 _PROPOSAL_FIELDS = (
     'control_mode', 'request_binding', 'reference_binding', 'trajectory_binding',
-    'candidate_count', 'ranked_candidates', 'valid_candidates', 'certification_attempts',
+    'candidate_count', 'ranked_candidates', 'ranked_forward_candidates', 'valid_candidates', 'certification_attempts',
     'unattempted_candidates', 'selection_stopped_early', 'compute_ms',
 )
 
@@ -373,6 +373,10 @@ class _Review:
             details = _compact(row, ('sequence_id', 'packet_binding', 'scene_binding', 'scope', 'compute_ms'))
             details.update(_compact(request, ('source', 'mode', 'map_snapshot_id', 'source_intent_stamp_s')))
             details.update(_compact(proposal, _PROPOSAL_FIELDS))
+            details.update(_compact(_object(proposal.get('certification')), ('cpu_fallbacks', 'gpu_refinement_batches', 'exact_checks')))
+            measured = _velocity(feedback.get('velocity'))
+            if measured is not None:
+                details['measured_velocity'] = measured
             details.update(status=status, proposed_velocity=velocity, motion=motion,
                            feedback=_compact(feedback, ('status', 'source', 'reason', 'stamp_s', 'clock_domain')))
             goal = _velocity(request.get('goal'))

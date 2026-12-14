@@ -1,8 +1,17 @@
-# SGLang 服务部署方案
+# 在 Ubuntu 20.04 上部署双卡 SGLang 推理服务
 
-在 Ubuntu 20.04、glibc 2.31 服务器上首次部署局部 VLM 时，使用独立 Python 3.12 Conda 环境、CUDA 12.9 工具链、官方 cu129 PyTorch 和固定的 SGLang 0.5.19 源码。推理用两张 GPU，加载 Qwen FP8 模型与 DSPARK 草稿。源码构建保留现有系统 glibc 和驱动。
+这份指南适合**首次搭建局部视觉模型服务**。如果服务已经安装，直接看[启动和连接方法](#6-启动与验证-dspark)。外层 Agent 和在线 T3 使用托管接口，不需要按这份指南部署。
 
-已有服务的启停和远程调用见[VLM 手册](技术实现-VLM局部决策.md#远程服务启停与访问默认)。实际机器及测试范围见仓库根目录的 `ENVIRONMENT.local.md`。关键依赖版本由 [cu129 约束文件](../../decision/vlm/deployment/config/constraints-cu129.txt)维护。
+目标服务器的 glibc 是 2.31，无法直接安装这里使用的 SGLang 发行包。因此在独立环境中编译，保留原系统的 glibc 和驱动。
+
+| 阶段 | 使用的组件 | 进入下一步前确认 |
+| --- | --- | --- |
+| 准备服务器 | Linux x86_64，两张 GPU | 驱动兼容，显存和临时目录空间足够 |
+| 建独立环境 | Python 3.12、CUDA 12.9 工具链、官方 cu129 PyTorch | 编译器和库路径指向服务环境 |
+| 构建 | 指定提交的 SGLang 0.5.19 源码和配套补丁 | 本机 wheel 安装成功，`pip check` 通过 |
+| 启动 | Qwen FP8 目标模型和 DSPARK 草稿模型 | 服务就绪，客户端能核对模型别名并完成多图请求 |
+
+具体机器和已测范围查根目录 `ENVIRONMENT.local.md`。关键依赖由 [cu129 约束文件](../../decision/vlm/deployment/config/constraints-cu129.txt)维护。以下步骤在同一 Bash 环境依次执行，示例路径按本机替换。
 
 ## 1. 准备目录与部署材料
 
@@ -16,7 +25,7 @@ df -h "$HOME" /tmp
 
 新设备需按实际驱动核对 [CUDA 兼容规则](https://docs.nvidia.com/deploy/cuda-compatibility/minor-version-compatibility.html)。
 
-缺少基础工具时才安装以下系统包，不需要为本方案重装系统 CUDA 或驱动：
+缺少基础工具时才安装以下系统包。保留现有系统 CUDA 和驱动。
 
 ```bash
 sudo apt-get update
@@ -24,7 +33,7 @@ sudo apt-get install -y --no-install-recommends \
   curl ca-certificates git build-essential libnuma1 libibverbs1 ffmpeg tmux
 ```
 
-将仓库的 `decision/vlm/deployment/`完整复制到服务器，或使用服务器已有仓库。`SGLANG_MATERIALS`指向部署材料目录，`SGLANG_ROOT`是将要创建的服务目录；服务目录必须尚不存在：
+可直接使用服务器上的仓库，或把仓库的 `decision/vlm/deployment/` 整个目录复制到服务器。将 `SGLANG_MATERIALS` 指向该目录，`SGLANG_ROOT` 指向一个尚不存在的服务目录。
 
 ```bash
 export SGLANG_MATERIALS=/path/to/Social-Nav/decision/vlm/deployment
@@ -40,11 +49,11 @@ cp "$SGLANG_MATERIALS/config/constraints-cu129.txt" "$SGLANG_ROOT/config/"
 
 ## 2. 新建独立 Conda 环境
 
-已有 Miniconda 时沿用其路径。没有管理器时，可在服务目录之外安装。
+已有 Miniconda 时设置好 `SGLANG_CONDA_ROOT` 后跳过下载和安装命令。缺少 Conda 时，将管理器装到服务目录之外。
 
 ```bash
 export SGLANG_CONDA_ROOT="$HOME/miniconda3"
-# 仅当上面的管理器不存在时执行以下三行。
+# 已有管理器时跳过下方全部下载、安装和清理命令。
 curl -fL https://mirrors.tuna.tsinghua.edu.cn/anaconda/miniconda/Miniconda3-latest-Linux-x86_64.sh \
   -o /tmp/Miniconda3-sglang.sh
 bash /tmp/Miniconda3-sglang.sh -b -p "$SGLANG_CONDA_ROOT"
@@ -78,7 +87,7 @@ python -m pip install --upgrade pip setuptools wheel packaging build \
 
 ## 3. 安装 cu129 依赖
 
-下面所有运行依赖使用同一约束文件。PyTorch 从官方 cu129 源安装，普通 Python 包优先清华镜像，专属 CUDA wheel 使用发行方源：
+下面所有运行依赖使用同一约束文件。PyTorch 从官方 cu129 源安装，普通 Python 包优先清华镜像，专属 CUDA wheel 使用发行方源。
 
 ```bash
 export SGLANG_CONSTRAINTS="$SGLANG_ROOT/config/constraints-cu129.txt"
@@ -104,7 +113,7 @@ python -m pip install --only-binary=:all: \
 
 ## 4. 固定源码、适配依赖并构建
 
-官方 Python 3.12 Linux wheel 要求 glibc 至少为 2.34。目标系统上用项目指定的提交、Rust workspace 和 Cargo 锁文件构建本机 wheel。[发行文件](https://pypi.org/project/sglang/0.5.19/#files)
+[官方 Python 3.12 Linux wheel](https://pypi.org/project/sglang/0.5.19/#files) 要求 glibc 至少为 2.34。以下先核对源码提交，再应用配套补丁。提交检查失败时先核实来源，后续编译依赖这份源码中的 Rust workspace 和 Cargo 锁文件。
 
 ```bash
 export SGLANG_SRC="$SGLANG_ROOT/build/sglang"
@@ -145,7 +154,7 @@ python -m pip check
 
 ## 5. 准备固定目标与草稿模型
 
-已有可信模型时直接复用，分别用 `SGLANG_MODEL_DIR`和 `SGLANG_DRAFT_MODEL_DIR`指定路径。新机器可以通过 hf-mirror 下载下面固定 revision 的公开资产。下载列表不包含模型仓库 Python 代码，也不执行远程模型代码：
+已有可信模型时，用 `SGLANG_MODEL_DIR` 指向目标模型，用 `SGLANG_DRAFT_MODEL_DIR` 指向草稿模型。下面的下载步骤只用于缺少模型的新机器。它通过 hf-mirror 下载指定提交中的公开资产，不下载或执行模型仓库的 Python 代码。
 
 ```bash
 export HF_ENDPOINT=https://hf-mirror.com
@@ -177,9 +186,9 @@ PY
 
 ## 6. 启动与验证 DSPARK
 
-先确认所选两张 GPU 空闲，再按机器实际情况设置 `SGLANG_GPUS`。默认 GPU 选择和完整服务参数都由启动脚本维护；模型路径与默认位置不同时，再设置前述两个模型变量。
+先确认所选两张 GPU 空闲，再按机器实际情况设置 `SGLANG_GPUS`。默认 GPU 选择和完整服务参数都由启动脚本维护。模型路径与默认位置不同时，再设置前述两个模型变量。
 
-进入服务目录，在 tmux 会话中启动：
+进入服务目录，在 tmux 会话内启动并保存日志。
 
 ```bash
 cd "$SGLANG_ROOT"
@@ -189,9 +198,31 @@ set -o pipefail
 bash start_server.sh 2>&1 | tee logs/server.log
 ```
 
-默认使用双卡 DSPARK 和静态验证。目标模型使用 Triton 注意力及 FP8 GEMM，视觉部分用 SDPA，草稿使用独立 FlashInfer 后端。启动保留 float32 GDN 状态和解码 CUDA 图，关闭预填充图捕获。服务监听回环地址，模型别名和 Schema 由客户端核对。
+启动脚本默认用双卡运行 DSPARK，采用静态验证。服务监听回环地址，客户端通过隧道连接并核对模型别名和 Schema。
 
-服务就绪后，选少量冻结任务输入验证多图及完整 Schema 响应，分开记录初始化和正式请求。既有部署完成过本机、SSH 连接及短时 0.5 Hz 视觉调用，满上下文和更高并发仍待测试。[客户端与访问](技术实现-VLM局部决策.md#远程服务启停与访问默认)
+排查计算或显存问题时，先核对目标模型使用的 Triton 注意力和 FP8 GEMM、视觉部分的 SDPA，以及草稿模型单独使用的 FlashInfer。脚本保留 float32 GDN 状态和解码 CUDA 图，关闭预填充图捕获。
+
+服务就绪后，选少量冻结任务输入验证多图及完整 Schema 响应，分开记录初始化和正式请求。既有部署完成过本机、SSH 连接及短时 0.5 Hz 视觉调用，满上下文和更高并发仍待测试。
+
+日志显示就绪后可脱离 tmux 会话，停止时回到该会话按 Ctrl+C。[启动参数](../../decision/vlm/deployment/start_server.sh)
+
+在开发机另开一个终端，保持以下 SSH 隧道运行。
+
+```bash
+ssh -N -L 30000:127.0.0.1:30000 USER@SERVER
+```
+
+### 仓库远程客户端
+
+首次使用时复制示例配置，已有的文件会保留。运行最后一条查询命令前，先填好隧道地址和服务实际使用的模型别名。
+
+```bash
+cp -n decision/vlm/configs/vlm_server.example.json configs/vlm_server.local.json
+chmod 600 configs/vlm_server.local.json
+python -B -m decision.vlm.server --server-info
+```
+
+只读查询检查模型列表和 DSPARK 运行信息。查询所用实例时，配置须与 `project.json` 的 `deployment.host`、`deployment.port` 和 `model.served_name` 一致。本地隧道可用空 API Key，客户端需要 httpx 和 jsonschema。[查询入口](../../decision/vlm/server.py)
 
 ## 7. 维护与排错
 

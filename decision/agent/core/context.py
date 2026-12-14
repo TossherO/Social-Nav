@@ -2,9 +2,65 @@
 import copy
 import json
 from .store import encode
+from .tasks import goal_requires_heading
+from .route import visited_checkpoints
+from ..tools.navigation import spatial_context
 
 
-def robot_context(navigation):
+def selected_goal_context(goals, stage, feedback, *, requires_review):
+    """Describe the active choice, past attempts and remaining permissions."""
+    requirement = stage['requirement']
+    selected = stage['selected']
+    adjustment = goals.visual_adjustment_state(stage)
+    review = adjustment['review']
+    after_initial = bool((selected and selected.get('initial_yaw_released')) or
+                         (adjustment['remaining'] > 0 and review and
+                          review['result'] in ('not_satisfied', 'partly_satisfied')))
+    selection = None
+    if selected is not None:
+        selection = {key: selected[key] for key in ('pose', 'orientation_source', 'view_id')}
+        if 'route' in selected:
+            selection['route'] = {key: selected['route'].get(key) for key in ('waypoints', 'final_yaw', 'waypoint_reason')}
+    result = dict(goal_id=requirement['goal_id'], selection=selection,
+                  allowed_orientation_sources=goals.orientation_sources(requirement, visual_adjustment=after_initial))
+    attempts = stage.get('route_attempts')
+    if attempts:
+        result['route_attempts'] = [dict(handle=item['handle'], waypoints=item['route']['waypoints'],
+            final_yaw=item['route']['final_yaw'], failed_index=item['failed_index'],
+            blocked_position=item['blocked_position'], reason=item['reason'],
+            visits=[{key: visit[key] for key in ('index', 'waypoint', 'pose', 'stamp_s')}
+                    for visit in item['visits']]) for item in attempts]
+        if requirement['kind'] == 'sequence':
+            result['historical_checkpoint_count'] = visited_checkpoints(
+                attempts, requirement['checkpoints'], goals.checkpoint_met, context=spatial_context(feedback),
+                handle=(selected or {}).get('handle'))
+    if requirement['kind'] not in ('point', 'region', 'reference'):
+        return result
+    result['heading_required'] = goal_requires_heading(requirement, visual_adjustment=after_initial)
+    if requirement['kind'] == 'point':
+        result['original_position'] = goals.point_xy(requirement)
+        heading = goals.heading_field(requirement)
+        if selection is None and (heading in requirement or not goal_requires_heading(requirement)):
+            result['initial_pose'] = list(result['original_position'])
+            if heading in requirement:
+                result['initial_pose'].append(requirement[heading])
+            if requirement['target_id']:
+                result['initial_point_id'] = requirement['target_id']
+        result['nearby_stop_distance_m'] = goals.nearby_stop_distance(requirement) or None
+        result['nearby_stop_allows_visual_reselection'] = bool(
+            requirement.get('nearby_stop', {}).get('allow_visual_reselection'))
+        if selected and selected.get('nearby_stop'):
+            selection['nearby_stop'] = selected['nearby_stop']
+    if requirement.get('semantic_conditions') or requirement.get('visual_preferences'):
+        if review:
+            adjustment['review'] = {key: review[key] for key in ('goal_id', 'priority', 'result', 'evidence',
+                'condition_met', 'observation_id', 'source_stamp_s', 'pose') if key in review}
+        adjustment['requires_review'] = requires_review
+        result['visual_adjustment'] = adjustment
+    return result
+
+
+def robot_context(navigation, current):
     from navigation.kinematics import DIRECTIONAL_RATE_AXES
     geometry = getattr(navigation,'geometry',None)
     motion = getattr(navigation,'motion',None)
@@ -29,7 +85,6 @@ def robot_context(navigation):
         if DIRECTIONAL_RATE_AXES.keys() & motion.keys():
             limits['max_forward_acceleration_mps2'] = limits.pop('max_acceleration_mps2')
     observation = getattr(navigation,'value',{}).get('observation') or getattr(getattr(navigation,'current',None),'record',{}) or {}
-    current = navigation.snapshot()
     valid = (not current.get('input_stale') and observation.get('clock_domain') == current.get('clock_domain') and
              observation.get('local_identity') == [current.get(k) for k in ('session_id','generation','frame_id')] and
              observation.get('map_binding') == current.get('map_binding') and
@@ -67,6 +122,7 @@ def project_dialogue(messages, reference):
     if reference is None:
         return material
     reference.verify()
+    current_catalog = None
     for index, message in enumerate(material):
         if index == 0 or not isinstance(message.get('content'),str):
             continue
@@ -79,11 +135,18 @@ def project_dialogue(messages, reference):
         if (message.get('role')=='user' and value.get('source')=='initial_map_catalog' and
                 isinstance(value.get('catalog'),dict)):
             catalog = value['catalog']
+            current_catalog = catalog.copy()
             if (catalog.get('frame_id')==reference.record['frame_id'] and
                     same_fixed_annotations(catalog.get('annotations',{}),reference)):
                 annotations = catalog.pop('annotations')
                 catalog['annotation_reference'] = dict(reference_map_id=reference.record['reference_map_id'],
                     task_points=[p for p in annotations.get('points',[]) if p['place_id']=='mission_start'])
+                message['content'] = encode(value)
+        elif (message.get('role') == 'user' and value.get('source') == 'cross_floor_catalogs'
+              and current_catalog and isinstance(value.get('catalogs'), dict)):
+            floor = current_catalog.get('floor_id')
+            if value['catalogs'].get(floor) == current_catalog:
+                value['catalogs'][floor] = dict(source='initial_map_catalog', floor_id=floor)
                 message['content'] = encode(value)
         elif message.get('role')=='tool' and isinstance(value.get('view'),dict):
             value['view'] = view_context(value['view'],reference)

@@ -4,6 +4,7 @@ from collections import Counter, deque
 from contextlib import contextmanager
 import json
 from pathlib import Path
+import sys
 import threading
 import time
 
@@ -16,39 +17,82 @@ class Metrics:
     def __init__(self, max_samples=10000, *, trace_path=None, trace_limit=20000):
         self.max_samples = max_samples
         self.samples = {}
+        self.totals = {}
         self.bytes = Counter()
         self.counts = Counter()
         self.events = Counter()
+        self.lock = threading.Lock()
         self.trace_path = None if trace_path is None else Path(trace_path)
         self.trace_rows = deque(maxlen=trace_limit)
-        self.trace_lock = threading.Lock()
-        self.trace_count = 0
+        self.trace_lock = threading.Condition()
+        self.trace_count = self.written = self.peak_queued = 0
+        self.closing = False
+        self.trace_error = None
+        if self.trace_path is not None:
+            self.writer = threading.Thread(target=self._stream, name='timing-writer', daemon=True)
+            self.writer.start()
 
     def trace(self, event, **fields):
-        """Optional bounded diagnostic metadata; no disk or device access in producers."""
-        if self.trace_path is None:return
+        """Never wait for the disk. Count rows displaced by a full writer queue."""
+        if self.trace_path is None:
+            return
         with self.trace_lock:
-            self.trace_rows.append(dict(event=event,monotonic_s=time.monotonic(),**fields))
-            self.trace_count+=1
+            self.trace_rows.append(dict(event=event, monotonic_s=time.monotonic(), **fields))
+            self.trace_count += 1
+            self.peak_queued = max(self.peak_queued, len(self.trace_rows))
+            if len(self.trace_rows) == 256:
+                self.trace_lock.notify()
+
+    def _stream(self):
+        try:
+            with self.trace_path.open('x') as stream:
+                while True:
+                    with self.trace_lock:
+                        self.trace_lock.wait_for(lambda: self.closing or len(self.trace_rows) >= 256, timeout=1.)
+                        batch = self.trace_rows
+                        self.trace_rows = deque(maxlen=batch.maxlen)
+                        done = self.closing
+                    if batch:
+                        stream.writelines(json.dumps(row, allow_nan=False, separators=(',', ':'))+'\n'
+                                          for row in batch)
+                        stream.flush()
+                        self.written += len(batch)
+                    if done:
+                        return
+        except Exception as error:
+            self.trace_error = error
 
     def write_trace(self):
-        """Call after producers stop; truncation is explicit and never hidden."""
-        if self.trace_path is None:return
+        """Stop once all producers have stopped, draining the last partial batch."""
+        if self.trace_path is None or self.closing:
+            return
         with self.trace_lock:
-            rows=list(self.trace_rows);dropped=self.trace_count-len(rows)
-        with self.trace_path.open('x') as stream:
-            for row in rows:stream.write(json.dumps(row,allow_nan=False,separators=(',',':'))+'\n')
-        report=dict(written=len(rows),dropped=dropped,complete=dropped==0,
-            clock='host_monotonic_seconds; measurement_stamp_s remains original source time')
-        with self.trace_path.with_suffix('.summary.json').open('x') as stream:json.dump(report,stream,indent=2)
+            self.closing = True
+            self.trace_lock.notify()
+        self.writer.join(timeout=10.)
+        if self.writer.is_alive():
+            raise TimeoutError('Timing writer failed to drain')
+        if self.trace_error is not None:
+            raise RuntimeError('Timing trace failed') from self.trace_error
+        dropped = self.trace_count - self.written
+        report = dict(written=self.written, dropped=dropped, complete=dropped==0,
+                      peak_queued=self.peak_queued,
+                      clock='host_monotonic_seconds; measurement_stamp_s remains original source time')
+        with self.trace_path.with_suffix('.summary.json').open('x') as stream:
+            json.dump(report, stream, indent=2)
 
     def event(self, name, count=1):
-        self.events[name] += count
+        with self.lock:
+            self.events[name] += count
 
     def add(self, name, seconds):
-        if name not in self.samples:
-            self.samples[name] = deque(maxlen=self.max_samples)
-        self.samples[name].append(seconds * 1000)
+        with self.lock:
+            if name not in self.samples:
+                self.samples[name] = deque(maxlen=self.max_samples)
+            ms = seconds * 1000
+            self.samples[name].append(ms)
+            count, total, peak = self.totals.get(name, (0, 0., ms))
+            self.totals[name] = count + 1, total + ms, max(peak, ms)
 
     @contextmanager
     def span(self, name):
@@ -62,23 +106,42 @@ class Metrics:
         if (direction not in ('h2d', 'd2h', 'd2d', 'host_copy') or
                 not reason or nbytes < 0):
             raise ValueError('Invalid transfer attribution')
-        self.bytes[direction + ':' + reason] += int(nbytes)
-        self.counts[direction + ':' + reason] += 1
+        key = direction + ':' + reason
+        with self.lock:
+            self.bytes[key] += int(nbytes)
+            self.counts[key] += 1
 
     def summary(self):
+        # Producers keep running while NumPy computes the percentiles.
+        with self.lock:
+            samples = {name: tuple(values) for name, values in self.samples.items() if values}
+            totals = self.totals.copy()
+            transfers, calls, events = dict(self.bytes), dict(self.counts), dict(self.events)
         stages = {}
-        for name, values in self.samples.items():
+        for name, values in samples.items():
             a = np.asarray(values)
+            p50, p95, p99 = np.percentile(a, (50, 95, 99))
+            count, total, peak = totals[name]
             stages[name] = dict(
-                samples=len(a), mean=float(a.mean()), p50=float(np.median(a)),
-                p95=float(np.percentile(a, 95)), p99=float(np.percentile(a, 99)),
+                samples=len(a), mean=float(a.mean()), total_samples=count,
+                session_mean=total/count, session_maximum=peak, p50=float(p50),
+                p95=float(p95), p99=float(p99),
                 maximum=float(a.max()),
             )
+        process = dict(threads=threading.active_count())
+        if sys.platform.startswith('linux'):
+            import resource
+            process['peak_rss_kib'] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        torch = sys.modules.get('torch')
+        if torch is not None and torch.cuda.is_initialized():
+            process.update(torch_peak_allocated_bytes=torch.cuda.max_memory_allocated(),
+                           torch_peak_reserved_bytes=torch.cuda.max_memory_reserved())
         return dict(
+            process=process,
             stages_ms=stages,
-            transfer_bytes=dict(self.bytes),
-            transfer_calls=dict(self.counts),
-            events=dict(self.events),
+            transfer_bytes=transfers,
+            transfer_calls=calls,
+            events=events,
             timing_scope='CPU wall time including blocking waits; GPU event timings explicitly named',
         )
 

@@ -73,9 +73,9 @@ class LocalFlatEnvironment(FlatMapEnvironment):
         self.origin = origin
         self.ground = shift_array(self.ground, dx, dy, np.nan)
         self.ground_at = shift_array(self.ground_at, dx, dy, -np.inf)
-        self.history = np.stack([shift_array(layer, dx, dy, -np.inf) for layer in self.history])
+        self.history = shift_array(self.history, dx, dy, -np.inf)
         if self.ray_at is not None:
-            self.ray_at = np.stack([shift_array(layer, dx, dy, -np.inf) for layer in self.ray_at])
+            self.ray_at = shift_array(self.ray_at, dx, dy, -np.inf)
         restored = []
         for tile_y in range(new_y//OBSTACLE_TILE_CELLS, (new_y+size-1)//OBSTACLE_TILE_CELLS+1):
             for tile_x in range(new_x//OBSTACLE_TILE_CELLS, (new_x+size-1)//OBSTACLE_TILE_CELLS+1):

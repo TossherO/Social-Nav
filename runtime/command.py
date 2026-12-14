@@ -12,6 +12,7 @@ import socket
 import threading
 import tempfile
 import time
+from interfaces.runtime import AGENT_IMAGE_MAX_BYTES
 from navigation.planning.manual_goal import direct_rviz_goal
 from navigation.planning.map_keepout import SEGMENT_FIELDS, map_segments
 from .transport import Connection, exchange_request
@@ -128,9 +129,9 @@ class AgentState:
                 self.seating.note_control(value)
 
     def publish_observation(self, record, image):
-        encoded = None if image is None else base64.b64encode(image).decode()
-        if encoded is not None and len(encoded) > 1500000:
+        if image is not None and len(image) > AGENT_IMAGE_MAX_BYTES:
             raise ValueError('Agent observation exceeds IPC budget')
+        encoded = None if image is None else base64.b64encode(image).decode()
         with self.lock:
             if not self._environment_observation_current(record):return
             self.observation, self.image = copy.deepcopy(record), encoded
@@ -243,7 +244,7 @@ class AgentState:
             received_age_s=None if self.updated_mono is None else max(0., time.monotonic()-self.updated_mono),
             scope='shadow_recommendation_not_execution', executable=False, execution_feedback=False)
 
-    def snapshot(self, *, with_image=False, with_follow_candidates=False):
+    def snapshot(self, *, with_image=False, with_follow_candidates=False, known_observation=None):
         with self.lock:
             if with_follow_candidates:
                 self.follow_candidates_requested_mono=time.monotonic()
@@ -258,6 +259,11 @@ class AgentState:
             if frame is None or not with_image:
                 if frame is not None and frame.encoded is not None:
                     observation,image = frame.encoded
+                if (not with_image and known_observation and observation is not None and
+                        observation.get('input_fingerprint') == known_observation):
+                    state = self._state_snapshot(None, None, frame, False)
+                    state['unchanged_observation'] = known_observation
+                    return state
                 return self._state_snapshot(observation,image,frame,with_image)
             revision = self.follow_view_revision
         try:
@@ -373,6 +379,7 @@ class CommandInbox:
         self.geometry=geometry
         self.follow_enabled=follow_enabled
         self.follow_backend=follow_backend
+        self.prewarm_follow=None
         self.agent_state.follow_enabled=follow_enabled
         self.follow_passage_site=getattr(asset,'follow_passage_site',None)
         self.agent_state.follow_passage_enabled=bool(
@@ -1205,8 +1212,9 @@ class CommandInbox:
             self.pending.clear()
             return items
 
-    def _send_agent_state(self, connection, *, live, with_image, with_follow_candidates):
-        state = self.agent_state.snapshot(with_image=with_image,with_follow_candidates=with_follow_candidates)
+    def _send_agent_state(self, connection, *, live, with_image, with_follow_candidates, known_observation=None):
+        state = self.agent_state.snapshot(with_image=with_image,with_follow_candidates=with_follow_candidates,
+                                          known_observation=known_observation)
         if live:
             with self.lock:
                 state['agent_owner'] = copy.deepcopy(self.agent_owner)
@@ -1283,7 +1291,10 @@ class CommandInbox:
                         raise ValueError('Agent execution is not enabled')
                     value=request['value']
                     if (not isinstance(value,dict) or not {'with_image'}<=set(value) or
-                            set(value)-{'with_image','follow_call_id','with_follow_candidates'} or
+                            set(value)-{'with_image','follow_call_id','with_follow_candidates','warm_follow','known_observation'} or
+                            'known_observation' in value and (not isinstance(value['known_observation'], str) or
+                                                              not 0 < len(value['known_observation']) <= 128) or
+                            type(value.get('warm_follow',False)) is not bool or
                             type(value['with_image']) is not bool or
                             'with_follow_candidates' in value and type(value['with_follow_candidates']) is not bool or
                             'follow_call_id' in value and (not isinstance(value['follow_call_id'],str) or not value['follow_call_id'])):
@@ -1298,6 +1309,8 @@ class CommandInbox:
                                 value.get('follow_call_id')==observer['handle']['call_id']):
                             observer['heartbeat_mono']=now
                     candidates = value.get('with_follow_candidates',False)
+                    if (candidates or value.get('warm_follow')) and self.prewarm_follow is not None:
+                        self.prewarm_follow()
                     if value['with_image']:
                         try:
                             self.image_requests.put_nowait((connection,request['kind'],candidates))
@@ -1306,7 +1319,8 @@ class CommandInbox:
                         else:
                             deferred = True
                             continue
-                    self._send_agent_state(connection,live=live,with_image=False,with_follow_candidates=candidates)
+                    self._send_agent_state(connection,live=live,with_image=False,with_follow_candidates=candidates,
+                                           known_observation=value.get('known_observation'))
                     continue
                 if request['kind']=='agent_manual_preview':
                     connection.send(self.manual_preview(request['value']));continue

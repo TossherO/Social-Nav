@@ -3,7 +3,6 @@
 import argparse
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
-from copy import deepcopy
 from dataclasses import asdict
 import hashlib
 import json
@@ -19,7 +18,7 @@ from navigation.planning.inputs import load_config
 from navigation.planning.motion import load_motion_config, planning_motion_constraints
 from perception.environment.layers import load_config as load_environment_config
 
-from .near_simulation import CASES, COMFORT_CASES, REGRESSION, evaluate
+from .near_simulation import CASES, REGRESSION, evaluate
 from .simulate import (BACKGROUND_COVERAGE, DEFAULT_SCAN_PATTERN, DENSE_SCAN_MAX_RAYS, DETECTION_COVERAGE,
                        DT, FLOOR_Z, PROFILE, ROOT, SCAN_ASSOCIATION_AGE_S, SCAN_ASSOCIATION_DISTANCE_M,
                        SCAN_AZIMUTH_STEP_DEG, SCAN_PATTERNS, TRACK_TIMEOUT_S, TRUTH_DT)
@@ -43,7 +42,7 @@ def sources():
     production += [environment / name for name in ('flat_map.py', 'layers.py', 'context.py',
                                                    'navigation.py', 'scene.py', 'person_objects.py',
                                                    'obstacle_memory.py', 'configs/environment.yaml')]
-    runners = ('__main__.py', 'simulate.py', 'near_simulation.py', 'replay_bags.py', 'near_recorded_window.py')
+    runners = ('__main__.py', 'simulate.py', 'near_simulation.py')
     return {**{str(path.relative_to(ROOT)): digest(path) for path in production},
             **{f'evaluation/{name}': digest(harness / name) for name in runners},
             str(PROFILE.relative_to(ROOT)): digest(PROFILE)}
@@ -58,15 +57,9 @@ def save(path, payload):
 
 
 def simulation(job):
-    scenario, comfort, planning, motion, geometry, duration, scan_pattern = job
-    if comfort is not None:
-        planning = deepcopy(planning)
-        planning['people']['comfort'] = comfort
+    scenario, planning, motion, geometry, duration, scan_pattern = job
     case = evaluate(scenario, planning, motion, geometry, duration, scan_pattern=scan_pattern)
     case['group'] = 'regression' if scenario.name in REGRESSION_NAMES else 'representative'
-    if comfort is not None:
-        case.update(id=f'{scenario.name}@{comfort:g}', group='comfort', comfort=comfort,
-                    title=f'{scenario.title} · 舒适度 {comfort:g}')
     report = case['audit']
     print(json.dumps({key: report.get(key) for key in (
         'arrival_s', 'body_contact_s', 'wall_contact_s', 'min_person_gap_m', 'min_wall_gap_m',
@@ -88,8 +81,6 @@ def run(args):
     planning = load_config()
     planning['pose_search']['native_library'] = str(library)
     planning['motion_constraints'] = planning_motion_constraints(motion)
-    if args.comfort and 'comfort' not in planning['people']:
-        raise ValueError('This source tree does not provide people.comfort')
     cpuinfo = Path('/proc/cpuinfo')
     cpu = next((line.split(':', 1)[1].strip() for line in cpuinfo.read_text().splitlines()
                 if line.startswith('model name')), platform.processor()) if cpuinfo.is_file() else platform.processor()
@@ -120,22 +111,13 @@ def run(args):
                     thread_limits={name: os.environ.get(name)
                                    for name in ('OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS')})
     dataset = dict(schema_version=2, metadata=metadata, scenarios=[])
-    if args.suite in ('all', 'simulation'):
-        selected = [case for case in CASES if not args.case or case.name in args.case]
-        jobs = [(case, None, planning, motion, geometry, args.duration, args.scan_pattern) for case in selected]
-        jobs += [(case, value, planning, motion, geometry, args.duration, args.scan_pattern)
-                 for case in selected if args.case or case.name in COMFORT_CASES for value in args.comfort]
-        if args.jobs == 1:
-            dataset['scenarios'].extend(map(simulation, jobs))
-        else:
-            with ProcessPoolExecutor(max_workers=args.jobs) as pool:
-                dataset['scenarios'].extend(pool.map(simulation, jobs))
-    if args.suite in ('all', 'recorded'):
-        from .near_recorded_window import windows
-        from .replay_bags import recordings
-
-        dataset['scenarios'].extend(recordings())
-        dataset['scenarios'].extend(windows(planning))
+    jobs = [(case, planning, motion, geometry, args.duration, args.scan_pattern)
+            for case in CASES if not args.case or case.name in args.case]
+    if args.jobs == 1:
+        dataset['scenarios'].extend(map(simulation, jobs))
+    else:
+        with ProcessPoolExecutor(max_workers=args.jobs) as pool:
+            dataset['scenarios'].extend(pool.map(simulation, jobs))
     if sources() != starting or digest(library) != metadata['pose_library_sha256']:
         raise RuntimeError('Evaluation code, production source or pose library changed during the run')
     identifiers = Counter(case['id'] for case in dataset['scenarios'])
@@ -147,13 +129,11 @@ def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
-    evaluate_cmd = commands.add_parser('run', help='Run the loaded production navigation version')
+    evaluate_cmd = commands.add_parser('run', help='Run closed-loop pedestrian simulations')
     evaluate_cmd.add_argument('--pose-library', required=True, type=Path)
     evaluate_cmd.add_argument('--out', required=True, type=Path)
-    evaluate_cmd.add_argument('--suite', choices=('all', 'simulation', 'recorded'), default='all')
     evaluate_cmd.add_argument('--case', action='append', choices=[case.name for case in CASES])
     evaluate_cmd.add_argument('--scan-pattern', choices=SCAN_PATTERNS, default=DEFAULT_SCAN_PATTERN)
-    evaluate_cmd.add_argument('--comfort', action='append', type=float, default=[])
     evaluate_cmd.add_argument('--jobs', type=int, default=1)
     evaluate_cmd.add_argument('--duration', type=float, default=32.)
     compare_cmd = commands.add_parser('compare', help='Create an HTML report from two completed runs')
@@ -168,11 +148,6 @@ def main():
     else:
         if args.jobs < 1 or not np.isfinite(args.duration) or args.duration < DT:
             evaluate_cmd.error('Use one or more workers and at least one 0.1 s tick')
-        if any(not 0 <= value <= 1 for value in args.comfort):
-            evaluate_cmd.error('Comfort must be in [0, 1]')
-        if args.suite == 'recorded' and (args.case or args.comfort):
-            evaluate_cmd.error('Case and comfort selections apply to synthetic scenarios')
-        args.comfort = list(dict.fromkeys(args.comfort))
         run(args)
 
 

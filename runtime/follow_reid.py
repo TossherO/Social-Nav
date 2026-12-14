@@ -1,9 +1,41 @@
 """Evidence shared by the local follow worker and the control-thread consumer."""
+import math
+
 from interfaces.runtime import rgb_age_s
 from perception.environment.context import fingerprint
 
 RESULT_MAX_AGE_S = .5
 VISUAL_HOLD_S = .75
+
+
+def can_defer_visual(people, scene, context):
+    """Defer one camera lookup only while a single measured identity stays unambiguous."""
+    if not context or not context.get('reid_stable'):
+        return False
+    last = context.get('last')
+    record = scene.record
+    source = record.get('people') or {}
+    if (not last or source.get('status') != 'valid' or
+            source['data']['input_fingerprint'] != people['input_fingerprint'] or
+            last['clock_domain'] != record['clock_domain'] or
+            last['local_identity'] != [record[k] for k in ('session_id','generation','frame_id')] or
+            last['rgb_stamp_ns'] != context['reid_camera_stamp_ns'] or
+            len(people['tracks']) != 1 or len(people['detections']) > 1):
+        return False
+    from decision.osnet.reid import ReidPolicy
+    from navigation.planning.people import stable_identity
+
+    track = people['tracks'][0]
+    stamp = people['stamp_s']
+    elapsed = stamp - last['stamp_s']
+    limits = ReidPolicy()
+    return (0 < elapsed and 0 < stamp - last['rgb_stamp_s'] < RESULT_MAX_AGE_S / 2
+            and track['confirmed'] and track['state'] == 'observed' and track.get('last_observed_stamp_s') == stamp
+            and context['reid_track'] == [last['identity'], last['lifecycle_generation']]
+            and stable_identity(people, track) == tuple(last['identity'])
+            and track['lifecycle_generation'] == last['lifecycle_generation']
+            and math.dist(track['box'][:2], last['position_xy_m']) <=
+                limits.position_slack_m + elapsed * limits.max_person_speed_mps)
 
 
 def current_candidates(scene, entry, pixels):

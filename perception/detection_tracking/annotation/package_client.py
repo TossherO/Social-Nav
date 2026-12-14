@@ -33,9 +33,10 @@ def package_client(output):
         with zipfile.ZipFile(stream, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
             for name in FILES:
                 archive.write(ROOT / name, name)
-            guide = '# Windows远程标注客户端\n\n由项目当前操作手册生成；服务器需先完成工程登记并启动。\n\n'
-            guide += section('docs/perception/地图与数据准备.md', '### Windows客户端')
-            guide += '\n\n' + section('docs/perception/技术实现-检测训练.md', '### 远程标注与同步') + '\n'
+            manual = 'docs/perception/检测与标注手册.md'
+            guide = '# Windows 远程标注客户端\n\n请先在服务器登记工程并启动标注服务。\n\n'
+            guide += section(manual, '#### Windows 客户端')
+            guide += '\n\n' + section(manual, '#### 保存状态与冲突处理') + '\n'
             # The portable bundle does not ship repository documentation.
             guide = re.sub(r'\[([^\]]+)\]\((?!https?://)[^)]+\)', r'\1', guide)
             archive.writestr('使用说明.md', guide.encode('utf-8'))

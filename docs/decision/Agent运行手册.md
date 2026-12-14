@@ -1,14 +1,33 @@
 # Agent 运行手册
 
-从仓库根目录运行。先按[系统运行手册](../系统运行手册.md#准备)配置解释器、传感器和楼层地图。外层 Agent 需要托管 API，开始前应确认本次任务、地图和相机画面可发给所选服务。要核对模型、工具和完成条件，见[Agent 长程导航](技术实现-Agent长程导航.md)。
+第一次测试建议先用人工驾驶。一个终端负责定位、地图和 RViz，另一个打开 Agent 窗口。**观察模式不连接底盘，操作者负责驾驶和停车。** 自主执行的启动方式和撤销操作见[实机自动执行](#实机自动执行)。
+
+所有命令从仓库根目录运行。先按[系统运行手册](../系统运行手册.md#准备)准备解释器、传感器和楼层地图。外层 Agent 使用托管 API，开始前确认本次任务、地图和相机画面可以发给所选服务。模型和判断依据见[Agent 长程导航](技术实现-Agent长程导航.md)。
+
+## 选择测试任务
+
+在仓库根目录运行 `bash scripts/interactive.sh --help` 查看常用入口。下表使用观察预设，均不连接底盘。需要 Agent 时另开下文的任务窗口。
+
+| 任务 | 观察终端命令 |
+| --- | --- |
+| [RViz 选点](../系统运行手册.md#现场观察与执行)，无需 Agent 窗口 | `bash scripts/interactive.sh observe` |
+| Agent 长程导航 | `bash scripts/interactive.sh observe --agent-observations` |
+| [T2 行人跟随](#启用持续跟随)，已配置本地 OSNet | `bash scripts/interactive.sh observe --t2-backend reid` |
+| [T3 桌边停靠](#启用桌边停靠) | `bash scripts/interactive.sh observe --agent-seating` |
+
+长程任务需要先跟随再停靠时，可在同一条命令中组合 `--t2-backend reid --agent-seating`。预设自动开启所需观察。现场要让 Agent 提交执行目标，仍须按[实机自动执行](#实机自动执行)单独授权并使能。
 
 ## 启动人工驾驶测试
 
-启动传感器，在两个终端分别激活同一项目环境并执行 `export SOCIAL_NAV_PYTHON="$(command -v python)"`。第一个终端打开观察会话，第二个终端打开需要 PyQt5 的 Agent 窗口。
+启动传感器。在两个终端激活同一项目环境，都执行 `export SOCIAL_NAV_PYTHON="$(command -v python)"`。以下以二楼普通导航为例。
+
+**终端一**　打开观察会话。跟随或停靠时，在这条命令中加入上表对应的选项。
 
 ```bash
 bash scripts/interactive.sh observe --agent-observations --floor floor2
 ```
+
+**终端二**　打开 Agent 窗口。此环境需要 PyQt5。
 
 ```bash
 "$SOCIAL_NAV_PYTHON" -B -m decision.agent.manual_ui --floor floor2
@@ -20,11 +39,15 @@ bash scripts/interactive.sh observe --agent-observations --floor floor2
 
 ### 查看进度与处理等待
 
-“任务监控”显示当前要求、区域、目标进度和最近的判断。“当前请求”可查看本轮实际发送的消息、图像和工具。“历史记录”可复查工具回复和模型使用的观察。需要补充条件时用“发送答复”。仅在任务登记了等待口令时点“继续”。暂停、恢复和取消均需等 Agent 确认。点“立即复核”会额外请求模型。
+| 现场遇到的情况 | 先看什么 | 怎么做 |
+| --- | --- | --- |
+| 不清楚在等谁 | “任务监控”里的当前要求、区域、进度和最近判断 | 需要补充条件用“发送答复”。只有登记了等待口令才点“继续”。 |
+| 怀疑模型看错目标 | “当前请求”里的消息、图像和工具 | 在“历史记录”对照当时的观察和工具回复。“立即复核”会额外请求模型。 |
+| 已点暂停、恢复或取消 | Agent 返回的状态 | 等待确认。人工驾驶者始终负责停车。 |
 
 ### 驾驶、到达与任务中断
 
-根据现场通行情况驾驶。RViz 白线为参考，蓝线为途经点顺序。单点或路线终点须达到要求的位置和朝向并持续停稳。窗口的备用人工确认或终端 `arrived` 仍需通过当前定位与停稳检查。按顺序实际经过中间点即可继续行驶。
+RViz 白线是参考路径，蓝线表示途经点顺序。按顺序经过中间点即可继续行驶。到单点或路线终点时，按要求调整位置和朝向，再持续停稳。使用窗口的人工确认或终端 `arrived` 也要通过定位和停稳检查。人工驾驶和自主控制的位置容差不同，判据见[到达反馈](../navigation/技术实现-任务与路线.md#到达反馈)。
 
 暂停、取消、进程退出或 RViz 异常时，人工驾驶者负责停车。仅人工驾驶的普通子任务允许手动跳过，收到目标撤销确认后才进入下一项，剩余要求为空时报告部分完成。终端支持 `pause`、`resume`、`cancel`、`answer`、`replace`。
 
@@ -43,13 +66,16 @@ bash scripts/interactive.sh observe --agent-observations --floor floor2
 现场已授权，且已完成定位、独立安全及底盘准备时，显式打开执行通道。在 RViz 确认定位并人工使能后，再从 Agent 窗口选择本次执行会话、核对标注并开始任务。
 
 ```bash
-bash scripts/interactive.sh execute --execute --floor floor2 \
-  --agent-observations --agent-execution
+bash scripts/interactive.sh execute --execute --agent-execution --floor floor2
 # 另一终端，激活本机运行环境后打开 Agent 窗口
 python -B -m decision.agent.manual_ui --execute
 ```
 
-多点路线以同一任务中的定位经过记录为准，终点需持续停稳。Agent 执行窗口接受新任务，历史会话可只读查看。撤销时可在 Agent 窗口取消任务，也可直接点 RViz 的“取消 / 退出使能”或在导航终端输入 `s`。即使 Agent 已退出，后者仍会撤销底盘目标并退出使能。人工再次使能后需重新给目标。
+检查多点路线时，看同一任务中的定位经过记录和终点停稳反馈。执行窗口可开始新任务，历史会话只供查阅。
+
+**需要撤销时**，可在 Agent 窗口取消任务。即使 Agent 已退出，仍可点 RViz 的“取消 / 退出使能”或在导航终端输入 `s`，撤销底盘目标并退出使能。重新使能后需要重新给目标。
+
+也可在终端直接向执行会话提交任务。
 
 ```bash
 "$SOCIAL_NAV_PYTHON" -B -m decision.agent execute --runtime-socket /path/to/run/commands.sock \
@@ -57,7 +83,7 @@ python -B -m decision.agent.manual_ui --execute
   --interactive --output outputs/decision/agent/new_session
 ```
 
-### 人工乘梯和出梯定位
+## 人工乘梯和出梯定位
 
 跨层开始前勾选“跨楼层任务”，准备两层匹配的定位图、静态图与标注。相机和原始雷达独立于定位进程。标准起点需要冻结参考观察及目标地图对应的完整雷达初值，换地图后核对地图 ID 和坐标。[标准起点配置](../../decision/agent/configs/elevator_standard_starts.json)
 
@@ -67,9 +93,13 @@ python -B -m decision.agent.manual_ui --execute
 4. 一楼标准初值启动失败或配准 30 秒仍未建立关联时，程序自动打开 RViz。保持停稳，在 `Ground Pose Estimate` 中重选并点击 `Confirm Initial Pose`。预览不计时，每次确认后重新计时。失败可再选，窗口关闭可点“重开选点窗口”。
 5. 目标楼层关联成功后，人工驾驶模式直接继续原任务。自主模式须等窗口提示，再核对扫描、地图和停稳状态，在新 RViz 人工使能。若已提前使能，先退出使能。
 
-### 北门与路口凸起人工通行
+## 北门与路口凸起人工通行
 
-选 `--floor floor1_outdoors`。穿越北门和路口 1 的凸起分别交接。先在当前一侧等候点停稳，核实窗口提示且 RViz 已退出使能，再用手柄通过。让整车离开门框或条带，在对侧停稳。后续有自主路段时等提示后重新使能，最后一段则保持退出使能直至确认完成。只要求到同侧等候点时在该侧结束。在 RViz 直接给对侧目标不会创建人工交接。[食堂路线待测项](../后续开发测试汇总.md#实验楼到食堂)
+选择 `--floor floor1_outdoors`。北门和路口 1 的凸起各需要一次交接。在 RViz 直接点一个对侧目标不会创建人工交接。
+
+1. 在来车侧的等候点停稳。若用户只要求到同侧等候点，任务就在这里结束。
+2. 需要穿越时，核对窗口提示和 RViz 的未使能状态，再用手柄驾驶。让整车离开门框或条带，在对侧停稳。
+3. 后面还有自主路段时，等窗口提示后再使能。如果这是最后一段，保持未使能直到确认完成。[食堂路线待测项](../后续开发测试汇总.md#实验楼到食堂)
 
 ### 手动通过路口 1 后续跟
 
@@ -77,7 +107,7 @@ python -B -m decision.agent.manual_ui --execute
 
 ```bash
 bash scripts/interactive.sh execute --execute --floor floor1_outdoors \
-  --agent-observations --agent-execution --agent-follow-candidates \
+  --agent-execution \
   --t2-backend reid --t2-reid-weights /path/to/osnet.engine
 ```
 
@@ -87,16 +117,20 @@ bash scripts/interactive.sh execute --execute --floor floor1_outdoors \
 
 ## 启用持续跟随
 
-在 `observe` 或已授权的 `execute` 会话增加 `--agent-observations --agent-follow-candidates`，准备当前相机标定、YOLO 权重及所选后端。外层 Agent 从当前 RGB 的编号人物中选择外观参考，建立跟随还需要匹配当前三维轨迹。后端顺序为命令行 `--t2-backend`、本机 `configs/t2_backend.local.json`、入口默认值。[跟随与恢复](技术实现-T2行人跟随.md)
+先准备相机标定、YOLO 权重和识别后端。Agent 从带编号的画面里选人。能存下外观图，只说明能看到这个人，正式跟随还需要匹配当前三维轨迹。[跟随与恢复](技术实现-T2行人跟随.md)
+
+在 `observe` 或已授权的 `execute` 命令中加入 `--t2-backend` 可指定后端。沿用本机配置时加 `--agent-follow-candidates` 即可。程序依次查命令行、`configs/t2_backend.local.json` 和入口默认值。
 
 | 后端 | 准备与检查 |
 | --- | --- |
-| `dspark` 或 `hosted` | 现场未设置后端时使用 DSPARK。托管模式复用外层 API。现场预设默认发送质量 80 的 JPEG，可指定 `--t2-image-format` 和 `--t2-jpeg-quality`。非执行观察可用 `--t2-raw-rgb` 对照原始 RGB，此模式缺少结束跟随所需的当前二维关联。 |
+| `dspark` 或 `hosted` | 现场未设置后端时使用 DSPARK。托管模式复用外层 API。现场预设发送质量 80 的 JPEG。 |
 | `reid` | `--t2-reid-weights` 指定 OpenCV CPU 的 ONNX 或本机 TensorRT CUDA 的 FP32 引擎。引擎须与同名 `.engine.json` 配套。更换 GPU 或 TensorRT 时从已核对摘要的 ONNX 在新路径重建。引擎失败会报告错误。 |
 
 需要自主导航后再次跟随同一个人时，选择 `reid`，在指令中指明人物和重逢地点。例如，“记住穿红衣服的人，跟他到走廊口，然后自己去大厅等他，看到同一个人后再跟随。”首次存图时，让目标清楚出现在相机画面中。重逢时，等系统用新观测重新确认并报告跟随已建立，再让目标开始行走。[跨阶段参考如何复用](技术实现-T2行人跟随.md#跨阶段跟随同一人)
 
-需要生成本地权重时，导出工具的帮助列出上游文件与摘要。以下示例从可信检查点构建，并启动本地跟随观察。
+### 准备本地 OSNet 权重
+
+已有可用权重时跳过导出。需要新建时，先用帮助命令核对上游文件与摘要，只从可信检查点构建。
 
 ```bash
 python -B -m decision.osnet.export_reid --help
@@ -107,15 +141,17 @@ python -B -m decision.osnet.export_reid /path/to/osnet.py /path/to/checkpoint.pt
 ```bash
 python -B -m decision.osnet.build_reid_engine \
   models/follow_reid/osnet_x0_5_msmt17.onnx models/follow_reid/osnet_x0_5_msmt17.engine
-bash scripts/interactive.sh observe --agent-observations --agent-follow-candidates \
-  --t2-backend reid --t2-reid-weights models/follow_reid/osnet_x0_5_msmt17.engine
+bash scripts/interactive.sh observe --t2-backend reid \
+  --t2-reid-weights models/follow_reid/osnet_x0_5_msmt17.engine
 ```
 
 本机默认值可写为 `{"backend":"reid","reid_weights":"models/follow_reid/osnet_x0_5_msmt17.engine"}`。切换后端或图像编码后重启观察。第一份 `follow_t2_result` 中的 `reid_model` 给出实际后端、设备和权重摘要。排查时延可加 `--trace-timing` 并保留 `run/timing_input.jsonl` 及 `run/timing.jsonl`。跨层后新启动的运行时不会继承该选项，分析时先确认计时文件属于哪一层。
 
 ### bag 回放调试 T2 跟随
 
-脚本在独立 ROS master 中启动单楼层回放、RViz 和 Agent 窗口。下例使用本地 ReID。未配置时，回放入口默认用 `hosted` 发送质量 70 的 JPEG，显式选择 `dspark` 时默认发送 PNG。远程请求会传输录包中的人物图像。使用前确认本次数据授权。
+脚本会在独立 ROS master 中启动单楼层回放、RViz 和 Agent 窗口。下例显式选择本地 ReID。
+
+**回放与现场的默认值不同。** 回放入口未配置时使用 `hosted`，发送质量 70 的 JPEG。回放显式选 `dspark` 时默认发 PNG。远程请求会传输录包中的人物图像，使用前确认数据授权。
 
 ```bash
 cd /path/to/Social-Nav
@@ -134,17 +170,31 @@ bash scripts/t2_bag_replay.sh --bag /path/to/navigation.bag \
 
 自动启动要求历史登记的第一项为跟随，地图与标注相符。`--auto-follow-single-person` 只用于已知单人演示，当前画面须恰有一人与已确认三维轨迹匹配。出现多人时转回外层 Agent 选人。
 
-查看回放目录的 `interactive/run/reference.jsonl`、`control.jsonl` 与 `t2_requests/`，分别核对目标修订和参考、DWA 结果、源帧与匹配判断。用 `recording_summary.json` 排查归档丢失，外层调用记录在对应 Agent 会话的 `session.sqlite`。
+### 跟随中断时查哪些文件
+
+| 想查的问题 | 回放目录中的记录 |
+| --- | --- |
+| 看到的是哪一帧，匹配到了谁 | `interactive/run/t2_requests/` |
+| 导航何时改了目标，参考路径有没有更新 | `interactive/run/reference.jsonl` |
+| DWA 最后给了什么速度 | `interactive/run/control.jsonl` |
+| 记录有没有丢失 | `interactive/run/t2_requests/recording_summary.json` |
+| 外层 Agent 当时决定做什么 | 对应 Agent 会话的 `session.sqlite` |
 
 ## 启用桌边停靠
 
 确认会话有当前 RGB、局部扫描地图、有效定位和本车轮廓。在运行观察进程的机器上为 `gpt-6.1-terra` 配置凭证，例如在私有文件 `configs/agent_api.local.json` 的 `openai_api_key_file` 字段填写密钥文件路径。外层 Agent 选用 Qwen 时，桌边选点同样需要这份 GPT 配置。[托管凭证设置](技术实现-Agent长程导航.md#服务配置与思考模式)
 
 ```bash
-bash scripts/interactive.sh observe --agent-observations --agent-seating --floor floor1_outdoors
+bash scripts/interactive.sh observe --agent-seating --floor floor1_outdoors
 ```
 
-小圆桌 3 的测试使用一楼室内外拼接预设。Agent 窗口选择这次观察会话，由会话加载配套标注。可输入“停到小圆桌3旁边，车头朝向桌面”。如果模型提出观测位，用手柄行驶到位并停稳，等待新图再选点。最终到达停靠位后，以任务监控的完成状态和停稳后的画面为准。遇到足迹或路径拒绝时，可在运行目录的 `seating/` 中复查对应的 RGB、俯视图和 `proposal.json`。[在线选点与接近](技术实现-T3桌边停靠.md#在线选点与接近)
+以一楼室内外拼接图上的小圆桌 3 为例。
+
+1. 在 Agent 窗口选择刚启动的观察会话，确认配套标注已加载。输入“停到小圆桌3旁边，车头朝向桌面”。
+2. 如果模型先给出观测位，用手柄驶到该处并停稳。等程序取得新画面，模型才会再次选点。
+3. 最终到达停靠位后，对照任务监控的完成状态和停稳后的画面。车体放不下或路径被拒时，查看运行目录 `seating/` 中的 RGB、俯视图和 `proposal.json`。[选点原理](技术实现-T3桌边停靠.md#在线选点与接近)
+
+要检查模型当时看到的图像和输出坐标，可按[离线复看](局部决策数据与评测.md#离线复看)生成输入。默认只在本地准备图像，显式请求托管模型才会发起调用。复看结果不改变原导航任务。
 
 ## 自动录制传感器 bag
 
@@ -167,7 +217,11 @@ source /opt/ros/noetic/setup.bash
   --output outputs/field_demo_videos/blocked_door_detour_occupancy.mp4
 ```
 
-导出需要 ROS Noetic 的系统 Python、Pillow、中文字体及 OpenCV 的 H.264 编码。演示与同级 `assets/` 保持原结构。门口改道演示缺少原参考曲线。用 `SOCIAL_NAV_PYTHON` 或 `--planning-python` 指定带项目规划依赖的解释器用于离线重算；失败的区段仅保留目标和实走轨迹。画面标明现场栅格快照、回放估算代价或离线重算参考的来源，失去定位时仅画车体系扫描。默认精简连续等待，`--mode full` 保留全长，`--keep 30:40` 和 `--cut 40:50` 按首张 RGB 的测量时间选择片段。
+导出需要 ROS Noetic 的系统 Python、Pillow、中文字体和支持 H.264 编码的 OpenCV。演示与同级 `assets/` 保持原目录结构。
+
+- **选择片段。** 默认缩短连续等待。`--mode full` 保留全长。`--keep 30:40` 和 `--cut 40:50` 都以首张 RGB 的测量时间为起点。
+- **核对画面来源。** 视频区分现场栅格快照、回放估算代价和离线重算的参考路径。定位失效时只画车体坐标系中的扫描。
+- **缺少参考曲线。** 门口改道演示没有原参考曲线。用 `SOCIAL_NAV_PYTHON` 或 `--planning-python` 指定带项目规划依赖的解释器重算。重算失败的区段只保留目标和实走轨迹。
 
 ### 查询 Agent 状态与标注
 

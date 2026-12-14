@@ -23,6 +23,11 @@ def footprint_distances(poses, centres, geometry):
     c, s = np.cos(poses[..., 2, None]), np.sin(poses[..., 2, None])
     local = np.stack((c * delta[..., 0] + s * delta[..., 1],
                       -s * delta[..., 0] + c * delta[..., 1]), axis=-1)
+    box = getattr(geometry, 'axis_aligned_box', None)
+    if box is not None:
+        dx, dy = local[..., 0], local[..., 1]
+        return np.hypot(np.maximum(0., np.maximum(box[0]-dx, dx-box[2])),
+                        np.maximum(0., np.maximum(box[1]-dy, dy-box[3])))
     polygon = geometry.footprint
     edge = np.roll(polygon, -1, axis=0) - polygon
     offsets = local[..., None, :] - polygon
@@ -221,7 +226,10 @@ class PeopleModel:
         The older mask format restores background cells only when the mask
         source matches and all selected tracks have known motion.
         """
-        if self._navigation_grid is not None:return self._navigation_grid
+        key = (scene.record['input_fingerprint'], include_confirmed_free)
+        cached = self._navigation_grid
+        if cached is not None and cached[0] == key:
+            return cached[1]
         from perception.environment.context import layer_binding
         from perception.environment.layers import GridSnapshot
         from perception.environment.navigation import navigation_geometry
@@ -230,7 +238,6 @@ class PeopleModel:
         report=dict(status='raw_geometry',restored_cells=0,source_scene=scene.record['input_fingerprint'],
             source_layers=scene.record['geometry']['layer_binding'],people_source=self.source)
         grid=navigation_geometry(scene,include_people=False,include_confirmed_free=include_confirmed_free)
-        binding=scene.record['geometry']['layer_binding'] if grid is raw else layer_binding(grid)
         if grid is not raw:
             proof=raw.metadata['navigation_fusion']
             if proof['method']=='flat_local_scan':
@@ -240,12 +247,10 @@ class PeopleModel:
         if self.observed_objects:
             from perception.environment.person_objects import circle_view
             fallback=[obj for obj in self.observed_objects if tuple(obj['identity']) not in self.delegated]
-            grid=circle_view(grid,fallback);binding=layer_binding(grid)
+            grid=circle_view(grid,fallback)
             report.update(status='tracked_person_objects',delegated_tracks=len(self.delegated),
                 fallback_circles=fallback,scope='background_geometry_and_timed_people')
-            self._navigation_grid=grid,binding,report
-            return self._navigation_grid
-        if (self.status=='valid' and self.tracks and self.known.all()
+        elif (self.status=='valid' and self.tracks and self.known.all()
                 and mask is not None and status.get('status')=='valid' and status.get('input_fingerprint')==self.source):
             if mask.dtype!=bool or mask.shape!=raw.layers['occupancy'].shape:
                 raise ValueError('Invalid person background provenance')
@@ -253,12 +258,15 @@ class PeopleModel:
             if selected.any():
                 cells=grid.layers['occupancy'].copy();cells[selected]=0;cells.flags.writeable=False
                 grid=GridSnapshot(dict(raw.metadata,navigation_view='dynamic_person_background_not_new_observation'),dict(occupancy=cells))
-                binding=layer_binding(grid)
                 report.update(status='people_prediction_over_historical_free',restored_cells=int(selected.sum()),
-                    derived_layers=binding,projection_margin_m=raw.metadata['resolution']/np.sqrt(2),
+                    projection_margin_m=raw.metadata['resolution']/np.sqrt(2),
                     scope='collision_view_only_current_people_checked_separately')
-        self._navigation_grid=grid,binding,report
-        return self._navigation_grid
+        binding=scene.record['geometry']['layer_binding'] if grid is raw else layer_binding(grid)
+        if report['restored_cells']:
+            report['derived_layers']=binding
+        result = grid, binding, report
+        self._navigation_grid = key, result
+        return result
 
     def check(self,points,geometry,margin=0.,*,start_time=None,details=False,hard_until=None):
         result=dict(self.summary(),valid=True,scope='timed_people_prediction',minimum_clearance_m=None,spatial_margin_m=float(margin))
@@ -383,10 +391,10 @@ def footprint_risk(poses,times,fields,polygons):
         rel=local_centre[:,None]-vertex
         inside=np.all(edge[...,0]*rel[...,1]-edge[...,1]*rel[...,0]>=-1e-12,axis=-1)
         metric_edge=edge@local_inverse
-        norm=np.sum(metric_edge*edge,axis=-1)
-        ratio=np.clip(np.sum(metric_edge*rel,axis=-1)/np.maximum(norm,1e-30),0,1)
+        norm=np.einsum('ijk,ijk->ij',metric_edge,edge)
+        ratio=np.clip(np.einsum('ijk,ijk->ij',metric_edge,rel)/np.maximum(norm,1e-30),0,1)
         residual=rel-ratio[...,None]*edge
-        squared=np.sum((residual@local_inverse)*residual,axis=-1).min(axis=-1)
+        squared=np.einsum('ijk,ijk->ij',residual@local_inverse,residual).min(axis=-1)
         wide=np.exp(-.25*np.where(inside,0.,np.maximum(squared,0.)))
         kernels=wide*((1.-p[:,6])*wide+p[:,6])
         np.maximum.at(value,(candidate,sample),kernels)

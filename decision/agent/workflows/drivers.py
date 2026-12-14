@@ -3,19 +3,15 @@ import math
 
 
 class SimulationDriver:
-    def __init__(self, navigation, *, max_s, fast=False, scripted_user_events=False):
+    def __init__(self, navigation, *, max_s, fast=False):
         if not math.isfinite(max_s) or max_s <= 0:
             raise ValueError('Positive finite simulation budget required')
         self.navigation, self.fast = navigation, fast
         self.until = navigation.t+max_s
-        self.scripted_user_events = scripted_user_events
 
     def poll(self, actor):
         if self.navigation.t >= self.until:
             return 'simulation_time_limit'
-        if self.scripted_user_events and actor.state['status'] == 'waiting_user':
-            actor.session.store.event('user_event_source', dict(source='explicit_simulation_fixture'))
-            actor.event('continue')
         return None
 
     def interval(self, actor):

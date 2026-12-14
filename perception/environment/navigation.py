@@ -225,7 +225,9 @@ def _background_geometry(scene, *, now=None, asset=None, check_asset=False, _lay
                   scene.record.get('clock_domain'), fingerprint(scene.record.get('prior')))
     key = (*source_key, check_asset, asset_binding)
     cache = getattr(scene, '_navigation_checks', None)
-    if cache is None or key not in cache:
+    # Another consumer may evict this entry while checking a different asset.
+    has_static_support = cache.get(key) if cache is not None else None
+    if has_static_support is None:
         grid = _navigation_geometry(scene, now=now, asset=asset, check_asset=check_asset)
         if cache is not None:
             if len(cache) >= 2:
@@ -240,7 +242,7 @@ def _background_geometry(scene, *, now=None, asset=None, check_asset=False, _lay
             if check_asset and (now is None or now >= as_of):
                 cache[(*source_key, False, None)] = has_static_support
         return grid
-    if cache[key]:
+    if has_static_support:
         stamp = scene.record['as_of']
         measured = scene.record['prior'].get('measurement_stamp_s')
         if measured is None or not np.isfinite(measured) or not 0 <= (stamp if now is None else now)-measured <= proof['max_association_age_s']:

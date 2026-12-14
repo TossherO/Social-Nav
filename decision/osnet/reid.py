@@ -193,11 +193,20 @@ class FollowReid:
         if not candidates:
             self.interrupt()
             return dict(result, reason='no_detections' if association_available else 'association_unavailable')
+        # Never promote a weaker runner-up by removing individual competitors.
+        # If the entire frame is unusable, even its best match would be rejected.
+        boxes = [(math.floor(x1), math.floor(y1), math.ceil(x2), math.ceil(y2))
+                 for x1, y1, x2, y2 in (candidate['box'] for candidate in candidates)]
+        usable = [x2-x1 >= policy.min_box_width_px and y2-y1 >= policy.min_box_height_px
+                  and candidate['score'] >= policy.min_detection_score
+                  for candidate, (x1, y1, x2, y2) in zip(candidates, boxes)]
+        if not any(usable):
+            self.interrupt()
+            return dict(result, reason='appearance_low_quality')
         image = Image.fromarray(pixels)
         if image.mode != 'RGB':
             raise ValueError('ReID requires RGB pixels')
-        crops = [image.crop((math.floor(x1), math.floor(y1), math.ceil(x2), math.ceil(y2)))
-                 for x1, y1, x2, y2 in (candidate['box'] for candidate in candidates)]
+        crops = [image.crop(box) for box in boxes]
         features = _normalized(self.encoder, crops)
         anchor_scores = np.clip(features @ self.anchor, -1., 1.)
         scores = anchor_scores
@@ -214,9 +223,7 @@ class FollowReid:
         result.update(best_candidate_id=selected['id'],
                       second_candidate_id=None if len(ranked) == 1 else candidates[ranked[1]]['id'],
                       score=score, reference_score=reference_score, margin=margin)
-        crop = crops[index]
-        if (crop.width < policy.min_box_width_px or crop.height < policy.min_box_height_px or
-                selected['score'] < policy.min_detection_score):
+        if not usable[index]:
             self.interrupt()
             return dict(result, reason='appearance_low_quality')
         if score < policy.min_score:
@@ -277,4 +284,5 @@ class FollowReid:
             self.gallery.append(features[index].copy())
             self.gallery_stamp = stamp
         return dict(result, status=status, reason='confirmed', candidate_id=selected['id'],
+                    stable_visual=self.gallery_run >= policy.gallery_update_frames,
                     identity=list(identity), lifecycle_generation=lifecycle, confirmation_count=count)

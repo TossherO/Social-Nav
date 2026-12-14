@@ -467,7 +467,12 @@ def motion_uncertainty_margin(state,geometry,horizon_s):
 
 def twists(poses,dt):
     """SE(2) logarithm: body-frame vx, vy, omega on each constant-twist interval."""
-    a=np.asarray(poses)[:-1];d=np.diff(np.asarray(poses)[:,:2],axis=0);angle=wrap(np.diff(np.asarray(poses)[:,2]))
+    poses=np.asarray(poses)
+    return _edge_twists(poses[:-1],poses[1:],dt)
+
+
+def _edge_twists(a,b,dt):
+    d=b[:,:2]-a[:,:2];angle=wrap(b[:,2]-a[:,2])
     c,s=np.cos(a[:,2]),np.sin(a[:,2]);x=c*d[:,0]+s*d[:,1];y=-s*d[:,0]+c*d[:,1]
     A=np.sinc(angle/np.pi);B=angle/2*np.sinc(angle/(2*np.pi))**2
     denom=A*A+B*B
@@ -478,15 +483,31 @@ def interpolate_se2(poses,resolution,limit):
     """Fine exponential interpolation and a bound on each chord's translation error."""
     poses=np.asarray(poses)
     if len(poses)==1:return poses.copy(),0.
-    rates=twists(poses,np.ones(len(poses)-1));turn=wrap(np.diff(poses[:,2]));length=np.linalg.norm(rates[:,:2],axis=1)
+    dense,_,errors=interpolate_courses(poses[None],resolution,limit)
+    return dense,float(errors[0])
+
+
+def interpolate_courses(courses,resolution,limit):
+    """Pack independently interpolated courses. Offsets delimit each one, including its first pose."""
+    n,steps,_=courses.shape
+    if steps==1:
+        return courses[:,0].copy(),np.arange(n+1),np.zeros(n)
+    starts=courses[:,:-1].reshape(-1,3)
+    rates=_edge_twists(starts,courses[:,1:].reshape(-1,3),1.)
+    turn=rates[:,2];length=np.linalg.norm(rates[:,:2],axis=1)
     counts=np.maximum(1,np.ceil(np.maximum(length/(resolution/2),abs(turn)/.05)).astype(int))
-    total=int(counts.sum())
-    if total+1>limit:raise ValueError('trajectory_sampling_budget_exceeded')
+    sizes=counts.reshape(n,steps-1).sum(axis=1)+1
+    if np.any(sizes>limit):raise ValueError('trajectory_sampling_budget_exceeded')
+    offsets=np.r_[0,np.cumsum(sizes)]
+    total=offsets[-1]-n
     index=np.repeat(np.arange(len(counts)),counts)
     u=(np.arange(total)-np.repeat(np.cumsum(counts)-counts,counts)+1)/counts[index]
-    theta=turn[index]*u;rate=rates[index];a=poses[index]
+    theta=turn[index]*u;rate=rates[index];a=starts[index]
     A=u*np.sinc(theta/np.pi);B=u*theta/2*np.sinc(theta/(2*np.pi))**2
     x=A*rate[:,0]-B*rate[:,1];y=B*rate[:,0]+A*rate[:,1]
-    c,s=np.cos(a[:,2]),np.sin(a[:,2]);out=np.empty((total+1,3));out[0]=poses[0]
-    out[1:,0]=a[:,0]+c*x-s*y;out[1:,1]=a[:,1]+s*x+c*y;out[1:,2]=a[:,2]+theta
-    return out,float(np.max(length/counts*abs(turn/counts)/8,initial=0.))
+    c,s=np.cos(a[:,2]),np.sin(a[:,2]);out=np.empty((offsets[-1],3))
+    out[offsets[:-1]]=courses[:,0]
+    rows=slice(1,None) if n==1 else np.arange(total)+1+index//(steps-1)
+    out[rows,0]=a[:,0]+c*x-s*y;out[rows,1]=a[:,1]+s*x+c*y;out[rows,2]=a[:,2]+theta
+    errors=(length/counts*abs(turn/counts)/8).reshape(n,steps-1).max(axis=1)
+    return out,offsets,errors

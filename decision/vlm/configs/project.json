@@ -46,16 +46,7 @@
     "seating": {
       "table_clearance_m": 0.10,
       "prompt": "decision/vlm/t3/prompts/direct.txt",
-      "response": "direct_pose",
-      "candidate_experiment": {
-        "prompt": "decision/vlm/t3/prompts/seating.txt",
-        "window_prompt": "decision/vlm/t3/prompts/seating_window.txt",
-        "window_extent_m": [-4.0, 4.0, -4.0, 4.0],
-        "geometry_policy": "decision/vlm/t3/configs/seating_geometry.json",
-        "adjustment_prompt": "decision/vlm/t3/prompts/seating_adjustment.txt",
-        "adjustment_gate": {"distance_m": 0.15, "heading_deg": 15.0},
-        "max_tokens": 128
-      }
+      "response": "direct_pose"
     }
   }
 }

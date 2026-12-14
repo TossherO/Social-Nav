@@ -48,15 +48,18 @@ class TaskMonitor:
         self.review_observation_binding=None
         self.handle = None
         self.last_review_at = None
-        self.regions = {}
-        self.progress = None
         self.pending = {}
-        self.last_pose_stamp = None
-        self.travel = None
-        self.stop_since = None
-        self.stop_notified = False
+        self._clear_pose()
         self.started_at = None
         self.timeout_notified = False
+
+    def _clear_pose(self):
+        self._region_state('unknown')
+        self.regions = {}
+        self.progress = self.last_pose_stamp = self.travel = None
+        self._clear_stop()
+        self.pending = {key:value for key,value in self.pending.items()
+                        if key in ('semantic_review_due', 'timeout')}
 
     def snapshot(self):
         if self.settings is None and self.last_trigger is None and self.last_review is None:
@@ -101,28 +104,12 @@ class TaskMonitor:
         self.last_review=dict(goal_id=goal_id,result=result,evidence=evidence,source_stamp_s=source_stamp_s)
 
     def update_idle(self, goal_id, feedback):
-        """Timed review while an observation stage waits without a navigation handle."""
-        if self.settings is None or self.settings['goal_id'] != goal_id:return
-        now=feedback.get('stamp_s')
-        if (type(now) not in (int,float) or not math.isfinite(now) or feedback.get('input_stale') or
-                feedback.get('localization_status','valid')!='valid'):
-            self.last_review_at=self.started_at=None
-            self._region_state('unknown')
+        """Use the same measured triggers while waiting without a navigation handle."""
+        if self.settings is None or self.settings['goal_id'] != goal_id:
             return
-        frame=self.catalog.value['frame_id']
-        pose=feedback.get('origin_pose') if feedback.get('origin_frame_id')==frame else (
-            feedback.get('pose') if feedback.get('frame_id')==frame else None)
-        stamp=feedback.get('origin_stamp_s',now) if feedback.get('origin_frame_id')==frame else now
-        binding=feedback.get('map_binding') or {}
-        valid=(isinstance(pose,(list,tuple)) and len(pose)==3 and
-               all(type(v) in (int,float) and math.isfinite(v) for v in pose) and
-               type(stamp) in (int,float) and math.isfinite(stamp) and 0<=now-stamp<=.5 and
-               (feedback.get('scope') not in ('live','manual') or
-                binding.get('valid') is True and binding.get('map_frame')==frame))
-        region=self.settings.get('continuous_region_id')
-        if region is not None:
-            self._region_state('unknown' if not valid else 'inside' if inside(pose[:2],self.catalog.regions[region]['polygon']) else 'outside',stamp if valid else None)
-        self.update_clock(now)
+        if self.handle is not None:
+            self.reset_runtime()
+        self._update_feedback(feedback)
 
     def update_clock(self, now, *, first_observation=False):
         """Independent sensors and located idle stages use their own source timestamps."""
@@ -142,9 +129,17 @@ class TaskMonitor:
             self.pending['timeout']=dict(kind='monitor_timeout',stamp_s=now,duration_s=now-self.started_at)
             self.timeout_notified=True
 
-    def update(self, navigation, feedback):
+    def update(self, navigation, feedback, *, goal_id=None, session_status=None):
         handle = navigation['handle']
-        if (self.settings is None or handle is None or navigation['status'] not in ('running', 'blocked', 'shadow_proposed') or
+        if self.settings is None:
+            return
+        # A model turn between two waits belongs to the same idle observation stage.
+        if (handle is None and goal_id == self.settings['goal_id'] and
+                (session_status == 'waiting_monitor' or
+                 session_status in ('ready', 'waiting_observation') and self.handle is None and self.started_at is not None)):
+            self.update_idle(goal_id, feedback)
+            return
+        if (handle is None or navigation['status'] not in ('running', 'blocked', 'shadow_proposed') or
                 navigation['goal_id'] != self.settings['goal_id'] or navigation['context_lost'] or not navigation['connected']):
             self.reset_runtime()
             return
@@ -154,18 +149,17 @@ class TaskMonitor:
         if handle != self.handle:
             self.reset_runtime()
             self.handle = copy.deepcopy(handle)
+        self._update_feedback(feedback)
+
+    def _update_feedback(self, feedback):
         now = feedback.get('stamp_s')
         if (type(now) not in (int, float) or not math.isfinite(now) or feedback.get('input_stale') or
                 feedback.get('localization_status', 'valid') != 'valid'):
-            self._region_state('unknown')
-            self.pending = {}
+            self._clear_pose()
             self.last_review_at = None
-            self.regions = {}
-            self.progress = None
-            self.last_pose_stamp = None
-            self.travel = None
-            self.stop_since = None
-            self.stop_notified = False
+            if 'timeout' in self.pending:
+                self.timeout_notified = False
+            self.pending.clear()
             return
         if self.last_review_at is not None and now < self.last_review_at:
             self.reset_runtime()
@@ -183,44 +177,25 @@ class TaskMonitor:
         if (not map_valid or not isinstance(pose, (list, tuple)) or len(pose) != 3 or
                 not all(type(v) in (int, float) and math.isfinite(v) for v in pose) or
                 type(stamp) not in (int, float) or not math.isfinite(stamp) or not 0 <= now-stamp <= .5):
-            self._region_state('unknown')
-            self.regions = {}
-            self.progress = None
-            self.travel = None
-            self.stop_since = None
-            self.stop_notified = False
-            self.last_pose_stamp = None
-            self.pending = {key:value for key,value in self.pending.items() if not key.startswith('region:')
-                            and key != 'no_measured_progress'}
+            self._clear_pose()
             return
+        if feedback.get('stopped') is not True:
+            self._clear_stop()
         if self.last_pose_stamp is not None and stamp <= self.last_pose_stamp:
             return
         if self.last_pose_stamp is not None and stamp-self.last_pose_stamp > .5:
-            self.stop_since=None;self.stop_notified=False
+            self._clear_stop()
         self.last_pose_stamp = stamp
         if self.settings.get('continuous_region_id') is not None:
             region=self.settings['continuous_region_id']
             self._region_state('inside' if inside(pose[:2],self.catalog.regions[region]['polygon']) else 'outside',stamp)
-        if self.travel is None or stamp-self.travel['stamp_s'] > 2:
-            self.travel=dict(pose=list(pose),stamp_s=stamp,distance=0.,rotation=0.)
-        else:
-            t=self.travel
-            t['distance']+=math.hypot(pose[0]-t['pose'][0],pose[1]-t['pose'][1])
-            t['rotation']+=abs(math.atan2(math.sin(pose[2]-t['pose'][2]),math.cos(pose[2]-t['pose'][2])))
-            t.update(pose=list(pose),stamp_s=stamp)
-            for key,field,kind in (('distance_m','distance','distance_progress'),('rotation_rad','rotation','rotation_progress')):
-                limit=self.settings[key]
-                if limit is not None and t[field]>=limit:
-                    self.pending[kind]=dict(kind=kind,stamp_s=stamp,measured=t[field],threshold=limit)
-                    t[field]=0.
-        if feedback.get('stopped') is True:
+        if self.settings['distance_m'] is not None or self.settings['rotation_rad'] is not None:
+            self._update_travel(pose, stamp)
+        if self.settings['stopped_s'] is not None and feedback.get('stopped') is True:
             if self.stop_since is None:self.stop_since=stamp
-            if (self.settings['stopped_s'] is not None and not self.stop_notified and
-                    stamp-self.stop_since>=self.settings['stopped_s']):
+            if not self.stop_notified and stamp-self.stop_since>=self.settings['stopped_s']:
                 self.pending['stopped']=dict(kind='stopped_duration',stamp_s=stamp,duration_s=stamp-self.stop_since)
                 self.stop_notified=True
-        else:
-            self.stop_since=None;self.stop_notified=False
         for region in self.settings['region_ids']:
             is_inside = inside(pose[:2], self.catalog.regions[region]['polygon'])
             if is_inside and self.regions.get(region) is not True:
@@ -250,6 +225,25 @@ class TaskMonitor:
                     duration_s=stamp-previous['start'], planning_status=feedback.get('planning_status'),
                     planning_reason=feedback.get('planning_reason'))
                 previous['start'] = stamp
+
+    def _update_travel(self, pose, stamp):
+        if self.travel is None or stamp-self.travel['stamp_s'] > 2:
+            self.travel=dict(pose=list(pose),stamp_s=stamp,distance=0.,rotation=0.)
+        else:
+            t=self.travel
+            t['distance']+=math.hypot(pose[0]-t['pose'][0],pose[1]-t['pose'][1])
+            t['rotation']+=abs(math.atan2(math.sin(pose[2]-t['pose'][2]),math.cos(pose[2]-t['pose'][2])))
+            t.update(pose=list(pose),stamp_s=stamp)
+            for key,field,kind in (('distance_m','distance','distance_progress'),('rotation_rad','rotation','rotation_progress')):
+                limit=self.settings[key]
+                if limit is not None and t[field]>=limit:
+                    self.pending[kind]=dict(kind=kind,stamp_s=stamp,measured=t[field],threshold=limit)
+                    t[field]=0.
+
+    def _clear_stop(self):
+        self.stop_since = None
+        self.stop_notified = False
+        self.pending.pop('stopped', None)
 
     def take(self):
         if not self.pending:

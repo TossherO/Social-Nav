@@ -1,10 +1,4 @@
-"""Observation-bound navigation policies for validated decision responses.
-
-No model calls or agent loop. Outputs are requests to the existing planner, or
-stop requests; neither a selected candidate nor a reached pose completes T3.
-Only continuous local-frame candidates are accepted (not frozen camera/LiDAR
-coordinates). The caller supplies the PID mapping used to render that input.
-"""
+"""Continuous T2 following and observation-bound T1 group feedback."""
 import copy
 from collections import deque
 import numpy as np
@@ -206,7 +200,7 @@ class TaskPolicy:
         if occlusion_hold_s is None:
             from decision.vlm.project_config import load_config
             occlusion_hold_s=load_config()['tasks']['follow']['visual_memory_s']
-        if not isinstance(task_id,str) or not task_id or kind not in ('social','follow','seating'):
+        if not isinstance(task_id,str) or not task_id or kind not in ('social','follow'):
             raise ValueError('Explicit task and supported policy required')
         if any(not np.isfinite(v) or v<=0 for v in (follow_distance_m,goal_update_m,occlusion_hold_s)):
             raise ValueError('Invalid task policy setting')
@@ -259,7 +253,7 @@ class TaskPolicy:
         self.response_binding=binding
         return self.update(scene,now=now,history=history)
 
-    def observe(self,scene,*,pid_to_track=None,candidates=None):
+    def observe(self,scene,*,pid_to_track=None):
         scene.verify();r=scene.record
         if self.latest is not None and identity(scene)!=self.latest['local_identity']:
             self.target=self.last_visual=self.response_stamp=self.request=self.groups=None
@@ -270,17 +264,10 @@ class TaskPolicy:
         if any(type(k) is not int or k<0 or tuple(v) not in model.ids for k,v in mapping.items()):
             raise ValueError('PID mapping must bind current stable tracker identities')
         if len(set(tuple(v) for v in mapping.values()))!=len(mapping):raise ValueError('Duplicate PID identity')
-        if candidates is not None:
-            from decision.vlm.t3.inference import validate_candidate_set
-            validate_candidate_set(candidates)
-            if (candidates['observation_id']!=r['observation_id'] or candidates['stamp_s']!=r['as_of'] or
-                    candidates['clock_domain']!=r['clock_domain'] or
-                    [candidates[k] for k in ('session_id','generation','frame_id')]!=identity(scene)):
-                raise ValueError('Candidates must use this observation and continuous local frame')
         self.sequence+=1
         ticket=dict(task_id=self.task_id,kind=self.kind,sequence=self.sequence,scene_binding=r['input_fingerprint'],
             observation_id=r['observation_id'],stamp_s=r['as_of'],clock_domain=r['clock_domain'],local_identity=identity(scene),
-            people_source=model.source,pid_to_track={str(k):list(v) for k,v in mapping.items()},candidates=copy.deepcopy(candidates))
+            people_source=model.source,pid_to_track={str(k):list(v) for k,v in mapping.items()})
         ticket['binding']=fingerprint(ticket);self.latest=copy.deepcopy(ticket)
         return ticket
 
@@ -307,44 +294,23 @@ class TaskPolicy:
         # A malformed response is retained by the caller; it is not repaired or
         # silently resubmitted. A ticket permits one response attempt.
         self.consumed=ticket['binding'];self.raw=copy.deepcopy(response)
-        if self.kind=='social':
-            from decision.vlm.t1.schema import validate_groups
-            validate_groups(response,pids)
-            groups=[[mapping[str(pid)] for pid in group] for group_list in response.values() for group in group_list]
-            value=dict(source=ticket['binding'],stamp_s=ticket['stamp_s'],clock_domain=ticket['clock_domain'],
-                local_identity=ticket['local_identity'],groups=groups)
-            value['binding']=fingerprint(value);self.groups=value;self.raw=copy.deepcopy(response)
-            return dict(operation='social_context',social=value,raw_response=self.raw,task_completed=False,executable=False)
-        from decision.vlm.t3.inference import validate_selection,binding
-        candidates=ticket['candidates']
-        if candidates is None:raise ValueError('Missing seating candidate set')
-        validate_selection(response,candidates);self.raw=copy.deepcopy(response)
-        if response['s']=='o':
-            request=self._goal(response['pose'],scene,source=ticket['binding'],stop=True)
-            request.update(candidate_binding=binding(candidates),candidate_id=None)
-            return dict(operation='observe',request=request,focus=response['focus'],
-                        requires_geometry_verification=True,task_completed=False,executable=False)
-        if response['s']!='v':return self._stop('no_suitable_seating_candidate')
-        chosen=next(c for c in candidates['candidates'] if c['id']==response['p'])
-        if chosen['geometry']=='blocked':return self._stop('selected_candidate_blocked')
-        if chosen['motion']=='wait':return self._stop('selected_candidate_wait')
-        request=self._goal(chosen['pose'],scene,source=ticket['binding'],stop=True)
-        request.update(candidate_binding=binding(candidates),candidate_id=chosen['id'],
-            motion_intent='reverse_required' if chosen['motion']=='reverse' else 'forward_preferred')
-        self.request=request
-        return dict(operation='plan',request=copy.deepcopy(request),requires_geometry_verification=True,
-            raw_response=self.raw,task_completed=False,executable=False)
+        from decision.vlm.t1.schema import validate_groups
+        validate_groups(response,pids)
+        groups=[[mapping[str(pid)] for pid in group] for group_list in response.values() for group in group_list]
+        value=dict(source=ticket['binding'],stamp_s=ticket['stamp_s'],clock_domain=ticket['clock_domain'],
+            local_identity=ticket['local_identity'],groups=groups)
+        value['binding']=fingerprint(value)
+        self.groups=value
+        return dict(operation='social_context',social=value,raw_response=self.raw,task_completed=False,executable=False)
 
-    def _goal(self,goal,scene,*,source,stop):
+    def _follow_goal(self,goal,scene):
         r=scene.record
-        changed=(self.kind!='follow' or self.request is None or np.linalg.norm(np.asarray(self.request['goal'])[:2]-goal[:2])>=self.update_distance or
-            len(goal)!=len(self.request['goal']) or len(goal)==3 and abs(np.arctan2(np.sin(goal[2]-self.request['goal'][2]),np.cos(goal[2]-self.request['goal'][2])))>.1)
-        if changed:self.revision+=1
+        if self.request is None or np.linalg.norm(goal-self.request['goal'])>=self.update_distance:
+            self.revision+=1
         else:goal=self.request['goal']
         return dict(task_id=self.task_id,request_id=self.task_id+':'+str(self.revision),goal_revision=self.revision,
             mode='local',frame_id=r['frame_id'],target_reference='base_link',goal=list(map(float,goal)),
-            goal_behavior='stop' if stop else 'pass_through',decision_source=source,
-            completion_policy='continuous' if self.kind=='follow' else 'goal',
+            goal_behavior='stop',decision_source=self.response_binding,completion_policy='continuous',
             local_identity=identity(scene),clock_domain=r['clock_domain'])
 
     def update(self,scene,*,now,history=None):
@@ -358,7 +324,6 @@ class TaskPolicy:
             if self.groups is None:return self._stop('no_social_context')
             _,status=social_groups(dict(social=self.groups),scene,PeopleModel(scene,self.config['people']))
             return dict(operation='social_context',social=self.groups if status['status']=='valid' else None,status=status,executable=False)
-        if self.kind!='follow':raise ValueError('Only follow and social have per-observation policy updates')
         if self.target is None:return self._stop('follow_target_unavailable')
         if self.tracked_generation is None:return self._stop('follow_track_not_initialized')
         model=PeopleModel(scene,self.config['people'])
@@ -398,7 +363,7 @@ class TaskPolicy:
         self.last_update=stamp
         goal=self.trail.advance(segment,self.target,self.geometry)
         if goal is None:return self._stop('follow_track_not_currently_observed')
-        request=self._goal(goal,scene,source=self.response_binding,stop=True);self.request=request
+        request=self._follow_goal(goal,scene);self.request=request
         request['valid_until_s']=min(stamp+self.config['max_geometry_age_s'],
             track['last_observed']+self.config['people']['max_track_age_s'])
         return dict(operation='plan',request=copy.deepcopy(request),target_identity=list(self.target),

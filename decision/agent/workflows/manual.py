@@ -103,8 +103,7 @@ def floor_catalogs_for_manual(catalog):
 
 
 def run(args):
-    if not args.actions:
-        model_options(args)
+    model_options(args)
     if args.duration <= 0 or not args.interactive:
         raise ValueError('Manual driving requires interactive input and a positive duration')
     catalog=Catalog.load(args.catalog,condition=args.map_condition)
@@ -118,13 +117,11 @@ def run(args):
         if args.instruction and args.instruction!=plan['instruction']:
             raise ValueError('复用历史登记时任务指令必须与历史指令一致')
         args.instruction=plan['instruction']
-        if args.actions:raise ValueError('复用历史登记不能与动作回放同时使用')
     elif not args.instruction or not args.instruction.strip():
         raise ValueError('请输入任务指令，或选择历史任务登记')
     cross_floor=bool(getattr(args,'cross_floor',False))
     catalogs=configs=None
     if cross_floor:
-        if args.actions:raise ValueError('Cross-floor live monitoring requires a model; --actions is not supported')
         from .floor_handoff import observation_owner
         observation_owner(args.runtime_socket)
         catalogs,configs=floor_catalogs_for_manual(catalog)
@@ -396,8 +393,9 @@ def run(args):
             save_trace(force=True)
         result=dict(scope='operator_driven_localization_estimate',task=session.state,exit_reason=actor.exit_reason,
                     decision_turns=actor.requests,autonomous_navigation_verified=False,physical_acceptance=False)
-        if not args.actions:
-            budget=shared_budget();result['api_budget']=budget.summary();budget.close()
+        budget = shared_budget()
+        result['api_budget'] = budget.summary()
+        budget.close()
         (output/'summary.json').write_text(json.dumps(result,ensure_ascii=False,indent=2)+'\n')
         emit(dict(scope=result['scope'],status=session.state['status'],exit_reason=actor.exit_reason,
                   autonomous_navigation_verified=False))

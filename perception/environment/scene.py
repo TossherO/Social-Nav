@@ -88,15 +88,21 @@ class SceneInputs:
         return SceneInputs(record, self.geometry, pixels, self.prior_geometry)
 
     def verify(self):
-        self.verify_navigation()
+        # Still validate every person object. Only consumers requesting the
+        # contact grid need to paint those circles into a new raster.
+        self._checked_navigation(include_people=False)
         return self
 
     def verify_navigation(self, *, now=None, asset=None, check_asset=False):
         """Verify bound scene inputs and return the checked contact grid."""
+        return self._checked_navigation(include_people=True,now=now,asset=asset,check_asset=check_asset)
+
+    def _checked_navigation(self, *, include_people, now=None, asset=None, check_asset=False):
         record = self.record
         binding = self._verify_geometry_binding()
         from .navigation import navigation_geometry
-        grid = navigation_geometry(self, now=now, asset=asset, check_asset=check_asset, _layer_binding=binding)
+        grid = navigation_geometry(self, now=now, asset=asset, check_asset=check_asset, _layer_binding=binding,
+                                   include_people=include_people)
         prior = record.get('prior_geometry',{})
         if prior.get('status') == 'valid':
             if self.prior_geometry is None or layer_binding(self.prior_geometry) != prior['layer_binding']:
@@ -105,7 +111,7 @@ class SceneInputs:
             raise ValueError('An unavailable prior cannot carry aligned layers')
         if record['rgb']['status'] == 'valid' and (self.rgb is None or self.rgb.dtype != np.uint8 or
                 list(self.rgb.shape) != record['rgb']['shape'] or
-                hashlib.sha256(self.rgb.tobytes()).hexdigest() != record['rgb']['sha256']):
+                hashlib.sha256(np.ascontiguousarray(self.rgb)).hexdigest() != record['rgb']['sha256']):
             raise ValueError('Scene RGB no longer matches the bound observation')
         return grid
 
@@ -139,7 +145,7 @@ class SceneInputs:
             if not success:
                 raise ValueError('Scene RGB encoding failed')
             with (target/'rgb.png').open('xb') as stream:
-                stream.write(data.tobytes())
+                stream.write(data)
 
 
 def _assemble_rgb(rgb, stamp, stamp_ns, settings):
@@ -155,7 +161,7 @@ def _assemble_rgb(rgb, stamp, stamp_ns, settings):
         raise ValueError('Scene RGB needs an explicit observation source')
     pixels = values.copy();pixels.flags.writeable = False
     status = dict(status='valid',stamp_s=rgb['stamp_s'],age_s=age,frame_id=rgb['frame_id'],
-        shape=list(values.shape),sha256=hashlib.sha256(pixels.tobytes()).hexdigest(),
+        shape=list(values.shape),sha256=hashlib.sha256(pixels).hexdigest(),
         reference=copy.deepcopy(rgb['reference']))
     if rgb.get('stamp_ns') is not None:
         status['stamp_ns'] = rgb['stamp_ns']

@@ -8,6 +8,10 @@ from math import isclose
 from typing import Tuple
 
 
+# The Base64 image field in Agent IPC is limited to 1,500,000 characters.
+AGENT_IMAGE_MAX_BYTES = 1_125_000
+
+
 def source_stamp_ns(stamp_s, stamp_ns=None):
     """Keep the supplied sensor timestamp; seconds-only observations predate it."""
     if stamp_ns is None:

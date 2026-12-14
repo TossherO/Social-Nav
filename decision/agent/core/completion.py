@@ -107,11 +107,12 @@ def same_pose(first, second, settings):
             angle_error(first[2],second[2]) <= settings['goal_yaw_tolerance_rad'])
 
 
-def stage_evidence(session, goal, *, presented_seating_rgb=False):
+def stage_evidence(session, goal, *, state=None, presented_seating_rgb=False):
     # A delayed review can use the frame already shown during the same verified stationary interval.
     req = goal['requirement']
     stage = req.get('stage_type','navigation')
-    state = session.navigation.snapshot()
+    if state is None:
+        state = session.navigation.snapshot()
     settings = session.task_goals.settings
     selected = goal.get('selected') or {}
     proofs = [p for p in session.skill.record['completed'] if p['goal_id']==req['goal_id']]

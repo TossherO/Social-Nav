@@ -17,13 +17,20 @@ def main():
     p = sub.add_parser('status', help='只读检查任务，不自动恢复执行')
     p.add_argument('--session', required=True)
     effort_choices = tuple(dict.fromkeys(effort for efforts in MODEL_EFFORTS.values() for effort in efforts))
-    for name in ('run', 'shadow', 'execute', 'manual'):
-        p = sub.add_parser(name)
+    workflows = {
+        'manual': '人工驾驶，Agent 监督任务进度',
+        'execute': '向已明确授权的导航会话提交目标，仍需人工使能',
+        'shadow': '用录制观察或运行时会话检查决策，不执行目标',
+        'run': '在合成地图中模拟任务',
+    }
+    for name, description in workflows.items():
+        p = sub.add_parser(name, help=description)
         p.add_argument('--instruction', required=name!='manual')
         p.add_argument('--catalog', default=str(CONFIG_DIR/'simulation.json') if name == 'run' else None)
         p.add_argument('--map-condition', choices=('complete','simple','none'), help='地图先验条件；当前仅complete支持目标执行')
         p.add_argument('--output', required=True)
-        p.add_argument('--actions', help='显式工具动作JSON数组；不读取凭证或调用API，不接收旧计划格式')
+        if name in ('run', 'shadow'):
+            p.add_argument('--actions', help='回放工具调用 JSON 数组，不调用外层模型')
         p.add_argument('--max-requests', type=int, default=512)
         p.add_argument('--api-config', default=str(ROOT/'configs/agent_api.local.json'))
         p.add_argument('--model', choices=tuple(MODEL_EFFORTS), default=DEFAULT_MODEL, help='托管模型，默认 %(default)s')
@@ -38,7 +45,6 @@ def main():
         p.add_argument('--no-memory', action='store_true', help='关闭附加证据记忆，仍保留原任务与有界工具历史')
         if name == 'run':
             p.add_argument('--max-s', type=float, default=180)
-            p.add_argument('--scripted-user-events', action='store_true', help='仅合成测试显式生成并记录继续事件')
         elif name == 'shadow':
             group = p.add_mutually_exclusive_group(required=True)
             group.add_argument('--observations')
@@ -62,8 +68,6 @@ def main():
             if name == 'manual':
                 p.add_argument('--reuse-session', help='从只读历史会话复用已登记要求，从第一项重新执行')
                 p.add_argument('--reuse-digest', help=argparse.SUPPRESS)
-    p = sub.add_parser('evaluate', help='运行少量合成工具反馈场景，不调用API')
-    p.add_argument('--output', required=True)
     args = parser.parse_args()
     if hasattr(args, 'model'):
         try:
@@ -84,9 +88,6 @@ def main():
                       recovery_status='requires_navigation_reconciliation'))
         finally:
             db.close()
-    elif args.command == 'evaluate':
-        from .workflows.evaluate import evaluate
-        evaluate(Path(args.output))
     else:
         if not 1 <= args.max_requests <= 4096:
             raise ValueError('Use one to 4096 decision turns')

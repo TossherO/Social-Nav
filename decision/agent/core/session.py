@@ -4,7 +4,8 @@ import math
 from time import perf_counter
 import uuid
 from .memory import EvidenceMemory
-from .tasks import EXACT_POINT_TOLERANCE_M, TaskGoals, angle_error, goal_requires_heading, inside, next_unfinished_goal, user_quoted
+from .tasks import TaskGoals, angle_error, next_unfinished_goal, user_quoted
+from .navigation_actions import submit_point, submit_route
 from .conversation import Conversation
 from .keyframes import Keyframes
 from .trajectory import Trajectory
@@ -13,11 +14,11 @@ from .monitor import TaskMonitor
 from .completion import elevator_departure_evidence, same_pose, stage_evidence
 from . import assisted_passage
 from .elevator_links import LIVE_ELEVATOR_DEPARTURES
-from .context import robot_context
+from .context import robot_context, selected_goal_context
 from .model_projection import ModelReferenceNames
 from .store import encode
 from ..adapters.shadow import observation_rgb_key
-from ..passage_site import RIDGE_ID, passage_sites, passage_waiting_area, passage_waiting_pose
+from ..passage_site import RIDGE_ID, passage_sites, passage_waiting_area
 from ..tools.framework import FOLLOW_RESTART_TOOLS, TOOL_SPECS, follow_supervision_active, validate_call
 from ..tools.navigation import NavigationSkill, spatial_context
 from ..tools.spatial import SpatialView, ReferenceMap, spatial_source_binding, layer_binding, static_sightline
@@ -147,15 +148,11 @@ class AgentSession:
         navigation.catalog=catalog
         self.task_goals.catalog=catalog
         self.task_goals.floor_catalogs[catalog.value['floor_id']]=catalog
-        self.monitor=TaskMonitor(catalog)
+        self._reset_stage_context()
         self.skill=NavigationSkill(navigation,catalog,self.state['task_id'],self._save)
-        self.observation=self.spatial_view=self.reference_map=None
-        self.follow_reference = self.follow_loss = None
+        self.reference_map=None
         self.saved_follow_references.clear()
-        self.follow_preview_stage = None
         self.follow_reference_reuse_unsupported = False
-        self.requested_bounds=None
-        self.route_preview=None;self.candidate_checks=[];self.candidate_source=self.candidate_space=None
         self.trajectory=Trajectory()
         if self.memory is not None:self.memory.invalidate(**spatial_context(state))
         self.input_status=dict(rgb='not_provided',maps='not_provided')
@@ -448,6 +445,21 @@ class AgentSession:
         self.candidate_source = self.candidate_space = None
         self.route_preview = None
 
+    def _clear_spatial_evidence(self):
+        self.observation = self.spatial_view = self.presented_completion = None
+        self.requested_bounds = None
+        self._pending_model_review = None
+        self._clear_candidates()
+
+    def _reset_stage_context(self, goal=None):
+        """Retire a stage without losing references explicitly saved for later stages."""
+        self._clear_spatial_evidence()
+        self.monitor = TaskMonitor(self.catalog)
+        self.state['waiting_binding'] = None
+        self.follow_preview_stage = None
+        if goal is None or goal['requirement'].get('stage_type') == 'follow':
+            self.follow_reference = self.follow_loss = None
+
     def complete_subtask(self, goal_id, evidence):
         goal = self.task_goals.current(goal_id)
         context = self._applying_context
@@ -513,13 +525,7 @@ class AgentSession:
                 proof.get('handle') is not None):
             self.navigation.release_target(proof['handle'])
         self.task_goals.complete(goal_id, proof, checks, semantic)
-        self.monitor = TaskMonitor(self.catalog)
-        if goal['requirement'].get('stage_type') == 'follow':
-            self.follow_reference = None
-            self.follow_loss = None
-        self.observation = self.spatial_view = None
-        self.requested_bounds = None
-        self._clear_candidates()
+        self._reset_stage_context(goal)
         if goal['requirement'].get('wait_after'):
             self._wait_for_continue(goal['requirement']['wait_after'],after_goal=goal_id)
         else:
@@ -541,9 +547,9 @@ class AgentSession:
             if requirement.get('stage_type') == 'assisted_passage':
                 assisted_passage.start(self, stage)
 
-    def _sync_candidates(self, inputs):
+    def _sync_candidates(self, inputs, feedback):
         source = spatial_source_binding(inputs)
-        space = fingerprint(dict(context=spatial_context(self.navigation.snapshot()),
+        space = fingerprint(dict(context=spatial_context(feedback),
                                  global_binding=layer_binding(inputs['global_grid'])))
         if self.candidate_space is not None and self.candidate_space != space:
             self.candidate_checks = []
@@ -575,6 +581,8 @@ class AgentSession:
             return dict(status='refused', reason='active_navigation')
         self.task_goals.follow_passage_enabled = self._follow_passage_enabled()
         self.task_goals.record(goals,user_messages=self._user_messages())
+        self.navigation.warm_follow = any(
+            goal['requirement'].get('stage_type') == 'follow' for goal in self.task_goals.goals)
         self.conversation.begin_execution(self.task_goals.execution_plan(),
                                           self.state['clarifications'])
         self.state['history'].clear()
@@ -714,12 +722,19 @@ class AgentSession:
     def _build_map(self, inputs, bounds, *, static_crop=False):
         self.prepare_reference(inputs['global_grid'])
         now = self.navigation.snapshot()
+        source = self._sync_candidates(inputs, now)
+        preview = self._candidate_preview()
+        # A static query remains visible until its source or preview changes.
+        if not static_crop and self.spatial_view is not None:
+            record = self.spatial_view.verify().record
+            if (record.get('input_source_binding') == source and
+                    record.get('candidate_preview') == preview and
+                    record.get('route_preview') == self.route_preview):
+                return dict(status='available', view=record, target_candidates_generated=False)
         self.trajectory.update(now,self.catalog.value['frame_id'],map_snapshot_id=self.catalog.value.get('map_snapshot_id'),
                                localization_map_id=self.catalog.value.get('localization_map_id'))
         trajectory = [] if inputs['stamp_s'] is None else self.trajectory.snapshot(
             frame_id=self.catalog.value['frame_id'],clock_domain=inputs['clock_domain'],now=inputs['stamp_s'])
-        self._sync_candidates(inputs)
-        preview = self._candidate_preview()
         self.spatial_view = SpatialView.build(self.catalog,inputs,bounds,trajectory=trajectory,
                                               static_crop=static_crop,candidate_preview=preview,
                                               route_preview=self.route_preview,trajectory_truncated=self.trajectory.truncated,
@@ -751,19 +766,8 @@ class AgentSession:
                 self._clear_candidates()
                 self.input_status['maps'] = 'localization_invalid_or_stale'
                 return
-            # Keep a query's static result for its source observation. Later
-            # observations use the live grid within the same requested bounds.
             try:
-                inputs = self.navigation.spatial_inputs()
-                source = self._sync_candidates(inputs)
-                if self.spatial_view is not None:
-                    self.spatial_view.verify()
-                    preview = self._candidate_preview()
-                    if (self.spatial_view.record.get('input_source_binding') == source and
-                            self.spatial_view.record.get('candidate_preview') == preview and
-                            self.spatial_view.record.get('route_preview') == self.route_preview):
-                        return
-                self._build_map(inputs,self.requested_bounds)
+                self._build_map(self.navigation.spatial_inputs(),self.requested_bounds)
                 self.input_status['maps'] = None
             except (OSError,ValueError,KeyError) as error:
                 self.spatial_view = None
@@ -1063,141 +1067,21 @@ class AgentSession:
         if self.spatial_view is None or self.spatial_view.record['view_id'] != view_id or not self.spatial_view.current(now):
             return dict(status='refused', reason='query_a_current_spatial_view_first')
         self.spatial_view.verify()
-        named_point = requirement['target_id'] if requirement['kind']=='point' else ''
-        original = self.task_goals.point_xy(requirement) if requirement['kind']=='point' else None
-        if named_point and point_id is not None and point_id != named_point:
-            return dict(status='refused',reason='use_registered_annotation_point',point_id=named_point,position=original)
-        if original is not None and not named_point and point_id is not None:
-            return dict(status='refused',reason='use_registered_exact_position',position=original)
-        if point_id is not None:
-            point=self.catalog.destination(point_id,self.navigation.scope)
-            pose=list(point['pose'][:2])
-            if yaw is not None:pose.append(yaw)
-        area = self._passage_waiting_area(goal, feedback)
-        if area is not None:
-            site = passage_sites(self.catalog)[area['target_id']]
-            if not passage_waiting_pose(site, area, pose, getattr(self.navigation, 'geometry', None)):
-                return dict(status='refused', reason=area.get('reason', 'passage_wait_on_current_side'),
-                            waiting_area=area, explanation=f'{site.name}等候点需让整车停在当前一侧。请结合占据图检查建议位置附近的停车空间。')
-        old_selection = goal.get('selected')
-        adjustment = self.task_goals.visual_adjustment_state(goal)
-        visual_adjustment = self._visual_adjustment_requires_review(goal)
-        if visual_adjustment:
-            refused = self._check_visual_adjustment(goal,pose,adjustment)
-            if refused:
-                return refused
-        if len(pose)==2 and goal_requires_heading(requirement, visual_adjustment=visual_adjustment):
-            return dict(status='refused',reason='heading_required_for_current_goal',
-                        allowed_orientation_sources=self.task_goals.orientation_sources(
-                            requirement, visual_adjustment=visual_adjustment))
-        nearby_reason = None
-        if original is not None and math.dist(pose[:2],original)>EXACT_POINT_TOLERANCE_M:
-            if math.dist(pose[:2],original)>self.task_goals.nearby_stop_distance(requirement):
-                reason = ('outside_authorized_nearby_stop' if requirement.get('nearby_stop') else
-                          'use_registered_annotation_point' if named_point else 'use_registered_exact_position')
-                return dict(status='refused',reason=reason,point_id=named_point or None,position=original)
-            if visual_adjustment:
-                same_stop = (old_selection.get('nearby_stop') and
-                             math.dist(pose[:2],old_selection['pose'][:2])<=EXACT_POINT_TOLERANCE_M)
-                if same_stop:
-                    nearby_reason = old_selection['nearby_stop']
-                elif requirement['nearby_stop'].get('allow_visual_reselection') is True:
-                    nearby_reason = 'visual_conditions'
-                else:
-                    return dict(status='refused',reason='nearby_stop_permission_does_not_allow_visual_reselection')
-            else:
-                blockage = goal.get('recovery_blockage') or {}
-                old_handle=(old_selection or {}).get('handle')
-                if old_handle is not None and blockage.get('handle')!=old_handle:
-                    return dict(status='refused',reason='replacement_requires_confirmed_cancel_and_stop')
-                proven_occupied = (blockage.get('kind')=='destination_occupied' and blockage.get('current') is True and
-                                   old_selection and
-                                   old_handle is not None and
-                                   math.dist(old_selection['pose'][:2],original)<=EXACT_POINT_TOLERANCE_M)
-                if old_handle is not None and not proven_occupied:
-                    view_stamp=self.spatial_view.record.get('source_stamp_s')
-                    cancel_stamp=blockage.get('cancel_stamp_s')
-                    if (type(view_stamp) not in (int,float) or type(cancel_stamp) not in (int,float) or
-                            not view_stamp>cancel_stamp):
-                        return dict(status='refused',reason='fresh_occupancy_evidence_required_after_cancel')
-                if getattr(self.navigation,'geometry',None) is not None:
-                    original_goal=list(original)
-                    heading = self.task_goals.heading_field(requirement)
-                    if heading in requirement:
-                        original_goal.append(requirement[heading])
-                    candidate = self.check_candidate(original_goal,view_id)
-                    local = candidate.get('local_footprint',{}).get('status')
-                    proven_occupied = (candidate.get('status')=='available' and
-                                       (self._candidate_occupied(candidate) or proven_occupied and local!='free'))
-                if not proven_occupied:
-                    return dict(status='refused',reason='original_stop_has_priority',point_id=named_point or None,
-                                position=original)
-                nearby_reason = 'destination_occupied'
-        region = requirement.get('robot_inside_region_id')
-        if (visual_adjustment or nearby_reason) and region and not inside(pose[:2],self.catalog.regions[region]['polygon']):
-            return dict(status='refused',reason='selected_pose_outside_completion_region')
-        # Check the submitted pose itself, even if the model checked a different
-        # candidate earlier. A current local free observation can supersede a
-        # static occupied cell; unknown evidence is left to the planner.
-        camera_view = None
-        if point_ids and not (requirement.get('semantic_conditions') or requirement.get('visual_preferences')):
-            return dict(status='refused',reason='camera_targets_require_a_visual_navigation_goal')
-        if point_ids or getattr(self.navigation,'geometry',None) is not None:
-            candidate = (self.check_candidate(pose,view_id,point_ids) if point_ids
-                         else self.check_candidate(pose,view_id))
-            if candidate['status'] != 'available':
-                return dict(status='refused',reason='candidate_geometry_unavailable',candidate=candidate)
-            if self._candidate_occupied(candidate):
-                return dict(status='refused',reason='candidate_footprint_occupied',candidate=candidate)
-            if visual_adjustment or nearby_reason:
-                # XY-only checks can rule out every yaw but cannot certify a particular orientation.
-                covered=('free','undetermined') if len(pose)==2 else ('free',)
-                if not any(candidate[k]['status'] in covered for k in ('static_footprint','local_footprint')):
-                    return dict(status='refused',reason='replacement_footprint_not_supported_by_map',candidate=candidate)
-            if point_ids:
-                camera_view = candidate['camera_view']
-                # A specified first stop must be observed even when its view is poor.
-                # Mixed priorities do not identify which landmarks are mandatory.
-                check_all = (requirement.get('semantic_conditions') and not requirement.get('visual_preferences')
-                             and (original is None or visual_adjustment))
-                outside = [p['point_id'] for p in camera_view['points'] if p['in_horizontal_fov'] is False]
-                if check_all and outside:
-                    self._remember_candidate(candidate)
-                    return dict(status='refused',reason='candidate_points_outside_horizontal_fov',
-                                outside_point_ids=outside,candidate=candidate,
-                                guidance='这些标注点超出所选位姿的水平视野。请在许可范围内换位置或朝向再提交。')
-        selected = self.task_goals.select(goal_id,pose,orientation_source,view_id,
-                                          nearby_stop=nearby_reason,visual_adjustment=visual_adjustment)
-        if selected['status'] != 'selected':
-            return selected
-        if point_id is not None:
-            selected['destination']['selected_point_id']=point_id
-            goal['selected']['selected_point_id']=point_id
-        active_before = self.skill.record['handle']
-        try:
-            result = self.skill.start(selected['destination'],self.state['revision'])
-        finally:
-            if self.skill.record['handle']==active_before:
-                goal['selected'] = old_selection
-        if result['status'] in ('accepted', 'uncertain'):
-            goal['selected'] = dict(selected['destination'],handle=copy.deepcopy(result['handle']))
-            if visual_adjustment:
-                goal.setdefault('visual_adjustments',[]).append(dict(pose=list(pose),handle=copy.deepcopy(result['handle']),
-                                                                     review=copy.deepcopy(adjustment['review'])))
-                goal.setdefault('visual_tried_poses',[]).append(list(pose))
-            self.spatial_view = self.observation = None
-            self.presented_completion = None
-            self.requested_bounds = None
-            self._clear_candidates()
-        return dict(result,camera_view=camera_view) if camera_view is not None else result
+        return submit_point(self, goal, feedback, view_id, orientation_source, pose, point_id, yaw, point_ids)
 
-    @staticmethod
-    def _candidate_occupied(candidate):
-        if candidate['status']!='available':
-            return False
-        static = candidate['static_footprint']['status']
-        local = candidate['local_footprint']['status']
-        return local=='occupied' or static=='occupied' and local!='free'
+    def _dispatch_navigation(self, goal, previous, destination):
+        """Commit only the intent actually handed to the navigation adapter."""
+        old_handle = self.skill.record['handle']
+        try:
+            result = self.skill.start(destination, self.state['revision'])
+        finally:
+            if self.skill.record['handle'] == old_handle:
+                goal['selected'] = previous
+        if result['status'] in ('accepted', 'uncertain'):
+            goal['selected'] = dict(destination, handle=copy.deepcopy(result['handle']))
+            self.spatial_view = self.observation = self.presented_completion = self.requested_bounds = None
+            self._clear_candidates()
+        return result
 
     def _visual_adjustment_requires_review(self,goal):
         requirement=goal['requirement']
@@ -1206,32 +1090,6 @@ class AgentSession:
         handle=(goal.get('selected') or {}).get('handle')
         return bool(goal.get('visual_adjustments') or handle is not None and
                     any(proof['handle']==handle for proof in self.skill.record['completed']))
-
-    def _check_visual_adjustment(self,goal,pose,state):
-        if state['remaining']<=0:
-            actions=['wait_for_event','ask_user','fail_task']
-            if not goal['requirement'].get('semantic_conditions') and not stage_evidence(self,goal)[0]['missing']:
-                actions.append('complete_subtask')
-            return dict(status='refused',reason='visual_adjustment_limit_reached',remaining=0,
-                        allowed_next_actions=actions)
-        review = state['review']
-        if not review or review['result'] not in ('not_satisfied','partly_satisfied'):
-            return dict(status='refused',reason='post_arrival_visual_review_required',remaining=state['remaining'],
-                        allowed_next_actions=['record_monitor_review','wait_for_event'])
-        now = self.navigation.snapshot()
-        facts, proof = stage_evidence(self,goal)
-        if (not self.observation_stop(now) or now.get('environment_fault') or
-                not self.skill.record['connected'] or self.skill.record['context_lost'] or
-                self.skill.record['association_waiting'] or proof.get('handle')!=review['handle'] or
-                review['context']!=spatial_context(now) or
-                review.get('environment_epoch',0)!=now.get('environment_epoch',0) or
-                review.get('association_epoch',0)!=self.skill.record['association_epoch'] or
-                not same_pose(facts.get('measured_pose'),review['pose'],self.task_goals.settings)):
-            return dict(status='refused',reason='visual_adjustment_requires_current_stop',remaining=state['remaining'],
-                        allowed_next_actions=['wait_for_event','ask_user','fail_task'])
-        if any(same_pose(pose,tried,self.task_goals.settings) for tried in state['tried_poses']):
-            return dict(status='refused',reason='visual_adjustment_pose_already_tried',remaining=state['remaining'],
-                        allowed_next_actions=['check_candidate','navigate','wait_for_event','ask_user'])
 
     def navigate_route(self, goal_id, view_id, orientation_source, waypoints, final_yaw=None, waypoint_reason=None):
         current=self.task_goals.current(goal_id)
@@ -1247,8 +1105,6 @@ class AgentSession:
         if self.skill.record['handle'] is not None and not (
                 self.navigation.scope=='live' and self.skill.record['status']=='held'):
             return dict(status='refused', reason='cancel_and_confirm_existing_call_first')
-        import numpy as np
-        from .route import repeated_route_segment, visited_checkpoints, waypoint_occupancy_diagnostics
         self.catalog.require_complete()
         state=self.navigation.snapshot()
         if self._revalidated_view is not None and view_id == self._revalidated_view[0]:
@@ -1261,116 +1117,8 @@ class AgentSession:
         inputs=self.navigation.spatial_inputs()
         if spatial_source_binding(inputs)!=self.spatial_view.record['input_source_binding']:
             return dict(status='refused',reason='spatial_source_changed')
-        points=np.asarray(waypoints,dtype=float)
-        if (points.ndim!=2 or points.shape[1]!=2 or not 2<=len(points)<=32 or not np.isfinite(points).all() or
-                final_yaw is not None and not math.isfinite(final_yaw)):
-            return dict(status='refused',reason='route_waypoints_must_be_finite')
-        if np.any(np.linalg.norm(np.diff(points,axis=0),axis=1)<1e-6):
-            return dict(status='refused',reason='route_has_duplicate_consecutive_points')
-        if requirement['kind'] not in ('route','sequence'):
-            return dict(status='refused',reason='task_does_not_require_a_route')
-        previous=current['selected']
-        original=(previous or {}).get('route')
-        blockage=route_replacement_evidence(current)
-        prior_handle=(previous or {}).get('handle')
-        replacing=blockage is not None
-        attempts=current.get('route_attempts',[])
-        if original and prior_handle is not None:
-            end=original['waypoints'][-1]
-            if math.dist(points[-1],end)>1e-6:
-                return dict(status='refused',reason='route_replacement_changed_final_position',final_position=end)
-            points[-1]=end
-            if goal_requires_heading(requirement) and original['final_yaw'] is not None:
-                old_yaw=original['final_yaw']
-                if final_yaw is not None and abs(math.remainder(final_yaw-old_yaw,2*math.pi))>1e-6:
-                    return dict(status='refused',reason='route_replacement_changed_required_final_yaw',final_yaw=old_yaw)
-                final_yaw=old_yaw
-        if replacing:
-            attempts=self._archive_route_attempt(current,previous,state,blockage)
-            origin=self.spatial_view.record['pose'][:2]
-            tolerance=self.task_goals.settings['goal_position_tolerance_m']
-            if repeated_route_segment(points,origin,attempts,tolerance):
-                return dict(status='refused',reason='route_replacement_repeats_blocked_segment',
-                            failed_index=attempts[-1]['failed_index'],
-                            guidance='保留终点，并根据当前地图和本次受阻路段选择不同的首段途经点。')
-            obstruction=attempts[-1]['blocked_position']
-            if obstruction is not None and any(math.dist(point,obstruction)<=tolerance for point in points):
-                return dict(status='refused',reason='route_replacement_uses_blocked_position',
-                            blocked_position=obstruction)
-        elif original and prior_handle is not None and (original['waypoints']!=points.tolist() or
-                original['final_yaw']!=final_yaw):
-            return dict(status='refused',reason='route_replacement_requires_confirmed_blockage')
-        if final_yaw is None and any(requirement.get(key) for key in ('facing','semantic_conditions','visual_preferences')):
-            return dict(status='refused',reason='route_final_yaw_required_for_semantic_goal')
-        if final_yaw is None and 'required_yaw' in requirement:
-            final_yaw=float(requirement['required_yaw'])
-        checkpoint_waypoint_indices=[]
-        if requirement['kind']=='sequence':
-            index=visited_checkpoints(attempts,requirement['checkpoints'],self.task_goals.checkpoint_met,
-                                      context=spatial_context(state),handle=prior_handle)
-            for waypoint_index,point in enumerate(points):
-                if index<len(requirement['checkpoints']) and self.task_goals.checkpoint_met(requirement['checkpoints'][index],point):
-                    checkpoint_waypoint_indices.append(waypoint_index)
-                    index+=1
-            if index!=len(requirement['checkpoints']) or not self.task_goals.checkpoint_met(requirement['checkpoints'][-1],points[-1]):
-                return dict(status='refused',reason='route_does_not_include_ordered_user_checkpoints')
-        from navigation.planning.inputs import load_config
-        from navigation.planning.reference import planning_config
-        planning=planning_config(load_config())
-        rolling=planning if (self.navigation.scope in ('live','manual') and
-                             'rolling_horizon_m' in planning['reference']) else None
-        waypoint_check=waypoint_occupancy_diagnostics(inputs,points,float(planning['safety_margin_m']),
-                                                      rolling_config=rolling, static_guide_cache=self._static_guide_cache)
-        distinct=len({tuple(point) for point in points.tolist()})
-        review_threshold=max(3,len(requirement.get('checkpoints',[]))+2)
-        guidance = None
-        if distinct > review_threshold:
-            guidance = ('按顺序保留用户指定的全部检查点，核对额外途经点。' if requirement['kind']=='sequence'
-                        else '先考虑用三个以内的已知空闲位置表达路线。')
-            guidance += '修正占据检查拒绝的位置。确需更多点时在 waypoint_reason 说明具体依据。'
-        blocked=next((item['reason'] for item in waypoint_check['waypoints'] if item['reason']),None)
-        if blocked:
-            result=dict(status='refused',reason=blocked,diagnostics=waypoint_check)
-            if blocked=='route_terminal_insufficient_guide_clearance' and replacing:
-                result['guidance']='末点附近的空闲范围不足以接入滚动规划。请保留原终点并说明受阻。'
-            elif blocked=='route_terminal_insufficient_guide_clearance':
-                result['guidance']=('末点附近的空闲范围不足以接入滚动规划。若末点是区域内自选坐标，'
-                                    '请在同一区域的空闲内部重选，只修改末点。若用户指定了具体位置，请保留该要求并说明受阻。')
-            elif guidance is not None:result.update(distinct_waypoints=distinct,guidance=guidance)
-            return result
-        if distinct>review_threshold and not (isinstance(waypoint_reason,str) and waypoint_reason.strip()):
-            return dict(status='refused',reason='route_waypoints_review_required',distinct_waypoints=distinct,
-                explanation=guidance,
-                diagnostics=waypoint_check)
-        selected_yaw=float(self.spatial_view.record['pose'][2] if final_yaw is None else final_yaw)
-        selected=self.task_goals.select(goal_id,[*points[-1].tolist(),selected_yaw],orientation_source,view_id)
-        if selected['status']!='selected':return selected
-        route=dict(waypoints=points.tolist(),final_yaw=None if final_yaw is None else float(final_yaw),
-                   yaw_required=final_yaw is not None,waypoint_reason=None if waypoint_reason is None else waypoint_reason.strip())
-        if checkpoint_waypoint_indices:
-            route['checkpoint_waypoint_indices']=checkpoint_waypoint_indices
-        selected['destination']['route']=route
-        current['selected']['route']=copy.deepcopy(route)
-        blockage_check=None
-        if replacing and obstruction is not None:
-            blockage_check=dict(position=obstruction,frame_id=self.catalog.value['frame_id'],tolerance_m=tolerance)
-            selected['destination']['route_blocked_position_check']=blockage_check
-        try:
-            result=self.skill.start(selected['destination'],self.state['revision'])
-        finally:
-            if self.skill.record['handle'] is None:
-                current['selected']=previous
-        result['waypoint_checks']=waypoint_check
-        if blockage_check is not None and self.navigation.scope=='manual':
-            result['blocked_position_check']=dict(status='waypoints_clear',scope='submitted_waypoints',
-                                                   reference_path_checked=False,**blockage_check)
-        if result['status'] in ('accepted','uncertain'):
-            current['selected']['handle']=copy.deepcopy(result['handle'])
-            current['selected']['route_dispatched_stamp_s']=state['stamp_s']
-            self.spatial_view=self.observation=None
-            self.requested_bounds=None
-            self._clear_candidates()
-        return result
+        return submit_route(self, current, state, inputs, view_id, orientation_source,
+                            waypoints, final_yaw, waypoint_reason)
 
     def _archive_route_attempt(self,current,selected,state,blockage):
         from .route import route_attempt_evidence
@@ -1592,7 +1340,7 @@ class AgentSession:
             r = {} if value is None else value.record
         return r.get('input_fingerprint')
 
-    def _monitor_observation_key(self):
+    def _monitor_observation_key(self, state):
         """Use only a current RGB observation for the next conditional review."""
         if hasattr(self.navigation,'observation_record'):
             r=self.navigation.observation_record()
@@ -1602,7 +1350,7 @@ class AgentSession:
             observation=self.navigation.observe()
             r={} if observation is None else observation.record
         else:return None
-        state=self.navigation.snapshot();stamp=r.get('stamp_s');now=state.get('stamp_s')
+        stamp=r.get('stamp_s');now=state.get('stamp_s')
         rgb_stamp=(r.get('rgb') or {}).get('stamp_s')
         if ((r.get('rgb') or {}).get('status')!='valid' or
                 r.get('clock_domain')!=state.get('clock_domain') or
@@ -1870,19 +1618,12 @@ class AgentSession:
             s.pop('pending_continue',None)
             s.update(instruction=s['pending_instruction'], pending_instruction=None, revision=s['revision']+1,
                      status='ready', reason=None, clarifications=[])
-            self.observation = None
-            self.follow_reference = None
+            self._reset_stage_context()
             self.saved_follow_references.clear()
-            self.follow_preview_stage = None
-            self.follow_loss = None
-            self.spatial_view = None
-            self.requested_bounds = None
-            self._clear_candidates()
             self.task_goals = TaskGoals(self.catalog,floor_catalogs=self.task_goals.floor_catalogs,
                                         live_elevator=self.navigation.scope=='live',
                                         assisted_passage_enabled=self.navigation.scope in ('manual', 'live'),
                                         follow_passage_enabled=self._follow_passage_enabled())
-            self.monitor = TaskMonitor(self.catalog)
             self.conversation = self._new_conversation(s['instruction'])
             s['assistant_text'] = None
             self._history('user', dict(event='replacement', instruction=s['instruction']))
@@ -1896,12 +1637,7 @@ class AgentSession:
         if selected is not None and getattr(self.navigation,'handle',None)==selected:
             self.navigation.release_target(selected)
         self.task_goals.skip(goal_id)
-        self.monitor=TaskMonitor(self.catalog)
-        self.observation=self.spatial_view=None
-        if goal['requirement'].get('stage_type') == 'follow':
-            self.follow_reference = self.follow_loss = None
-        self.requested_bounds=None
-        self.presented_completion=None;self._clear_candidates()
+        self._reset_stage_context(goal)
         self._history('user',dict(event='subtask_skipped',goal_id=goal_id))
         self.conversation.notice('subtask_skipped',goal_id=goal_id,operator='user',completed=False)
         s.update(status='partial' if self.task_goals.resolved() else 'ready',
@@ -2030,8 +1766,7 @@ class AgentSession:
         association_waiting=self.skill.record['association_waiting']
         if (association_epoch!=self.skill.record['association_epoch'] or
                 was_association_waiting and not association_waiting):
-            self.observation=self.spatial_view=self.presented_completion=None
-            self._clear_candidates()
+            self._clear_spatial_evidence()
             self.monitor.reset_runtime()
             if not association_waiting and not self.skill.record['context_lost']:
                 if self.memory is not None:self.memory.invalidate(**spatial_context(feedback))
@@ -2042,8 +1777,7 @@ class AgentSession:
         epoch=feedback.get('environment_epoch',0)
         if epoch!=self.environment_epoch:
             self.environment_epoch=epoch
-            self.observation=self.spatial_view=self.presented_completion=None
-            self._clear_candidates()
+            self._clear_spatial_evidence()
             self.monitor.reset_runtime()
             self._save('navigation_environment_reset',dict(epoch=epoch,reason=feedback.get('environment_fault') or 'environment_changed'))
         if (feedback.get('environment_fault') and self.skill.record['connected'] and
@@ -2064,6 +1798,8 @@ class AgentSession:
                 self._save('seating_update_unavailable',dict(error_type=type(error).__name__))
             if seating_viewpoint:
                 return s
+            # Seating can accept or cancel a goal while polling.
+            feedback = self.navigation.snapshot()
         if self.seating_pending is not None:
             if s['status']=='waiting_seating' and self.skill.record['connected'] and not self.skill.record['context_lost']:
                 from .seating import poll_selection
@@ -2078,7 +1814,7 @@ class AgentSession:
             if s['status']=='waiting_seating':
                 s.update(status='needs_clarification',reason='seating_navigation_context_lost')
         self._drain_manual_arrival_events()
-        self.trajectory.update(self.navigation.snapshot(),self.catalog.value.get('frame_id'),
+        self.trajectory.update(feedback,self.catalog.value.get('frame_id'),
                                map_snapshot_id=self.catalog.value.get('map_snapshot_id'),
                                localization_map_id=self.catalog.value.get('localization_map_id'))
         r = self.skill.record
@@ -2112,7 +1848,7 @@ class AgentSession:
         lost_reason = r.get('reason') if r.get('reason') in ('chassis_disarmed_or_status_unavailable','operator_goal_preempted_agent') else 'spatial_context_changed'
         if r['context_lost'] and s['status'] not in TERMINAL and s.get('reason') != lost_reason:
             if self.memory is not None:
-                self.memory.invalidate(**spatial_context(self.navigation.snapshot()))
+                self.memory.invalidate(**spatial_context(feedback))
             # Navigation has already requested cancellation. Never resend it.
             target = 'cancelled' if s.get('stop_target') == 'cancelled' else 'needs_clarification'
             s.update(status='stopping' if r['handle'] else target,
@@ -2123,30 +1859,36 @@ class AgentSession:
             self._apply_replacement()
             self._apply_skip()
             self._save('task_stop_confirmed')
-        elif ((s['status'] in ('waiting_navigation','waiting_monitor') and changed) or
-              (s['status']=='waiting_navigation' and r['handle'] is None) or
-              (s['status']=='waiting_observation' and changed and r['status']=='blocked')):
-            s['status'] = 'ready'
+        elif changed or (s['status']=='waiting_navigation' and r['handle'] is None):
+            if (s['status'] in ('waiting_navigation','waiting_monitor') or
+                    s['status']=='waiting_observation' and
+                    (r['handle'] is None or r['status'] in ('blocked','succeeded','held'))):
+                s.update(status='ready',waiting_binding=None)
             self._history('navigation', self.skill.snapshot())
             self.conversation.notice('navigation_event',navigation=self.navigation_summary())
             self._save('navigation_event')
-        elif s['status'] == 'waiting_observation' and self._observation_key() != s['waiting_binding']:
-            s['status'] = 'ready'
-            self.observation = None
-            self._history('observation_event', dict(binding=self._observation_key()))
-            self.conversation.notice('observation_event',binding=self._observation_key())
-            self._save('observation_event')
-        elif changed:
-            self._history('navigation', self.skill.snapshot())
-            self.conversation.notice('navigation_event',navigation=self.navigation_summary())
-            self._save('navigation_event')
-        stage=next_unfinished_goal(self.task_goals.goals)
-        if (changed and stage is not None and stage['requirement']['goal_id']==r.get('goal_id') and
+        elif s['status'] == 'waiting_observation':
+            binding = self._observation_key()
+            if binding is not None and binding != s['waiting_binding']:
+                s.update(status='ready',waiting_binding=None)
+                self.observation = None
+                self._history('observation_event', dict(binding=binding))
+                self.conversation.notice('observation_event',binding=binding)
+                self._save('observation_event')
+        self._update_monitor(changed, feedback)
+        return s
+
+    def _update_monitor(self, changed, feedback):
+        """Use one source snapshot for state transitions, timed triggers and RGB review."""
+        r = self.skill.record
+        stage = next_unfinished_goal(self.task_goals.goals)
+        goal_id = stage['requirement']['goal_id'] if stage is not None else None
+        if (changed and goal_id is not None and goal_id==r.get('goal_id') and
                 not r.get('context_lost')):
             trigger=dict(goal_id=r['goal_id'],focus=(self.monitor.settings or {}).get('focus'),
                          handle=copy.deepcopy(r.get('handle')),
                          reasons=[dict(kind='navigation_state_changed',status=r['status'],reason=r.get('reason'),
-                                       stamp_s=self.navigation.snapshot().get('stamp_s'))])
+                                       stamp_s=feedback.get('stamp_s'))])
             if r['stage_type']=='follow' and r['handle'] is not None:
                 trigger['reasons'][0]['follow_phase']=self.skill.follow_phase
             if r['status']=='blocked' and r.get('blockage'):
@@ -2156,19 +1898,14 @@ class AgentSession:
             self.store.event('task_monitor_event',trigger)
             if r['status'] in ('succeeded', 'held'):
                 self.request_model_review()
-        monitor_feedback = self.navigation.snapshot()
-        if (s['status']=='waiting_monitor' and r['handle'] is None and
-                (self.monitor.settings or {}).get('goal_id') is not None):
-            self.monitor.update_idle(self.monitor.settings['goal_id'],monitor_feedback)
-        elif (spatial_context(monitor_feedback) != self.skill.context or
-                monitor_feedback.get('source') != self.skill.initial.get('source')):
+        if (spatial_context(feedback) != self.skill.context or
+                feedback.get('source') != self.skill.initial.get('source')):
             self.monitor.reset_runtime()
-        else:
-            self.monitor.update(r, monitor_feedback)
+            return
+        self.monitor.update(r, feedback, goal_id=goal_id, session_status=self.state['status'])
         if self.monitor.review_phase=='waiting_observation':
-            self.monitor.observe(self._monitor_observation_key(),monitor_feedback.get('stamp_s'))
+            self.monitor.observe(self._monitor_observation_key(feedback),feedback.get('stamp_s'))
         self._wake_monitor()
-        return s
 
     def _wake_monitor(self):
         if self.state['status'] not in ('waiting_navigation','waiting_observation','waiting_monitor'):
@@ -2242,9 +1979,10 @@ class AgentSession:
         return (self._confirmed_live_hold(state) or self._confirmed_manual_idle(state) and
                 state.get('stop_observation') and state.get('handle')==proof['handle'])
 
-    def navigation_summary(self):
+    def navigation_summary(self, feedback=None):
         record = self.skill.record
-        feedback = self.navigation.snapshot()
+        if feedback is None:
+            feedback = self.navigation.snapshot()
         fields = ('stamp_s','clock_domain','source','session_id','generation','frame_id','pose','velocity',
                   'origin_pose','origin_frame_id','map_binding','localization_status','input_stale','stopped','execution_feedback',
                   'route_index','route_count','manual_arrival_observation','manual_arrival_invalidation',
@@ -2269,7 +2007,7 @@ class AgentSession:
             task_goals=[dict(goal_id=g['requirement']['goal_id'],status=g['status']) for g in goals],
             next_goal_id=stage['requirement']['goal_id'] if stage else None,
             stage_entered=stage.get('entered') if stage else None,
-            navigation=self.navigation_summary(), task_monitor=self.monitor.snapshot(), follow_reference=copy.deepcopy(self.follow_reference),
+            navigation=self.navigation_summary(now), task_monitor=self.monitor.snapshot(), follow_reference=copy.deepcopy(self.follow_reference),
             follow_loss=copy.deepcopy(self.follow_loss),
             map=dict(condition=self.catalog.condition,frame_id=self.catalog.value['frame_id'],
                      catalog_fingerprint=self.catalog.fingerprint),
@@ -2299,72 +2037,24 @@ class AgentSession:
         current['keyframes'] = self.keyframes.index(s['revision'])
         self.presented_completion = None
         if stage is not None and ride is None:
-            facts,proof = stage_evidence(self,stage)
+            facts,proof = stage_evidence(self,stage,state=now)
             current['completion_evidence'] = facts
             if not facts['missing']:
                 self.presented_completion = self._offer_identity(stage,proof,facts)
         current['recent_candidate_checks'] = copy.deepcopy(self.candidate_checks)
         current['requirements_registered'] = bool(goals)
-        current['robot_context'] = robot_context(self.navigation)
+        current['robot_context'] = robot_context(self.navigation, now)
         current['selected_goal'] = None
         if stage:
-            selected = stage['selected']
-            requirement = stage['requirement']
+            current['selected_goal'] = selected_goal_context(
+                self.task_goals, stage, now, requires_review=self._visual_adjustment_requires_review(stage))
             area = self._passage_waiting_area(stage, now)
             if area is not None:
                 current['passage_waiting_area'] = area
-            adjustment = self.task_goals.visual_adjustment_state(stage)
-            review = adjustment['review']
-            after_initial = bool((selected and selected.get('initial_yaw_released')) or
-                                 (adjustment['remaining'] > 0 and review and
-                                  review['result'] in ('not_satisfied','partly_satisfied')))
-            selection = None
-            if selected is not None:
-                selection = {k:selected[k] for k in ('pose','orientation_source','view_id')}
-                if 'route' in selected:
-                    selection['route'] = {k:selected['route'].get(k) for k in ('waypoints','final_yaw','waypoint_reason')}
-            current['selected_goal'] = dict(goal_id=current['next_goal_id'],selection=selection,
-                allowed_orientation_sources=self.task_goals.orientation_sources(requirement,visual_adjustment=after_initial))
+            requirement = stage['requirement']
             if (requirement.get('stage_type') == 'seating' and self.seating_active is None and
                     self.seating_pending is None):
                 current['seating_start'] = dict(table_id=requirement.get('table_id'), stopped=self.observation_stop(now))
-            if stage.get('route_attempts'):
-                current['selected_goal']['route_attempts'] = [dict(handle=item['handle'],
-                    waypoints=item['route']['waypoints'],final_yaw=item['route']['final_yaw'],
-                    failed_index=item['failed_index'],blocked_position=item['blocked_position'],
-                    reason=item['reason'],visits=[{key:visit[key] for key in ('index','waypoint','pose','stamp_s')}
-                                                   for visit in item['visits']]) for item in stage['route_attempts']]
-                if stage['requirement']['kind']=='sequence':
-                    from .route import visited_checkpoints
-                    checkpoints=stage['requirement']['checkpoints']
-                    count=visited_checkpoints(stage['route_attempts'],checkpoints,self.task_goals.checkpoint_met,
-                                              context=spatial_context(now),
-                                              handle=selected.get('handle') if selected is not None else None)
-                    current['selected_goal']['historical_checkpoint_count']=count
-            if requirement['kind'] in ('point','region','reference'):
-                current['selected_goal']['heading_required']=goal_requires_heading(requirement,visual_adjustment=after_initial)
-                if requirement['kind']=='point':
-                    permission = self.task_goals.nearby_stop_distance(requirement)
-                    original = self.task_goals.point_xy(requirement)
-                    current['selected_goal']['original_position'] = original
-                    heading = self.task_goals.heading_field(requirement)
-                    if selection is None and (heading in requirement or not goal_requires_heading(requirement)):
-                        current['selected_goal']['initial_pose'] = list(original)
-                        if heading in requirement:
-                            current['selected_goal']['initial_pose'].append(requirement[heading])
-                        if requirement['target_id']:
-                            current['selected_goal']['initial_point_id'] = requirement['target_id']
-                    current['selected_goal']['nearby_stop_distance_m'] = permission or None
-                    current['selected_goal']['nearby_stop_allows_visual_reselection'] = bool(
-                        requirement.get('nearby_stop',{}).get('allow_visual_reselection'))
-                    if selection is not None and selected.get('nearby_stop'):
-                        selection['nearby_stop'] = selected['nearby_stop']
-                if requirement.get('semantic_conditions') or requirement.get('visual_preferences'):
-                    if review:
-                        adjustment['review'] = {k:review[k] for k in ('goal_id','priority','result','evidence','condition_met',
-                            'observation_id','source_stamp_s','pose') if k in review}
-                    adjustment['requires_review'] = self._visual_adjustment_requires_review(stage)
-                    current['selected_goal']['visual_adjustment'] = adjustment
         current['last_tool_feedback'] = None
         for entry in reversed(s['history']):
             if entry['kind']=='tool' and entry['revision']==s['revision']:

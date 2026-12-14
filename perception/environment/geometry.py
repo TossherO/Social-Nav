@@ -137,11 +137,11 @@ def fit_ground_plane(samples, config):
 
 def shift_array(values, dx, dy, fill):
     """Move cells between grid origins, without changing the world frame."""
-    h, w = values.shape
+    h, w = values.shape[-2:]
     result = np.full_like(values, fill)
     x0, x1, y0, y1 = max(0, dx), min(w,w+dx), max(0,dy), min(h,h+dy)
     if x1 > x0 and y1 > y0:
-        result[y0:y1,x0:x1] = values[y0-dy:y1-dy,x0-dx:x1-dx]
+        result[...,y0:y1,x0:x1] = values[...,y0-dy:y1-dy,x0-dx:x1-dx]
     return result
 
 

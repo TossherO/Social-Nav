@@ -1,5 +1,6 @@
 """Causal bounded Agent observations, independent of local T1/T2/T3 windows."""
 from dataclasses import dataclass
+from functools import lru_cache
 import copy
 import base64
 import binascii
@@ -12,7 +13,7 @@ import zlib
 import numpy as np
 from PIL import Image
 from perception.environment.context import fingerprint
-from interfaces.runtime import rgb_age_s
+from interfaces.runtime import AGENT_IMAGE_MAX_BYTES, rgb_age_s
 
 
 @dataclass(frozen=True)
@@ -72,7 +73,7 @@ class Observation:
             stream = io.BytesIO()
             rgb_image = Image.fromarray(pixels)
             rgb_image.save(stream, format='PNG', compress_level=1 if fast_png else 6)
-            if fast_png and stream.tell() > 1_125_000:
+            if fast_png and stream.tell() > AGENT_IMAGE_MAX_BYTES:
                 stream = io.BytesIO()
                 rgb_image.save(stream, format='PNG')
             image = stream.getvalue()
@@ -158,18 +159,25 @@ class Observation:
                 not isinstance(metadata.get('resolution'),(int,float)) or
                 not np.isfinite(metadata['resolution']) or metadata['resolution'] <= 0):
             raise ValueError('Invalid local Agent grid geometry')
-        try:
-            data = base64.b64decode(item['occupancy_zlib_base64'],validate=True)
-            decoder = zlib.decompressobj()
-            raw = decoder.decompress(data,shape[0]*shape[1]+1)
-        except (binascii.Error,zlib.error) as error:
-            raise ValueError('Invalid local Agent grid encoding') from error
-        if len(raw) != shape[0]*shape[1] or not decoder.eof or decoder.unused_data:
-            raise ValueError('Invalid local Agent grid payload')
-        cells = np.frombuffer(raw,dtype=np.int8).reshape(shape)
-        if not np.isin(cells,[-1,0,100]).all():
-            raise ValueError('Invalid local occupancy values')
-        return GridSnapshot(copy.deepcopy(item['metadata']),dict(occupancy=cells))
+        raw = _occupancy_bytes(item['occupancy_zlib_base64'], shape[0]*shape[1])
+        cells = np.frombuffer(raw, dtype=np.int8).reshape(shape)
+        return GridSnapshot(copy.deepcopy(metadata), dict(occupancy=cells))
+
+
+@lru_cache(maxsize=1)
+def _occupancy_bytes(encoded, size):
+    """Share only immutable pixels. Each observation still verifies its own source and geometry."""
+    try:
+        data = base64.b64decode(encoded, validate=True)
+        decoder = zlib.decompressobj()
+        raw = decoder.decompress(data, size+1)
+    except (binascii.Error, zlib.error) as error:
+        raise ValueError('Invalid local Agent grid encoding') from error
+    if len(raw) != size or not decoder.eof or decoder.unused_data:
+        raise ValueError('Invalid local Agent grid payload')
+    if not np.isin(np.frombuffer(raw, dtype=np.int8), [-1, 0, 100]).all():
+        raise ValueError('Invalid local occupancy values')
+    return raw
 
 
 def local_grid_record(scene):

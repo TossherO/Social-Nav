@@ -301,8 +301,19 @@ def _decode(prepared, raw):
     return decision, [x, y, math.atan2(dy, dx)]
 
 
+class RequestSignal:
+    """One selection. Completion, task cancellation and the deadline wake the same waiter."""
+    def __init__(self):
+        self.wake = Event()
+        self.cancelled = False
+
+    def cancel(self):
+        self.cancelled = True
+        self.wake.set()
+
+
 def request_direct(prepared, *, timeout_s=T3_DECISION_TIMEOUT_S, private_config=API_CONFIG,
-                   budget_factory=shared_budget, transport=None):
+                   budget_factory=shared_budget, transport=None, signal=None):
     """Call the selected hosted model once and retain source, wire output and usage."""
     if type(timeout_s) not in (int, float) or not math.isfinite(timeout_s) or timeout_s <= 0:
         raise ValueError('T3 request timeout must be finite and positive')
@@ -311,29 +322,32 @@ def request_direct(prepared, *, timeout_s=T3_DECISION_TIMEOUT_S, private_config=
     result = dict(status='unavailable', decision=None, goal=None, source=prepared.source,
                   bounds_xy_m=list(prepared.bounds_xy_m), input_binding=None,
                   requested_model=GPT_MODEL, raw_content=None, usage=None, automatically_retried=False)
-    completed, cancelled = Event(), Event()
+    signal = signal or RequestSignal()
     progress = dict(connection=None, first_token_s=None, partial_output=[])
 
     def work():
         try:
             _perform_request(prepared, deadline, began, private_config, budget_factory,
-                             transport, cancelled, progress, result)
+                             transport, signal, progress, result)
         except Exception as error:
             result.update(status='unavailable', decision=None, goal=None,
                           reason='hosted_t3_' + type(error).__name__)
         finally:
-            completed.set()
+            signal.wake.set()
 
-    Thread(target=work, name='t3-hosted-transport', daemon=True).start()
-    if completed.wait(max(0., deadline-time.perf_counter())):
+    if not signal.cancelled:
+        Thread(target=work, name='t3-hosted-transport', daemon=True).start()
+    finished = signal.wake.wait(max(0., deadline-time.perf_counter()))
+    if finished and not signal.cancelled:
         return result
 
-    cancelled.set()
+    reason = 'hosted_t3_cancelled' if signal.cancelled else 'hosted_t3_timeout'
+    signal.cancel()
     connection = progress['connection']
     if connection is not None:
         interrupt_http_tail(connection)
     snapshot = dict(result)
-    snapshot.update(status='unavailable', decision=None, goal=None, reason='hosted_t3_timeout',
+    snapshot.update(status='unavailable', decision=None, goal=None, reason=reason,
                     timing=dict(first_token_s=progress['first_token_s'],
                                 full_return_s=time.perf_counter()-began))
     if snapshot['raw_content'] is None and progress['partial_output']:
@@ -367,12 +381,24 @@ def _http_provider_code(response):
 
 
 def _perform_request(prepared, deadline, began, private_config, budget_factory,
-                     transport, cancelled, progress, result):
+                     transport, signal, progress, result):
     def remaining():
         seconds = deadline-time.perf_counter()
-        if cancelled.is_set() or seconds <= 0:
+        if signal.cancelled or seconds <= 0:
             raise httpx.TimeoutException('T3 request deadline exceeded')
         return seconds
+
+    def trace(event, info):
+        # A service can stall before response headers expose the network stream.
+        if event.endswith(('connect_tcp.complete', 'start_tls.complete')):
+            stream = info.get('return_value')
+            if stream is not None:
+                connection = stream.get_extra_info('socket')
+                progress['connection'] = connection
+                if signal.cancelled and connection is not None:
+                    interrupt_http_tail(connection)
+        elif event.endswith('send_request_headers.started'):
+            remaining()
 
     stream_timing = {}
     budget = call_id = None
@@ -396,6 +422,7 @@ def _perform_request(prepared, deadline, began, private_config, budget_factory,
         with http_client(transport, trust_env=True) as client:
             timeout_s = remaining()
             with client.stream('POST', endpoint, headers={'Authorization': 'Bearer ' + key}, json=body,
+                               extensions={'trace': trace},
                                timeout=httpx.Timeout(timeout_s, connect=min(10., timeout_s))) as response:
                 stream = response.extensions.get('network_stream')
                 progress['connection'] = stream.get_extra_info('socket') if stream is not None else None
@@ -439,7 +466,7 @@ def _perform_request(prepared, deadline, began, private_config, budget_factory,
             jsonschema.ValidationError) as error:
         http_status = result.get('http_status')
         provider_code = result.get('provider_error_code')
-        if isinstance(error, httpx.TimeoutException) or cancelled.is_set():
+        if isinstance(error, httpx.TimeoutException) or signal.cancelled:
             result['reason'] = 'hosted_t3_timeout'
         elif http_status not in (None, 200):
             result['reason'] = f'hosted_t3_http_{http_status}'

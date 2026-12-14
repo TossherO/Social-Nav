@@ -16,6 +16,7 @@ class FollowRunner:
         self.reid_reference_id=self.reid_stamp_ns=None
         self.reid_activation=None
         self.reid_last_evidence=None
+        self.reid_stable_stamp_ns=None
         self.reid_camera_stamp_ns=self.reid_camera_state=self.reid_camera_box=None
         self.reid_motion_paused=self.reid_track_lost=False
         self.reid_motion_fixed=False
@@ -267,6 +268,7 @@ class FollowRunner:
             self.t2_active=True
             self.reid_track_lost=False
             self._accept_measured_reid(reference,map_identity,position,velocity)
+            self.reid_stable_stamp_ns=stamp_ns if decision.get('stable_visual') else None
         elif state=='unconfirmed':
             if decision['reason']=='source_not_new':return dict(operation='continue',reason='follow_reid_source_not_new')
             camera_state=evidence['camera_state']
@@ -347,6 +349,9 @@ class FollowRunner:
         track=None if self.policy is None or self.policy.target is None else [
             list(self.policy.target),self.policy.tracked_generation]
         return dict(reid_track=track,reid_camera_box=copy.deepcopy(self.reid_camera_box),
+                    reid_stable=(self.reid_camera_state=='visual' and self.reid_stable_stamp_ns is not None
+                                 and self.reid_stable_stamp_ns==self.reid_camera_stamp_ns
+                                 and not self.reid_track_lost and not self.reid_track_conflict),
                     reid_camera_stamp_ns=self.reid_camera_stamp_ns,reid_track_lost=self.reid_track_lost,
                     reid_last_position=None if self.last_evidence is None else self.last_evidence['position_xy_m'])
 
@@ -472,6 +477,7 @@ class FollowRunner:
         self.reid_reference_id=self.reid_stamp_ns=None
         self.reid_activation=None
         self.reid_last_evidence=None
+        self.reid_stable_stamp_ns=None
         self.reid_camera_stamp_ns=self.reid_camera_state=self.reid_camera_box=None
         self.reid_motion_paused=self.reid_track_lost=False
         self.reid_motion_fixed=False

@@ -35,15 +35,20 @@ def spatial_source_binding(inputs):
         footprint=None if geometry is None else geometry.footprint.tolist(),sensors=inputs.get('sensors')))
 
 
-def sample(grid, xy, transform=None):
+def sample_cells(grid, x, y, transform=None):
+    """Broadcast pixel axes or pair waypoint coordinates. Only masked-in cells are valid."""
     if transform is not None:
-        xy = xy@transform[:2,:2].T+transform[:2,2]
-    cell = np.floor((xy-grid.metadata['origin_xy'])/grid.metadata['resolution']).astype(int)
+        (a, b, tx), (c, d, ty) = transform[:2]
+        x, y = a*x + b*y + tx, c*x + d*y + ty
+    ox, oy = grid.metadata['origin_xy']
+    resolution = grid.metadata['resolution']
+    cols = np.floor((x-ox)/resolution).astype(np.intp)
+    rows = np.floor((y-oy)/resolution).astype(np.intp)
     data = grid.layers['occupancy']
-    valid = (cell[:,0]>=0)&(cell[:,1]>=0)&(cell[:,0]<data.shape[1])&(cell[:,1]<data.shape[0])
-    values = np.full(len(xy), -1, dtype=np.int8)
-    values[valid] = data[cell[valid,1],cell[valid,0]]
-    return values, valid
+    height, width = data.shape
+    valid = ((cols>=0) & (cols<width)) & ((rows>=0) & (rows<height))
+    cells = data[rows.clip(0, height-1), cols.clip(0, width-1)]
+    return cells, valid
 
 
 def static_sightline(grid, camera_xy, target_xy):
@@ -348,19 +353,22 @@ def render(catalog, global_grid, bounds, pose, *, local_grid=None, map_from_loca
     scale = compact_layout['scale'] if compact_layout else min((width-136*ratio)/(x1-x0), (height-top-30*ratio-legend_height)/(y1-y0))
     w,h = max(1,round((x1-x0)*scale)),max(1,round((y1-y0)*scale))
     left = compact_layout['left'] if compact_layout else (width-w)//2
-    yy,xx = np.mgrid[:h,:w]
-    xy = np.column_stack((x0+(xx.ravel()+.5)/scale, y1-(yy.ravel()+.5)/scale))
-    values,_ = sample(global_grid,xy)
-    rgb = np.full((len(xy),3), [169,177,186], dtype=np.uint8)
-    rgb[values==0] = [246,246,239]
-    rgb[values==100] = [58,63,71]
+    x = x0+(np.arange(w)+.5)/scale
+    y = y1-(np.arange(h)+.5)/scale
+    values, valid = sample_cells(global_grid,x[None,:],y[:,None])
+    # Keep unknown local cells distinct from areas outside the local overlay.
+    colors = np.array([[169,177,186], [246,246,239], [58,63,71],
+                       [130,151,168], [208,239,243], [26,45,64]], dtype=np.uint8)
+    indices = np.zeros((h,w), dtype=np.uint8)
+    indices[valid & (values==0)] = 1
+    indices[valid & (values==100)] = 2
     if local_grid is not None:
         inverse = None if map_from_local is None else np.linalg.inv(map_from_local)
-        local,valid = sample(local_grid,xy,inverse)
-        rgb[valid&(local==0)] = [208,239,243]
-        rgb[valid&(local==100)] = [26,45,64]
-        rgb[valid&(local==-1)] = [130,151,168]
-    canvas.paste(Image.fromarray(rgb.reshape(h,w,3)), (left,top))
+        local, valid = sample_cells(local_grid,x[None,:],y[:,None],inverse)
+        indices[valid & (local==-1)] = 3
+        indices[valid & (local==0)] = 4
+        indices[valid & (local==100)] = 5
+    canvas.paste(Image.fromarray(colors[indices]), (left,top))
     def pixel(point):
         return (left+(point[0]-x0)*scale, top+(y1-point[1])*scale)
     if local_view and pose is not None and sensors and sensors.get('status') == 'configured':

@@ -160,6 +160,7 @@ class ReferenceRuntime:
         self.last_blockage_stamp=None
         self.force_new_route_after=None
         self.path_cursor=None
+        self.missed_overlap=None
         self.failed_blockage_search=None
         self.inflight_blockage_search=None
         self.blockage_comparison=None
@@ -211,6 +212,7 @@ class ReferenceRuntime:
         self.last_blockage_stamp=None
         self.force_new_route_after=None
         self.path_cursor=None
+        self.missed_overlap=None
         self.failed_blockage_search=None
         self.inflight_blockage_search=None
         self.blockage_comparison=None
@@ -238,6 +240,18 @@ class ReferenceRuntime:
         map_from_local=self._map_from_local(scene)
         transform=np.linalg.inv(map_from_local) if frame==scene.record['frame_id'] else map_from_local
         return transform_poses(poses,transform)
+
+    def _overlap_confirmed(self, poses, index, scene):
+        """A rolling splice must still connect to the measured, ordered edge."""
+        from .planner import transform_poses
+        from .rollout import verified_translation_tail
+        local = self.geometry.pose(scene.record['localization']['world_from_lidar'])
+        measured = transform_poses([local], self._map_from_local(scene))[0]
+        # A turn in place may have no translation edge. Do not project onto
+        # another, nearer section of a loop to infer progress.
+        return ((np.linalg.norm(measured[:2]-poses[index,:2]) <= .25 and
+                 abs(wrap(measured[2]-poses[index,2])) <= .4) or
+                verified_translation_tail(poses, index, measured) is not None)
 
     def _remaining_path(self,envelope,scene,frame):
         poses=self._path_in_frame(envelope['result'],scene,frame)
@@ -607,7 +621,7 @@ class ReferenceRuntime:
         result['result_binding']=fingerprint(result)
         return self._update_envelope(envelope,result=result)
 
-    def _trim_rolling(self,envelope,scene,asset,now,grid):
+    def _trim_rolling(self,envelope,scene,asset,now,grid,contact):
         """Retain the portion strictly preceding new collision or unknown evidence."""
         from navigation.safety.guard import predicted_trajectory, _symmetric_motion
         from .motion import interpolate_se2, motion_uncertainty_margin, reference_start_motion
@@ -627,8 +641,6 @@ class ReferenceRuntime:
         if end<=cursor or end>=len(source):
             return None,'no_remaining_prefix'
         pose=self.geometry.pose(scene.record['localization']['world_from_lidar'])
-        evidence=prepare_footprint_evidence(scene,asset)
-        contact=FootprintView(grid,scene.geometry,evidence,observed_objects(scene.geometry) if evidence else ())
         item=self.latest
         state=item['motion_source'](scene) if item['motion_source'] else item['state']
         measured=reference_start_motion(state,scene,self.motion)
@@ -751,6 +763,7 @@ class ReferenceRuntime:
                 self.planning_observation=None
                 self.failure=None
                 self.failed_blockage_search=None
+                self.missed_overlap=None
                 self.rolling_attempt=0
                 self.rolling_release=None
                 self.rolling_clearance_attempt=None
@@ -813,7 +826,7 @@ class ReferenceRuntime:
                         trim_reason=('start_footprint_not_free' if self.blocked else
                                      'reference_future_or_stale' if rolling else 'not_rolling')
                     else:
-                        kept,trim_reason=self._trim_rolling(self.reference,scene,asset,now,grid)
+                        kept,trim_reason=self._trim_rolling(self.reference,scene,asset,now,grid,contact)
                     self._event('reference_withdrawn' if kept is None else 'rolling_prefix_retained',
                                 reason=issue,prefix_rejection=trim_reason,as_of=scene.record['as_of'],
                                 reference_binding=self.reference['binding'])
@@ -970,6 +983,14 @@ class ReferenceRuntime:
                         envelope['as_of']!=job['scene'].record['as_of']):
                     raise ValueError('reference_source_mismatch')
                 splice=None
+                if 'off_prefix' in job:
+                    active=self.reference
+                    if (active is None or
+                            (active['result']['result_binding'],self._cursor(active))!=job['off_prefix'] or
+                            self._overlap_confirmed(np.asarray(active['result']['path']),
+                                                    self._cursor(active),self.latest['scene'])):
+                        transient_input=True
+                        raise ValueError('rolling_backup_superseded')
                 if rolling is not None and 'prefix' in rolling:
                     active=self.reference
                     if active is None or active['result']['result_binding']!=rolling['source_result']:
@@ -980,17 +1001,10 @@ class ReferenceRuntime:
                     if not rolling['prefix_start']<=current_index<shared_end:
                         transient_input=True
                         raise ValueError('rolling_overlap_passed')
-                    current_pose=self.geometry.pose(self.latest['scene'].record['localization']['world_from_lidar'])
-                    from .planner import transform_poses
-                    measured=transform_poses([current_pose],self._map_from_local(self.latest['scene']))[0]
-                    old=np.asarray(active['result']['path'])
-                    # Do not infer ordering from a nearest point on a looping
-                    # route. The measured pose must still be near the verified
-                    # edge or its immediate continuation, before the splice.
-                    from .rollout import verified_translation_tail
-                    verify=verified_translation_tail(old,current_index,measured)
-                    if verify is None and (np.linalg.norm(measured[:2]-old[current_index,:2])>.25 or
-                            abs((measured[2]-old[current_index,2]+np.pi)%(2*np.pi)-np.pi)>.4):
+                    old = np.asarray(active['result']['path'])
+                    if not self._overlap_confirmed(old, current_index, self.latest['scene']):
+                        if reselect is None and active['result'].get('rolling_stage')=='stopping_prefix':
+                            self.missed_overlap=(rolling['source_result'],current_index)
                         transient_input=True
                         raise ValueError('rolling_overlap_progress_unconfirmed')
                     if result.get('status')=='path_found':
@@ -1122,6 +1136,7 @@ class ReferenceRuntime:
                         raise ValueError('pending_follow_goal_changed')
                     self.follow_revision=requested['goal_revision']
                 self.reference=self.current=reply['result'];self.need_replan=False;self.failure=None;self.retry_after_observation=None
+                self.missed_overlap=None
                 self.failed_blockage_search=None
                 if job.get('people_detour'):
                     self.blockage_key=self.control_blocked_since=self.last_blockage_stamp=None
@@ -1156,6 +1171,7 @@ class ReferenceRuntime:
                     if rolling is not None:
                         delay=self.settings['rolling_retry_s'] if self.reference is not None or self.rolling_attempt<=2 else delay
                     if (same_context and submitted_blockage is not None and self.reference is not None and
+                            not (self.reason=='rolling_overlap_progress_unconfirmed' and self.missed_overlap is not None) and
                             self.reason in ('waiting_for_person','rolling_splice_unconfirmed',
                                             'rolling_overlap_progress_unconfirmed')):
                         self.failed_blockage_search=submitted_blockage
@@ -1272,13 +1288,24 @@ class ReferenceRuntime:
                 reselect=None
             if reselect is not None:
                 rolling=reselect
-            if rolling is not None:
-                job['rolling']=rolling
             from .motion import reference_start_motion
             state=item['motion_source'](scene) if item.get('motion_source') else item.get('state')
             motion=reference_start_motion(state,scene,self.motion)
             if motion is not None:job['start_motion']=motion
-            if self.force_new_route_after is not None:
+            # Let a moving vehicle rejoin on the first try. If that splice
+            # failed at the same cursor, prepare a replacement on a new scan.
+            restart_from_pose = (reselect is None and rolling is not None and 'prefix' in rolling
+                and self.current['result'].get('rolling_stage') == 'stopping_prefix'
+                and motion is not None and (not any(motion['velocity_and_stopping_travel'][:2])
+                    or self.missed_overlap==(rolling['source_result'],cursor))
+                and not self._overlap_confirmed(poses, cursor, scene))
+            if restart_from_pose:
+                # Even a stopped vehicle can rejoin while the replacement is in flight.
+                job['off_prefix']=(rolling['source_result'],cursor)
+                rolling = dict(route_index=item['route_index'], expand=rolling['expand'], detour=rolling['detour'])
+            if rolling is not None:
+                job['rolling']=rolling
+            if restart_from_pose or self.force_new_route_after is not None:
                 job['fresh_route']=True
             elif self.reference and self.path_cursor and self.path_cursor[0]==self.reference['binding']:
                 job['verified_reference_cursor']=dict(result_binding=self.reference['result']['result_binding'],

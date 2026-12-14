@@ -82,6 +82,18 @@ def confirmed_local_free(evidence):
     return (evidence == LOCAL_FREE) | (evidence == REMEMBERED_FREE) | (evidence == PARKING_FREE)
 
 
+def _navigation_changes(navigation, previous, dx, dy):
+    aligned = shift_array(previous, dx, dy, -128) if dx or dy else previous
+    changed = navigation != aligned
+    count = int(np.count_nonzero(changed))
+    bounds = None
+    if count:
+        x = np.flatnonzero(changed.any(axis=0))
+        y = np.flatnonzero(changed.any(axis=1))
+        bounds = [int(x[0]), int(y[0]), int(x[-1])+1, int(y[-1])+1]
+    return dict(cells=count, local_bounds_xyxy=bounds)
+
+
 class _HitBands:
     """Sparse measured height intervals on the fixed floor lattice."""
 
@@ -568,23 +580,25 @@ class FlatMapEnvironment:
             rows = np.flatnonzero(obstacle)
             map_points = endpoints[keep[rows]]
             # Edge growth is confined to surveyed free cells away from hard walls.
-            def edge_allowed(points, _):
-                xy = np.floor((points[:, :2]-origin)/model.resolution).astype(np.int32)
-                inside = np.flatnonzero(((xy >= 1) & (xy < np.asarray(shape[::-1])-1)).all(axis=1))
-                xx, yy = xy[inside].T
-                supported = model.measured[yy, xx] & (occupancy[yy, xx] == 0)
+            def edge_allowed(indices):
+                # Indices refer to map_points, already projected for the height check.
+                selected_rows = rows[indices]
+                xx, yy = x[selected_rows], y[selected_rows]
+                inside = (xx >= 1) & (xx < shape[1]-1) & (yy >= 1) & (yy < shape[0]-1)
+                xx, yy = xx[inside], yy[inside]
+                supported = model.measured[yy, xx]
                 if not self.fixed:
                     supported &= model.dates[yy, xx] <= stamp
                 for dy in (-1, 0, 1):
                     for dx in (-1, 0, 1):
                         supported &= occupancy[yy+dy, xx+dx] != 100
-                allowed = np.zeros(len(points), bool)
+                allowed = np.zeros(len(indices), bool)
                 allowed[inside] = supported
                 return allowed
 
             ground_heights = floor[y[rows], x[rows]]
-            owners = extract_current_owners(map_points, measured, predicted, config, lidar[:3, 3], None,
-                                            edge_allowed, ground_heights=ground_heights)
+            owners = extract_current_owners(map_points, measured, predicted, config, lidar[:3, 3],
+                                            edge_allowed=edge_allowed, ground_heights=ground_heights)
             selected = np.flatnonzero(owners >= 0)
             local_points = (map_points[selected]-transform[:3, 3]) @ transform[:3, :3]
             # A detection may disagree with its filtered track position. Keep
@@ -609,7 +623,7 @@ class FlatMapEnvironment:
                 near = cKDTree(map_points[selected[moving[owners]], :2]).query(
                     map_points[remaining, :2], distance_upper_bound=growth)[0]
                 residual = remaining[sparse & np.isfinite(near)]
-                residual = residual[edge_allowed(map_points[residual], ground_heights[residual])]
+                residual = residual[edge_allowed(residual)]
                 transient_hit[y[rows[residual]], x[rows[residual]]] = True
                 obstacle[rows[residual]] = False
                 transient_count = len(residual)
@@ -789,7 +803,9 @@ class FlatMapEnvironment:
         if points.ndim != 2 or points.shape[1] != 3:
             raise ValueError('Expected Nx3 deskewed points')
         finite = np.isfinite(points).all(axis=1)
-        points = points[finite]
+        complete = finite.all()
+        if not complete:
+            points = points[finite]
         explicit_origins = ray_origins is not None
         if explicit_origins:
             ray_origins = np.asarray(ray_origins,np.float32)
@@ -814,7 +830,9 @@ class FlatMapEnvironment:
         if explicit_origins:
             # The input worker interpolates origins in the local odometry
             # frame. Only the endpoints are in the deskewed LiDAR frame.
-            ray_origins = (ray_origins[finite]@transform[:3,:3].T+transform[:3,3]).astype(np.float32)
+            if not complete:
+                ray_origins = ray_origins[finite]
+            ray_origins = (ray_origins@transform[:3,:3].T+transform[:3,3]).astype(np.float32)
         elif self.stamp is not None and scan_duration is not None:
             dt = stamp-self.stamp
             if 0 < scan_duration <= dt*1.25 and dt <= .5:
@@ -853,9 +871,7 @@ class FlatMapEnvironment:
         else:
             old_origin, old = self.previous_view
             dx, dy = np.rint((old_origin-origin)/config['resolution']).astype(int)
-            y, x = np.nonzero(navigation != shift_array(old,dx,dy,-128))
-            bounds = None if not len(x) else [int(x.min()),int(y.min()),int(x.max())+1,int(y.max())+1]
-            changes = dict(cells=len(x),local_bounds_xyxy=bounds)
+            changes = _navigation_changes(navigation, old, dx, dy)
         self.previous_view = origin, navigation
         meta.update(navigation_fusion=self._proof(meta, altitude), navigation_support_status='active',
                     navigation_changes=changes,

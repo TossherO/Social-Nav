@@ -73,10 +73,11 @@ def prepare_single_frame(points, intensity_scale=255.0, zero_intensity=False):
         raise ValueError('No finite input points; not a valid empty-scene observation')
     # Exact ego-square removal used by CodaDataset.get_lidar_with_sweeps.
     keep = np.flatnonzero(finite & ~((np.abs(x) < 1) & (np.abs(y) < 1)))
-    filtered = np.take(points, keep, axis=0)
-    result = np.empty((len(filtered), 5), dtype=np.float32)
-    result[:, :3] = filtered[:, :3]
-    result[:, 3] = 0 if zero_intensity else filtered[:, 3] / intensity_scale
+    # Gather directly into the five training features without an N x 4 copy.
+    result = np.empty((len(keep), 5), dtype=np.float32)
+    for axis in range(3):
+        result[:, axis] = points[:, axis][keep]
+    result[:, 3] = 0 if zero_intensity else intensity[keep] / intensity_scale
     result[:, 4] = 0
     return result
 
@@ -138,7 +139,9 @@ class CausalSweeps:
             relative = np.linalg.solve(transform, past['pose']).astype(np.float32)
             past_points = past['points']
             previous = merged[offset:offset + len(past_points)]
-            previous[:, :3] = past_points[:, :3] @ relative[:3, :3].T + relative[:3, 3]
+            np.matmul(past_points[:, :3], relative[:3, :3].T, out=previous[:, :3])
+            for axis in range(3):
+                previous[:, axis] += relative[axis, 3]
             previous[:, 3] = past_points[:, 3]
             previous[:, 4] = frame.stamp_s - past['stamp_s']
             offset += len(past_points)

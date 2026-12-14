@@ -28,7 +28,7 @@ def model_options(args):
 
 def make_loop(args, session, session_path, *, transient_sink=None):
     close_work = None
-    if args.actions:
+    if getattr(args, 'actions', None):
         from .replay import ActionReplay
         actions = json.loads(Path(args.actions).read_text())
         session.store.event('decision_source', dict(source='explicit_tool_action_fixture', model_calls=0))
@@ -41,16 +41,7 @@ def make_loop(args, session, session_path, *, transient_sink=None):
         transport = SessionTransport(model_name=model_name)
         close_work = transport.close
         def work(payload, observation, spatial_view):
-            current_efforts = efforts
-            phase = payload.get('decision_phase')
-            if phase is None:
-                # Legacy callers can still invoke work directly with a prompt.
-                current = payload['current_state']
-                if not current['requirements_registered']:
-                    phase = 'registration'
-                else:
-                    phase = 'monitor' if payload.get('ride_inputs') else 'execution'
-                _, current_efforts = model_options(args)
+            phase = payload['decision_phase']
             elevator=getattr(session,'elevator',None)
             transition=getattr(elevator,'transition',None)
             ride = payload['current_state'].get('ride') or {}
@@ -63,7 +54,7 @@ def make_loop(args, session, session_path, *, transient_sink=None):
                     transient_sink(dict(value,phase=request_phase))
             return api_work(
                 args.api_config,session_path,payload,observation,spatial_view,cache_mode=args.cache_mode,
-                model_name=model_name,thinking_mode=current_efforts[phase],decision_phase=phase,
+                model_name=model_name,thinking_mode=efforts[phase],decision_phase=phase,
                 transient_sink=active_ride_sink if transient_sink is not None else None,
                 session_transport=transport)
     return AgentLoop(session, work, max_requests=args.max_requests, close_work=close_work)

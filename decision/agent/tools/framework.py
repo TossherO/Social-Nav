@@ -151,20 +151,20 @@ TOOL_SPECS = {
                     'evidence':dict(type='string',minLength=1,maxLength=512,description='简述画面中直接可见的依据。'),
                     'retain_observation':dict(type='boolean',description='当前观察是否值得保留供本次乘梯后续判断参考；乘梯结束后自动清除。')},
                    ['judgment','evidence','retain_observation'])),
-    'record_task': ('登记完整有序任务。顶层只传 goals 数组，每项按 stage 填写目标与约束。登记后按任务单执行。', REGISTRATION_ARGS),
+    'record_task': ('一次登记 1 至 16 个有序阶段。顶层只传 goals 数组，每项必填 goal_id、stage、description。目标写入 target，完成条件写入 conditions。', REGISTRATION_ARGS),
     'lookup_places': ('检索正式标注点和区域，返回身份与几何；目标名称不清楚时使用，不产生新对象。跨楼层任务可指定楼层。',
                       parameters({'name':dict(type='string',description='名称、别名或正式身份；空字符串返回全部登记对象。'),
                                   'floor_id':dict(TEXT,description='可选楼层身份；省略表示当前楼层。')}, ['name'])),
-    'query_map': ('查询静态先验地图的裁剪，可用bounds指定范围；不叠加当前局部占据或人物，不能据此判断当前环境空闲。结果和下一轮图片同源，不移动轮椅或生成候选。',
+    'query_map': ('查看指定范围的静态地图，不含实时障碍或行人。后续新观察沿用该范围，可叠加当前局部图。',
                   parameters({'bounds': dict(type='array',items=dict(type='number'),minItems=4,maxItems=4,
                       description='当前地图米制[xmin,ymin,xmax,ymax]，xmin<xmax且ymin<ymax；省略时取自车附近。裁剪远处不代表那里有当前测量。')})),
-    'check_candidate': ('检查候选停车位置或位姿在静态先验和同源局部占据中的几何条件。只有 [x,y] 时可识别所有朝向都受阻的位置，只有覆盖各朝向车体及安全余量的范围全空闲时才返回 free。undetermined 表示尚未判定。提供 yaw 时检查该朝向下的车体轮廓和安全余量。另传 point_ids 时，逐点估计水平视野，并检查相机至标注点之前的二维静态栅格。遇占据或未知以及终点所在格会单独报告，实际可见性须看 RGB。',
+    'check_candidate': ('比较候选停车位姿。给 [x,y,yaw] 检查该朝向的整车净空。只给 [x,y] 时，free 表示各朝向均空闲，undetermined 表示还需指定朝向。可加 point_ids 估计视野和静态遮挡，实际可见性看 RGB。',
                         parameters({'pose':dict(POSE,minItems=2,description='以 base_link 为参考的地图 [x,y] 或 [x,y,yaw]，单位为米和弧度。'),
                                     'view_id':dict(TEXT,description='原样填写本轮当前空间图提供的短 view_id。'),
                                     'point_ids':dict(type='array',items=TEXT,maxItems=16,description='观察任务中需要估计视野和静态遮挡的标注点 ID，同框对象一起填写，pose 必须含 yaw。普通停车可省略。')}, ['pose','view_id'])),
-    'observe_scene': ('当前 RGB 缺失或需要重新读取时使用。该工具读取现有观察，等新帧用 wait_for_event。',
+    'observe_scene': ('读取现有 RGB。若需要下一帧，用 wait_for_event 等待 observation。',
                       parameters({'with_follow_candidates':dict(type='boolean',description='需要保存人物参考时设为 true，请求当前 RGB 的人物编号。')})),
-    'select_follow_target': ('从本轮带编号的当前 RGB 选人并保存视觉参考。可为后续跟随提前保存。此操作不启动运动。',
+    'select_follow_target': ('用当前 RGB 上的黄色整数 candidate_id 和外观描述保存参考。可提前保存。启动跟随时使用返回的 reference_id。',
                  parameters({'goal_id':dict(TEXT,description='拍摄参考的当前阶段 goal_id。'),
                              'observation_id':dict(TEXT,description='本轮当前 RGB 的 observation_id。'),
                              'candidate_id':dict(type='integer',minimum=0,description='RGB 标注中的人物候选编号。'),
@@ -189,7 +189,7 @@ TOOL_SPECS = {
                                   'reason':dict(TEXT,description='简短说明要保留的可见线索及未来用途，不把过去图像写成当前执行证明。')}, ['observation_id','reason'])),
     'read_keyframe': ('根据当前keyframes索引重读过去RGB；最多两张历史图保留在上下文，裁剪不删除已保存记录。不会取得新观察或刷新源时间。',
                       parameters({'keyframe_id':dict(TEXT,description='本任务当前修订已经保存的keyframe_id，不能使用其他任务、其他修订或未来观察。')}, ['keyframe_id'])),
-    'navigate': ('提交一个停车目标。可在提交观测位姿时一次检查同框标注点。指定首停优先，换点须有相应许可和证据。accepted 表示目标已接收。',
+    'navigate': ('提交单个停车目标。按登记的首停要求选点，换点须有相应许可和证据。',
                  parameters({'goal_id':dict(TEXT,description='当前next_goal_id，必须先登记要求。'),
                              'pose':dict(POSE,minItems=2,description='以 base_link 为参考的地图 [x,y] 或 [x,y,yaw]。区域目标在标注范围内选可停车的位置。匿名指定坐标时使用用户给出的 x、y。'),
                              'point_id':dict(TEXT,description='明确导航到的标注点的正式 place_id。采用该点的标注坐标。'),
@@ -200,13 +200,13 @@ TOOL_SPECS = {
                              'orientation_source': dict(type='string',enum=['user','semantic','autonomous'],
                                 description='仅提供 yaw 时填写，从 selected_goal.allowed_orientation_sources 选择。')},
                             ['goal_id', 'view_id'])),
-    'navigate_route': ('route、sequence 的多点导航，支持仿真、人工驾驶和已授权的自动执行。每次提交一条有序路线，点间路径由导航器规划。需要中途停稳或观察时，将停靠点登记为独立任务阶段。实际导航会检查长末段的末点能否接入二维引导路径。末点是区域内自选坐标且因净距被拒时，在同一区域的空闲内部重选。当前路段持续受阻并撤销停稳后，可从实际位置重新提交保留原终点和剩余地点要求的路线。某点被拒时查看 diagnostics.waypoints。',
+    'navigate_route': ('为 route 或 sequence 提交有序途经点和终点。中途不停，点间路径由导航器规划。被拒时按 diagnostics.waypoints 修正对应点。撤销停稳后重提时保留原终点和未经过的指定地点。',
                        parameters({'goal_id':dict(TEXT,description='当前next_goal_id。'),
                                    'view_id':dict(TEXT,description='当前地图view_id。'),
                                    'orientation_source':dict(type='string',enum=['user','semantic','autonomous'],description='从 selected_goal.allowed_orientation_sources 选终点朝向来源。'),
                                    'waypoints':dict(type='array',minItems=2,maxItems=32,items=XY,description='地图米制 [[x,y],…]，相邻点须不同。sequence 按顺序覆盖尚未实测经过的 checkpoints，每个 any_of 选一项，并在原终点结束。仅要求返回时才将指定的返回位置列为末点。'),
                                    'final_yaw':dict(type='number',description='终点base_link地图yaw弧度；用户没有朝向或视觉要求时可省略。'),
-                                   'waypoint_reason':dict(type='string',minLength=1,maxLength=512,description='不同位置超过三个时说明加点的任务或地图依据。sequence 的阈值为指定检查点数加二。点位仍须通过占据检查。')},
+                                   'waypoint_reason':dict(type='string',minLength=1,maxLength=512,description='不同位置数超过 max(3, 指定检查点数 + 2) 时必填。说明额外途经点的任务或地图依据，点位仍须通过占据检查。')},
                                   ['goal_id','view_id','orientation_source','waypoints'])),
     'check_goal': ('结合当前任务、三图和监控事件判断当前子任务是否完成；提交你的结论和依据。导航或跟随阶段仍须有对应完成和停稳反馈；独立observation阶段须停稳并读取该阶段开始后的RGB。硬性视觉条件必须用当前RGB判断。证据不足选择unknown；completed才可推进。',
                    parameters({'goal_id':dict(TEXT,description='当前未完成子任务的goal_id。'),
@@ -355,6 +355,9 @@ class Reply:
                     raise
                 detail = dict(status='refused', reason='invalid_tool_arguments', tool=function['name'],
                               path=list(getattr(error,'absolute_path',())), detail=str(error).splitlines()[0][:500])
+                if model_schema and function['name']=='record_task':
+                    detail['guidance'] = ('检查 path 指向的字段。顶层只传 goals。每项用 goal_id、stage、description，'
+                                          '地点按 stage 写入 target，完成条件写入 conditions。省略未设置的字段。')
                 return cls(copy.deepcopy(message),None,detail)
         elif not (message.get('content') or '').strip():
             raise ValueError('Empty model reply')

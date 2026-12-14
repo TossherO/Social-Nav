@@ -40,6 +40,7 @@ STAGE_TOOLS = {
     'follow': ('select_follow_target', 'start_local_task'),
     'seating': ('start_local_task',),
     'observation': (),
+    'assisted_passage': (),
     'elevator': ('pause_map_localization',),
 }
 STAGE_SPECIFIC_TOOLS = frozenset(
@@ -107,8 +108,9 @@ class ModelProjection:
         self.navigation_visual_goal = None
         self.default_visual_review = False
         self.visual_priority = None
+        self.waiting_post_stop_rgb = False
         self.registered_seating_table = False
-        self.seating_stage = False
+        self.local_task = None
         self.numbered_people_preview = False
         self.hidden_tools = {}
 
@@ -163,9 +165,14 @@ class ModelProjection:
         adjustment = selected.get('visual_adjustment')
         if requirement.get('goal_id') == self.goal_id:
             self.configure_stage_tools(state, requirement, conditional, adjustment)
+        arrived = completion.get('arrival_stamp_s') is not None
+        if arrived and not conditional and any(key in completion.get('missing', ()) for key in
+                ('current_rgb', 'new_rgb_after_unsatisfied_visual_review')):
+            self.waiting_post_stop_rgb = True
+            self.hidden_tools['complete_subtask'] = 'current_post_stop_rgb_required'
+            self.hidden_tools['record_monitor_review'] = 'current_post_stop_rgb_required'
         if adjustment is None:
             return
-        arrived = completion.get('arrival_stamp_s') is not None
         self.default_visual_review = arrived and not monitor.get('continuous_region_id')
         if self.default_visual_review and self.rgb and requirement.get('goal_id') == self.goal_id:
             priorities = [priority for priority, field in (
@@ -175,7 +182,7 @@ class ModelProjection:
                 self.visual_priority = priorities[0]
         if not arrived and not conditional:
             self.hidden_tools['record_monitor_review'] = 'post_arrival_visual_review_requires_current_stop'
-        elif arrived and not conditional and (self.rgb is None or 'current_rgb' in completion.get('missing', ())):
+        elif arrived and not conditional and self.rgb is None:
             self.hidden_tools['record_monitor_review'] = 'current_post_stop_rgb_required'
         review = adjustment.get('review') or {}
         if arrived or adjustment.get('requires_review'):
@@ -191,8 +198,8 @@ class ModelProjection:
         stage = requirement.get('kind') if stage == 'navigation' else stage
         self.numbered_people_preview = (state.get('can_preview_follow_target', False) or
                                         stage == 'follow' and not follow_supervision_active(state.get('navigation', {})))
-        may_select_early = (state.get('can_preview_follow_target') and self.rgb and
-                            (state['visual_inputs'].get('rgb') or {}).get('has_numbered_people'))
+        numbered = self.rgb and (state['visual_inputs'].get('rgb') or {}).get('has_numbered_people')
+        may_select_early = state.get('can_preview_follow_target') and numbered
         tools = STAGE_TOOLS.get(stage)
         if tools is None:
             if not may_select_early:
@@ -209,8 +216,14 @@ class ModelProjection:
             self.hidden_tools['read_keyframe'] = 'no_saved_keyframes'
         if adjustment is None and not conditional:
             self.hidden_tools['record_monitor_review'] = 'no_current_monitor_review'
+        if stage in ('follow', 'seating'):
+            self.local_task = stage
+        if stage == 'follow':
+            if not numbered:
+                self.hidden_tools['select_follow_target'] = 'numbered_people_preview_unavailable'
+            if not (state.get('follow_reference') or state.get('saved_follow_references')):
+                self.hidden_tools['start_local_task'] = 'agent_confirmed_follow_reference_required'
         if stage == 'seating':
-            self.seating_stage = True
             self.registered_seating_table = bool(requirement.get('table_id'))
             self.hidden_tools['check_candidate'] = 'seating_pose_checked_by_t3'
             start = state.get('seating_start')
@@ -234,6 +247,8 @@ class ModelProjection:
             name = function['name']
             schema = function['parameters']
             hidden = set()
+            if self.waiting_post_stop_rgb and name == 'wait_for_event':
+                function['description'] = '停稳后的图像还不能用于判断。用 event="observation" 等待新一帧 RGB。'
             if self.goal_id and name in CURRENT_GOAL_TOOLS:
                 hidden.add('goal_id')
             if self.view and name in CURRENT_VIEW_TOOLS:
@@ -250,7 +265,11 @@ class ModelProjection:
                 hidden.update(('point_id', 'yaw'))
             if self.visual_priority and name == 'record_monitor_review':
                 hidden.add('visual_priority')
-            if self.seating_stage and name == 'start_local_task':
+            if self.local_task == 'follow' and name == 'start_local_task':
+                hidden.update(('task_type', 'table_id', 'table_roi', 'target_description'))
+                schema['required'].append('reference_id')
+                function['description'] = '启动跟随。只填已选人物的 reference_id，使用本次任务保存的外观重新确认目标。'
+            if self.local_task == 'seating' and name == 'start_local_task':
                 hidden.update(('task_type', 'reference_id'))
                 if self.registered_seating_table:
                     hidden.update(('table_id', 'table_roi'))
@@ -259,6 +278,8 @@ class ModelProjection:
                 schema['properties'].pop(key, None)
             schema['required'] = [key for key in schema['required'] if key not in hidden]
             if name == 'navigate':
+                if self.navigation_visual_goal:
+                    function['description'] += '可用 point_ids 一并检查同框标注点。'
                 if self.initial_pose is not None:
                     function['description'] += '首次可用 {} 采用当前阶段的 initial_pose。'
                 if self.coordinate_point:
@@ -278,8 +299,10 @@ class ModelProjection:
         args = copy.deepcopy(args)
         if self.goal_id and name in CURRENT_GOAL_TOOLS:
             args.setdefault('goal_id', self.goal_id)
-        if self.seating_stage and name == 'start_local_task':
-            args.setdefault('task_type', 'seating')
+        if self.local_task and name == 'start_local_task':
+            args.setdefault('task_type', self.local_task)
+            if self.local_task == 'follow' and 'reference_id' not in args:
+                raise ValueError('start_local_task requires the selected follow reference_id')
         if self.view and name in CURRENT_VIEW_TOOLS:
             args.setdefault('view_id', self.reference('view', self.view))
         if self.visual_priority and name == 'record_monitor_review':

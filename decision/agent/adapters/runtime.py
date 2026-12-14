@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 import numpy as np
 from runtime.export import drain_worker
 from runtime.transport import exchange_request
-from interfaces.runtime import rgb_age_s
+from interfaces.runtime import AGENT_IMAGE_MAX_BYTES, rgb_age_s
 from ..tools.observations import Observation
 
 
@@ -104,9 +104,9 @@ class FollowAgentFrame:
                 result=follow_observation(self.scene,self.pixels,self.association,self.geometry,self.camera_info,
                     image_metadata=self.image_metadata,bound_candidates=self.bound_candidates,
                     reid_observation=self.reid_observation,vlm_observation=self.vlm_observation,fast_png=True)
-                encoded=base64.b64encode(result.image).decode('ascii')
-                if len(encoded)>1500000:
+                if len(result.image) > AGENT_IMAGE_MAX_BYTES:
                     raise ValueError('Agent follow observation exceeds IPC budget')
+                encoded=base64.b64encode(result.image).decode('ascii')
                 self.encoded=(result.record,encoded)
                 if self.metrics is not None:
                     self.metrics.trace('agent_follow_frame_materialized',measurement_stamp_s=self.source['stamp_s'],
@@ -122,6 +122,9 @@ class ObservationWorker:
         self.next_stamp = -float('inf')
         self.identity = None
         self.error = None
+        self.dropped = 0
+        self.last_drop = None
+        self.last_published_stamp_s = None
         self.closed = False
         self.seating=seating
         self.observation_lock=threading.Lock()
@@ -133,7 +136,7 @@ class ObservationWorker:
         identity = [scene.record[k] for k in ('session_id', 'generation', 'frame_id')]
         stamp = scene.record['as_of']
         epoch = self.observation_epoch
-        if self.error or self.closed or self.queue.full() or identity == self.identity and stamp < self.next_stamp:
+        if self.closed or self.queue.full() or identity == self.identity and stamp < self.next_stamp:
             return False
         if (pixels is None or rgb_stamp is None or
                 not 0 <= rgb_age_s(stamp,rgb_stamp,scene.record.get('stamp_ns'),rgb_stamp_ns) <= .15):
@@ -155,29 +158,41 @@ class ObservationWorker:
             if self.seating is not None:self.seating.invalidate_observations(reason)
 
     def _work(self):
-        try:
-            while True:
-                item = self.queue.get()
-                if item is None:
-                    return
-                scene, image, stamp, frame, camera_info, stamp_ns,clock,epoch = item
-                from ..tools.sensors import sensor_context
+        from ..tools.sensors import sensor_context
+        while True:
+            item = self.queue.get()
+            if item is None:
+                return
+            scene, image, stamp, frame, camera_info, stamp_ns,clock,epoch = item
+            try:
                 sensors = sensor_context(self.geometry,camera_info,rgb_shape=image.shape,rgb_frame=frame,rgb_stamp=stamp,rgb_stamp_ns=stamp_ns)
                 observation = Observation.from_scene(scene, geometry=self.geometry, rgb=dict(pixels=image, stamp_s=stamp, stamp_ns=stamp_ns, frame_id=frame,
                     source=dict(kind='runtime_shared_host_rgb_copy', observation_id=scene.record['observation_id'])), sensors=sensors,
-                    include_local_grid=True)
+                    include_local_grid=True, fast_png=True)
+                if len(observation.image) > AGENT_IMAGE_MAX_BYTES:
+                    self._drop('image_exceeds_ipc_budget')
+                    continue
                 with self.observation_lock:
                     if epoch!=self.observation_epoch:continue
                     if self.seating is not None:
                         self.seating.observe(scene,observation,clock)
                     self.publish(observation.record, observation.image)
-        except Exception as error:
-            self.error = type(error).__name__
+                    self.last_published_stamp_s = scene.record['as_of']
+                    self.error = None
+            except Exception as error:
+                self._drop(type(error).__name__)
+
+    def _drop(self, reason):
+        self.error = self.last_drop = reason
+        self.dropped += 1
+        if self.metrics is not None:
+            self.metrics.event('agent_observation_dropped_' + reason)
 
     def close(self):
         self.closed = True
         drain_worker(self.thread, self.queue, timeout=3.)
-        return dict(error=self.error)
+        return dict(error=self.error, dropped=self.dropped, last_drop=self.last_drop,
+                    last_published_stamp_s=self.last_published_stamp_s)
 
 
 SEATING_COMMANDS = frozenset(('agent_seating_select', 'agent_seating_cancel', 'agent_seating_recheck'))
@@ -188,6 +203,7 @@ class RuntimeClient:
     state_scope = 'shadow_recommendation_not_execution'
     def __init__(self, path):
         self.path = Path(path)
+        self._last_observation = None
 
     def exchange(self, kind, value):
         if kind not in SEATING_COMMANDS and kind not in ('agent_state', 'goal', 'cancel','follow_start','follow_finish','follow_cancel','follow_lost'):
@@ -203,13 +219,24 @@ class RuntimeClient:
             raise ValueError('Agent client only supports a nonexecuting shadow runtime')
         return result
 
-    def snapshot(self, *, with_image=False, follow_call_id=None, with_follow_candidates=False):
+    def snapshot(self, *, with_image=False, follow_call_id=None, with_follow_candidates=False, warm_follow=False):
         value=dict(with_image=with_image)
+        cached = self._last_observation
+        if not with_image and cached and cached.get('input_fingerprint'):
+            value['known_observation'] = cached['input_fingerprint']
+        if warm_follow:value['warm_follow']=True
         if follow_call_id is not None:value['follow_call_id']=follow_call_id
         if with_follow_candidates:value['with_follow_candidates']=True
         result = self.exchange('agent_state', value)
         if result.get('scope') != self.state_scope:
             raise ValueError('Unexpected runtime scope')
+        if 'unchanged_observation' in result:
+            if ('known_observation' not in value or result.pop('unchanged_observation') != value['known_observation']
+                    or result.get('observation') is not None):
+                raise ValueError('Unexpected Agent observation reuse')
+            result['observation'] = copy.deepcopy(cached)
+        else:
+            self._last_observation = copy.deepcopy(result.get('observation'))
         return result
 
     def save_follow_reference(self, reference):

@@ -5,7 +5,7 @@ import io
 import math
 
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image
 
 from perception.environment.context import fingerprint
 from interfaces.runtime import rgb_age_s
@@ -115,25 +115,6 @@ def verify_candidates(value, observation):
             value['rgb_pixel_sha256'] != r['rgb']['pixel_sha256']):
         raise ValueError('Follow candidates do not belong to this RGB and scene')
     return value
-
-
-def annotated(observation):
-    observation.verify()
-    value = verify_candidates(observation.record['follow_candidates'], observation)
-    if value.get('mode')=='raw_rgb':
-        return observation.image
-    with Image.open(io.BytesIO(observation.image)) as raw:
-        image = raw.convert('RGB')
-    draw = ImageDraw.Draw(image)
-    from ..scene_inputs import font
-    label_font = font(max(16, round(image.width*.025)))
-    for item in value['candidates']:
-        draw.rectangle(item['box'], outline='cyan', width=3)
-        x, y = item['box'][:2]
-        draw.text((x+2, max(0,y-22)), str(item['id']), font=label_font, fill='yellow', stroke_width=2, stroke_fill='black')
-    out = io.BytesIO()
-    image.save(out, format='PNG')
-    return out.getvalue()
 
 
 def reference(observation, candidate_id, description, *, task_id, revision, goal_id):

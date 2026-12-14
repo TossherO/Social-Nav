@@ -37,14 +37,13 @@ def cleanup_goal(navigation, skill, *, timeout_s=2.):
 
 
 def run(args):
-    if not args.actions:
-        model_options(args)
+    model_options(args)
     if args.duration <= 0:
         raise ValueError('Positive duration required')
     catalog = Catalog.load(args.catalog, condition=args.map_condition)
     catalogs = configs = None
     if getattr(args,'cross_floor',False):
-        if args.actions or catalog.value['floor_id']!='floor2':
+        if catalog.value['floor_id']!='floor2':
             raise ValueError('该自主跨楼层流程从二楼开始，并需要启用模型')
         from .floor_handoff import observation_owner, source_execution_options
         from .manual import floor_catalogs_for_manual
@@ -154,10 +153,9 @@ def run(args):
         result = dict(scope='live_localization_based', task=session.state, exit_reason=actor.exit_reason,
                       decision_turns=actor.requests, physical_acceptance=False,
                       arrival_evidence='localization_estimate_not_independent_chassis_acceptance',cleanup=cleanup)
-        if not args.actions:
-            budget = shared_budget()
-            result['api_budget'] = budget.summary()
-            budget.close()
+        budget = shared_budget()
+        result['api_budget'] = budget.summary()
+        budget.close()
         (output/'summary.json').write_text(json.dumps(result, ensure_ascii=False, indent=2)+'\n')
         emit(dict(scope=result['scope'], status=session.state['status'], exit_reason=actor.exit_reason,
                   physical_acceptance=False))

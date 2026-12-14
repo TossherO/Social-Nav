@@ -11,7 +11,7 @@ import numpy as np
 
 from decision.vlm.project_config import load_config as load_vlm_config
 from decision.vlm.t3 import table_keepout_circle
-from decision.vlm.t3.direct import MAX_HISTORY, T3_DECISION_TIMEOUT_S, prepare_direct, request_direct
+from decision.vlm.t3.direct import MAX_HISTORY, T3_DECISION_TIMEOUT_S, RequestSignal, prepare_direct, request_direct
 from decision.vlm.t3.geometry import round_clearance, validate_round_table
 from navigation.control.tracking import load_config as load_tracking_config
 from navigation.planning.footprint import footprint_status, swept_check, wrap
@@ -60,6 +60,7 @@ class SeatingWorker:
         self.stopped = None
         self.lock = threading.Lock()
         self.thread = None
+        self.signal = None
         self.result = None
         self.proposal = None
         self.closed = False
@@ -145,6 +146,8 @@ class SeatingWorker:
             self._discard('seating_selection_timeout')
 
     def _discard(self, reason, *, status='unavailable'):
+        if self.signal is not None:
+            self.signal.cancel()
         self.epoch += 1
         self.proposal = None
         self.deadline = None
@@ -237,7 +240,8 @@ class SeatingWorker:
             self.deadline = time.monotonic() + T3_DECISION_TIMEOUT_S
             self.result = dict(status='selecting', **{k: value[k] for k in
                                ('selection_id', 'task_binding', 'observation_binding')})
-            args = (copy.deepcopy(value), copy.deepcopy(event), frame, binding, since, self.epoch, tuple(self.keyframes))
+            self.signal = RequestSignal()
+            args = (copy.deepcopy(value), copy.deepcopy(event), frame, binding, since, self.epoch, tuple(self.keyframes), self.signal)
             self.thread = threading.Thread(target=self._run, args=args, name='seating-t3', daemon=True)
             self.thread.start()
         return dict(accepted=True, selection_id=value['selection_id'], task_binding=value['task_binding'],
@@ -249,6 +253,10 @@ class SeatingWorker:
                 return dict(accepted=False, error='seating_selection_not_active',
                             executable=False, execution_feedback=False)
             self._discard('seating_selection_cancelled', status='cancelled')
+            worker = self.thread
+        # Let the awakened selection retire outside the lock. Never join the HTTP thread here.
+        if worker is not None:
+            worker.join(timeout=.05)
         return dict(accepted=True, selection_id=selection_id, executable=False, execution_feedback=False)
 
     @staticmethod
@@ -299,7 +307,7 @@ class SeatingWorker:
             keyframe['directory'] = folder.name
         return keyframe
 
-    def _run(self, value, event, frame, binding, since, epoch, history):
+    def _run(self, value, event, frame, binding, since, epoch, history, signal):
         scene, observation, _ = frame
         result = dict(sequence=1, **{k: value[k] for k in ('selection_id', 'task_binding', 'observation_binding')})
         proposal = None
@@ -343,7 +351,7 @@ class SeatingWorker:
                           source_observation_binding=prepared.source['observation_binding'],
                           request_binding=request_binding, local_identity=binding[0],
                           clock_domain=binding[1], map_binding=binding[2])
-            response = request_direct(prepared, timeout_s=timeout_s)
+            response = request_direct(prepared, timeout_s=timeout_s, signal=signal)
             result.update(raw_response=response.get('raw_content'), raw_output=response.get('raw_output'),
                           timing=response.get('timing'), usage=response.get('usage'), cache=response.get('cache'),
                           requested_model=response.get('requested_model'), server_model=response.get('server_model'),

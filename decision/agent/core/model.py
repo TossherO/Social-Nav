@@ -9,13 +9,14 @@ import math
 import hashlib
 from contextlib import closing, contextmanager
 from email.utils import parsedate_to_datetime
+from functools import lru_cache
 from threading import Lock, Timer
 import httpx
 from httpx._utils import get_environment_proxies
 import jsonschema
 from .. import ROOT
 from .store import Store, encode, shared_budget
-from .media import image_part, png_part
+from .media import image_part, reference_url
 from .async_model import request_cancelled, request_timing
 from .context import project_dialogue, view_context, visual_inputs
 from .model_projection import ModelProjection
@@ -120,6 +121,7 @@ class SessionTransport:
         self._client = None
         self._in_use = False
         self._closed = False
+        self.reference_url = lru_cache(maxsize=6)(reference_url)
 
     @contextmanager
     def client(self):
@@ -145,6 +147,7 @@ class SessionTransport:
     def close(self):
         with self._lock:
             self._closed = True
+            self.reference_url.cache_clear()
             if self._client is not None and not self._in_use:
                 self._client.close()
                 self._client = None
@@ -515,6 +518,11 @@ class Model:
         system = (ROOT/'decision/agent/configs'/prompt).read_text().strip()
         reference = payload.get('reference_map')
         messages = project_dialogue(payload['messages'],reference)
+        encode_reference = self.session_transport.reference_url if self.session_transport else reference_url
+
+        def historical_image(data, size, encoding):
+            return dict(type='image_url', image_url=dict(url=encode_reference(data, size, encoding)))
+
         state = copy.deepcopy(payload['current_state'])
         ride_inputs=payload.get('ride_inputs')
         phase=(state.get('ride') or {}).get('status') if ride_inputs else None
@@ -546,20 +554,18 @@ class Model:
                             image_part(data,1024,encoding)])
         if follow_image is not None:
             content.extend([dict(type='text',text='历史目标参考裁剪，仅用于与当前候选比较，不代表当前可见。'),
-                            image_part(crop,512,'PNG')])
+                            historical_image(crop,512,'PNG')])
         if observation is not None:
             observation.verify()
-            rgb = observation.image
-            if observation.record.get('follow_candidates') is not None:
-                from decision.vlm.t2.target import annotated
-                rgb = annotated(observation)
-                if observation.record['follow_candidates'].get('mode')=='raw_rgb':
+            people = observation.record.get('follow_candidates')
+            if people is not None:
+                if people.get('mode')=='raw_rgb':
                     content.append(dict(type='text',text='当前 RGB 为原图，持续跟随期间未进行二维人物检测或关联。'))
                 else:
                     content.append(dict(type='text',text='当前 RGB 中的黄色数字是本帧人物候选编号。'))
             content += [dict(type='text',text=encode(observation_context(messages,
                 'current_rgb_observation','observation',observation.prompt()))),
-                image_part(rgb,768,'JPEG')]
+                image_part(observation.image,768,'JPEG',follow_candidates=people)]
         if spatial_view is not None:
             spatial_view.verify()
             content.append(dict(type='text',text=encode(observation_context(messages,
@@ -570,6 +576,8 @@ class Model:
         keyframes = payload.get('keyframes',{})
         remaining = set(keyframes)
         for message in reversed(messages):
+            if not remaining:
+                break
             if message.get('role')!='user' or not isinstance(message.get('content'),str):
                 continue
             try:
@@ -589,15 +597,15 @@ class Model:
                     if (hashlib.sha256(data).hexdigest()!=record['image_sha256'] or
                             fingerprint({k:v for k,v in record.items() if k!='record_fingerprint'})!=record['record_fingerprint']):
                         raise ValueError('Historical keyframe changed before request')
-                    message['content'] = [dict(type='text',text=message['content']),image_part(data,768,'JPEG')]
+                    message['content'] = [dict(type='text',text=message['content']),historical_image(data,768,'JPEG')]
                     remaining.remove(identity)
         if remaining:
             raise ValueError('Historical image has no corresponding retained dialogue message')
         if reference is not None:
-            reference.verify()
+            # project_dialogue verified this exact reference before using its annotations.
             messages.insert(0,dict(role='user',content=[
                 dict(type='text',text=encode(dict(source='static_reference_map',reference=reference.record))),
-                png_part(reference.image),dict(type='text',text='固定地图和全部固定标注；动态起点、实测轨迹与当前自车在本轮状态中。')]))
+                historical_image(reference.image,None,'PNG'),dict(type='text',text='固定地图和全部固定标注；动态起点、实测轨迹与当前自车在本轮状态中。')]))
         messages.append(dict(role='user',content=content))
         projection=ModelProjection(payload.get('model_reference_names'))
         projection.allow(state)

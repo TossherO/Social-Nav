@@ -28,8 +28,12 @@ class DecisionBuffer:
         self.max_frames=max_frames;self.active=None;self.dropped=0
         self.association_history=deque(maxlen=max_frames)
 
+    def _release(self, entry, reader):
+        if entry['buffer'] is not None:
+            self.pool.release(entry['buffer'], reader)
+
     def _clear(self):
-        while self.frames:self.pool.release(self.frames.popleft()['buffer'],'history')
+        while self.frames:self._release(self.frames.popleft(), 'history')
         self.association_history.clear()
 
     def reset(self):
@@ -37,7 +41,8 @@ class DecisionBuffer:
         with self.lock:
             self._clear();self.scope=None
 
-    def push(self,people,arrays,association,*,scene=None,image_metadata=None,keep_association_history=False):
+    def push(self,people,arrays,association,*,scene=None,image_metadata=None,keep_association_history=False,
+             latest_only=False):
         with self.lock:
             scope=local_scope(people);stamp=people['stamp_s']
             if not math.isfinite(stamp):raise ValueError('Finite decision observation time required')
@@ -47,6 +52,9 @@ class DecisionBuffer:
             if self.scope!=scope or not valid_pose or (latest and stamp_ns<=latest[-1]['stamp_ns']):
                 self._clear();self.scope=scope
             if not valid_pose:return False
+            # A consumer lease remains valid even when its history slot is retired.
+            while self.frames and (latest_only or stamp-self.frames[0]['people']['stamp_s']>HISTORY_S+1.15):
+                self._release(self.frames.popleft(), 'history')
             if keep_association_history:
                 while (self.association_history and
                         stamp-self.association_history[0]['result']['stamp_s']>HISTORY_S+1.15):
@@ -59,18 +67,23 @@ class DecisionBuffer:
                 # history only. Never copy its RGB or point cloud into T2.
                 if scene is None:return False
             if 'raw' not in arrays:return False
-            while self.frames and (stamp-self.frames[0]['people']['stamp_s']>HISTORY_S+1.15 or len(self.frames)>=self.max_frames):
-                self.pool.release(self.frames.popleft()['buffer'],'history')
-            values={k:arrays[k] for k in ('raw','rgb') if k in arrays}
-            try:ref=self.pool.publish(values,readers=['history'])
-            except BufferFull:self.dropped+=1;return False
-            if self.metrics:self.metrics.transfer('host_copy',sum(a.nbytes for a in values.values()),'decision_observation_history')
             record=None if scene is None else scene.record
             if record is not None and (abs(record['as_of']-stamp)>1e-6 or
                     (record.get('stamp_ns') is not None and people.get('stamp_ns') is not None and record['stamp_ns']!=stamp_ns) or
                     record['clock_domain']!=people['clock_domain'] or
                     record.get('people',{}).get('data',{}).get('input_fingerprint')!=people['input_fingerprint']):
-                self.pool.release(ref,'history');raise ValueError('Decision scene is not this people observation')
+                raise ValueError('Decision scene is not this people observation')
+            while len(self.frames)>=self.max_frames:
+                self._release(self.frames.popleft(), 'history')
+            # Until RGB arrives, a single-frame request needs only the source
+            # metadata for camera lookup. Only three-frame BEV uses the scan.
+            keys=('rgb',) if latest_only else ('raw','rgb')
+            values={k:arrays[k] for k in keys if k in arrays}
+            ref=None
+            if values:
+                try:ref=self.pool.publish(values,readers=['history'])
+                except BufferFull:self.dropped+=1;return False
+                if self.metrics:self.metrics.transfer('host_copy',sum(a.nbytes for a in values.values()),'decision_observation_history')
             ident=f"{people['session_id']}:{people['generation']}:{people['observation_id']}"
             self.frames.append(dict(id=ident,stamp_ns=stamp_ns,people=copy.deepcopy(people),association=copy.deepcopy(association),
                 image_metadata=copy.deepcopy(image_metadata),scene=copy.deepcopy(record),buffer=ref))
@@ -83,7 +96,7 @@ class DecisionBuffer:
             if latest_only:
                 token=uuid.uuid4().hex
                 entry=self.frames[-1]
-                self.pool.retain(entry['buffer'],token)
+                if entry['buffer'] is not None:self.pool.retain(entry['buffer'],token)
                 self.active=token
                 return dict(token=token,entries=(entry,),association_history=tuple(self.association_history))
             end=self.frames[-1]['stamp_ns'];selected=[]
@@ -91,10 +104,12 @@ class DecisionBuffer:
                 past=[e for e in self.frames if e['stamp_ns']<=end+delta]
                 if not past or end+delta-past[-1]['stamp_ns']>150_000_000:return None
                 entry=past[-1]
+                arrays = dict(entry['buffer'].arrays) if entry['buffer'] is not None else {}
+                if 'raw' not in arrays:return None
                 image=(entry['association'].get('image_input') or {}) if entry['association'] is not None else (entry['image_metadata'] or {})
                 rgb_ns=image.get('rgb_stamp_ns')
                 if entry['association'] is not None or self.camera_lookup is None:
-                    if ('rgb' not in dict(entry['buffer'].arrays) or type(rgb_ns) is not int or
+                    if ('rgb' not in arrays or type(rgb_ns) is not int or
                             not 0<=entry['stamp_ns']-rgb_ns<=150_000_000):return None
                 if entry['association'] is not None and not image.get('raw_rgb_sha256'):return None
                 selected.append(entry)
@@ -111,7 +126,8 @@ class DecisionBuffer:
         if entry['association'] is not None:
             return entry
         meta = entry['image_metadata'] or {}
-        rgb = dict(entry['buffer'].arrays).get('rgb')
+        ref = entry['buffer']
+        rgb = dict(ref.arrays).get('rgb') if ref is not None else None
         rgb_ns = meta.get('rgb_stamp_ns')
         stamp = entry['stamp_ns']
         age = stamp - rgb_ns if rgb is not None and type(rgb_ns) is int else None
@@ -123,10 +139,10 @@ class DecisionBuffer:
         pair = None if bound_rgb else self.camera_lookup(stamp)
         if pair is not None:
             pixels, metadata = pair
-            raw = self.reader.arrays(entry['buffer'])['raw']
+            values = self.reader.arrays(ref) if ref is not None else {}
             try:
                 with self.lock:
-                    ref = self.pool.publish(dict(raw=raw, rgb=pixels), readers=[token])
+                    ref = self.pool.publish(dict(values, rgb=pixels), readers=[token])
                 return dict(entry, buffer=ref, image_metadata=metadata)
             except BufferFull:
                 pass
@@ -148,12 +164,14 @@ class DecisionBuffer:
                     if entries[i] is not original[i]:
                         extra.append(entries[i]['buffer'])
                 lease['entries']=tuple(entries)
+            if lease['entries'][-1]['buffer'] is None:
+                raise ValueError('T2 camera observation unavailable')
             yield self.reader.arrays
         finally:
             with self.lock:
                 lease['entries']=original
                 for ref in extra:self.pool.release(ref,lease['token'])
-                for entry in original:self.pool.release(entry['buffer'],lease['token'])
+                for entry in original:self._release(entry,lease['token'])
                 self.active=None
 
     def close(self):

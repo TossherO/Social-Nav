@@ -73,85 +73,123 @@ class FollowCameraHistory:
 class CameraPairServer:
     """Only the T2 consumer can wait. The sensor callback just records references."""
     def __init__(self, sock, history, slot_bytes):
-        self.wire = Connection(sock)
+        self.control = Connection(sock)
+        self.active = None
+        self.closed = False
         self.history = history
         self.pool = SharedArrayPool(1, slot_bytes)
         self.thread = threading.Thread(target=self._serve, name='t2-camera-pairs', daemon=True)
         self.thread.start()
 
     def _serve(self):
+        # Only descriptors travel on the persistent channel. A partial reply
+        # on an abandoned session cannot be consumed by the next one.
+        try:
+            while not self.closed:
+                with socket.socket(fileno=self.control.recv_fd()) as sock:
+                    self.active = sock
+                    try:
+                        if not self.closed:
+                            self._session(Connection(sock))
+                    except (EOFError, OSError, ValueError):
+                        pass
+                    finally:
+                        self.active = None
+        except (EOFError, OSError, ValueError):
+            pass
+        finally:
+            self.pool.close()
+            self.control.close()
+
+    def _session(self, wire):
         ref = None
         try:
-            self.wire.send_fd(self.pool.fd)
-            self.wire.send(dict(owner=self.pool.owner, slots=1, slot_bytes=self.pool.slot_bytes))
+            wire.send_fd(self.pool.fd)
+            wire.send(dict(owner=self.pool.owner, slots=1, slot_bytes=self.pool.slot_bytes))
             while True:
-                stamp = self.wire.recv()
+                stamp = wire.recv()
                 if ref is not None:
                     self.pool.release(ref, 't2')
                     ref = None
                 pair = self.history.pair(stamp)
                 if pair is None:
-                    self.wire.send(None)
+                    wire.send(None)
                     continue
                 image, info = pair
                 try:
                     ref = self.pool.publish(dict(rgb=rgb_array(image)), readers=['t2'])
                 except (ValueError, BufferFull):
-                    self.wire.send(None)
+                    wire.send(None)
                     continue
-                self.wire.send(dict(
+                wire.send(dict(
                     scan_stamp_ns=stamp, buffer=frame_wire(ref),
                     rgb_stamp_ns=image.header.stamp.to_nsec(), rgb_frame=image.header.frame_id,
                     camera_info=dict(stamp_ns=info.header.stamp.to_nsec(), frame_id=info.header.frame_id,
                                      width=info.width, height=info.height, K=list(info.K), D=list(info.D),
                                      distortion_model=info.distortion_model)))
-        except (EOFError, OSError):
-            pass
         finally:
             if ref is not None:
                 self.pool.release(ref, 't2')
-            self.pool.close()
-            self.wire.close()
 
     def close(self):
-        try:
-            self.wire.socket.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
+        self.closed = True
+        for sock in (self.control.socket, self.active):
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
         self.thread.join()
 
 
 class CameraPairClient:
     def __init__(self, sock):
         sock.settimeout(1.)
-        self.wire = Connection(sock)
+        self.control = Connection(sock)
+        self.wire = None
         self.reader = None
         self.closed = False
         self.error = None
+        self.failures = 0
 
     def lookup(self, stamp):
         if self.closed:
             return None
         try:
             if self.reader is None:
+                local, peer = socket.socketpair()
+                self.wire = Connection(local)
+                with peer:
+                    local.settimeout(self.control.socket.gettimeout())
+                    self.control.send_fd(peer.fileno())
                 self.reader = self.wire.recv_array_reader()
             self.wire.send(stamp)
             reply = self.wire.recv()
             if reply is None:
+                self.error = None
                 return None
             if reply.pop('scan_stamp_ns') != stamp or not 0 <= stamp - reply['rgb_stamp_ns'] <= PAIR_AGE_NS:
                 raise ValueError('T2 camera pair does not match requested scan')
             ref = frame_ref(reply.pop('buffer'))
             # The next request releases the producer's slot.
-            return self.reader.arrays(ref)['rgb'].copy(), reply
+            pixels = self.reader.arrays(ref, detached=True)['rgb']
+            self.error = None
+            return pixels, reply
         except (EOFError, OSError, ValueError) as error:
             self.error = type(error).__name__
-            self.close()
+            self.failures += 1
+            self._disconnect()
             return None
 
-    def close(self):
-        self.closed = True
+    def _disconnect(self):
         if self.reader is not None:
             self.reader.close()
             self.reader = None
-        self.wire.close()
+        if self.wire is not None:
+            self.wire.close()
+            self.wire = None
+
+    def close(self):
+        self.closed = True
+        self._disconnect()
+        self.control.close()
