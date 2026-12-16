@@ -115,7 +115,8 @@ class CollisionTests(unittest.TestCase):
             yield grid(cells),path
 
     def compare(self,backend):
-        checker=SweepChecker(backend);self.addCleanup(checker.close)
+        checker=SweepChecker(backend, library=str(CUDA_COLLISION_LIBRARY) if backend=='cuda' else None)
+        self.addCleanup(checker.close)
         for snapshot,path in self.scenarios():
             expected=swept_check(snapshot,self.geometry,path,.05,2000,prefix=False)
             actual=checker.check(snapshot,self.geometry,path,.05,2000,binding=layer_binding(snapshot))

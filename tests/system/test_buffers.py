@@ -7,7 +7,7 @@ import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import numpy as np
 
@@ -16,12 +16,11 @@ from navigation.control.dwa import DwaController
 from navigation.planning.continuity import reference_envelope
 from navigation.planning.planner import Planner
 from navigation.planning.rollout import segments
-from perception.environment.layers import GridSnapshot, load_config
-from perception.environment.navigation import safety_capsule
+from perception.environment.layers import load_config
 from perception.environment.scene import SceneInputs, assemble_scene
 from perception.environment.shared_scene import ScenePool, read_safety_scene, read_scene
 from runtime.environment import LatestMapWorker
-from runtime.export import materialize_scene
+from runtime.export import SceneExporter
 from runtime.metrics import Metrics
 
 from tests.fixtures import CUDA_COLLISION_LIBRARY
@@ -198,24 +197,48 @@ class DeviceBoundaryTests(unittest.TestCase):
         self.assertNotIn('h2d:dwa_groups',metrics.summary()['transfer_bytes'])
         self.assertGreater(metrics.summary()['transfer_bytes']['d2h:dwa_candidate_summaries'],0)
 
-    def test_flat_map_device_upload_and_explicit_partial_export(self):
+    def test_flat_map_upload_only_copies_control_layers_and_obeys_cuda_streams(self):
         import torch
         if not torch.cuda.is_available():self.skipTest('CUDA unavailable')
         from perception.environment.device import DeviceGridSnapshot
 
         host=mapped_scan(surveyed_asset(),points=[[2.2,2.35,-.2]])
-        device=DeviceGridSnapshot.seal(host.metadata,{k:torch.tensor(host.layers[k],device='cuda')
-            for k in ('occupancy','current_obstacle_hits')})
         metrics=Metrics()
-        partial=device.materialize(consumer='safety',fields=['occupancy','current_obstacle_hits'],metrics=metrics)
-        self.assertEqual(set(partial.layers),{'occupancy','current_obstacle_hits'})
-        for name, values in partial.layers.items():
-            np.testing.assert_array_equal(values,host.layers[name])
-        self.assertNotIn('d2h:environment_host_layers',metrics.summary()['transfer_bytes'])
-        self.assertFalse(partial.layers['occupancy'].flags.writeable)
+        with torch.cuda.stream(torch.cuda.Stream()):
+            device=DeviceGridSnapshot.upload(host,'cuda',metrics)
+        layers=device.consume()
+        self.assertEqual(set(layers),{'occupancy','navigation_occupancy'})
+        for name, values in layers.items():
+            np.testing.assert_array_equal(values.cpu().numpy(),host.layers[name])
+            self.assertFalse(host.layers[name].flags.writeable)
+        self.assertEqual(metrics.summary()['transfer_bytes']['h2d:flat_navigation_dwa'],
+                         sum(host.layers[name].nbytes for name in layers))
 
 
 class BufferTests(unittest.TestCase):
+    def test_timeout_matches_late_gc_record_and_releases_callback(self):
+        import gc
+        from runtime.timing_report import map_and_goal_timings
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'timing.jsonl'
+            metrics = Metrics(trace_path=path)
+            metrics.watch_gc()
+            try:
+                with patch('runtime.metrics.SLOW_SECONDS', 0):
+                    gc.collect(0)
+            finally:
+                metrics.write_trace()
+            self.assertNotIn(metrics._on_gc, gc.callbacks)
+            event = json.loads(path.read_text().splitlines()[0])
+            self.assertEqual(event['stage'], 'gc')
+            row = dict(event='control_cycle', sequence_id=1, now=2., controller_wall_ms=90.,
+                       proposal_reason='certification_time_budget_exceeded',
+                       controller_started_mono=event['started_mono']-.01,
+                       controller_ended_mono=event['ended_mono']+.01)
+            report = map_and_goal_timings([row, event])
+            match = report['certification_timeouts'][0]['overlapping_slow_stages']
+            self.assertAlmostEqual(match[0]['overlap_ms'], event['wall_ms'])
+
     def test_timing_stream_and_repeated_maps(self):
         from runtime.timing_report import map_and_goal_timings
         with tempfile.TemporaryDirectory() as root:
@@ -232,10 +255,18 @@ class BufferTests(unittest.TestCase):
             self.assertEqual(metrics.summary()['stages_ms']['step']['total_samples'], 520)
             self.assertEqual(metrics.summary()['stages_ms']['step']['samples'], 2)
         report = map_and_goal_timings([
+            dict(event='t2_yolo_warmup_start', monotonic_s=1.),
+            dict(event='control_cycle', now=2., measurement_stamp_s=1., scene_binding='a', goal_key=None),
+            dict(event='t2_yolo_warmup_done', monotonic_s=2.5),
+            dict(event='control_cycle', now=3., measurement_stamp_s=2.875, scene_binding='b',
+                 goal_key=['task', 'follow', 1], reference_epoch=0, goal_checked_mono=3.),
             dict(event='t2_reid_stable_skipped'),
             dict(event='t2_reid_done', elapsed_s=.012),
             dict(event='t2_result_applied', accepted=True, measurement_stamp_s=2., apply_stamp_s=2.25)])
         self.assertEqual(report['t2_reid_stable_skipped'], 1)
+        self.assertEqual(report['t2_warmup_ms'], 1500.)
+        self.assertEqual(report['control_map_age_with_goal_ms']['maximum'], 125.)
+        self.assertEqual(report['control_map_age_ms']['maximum'], 1000.)
         self.assertEqual(report['t2_reid_worker_ms']['p50'], 12.)
         self.assertEqual(report['t2_accepted_source_age_ms']['p50'], 250.)
 
@@ -480,41 +511,35 @@ class LatestMapTests(unittest.TestCase):
 
 
 class SceneExportTests(unittest.TestCase):
-    def fixture(self):
+    def test_export_keeps_one_complete_host_scene_with_original_evidence(self):
         config = dict(load_config(), window_m=6.)
         asset = surveyed_asset()
-        fused = mapped_scan(asset, config=config, position=(3.,3.,0.), points=[[1.25,.85,-.2]])
-        host = safety_capsule(fused, extra_fields=('last_observed','coverage','ground_support','current_obstacle_hits'))
+        grid = mapped_scan(asset, config=config, position=(3.,3.,0.), points=[[1.25,.85,-.2]])
         people = dict(person(), localization_binding=dict(session_id='test', generation=0, frame_id='odom'))
-        scene = assemble_scene(host, clock_domain='synthetic', settings=config['scene'],
+        scene = assemble_scene(grid, clock_domain='synthetic', settings=config['scene'],
                                stamp_ns=10000000000, people=people)
-        missing = {name: array for name, array in fused.layers.items() if name not in host.layers}
-        device = SimpleNamespace(metadata=dict(fused.metadata), owner='source',
-            _layers=dict.fromkeys(fused.layers, SimpleNamespace(device='cuda:0')),
-            materialize=Mock(return_value=GridSnapshot(fused.metadata, missing)))
-        return scene, device, asset, config['scene'], list(missing)
-
-    def assert_source_evidence(self, archived, scene, asset):
-        self.assertEqual(archived.record['stamp_ns'], 10000000000)
-        for field in ('as_of', 'clock_domain', 'observation_id', 'people', 'prior'):
-            self.assertEqual(archived.record[field], scene.record[field])
-        np.testing.assert_array_equal(archived.geometry.layers['current_obstacle_hits'],
-                                      scene.geometry.layers['current_obstacle_hits'])
-        np.testing.assert_array_equal(archived.geometry.layers['navigation_source_stamp'],
-                                      scene.geometry.layers['navigation_source_stamp'])
+        image = rgb()
+        with tempfile.TemporaryDirectory() as directory:
+            exporter = SceneExporter(directory, config['scene'])
+            try:
+                self.assertTrue(exporter.submit(scene, name='frame', rgb=image))
+            finally:
+                report = exporter.close()
+            self.assertEqual(report['written'], 1)
+            archived = SceneInputs.load(Path(directory)/'frame')
+        self.assertEqual(archived.record, scene.with_rgb(image, config['scene']).record)
+        self.assertEqual(archived.geometry.layers.keys(), grid.layers.keys())
+        for name, values in archived.geometry.layers.items():
+            np.testing.assert_array_equal(values, grid.layers[name])
+            self.assertFalse(values.flags.writeable)
+        self.assertIsNone(scene.rgb)
+        np.testing.assert_array_equal(archived.rgb, image['pixels'])
         self.assertEqual(archived.verify_navigation(asset=asset,check_asset=True).layers['occupancy'][8,12],100)
-        self.assertIn('ground_z', archived.geometry.layers)
-        self.assertTrue(all(not value.flags.writeable for value in archived.geometry.layers.values()))
 
-    def test_final_review_keeps_bound_layers_and_refuses_a_different_frame(self):
-        scene, device, asset, settings, missing = self.fixture()
-        scene = scene.with_rgb(rgb(), settings)
-        final = materialize_scene(device, scene, consumer='final_review').verify()
-        device.materialize.assert_called_once_with(consumer='final_review', fields=missing, metrics=None)
-        self.assertIs(final.rgb, scene.rgb)
-        self.assert_source_evidence(final, scene, asset)
-        self.assertIs(materialize_scene(device, final, consumer='final_review'), final)
-        device.metadata['stamp_s'] = 10.1
-        with self.assertRaisesRegex(ValueError, 'Scene export/device observation mismatch'):
-            materialize_scene(device, scene, consumer='final_review')
-        self.assertEqual(device.materialize.call_count, 1)
+    def test_control_refuses_mismatched_host_and_device_grids_before_publication(self):
+        from runtime.control import ControlLoop
+
+        scene = bundle()
+        device = SimpleNamespace(metadata=dict(scene.geometry.metadata, stamp_s=11.))
+        with self.assertRaisesRegex(ValueError, 'observation mismatch'):
+            ControlLoop.offer(None, scene, device)

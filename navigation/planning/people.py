@@ -122,14 +122,11 @@ class PeopleModel:
         """Extra separation for pacing and optional reference search."""
         return self.config['risk_fallback_position_sigma_m']*(1.+self.config['comfort'])
 
-    def positions(self,times,*,components=False):
+    def positions(self,times):
         tau=np.atleast_1d(times)-self.origin
         # The zero displacement for unknown motion is an occupancy proxy only.
         centre=self.xy[None]+tau[:,None,None]*self.velocity[None]
         radius=np.broadcast_to(self.radii,centre.shape[:2])
-        if components:
-            zeros=np.zeros_like(radius)
-            return centre,radius,dict(covariance=zeros,acceleration=zeros,unknown_velocity=zeros)
         return centre,radius
 
     def near_path(self,xy,start_time,end_time,padding,*,include_risk=False):
@@ -286,34 +283,35 @@ class PeopleModel:
         samples,_=sample_trajectory(points,np.r_[times,mid])
         poses,body=samples[:len(times)],samples[len(times):]
         person,_=self.positions(start_time+mid)
-        endpoints,rad,parts=self.positions(start_time+times,components=True)
+        endpoints,rad=self.positions(start_time+times)
         distance=footprint_distances(body,person,geometry)
-        relative=np.diff(poses[:,:2],axis=0)[:,None]-np.diff(endpoints,axis=0)
+        translation=np.diff(poses[:,:2],axis=0)
+        relative=translation[:,None]-np.diff(endpoints,axis=0)
         turn=abs(wrap(np.diff(poses[:,2])))
         enclosure=(np.linalg.norm(relative,axis=-1)+geometry.radius*turn[:,None])/2
-        chord=np.linalg.norm(np.diff(poses[:,:2],axis=0),axis=1)*turn/8
-        clearance=distance-np.maximum(rad[:-1],rad[1:])-enclosure-chord[:,None]-margin
+        chord=np.linalg.norm(translation,axis=1)*turn/8
+        # Body radii are constant. Prediction uncertainty affects soft risk only.
+        clearance=distance-self.radii[None]-enclosure-chord[:,None]-margin
         hard=times[:-1]<cutoff-1e-9
         i,j=np.unravel_index(np.argmin(np.where(hard[:,None],clearance,np.inf)),clearance.shape)
         minimum=float(clearance[i,j])
-        nominal=distance-self.radii[None]-enclosure-chord[:,None]-margin
-        conflicts=np.flatnonzero(np.any(clearance<=0,axis=1)&hard)
+        forecast_min=float(clearance.min())
+        collision=np.any(clearance<=0,axis=1)
+        conflicts=np.flatnonzero(collision&hard)
         first=None if not len(conflicts) else int(conflicts[0])
         result.update(valid=minimum>0.,reason=None if minimum>0 else 'predicted_people_collision',
-            minimum_clearance_m=minimum,minimum_nominal_clearance_m=float(nominal.min()),
-            hard_horizon_s=cutoff,minimum_forecast_clearance_m=float(clearance.min()),
-            full_forecast_clear=bool((clearance>0).all()),
-            future_conflict_duration_s=float(np.diff(times)[(~hard)&np.any(clearance<=0,axis=1)].sum()),
+            minimum_clearance_m=minimum,minimum_nominal_clearance_m=forecast_min,
+            hard_horizon_s=cutoff,minimum_forecast_clearance_m=forecast_min,
+            full_forecast_clear=forecast_min>0.,
+            future_conflict_duration_s=float(np.diff(times)[(~hard)&collision].sum()),
             critical_identity=list(self.ids[j]),critical_relative_time_s=float(mid[i]),
             first_conflict_interval_s=None if first is None else [float(times[first]),float(times[first+1])],
             critical_envelope=dict(velocity_known=bool(self.known[j]),shape_radius_m=float(self.radii[j]),
-                covariance_radius_m=float(max(parts['covariance'][i,j],parts['covariance'][i+1,j])),
-                acceleration_radius_m=float(max(parts['acceleration'][i,j],parts['acceleration'][i+1,j])),
-                unknown_velocity_radius_m=float(max(parts['unknown_velocity'][i,j],parts['unknown_velocity'][i+1,j]))))
+                covariance_radius_m=0.,acceleration_radius_m=0.,unknown_velocity_radius_m=0.))
         if details:
             result['diagnostic']=dict(times=times.tolist(),body_poses=poses.tolist(),person_centres=endpoints.tolist(),
                 person_radii=rad.tolist(),identities=[list(k) for k in self.ids],mid_times=mid.tolist(),
-                clearance=clearance.tolist(),nominal_clearance=nominal.tolist())
+                clearance=clearance.tolist(),nominal_clearance=clearance.tolist())
         return result
 
     def group_cost(self,points,groups,*,start_time=None):

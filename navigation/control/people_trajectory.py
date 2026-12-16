@@ -40,6 +40,7 @@ class PeopleTrajectories:
         self.detour_span = 0.
         self.detour_bounds = None
         self.crossing = False
+        self.meeting = None
         _, forward_brake, _, reverse_brake, _, _ = motion_rates(motion)
         self.brake = forward_brake if gear > 0 else reverse_brake
         minimum = motion.get('minimum_command_speeds', {})
@@ -119,6 +120,77 @@ class PeopleTrajectories:
         longitudinal = np.abs(np.sum(people.velocity * tangent, axis=1))
         return people.known & (lateral > longitudinal) & (lateral * self.time[-1] > people.planning_clearance_m)
 
+    def meeting_candidate(self, people, geometry, now, yaw_tolerance, *, continuing=False):
+        """Try a short move with a stopping tail, relative to one approaching track."""
+        if (self.gear != 1 or not self.motion.get('allow_in_place_rotation')
+                or len(people.tracks) != 1 or not people.known[0]):
+            return None
+        velocity = people.velocity[0]
+        speed = np.linalg.norm(velocity)
+        clearance = people.planning_clearance_m
+        horizon = self.settings['prediction_s']
+        if speed * (2 * horizon) <= clearance:
+            return None
+        delta = people.positions(now)[0][0, 0] - self.start[:2]
+        axis = -velocity / speed
+        ahead = delta @ axis
+        reach = (self.motion['max_forward_mps'] + speed) * self.time[-1]
+        if not 0. < ahead < reach:
+            return None
+        lateral = axis[0] * delta[1] - axis[1] * delta[0]
+        angle = wrap(self.start[2] - np.arctan2(axis[1], axis[0]))
+        half = np.max(abs(geometry.footprint[:, 1]))
+        radius = people.radii[0]
+        span = half + radius + clearance
+        age = now - people.tracks[0]['last_observed']
+        forward = delta @ np.array([np.cos(self.start[2]), np.sin(self.start[2])])
+        skew = np.arctan2(half, span)
+        if not continuing and (abs(angle) >= np.pi / 4 or forward <= 0.):
+            return None
+        if abs(angle) < skew and abs(lateral) > radius:
+            return None
+        accel, brake, _, _, turn_accel, turn_brake = motion_rates(self.motion)
+        aim = np.arctan2(span, half)
+        rate = max(self.min_w, np.sqrt(turn_accel * aim / 2.))
+        if abs(angle) < np.pi / 2 and abs(lateral) < radius + half:
+            # Turn away from the line of approach before entering the near
+            # field. Leave enough time to translate out of it from rest.
+            side = -1. if lateral >= 0. else 1.
+            error = side * aim - angle
+            v, w = self.initial
+            stopping_angle = abs(w) * (self.response + abs(w) / (2 * turn_brake))
+            turn = np.sign(error) * min(rate, max(self.min_w, np.sqrt(2 * abs(error) * turn_accel)))
+            if abs(error) <= stopping_angle + yaw_tolerance / 2 and w * error >= 0.:
+                turn = 0.
+            release = np.max(geometry.footprint[:, 0]) + speed * (np.sqrt(2 * span / accel) + self.response)
+            # A prediction alone can cross the release distance while an
+            # unobserved person is stepping into the turn. In that case
+            # finish at least half the turn before accelerating laterally.
+            supported = ahead + speed * age <= release
+            approach = max(self.min_v, accel * horizon)
+            linear = approach if abs(angle) < skew else 0.
+            if side * angle < -aim / 2:
+                linear, turn = 0., side * rate
+            elif ahead <= release and side * angle >= skew and (supported or side * angle >= aim / 2):
+                linear = max(self.min_v, v + accel * horizon)
+            elif v > 0. and turn * w >= 0.:
+                # Translation and steering share the actuator ramp. A missed
+                # cycle can leave little forward speed but a large turn left.
+                # Account for observation lag up to the response interval.
+                turn_time = max(v / brake, min(age, self.response))
+                turn = side * max(self.min_w, min(rate, abs(w) + turn_accel * turn_time))
+        else:
+            # If the person cuts across the turned bow, brake and unwind
+            # instead of following them laterally into the blind area.
+            if (abs(angle) <= aim / 2 or not 0. < forward < geometry.radius + radius + span
+                    or np.linalg.norm(delta) >= reach + geometry.radius):
+                return None
+            side = np.sign(angle)
+            linear, turn = 0., -side * rate
+        if age > people.config['max_observation_age_s'] and self.initial[0] <= self.min_v:
+            linear = 0.
+        return Pace(float(side * span), 0.), (linear, turn)
+
     def interaction(self, model, groups, geometry, margin, now, cycle_s):
         """The central pace and a previously selected detour use the same rollout."""
         self.detour_span = 0.
@@ -192,7 +264,10 @@ class PeopleTrajectories:
         if risk_people.tracks:
             adjacent = risk_people._subset(~risk_people.known | (
                 np.linalg.norm(risk_people.velocity, axis=1) * self.time[-1] < model.planning_clearance_m))
-            uncertain, _ = adjacent.risk(nominal, self.time, geometry, start_time=now)
+            # _subset returns the original model when every track qualifies.
+            uncertain = peak if adjacent is risk_people else adjacent.risk(
+                nominal, self.time, geometry, start_time=now
+            )[0]
             if uncertain >= .20:
                 # Leave enough brake travel for an observed neighbor whose
                 # direction of motion is still unclear. Keep their CV estimate
@@ -241,6 +316,10 @@ class PeopleTrajectories:
                                np.array([pace.speed_mps for pace in paces]))
         first_limit = min(self.speed, np.max(abs(ordinary[:, 0]), initial=0.))
         targets[:, 0] = self.gear * np.minimum(abs(targets[:, 0]), first_limit)
+        if self.meeting is not None and span > 0.:
+            pace, (linear, turn) = self.meeting
+            paces.insert(1, pace)
+            targets = np.insert(targets, 1, [min(first_limit, linear), turn], axis=0)
         targets = bound_target(targets, self.motion)
         targets[:, 1] = np.where(abs(targets[:, 1]) >= self.min_w - 1e-9, targets[:, 1], 0.)
         if retained_geometry:
@@ -425,9 +504,12 @@ def _timed_conflicts(poses, times, model, now, geometry, margin, braking_s, yaw,
     near = moving & (np.linalg.norm(delta, axis=1) <= bound)
     pressure = 0.
     if near.any():
+        # Prediction advances the box timestamp, not the last sighting of each person.
+        observed = np.array([model.tracks[i]['last_observed'] for i in np.flatnonzero(near)])
+        latency = response + np.maximum(0., now - observed)
         pressure = _oncoming_pressure(
             delta[near], model.velocity[near], radius[0, near], tangent, poses[0, 0, 2] - yaw,
-            np.max(abs(geometry.footprint[:, 1])), margin, comfort, times[-1], response + max(0., now - model.origin))
+            np.max(abs(geometry.footprint[:, 1])), margin, comfort, times[-1], latency)
         end = np.searchsorted(times, horizon[near].max(), side='right')
         t = np.minimum(times[:end], braking_s)
         slowed = centre[0, near] + (t - .5 * t**2 / braking_s)[:, None, None] * model.velocity[near]

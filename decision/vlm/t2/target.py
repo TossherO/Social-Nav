@@ -70,19 +70,13 @@ def candidates(scene, pixels, rgb_stamp_s, detections, association, *, detector,
                 raise ValueError('Associated box differs from the original detection')
             track = tracks[key]
             last = track.get('last_observed_stamp_s')
-            support_source = 'last_observed_stamp_s'
-            if last is None and track.get('state') == 'observed':
-                # Legacy records explicitly mark an observation in this people
-                # frame but omit a separate per-track support timestamp.
-                last = row['stamp_s']
-                support_source = 'observed_state_at_people_stamp'
             if (track.get('confirmed') and track.get('state') == 'observed' and
                     type(last) in (int, float) and math.isfinite(last) and
                     0 <= source['as_of']-last <= .3):
                 matched[index] = dict(identity=list(stable_identity(row, track)),
                     lifecycle_generation=track['lifecycle_generation'], track_key=key,
                     people_stamp_s=row['stamp_s'], people_fingerprint=row['input_fingerprint'],
-                    support_stamp_s=last, support_time_source=support_source)
+                    support_stamp_s=last, support_time_source='last_observed_stamp_s')
     output = []
     for index, item in enumerate(detections):
         box = np.asarray(item.get('box'), dtype=float)

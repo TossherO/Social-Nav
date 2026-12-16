@@ -99,7 +99,10 @@ def _run(wire):
 
         options = initialization['ramp'].copy()
         age_limit = options.pop('max_association_age_s')
-        rail_filter = RampRailFilter(load_static_map(**options), age_limit)
+        body_box = options.pop('body_box')
+        base_from_lidar = options.pop('base_from_lidar')
+        rail_filter = RampRailFilter(load_static_map(**options), age_limit,
+                                     body_box=body_box, base_from_lidar=base_from_lidar)
 
     wire.send(dict(kind='ready', metadata=detector.metadata))
     reader = wire.recv_array_reader()

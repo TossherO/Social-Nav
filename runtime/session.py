@@ -373,8 +373,6 @@ class InteractiveSession:
                 self.review_displayed=snapshot_id
 
     def save_anomaly_review(self, value):
-        from .export import materialize_scene
-
         with self.lock:
             if self.live or not self.paused or not self.pause_requested or self.review_displayed is None:
                 raise ValueError('请暂停回放并等待局部地图就绪。')
@@ -398,10 +396,11 @@ class InteractiveSession:
                             bounds_xy=[bounds[0][0],bounds[1][0],bounds[0][1],bounds[1][1]],
                             playback_offset_s=self.offset_s, playback_stamp_s=self.stamp_s,
                             map_stamp_s=scene.record['as_of'], snapshot_id=scene.geometry.metadata['snapshot_id'])
-        bundle = materialize_scene(device,scene,consumer='anomaly_review')
+            if device.metadata != scene.geometry.metadata:
+                raise ValueError('Scene export/device observation mismatch')
         directory = self.output/'anomaly_reviews'/uuid.uuid4().hex[:12]
-        bundle.save(directory/'scene')
-        evidence['scene_binding'] = bundle.record['input_fingerprint']
+        scene.save(directory/'scene')
+        evidence['scene_binding'] = scene.record['input_fingerprint']
         (directory/'review.json').write_text(json.dumps(evidence,ensure_ascii=False,indent=2,allow_nan=False)+'\n')
         return dict(accepted=True, path=str(directory), **evidence)
 
@@ -418,6 +417,11 @@ class InteractiveSession:
             # One current result; immutable source scenes stay in the runtime.
             (self.output/'preview.json').write_text(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False))
             return True
+
+    def chassis_status(self):
+        """Read only the same chassis evidence returned by the full session snapshot."""
+        with self.lock:
+            return self._chassis_status()
 
     def _chassis_status(self):
         if not self.execute:

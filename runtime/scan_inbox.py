@@ -7,11 +7,9 @@ import threading
 class ScanCadence:
     """Use at most one received scan per source-time slot without changing its timestamp."""
 
-    def __init__(self, hz, *, centered=True):
+    def __init__(self, hz):
         self.period_ns = max(1, round(1e9 / hz))
-        # A centered slot assigns measurements either side of its nominal
-        # tick to the same slot. Detailed archives retain their old left edge.
-        self.lead_ns = self.period_ns // 2 if centered else min(1000, self.period_ns - 1)
+        self.lead_ns = self.period_ns // 2
         self.identity = None
         self.next_ns = 0
 

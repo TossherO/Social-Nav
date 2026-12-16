@@ -84,6 +84,7 @@ class GoalBagTests(unittest.TestCase):
                          directory/'capture_status.json')
         self.assertTrue((directory/'index.json').is_file())
         child = Capture(directory, good=self.good)
+        child.command = command
         self.captures.append(child)
         return child
 
@@ -114,9 +115,11 @@ class GoalBagTests(unittest.TestCase):
         return self.state(segment_id, 'saved')
 
     def test_stops_and_allows_next_recording_while_previous_file_validates(self):
-        first, first_capture = self.start(goal_id='a', source_stamp_s=17., initial_pose=(1, 2))
+        first, first_capture = self.start(goal_id='a', source_stamp_s=17., initial_pose=(1, 2), include_rgb=True)
+        self.assertIn('--with-rgb', first_capture.command)
         self.store.stop(first, end_reason='replaced', stopped=None)
         second, second_capture = self.start(goal_id='b', source_stamp_s=19.)
+        self.assertNotIn('--with-rgb', second_capture.command)
         self.assertTrue(first_capture.stopped.is_set())
         self.assertEqual(self.store.poll(first)['status'], 'finalizing')
         first_capture.finish()
@@ -299,6 +302,16 @@ class GoalRecordingTest(unittest.TestCase):
         dispatched = self.tick()
         self.assertEqual(dispatched['request'], request)
         return request
+
+    def test_rgb_selection_is_frozen_before_async_capture(self):
+        self.assertFalse(self.flow.panel()['include_rgb'])
+        self.flow.set_rgb(True)
+        self.choose()
+        self.flow.set_rgb(False)
+        self.tick()
+        self.tick()
+        self.assertTrue(self.store.rows['0']['metadata']['include_rgb'])
+        self.assertFalse(self.flow.panel()['include_rgb'])
 
     def test_recorder_handshake_precedes_xy_or_oriented_goal(self):
         request = self.start(pose=True)

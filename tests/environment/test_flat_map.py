@@ -440,11 +440,59 @@ class FlatEnvironmentTest(unittest.TestCase):
         self.assertEqual(cell(reacquired,.65), 0)
         self.assertFalse(reacquired.layers['map_evidence'].any())
 
+    def test_extended_planar_tilt_requires_sensor_on_registered_ramp(self):
+        from perception.environment.navigation import planar_projection_allowed
+        from perception.mapping_localization.surveyed_slope import _gravity_region
+        asset = flat_asset()
+        asset.ramp_polygons = (np.array([[1.,1.],[3.,1.],[3.,5.],[1.,5.]]),)
+        transform = np.eye(4)
+        transform[:2,3] = [2.,2.]
+        sensor = np.eye(4)
+        for angle, expected in ((8.,True),(9.2,True),(11.,False)):
+            c,s = np.cos(np.deg2rad(angle)),np.sin(np.deg2rad(angle))
+            transform[1:3,1:3] = [[c,-s],[s,c]]
+            self.assertEqual(planar_projection_allowed(transform,asset,sensor),expected)
+            outside = sensor.copy()
+            outside[0,3] = 3.
+            self.assertEqual(planar_projection_allowed(transform,asset,outside),angle==8.)
+        rotation = np.array([[.8, -.6], [.6, .8]])
+        ramp = asset.ramp_polygons[0] @ rotation
+        asset.surveyed_slopes = (dict(polygon_xy=ramp.tolist(),
+                                      gravity_polygon_xy=_gravity_region(ramp).tolist()),)
+        transform[1:3,1:3] = [[np.cos(.16), -np.sin(.16)], [np.sin(.16), np.cos(.16)]]
+        for x, y, allowed in ((.51, .01, True), (3.49, 5.99, True),
+                              (.49, 3., False), (2., 6.01, False)):
+            transform[:2,3] = np.array([x,y]) @ rotation
+            self.assertEqual(planar_projection_allowed(transform,asset,sensor), allowed)
+
     def test_drop_requires_new_ground_to_clear(self):
         engine = FlatMapEnvironment(flat_asset(ramp=True),self.config)
         self.assertEqual(cell(update(engine,2.,[[-.45,.05,-2.30],[-.46,.05,-2.31]]),-.45), 100)
         self.assertEqual(cell(update(engine,6.),-.45), 100)
         self.assertEqual(cell(update(engine,6.1,[[-.45,.05,-1.],[-.46,.05,-1.]]),-.45), 0)
+
+    def test_far_drop_votes_follow_map_cell_and_require_a_short_burst(self):
+        engine = FlatMapEnvironment(flat_asset(width=148),dict(self.config,window_m=18.))
+        low = [[7.04,.05,-1.30],[7.06,.05,-1.30]]
+        self.assertEqual(cell(update(engine,2.,low),7.05),100)
+        for t in (2.4,2.8):
+            update(engine,t,low)
+        self.assertEqual(cell(update(engine,4.9),7.05),0)
+        update(engine,5.,low)
+        update(engine,5.1,[[6.54,.05,-1.30],[6.56,.05,-1.30]],sensor_x=.5)
+        update(engine,5.2,low)
+        self.assertEqual(cell(update(engine,8.),7.05),100)
+        self.assertEqual(cell(update(engine,8.1,[[7.04,.05,-1.],[7.06,.05,-1.]]),7.05),0)
+
+    def test_far_drop_does_not_expire_on_manual_floor_or_after_near_hit(self):
+        def edit(layers):
+            layers['manual_edit'][20,91] = True
+        engine = FlatMapEnvironment(flat_asset(width=148,edit=edit),dict(self.config,window_m=18.))
+        update(engine,2.,[[7.05,.05,-1.30]]*2+[[7.15,.05,-1.30]]*2)
+        update(engine,2.1,[[5.05,.05,-1.30]]*2,sensor_x=2.)
+        grid = update(engine,5.)
+        self.assertEqual(cell(grid,7.05),100)
+        self.assertEqual(cell(grid,7.15),100)
 
     def test_explicit_manual_free_does_not_require_neighboring_ground(self):
         target = (20,32)

@@ -308,6 +308,8 @@ def runtime_command(args, config, pose):
         command += ['--bag', str(resolve(args.bag)), '--start', str(args.start), '--rate', str(args.rate), '--bag-shadow']
         if args.replay_fixed_map:
             command.append('--replay-fixed-map')
+        if args.replay_live_scheduling:
+            command.append('--replay-live-scheduling')
         if getattr(args,'shadow_route_run',None):
             command += ['--shadow-route-run', str(resolve(args.shadow_route_run))]
         if getattr(args, 'shadow_fixed_distance', None) is not None:
@@ -368,6 +370,8 @@ def parser():
                    help='Hold one goal at this recorded-route distance for each shadow activation')
     p.add_argument('--replay-fixed-map', action='store_true',
                    help='Bag only: use the selected static map as a retrospective test fixture')
+    p.add_argument('--replay-live-scheduling', action='store_true',
+                   help='Use live detector and map scheduling on a nonexecuting 1x bag replay')
     p.add_argument('--initial-z', type=float, help='LiDAR map Z initial guess, overriding the selected map hint')
     p.add_argument('--pose-file', help='Explicit saved LiDAR start, validated against this bag, map and --start; skips mouse initialization')
     p.add_argument('--handoff-seed', help='Provisional cross-floor LiDAR seed for live Agent localization')
@@ -391,6 +395,8 @@ def main(argv=None):
     p = parser(); args = p.parse_args(argv)
     if args.replay_fixed_map and (not args.bag or args.execute):
         p.error('--replay-fixed-map requires a nonexecuting bag session')
+    if args.replay_live_scheduling and (not args.bag or args.live or args.execute or args.rate != 1.):
+        p.error('--replay-live-scheduling requires nonexecuting 1x bag playback')
     if not math.isfinite(args.start) or args.start < 0 or not math.isfinite(args.rate) or args.rate <= 0:
         p.error('Bag start/rate must be finite and nonnegative/positive')
     if args.environment_update_hz is not None and (not math.isfinite(args.environment_update_hz) or not 0 < args.environment_update_hz <= 10):
@@ -882,9 +888,11 @@ def main(argv=None):
             if command in ('shadow_start', 'shadow_stop'):
                 return send('shadow_navigation', dict(enabled=command=='shadow_start'))
             if command=='arm':return set_armed(True)
-            if command in ('bag_enable', 'bag_disable'):
+            if command in ('bag_enable', 'bag_disable', 'bag_rgb_on', 'bag_rgb_off'):
                 if goal_recording is None:
                     raise ValueError('本会话不支持按目标录包。')
+                if command in ('bag_rgb_on', 'bag_rgb_off'):
+                    return dict(accepted=True, message=goal_recording.set_rgb(command == 'bag_rgb_on'))
                 return dict(accepted=True, message=goal_recording.set_enabled(command == 'bag_enable'))
             if command=='cancel':return cancel()
             if command=='exit':
@@ -1159,7 +1167,11 @@ def main(argv=None):
                     goal_recording.tick(status)
                     time.sleep(.1)
             runtime.send_signal(signal.SIGINT)
-            try: runtime.wait(timeout=15)
+            shutdown_timeout = 15
+            if args.execute:
+                from navigation.control.chassis import SERIAL_RELEASE_S
+                shutdown_timeout += SERIAL_RELEASE_S
+            try: runtime.wait(timeout=shutdown_timeout)
             except subprocess.TimeoutExpired:
                 runtime.terminate()
                 try: runtime.wait(timeout=3)

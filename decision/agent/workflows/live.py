@@ -88,7 +88,8 @@ def run(args):
                           transient_sink=transient_sink if gui and equipment else None)
         if getattr(args,'record_bag',False):
             from .task_bag import TaskBagRecorder
-            recorder=TaskBagRecorder(output,session,emit,output_root=args.bag_output_root)
+            recorder=TaskBagRecorder(output,session,emit,output_root=args.bag_output_root,
+                                     include_rgb=not getattr(args,'bag_without_rgb',False))
             actor.before_request=recorder.before_request
             session.elevator_start_ready=lambda:recorder.before_request(actor)
         last_status = -float('inf')

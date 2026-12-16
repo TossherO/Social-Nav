@@ -96,6 +96,31 @@ class DwaForwardTargetTests(unittest.TestCase):
                         else:
                             self.assertEqual(w, 0.)
 
+    def test_rolling_turn_builds_from_minimum_and_unwinds_before_the_straight(self):
+        motion = dict(self.controller.motion, max_forward_mps=.80, max_angular_acceleration_rps2=.40,
+                      max_angular_deceleration_rps2=1., max_forward_deceleration_mps2=1.,
+                      max_reverse_deceleration_mps2=.50)
+        self.controller = DwaController(self.fixture.cfg, motion, self.fixture.geometry)
+        self.fixture.req['goal_behavior'] = 'pass_through'
+        for sign in (-1, 1):
+            for angle, length, rate in ((.6, .75, 0.), (.6, .75, .25), (.10, .40, .34)):
+                with self.subTest(sign=sign, rate=rate):
+                    self.controller.clear()
+                    path = [np.array([2., 2., 0.])]
+                    for _ in range(10):
+                        path.append(advance(path[-1], [1., sign * angle / length], length / 10))
+                    path.append(advance(path[-1], [1., 0.], 1.5))
+                    self.use_path(np.asarray(path).tolist())
+                    self.controller.previous = np.array([.76, sign * rate])
+                    result = self.command([.76, sign * rate], forward_motion_evidence=True)
+                    v, w = result['velocity']
+                    self.assertGreater(v, .1)
+                    if angle == .10:
+                        self.assertEqual(w, 0.)
+                    else:
+                        self.assertGreater(sign * w, rate)
+                        self.assertLessEqual(sign * w, max(.2, rate + .04) + 1e-9)
+
     def test_bend_preview_prefers_rolling_brake_over_full_stop(self):
         motion = dict(self.controller.motion, allow_in_place_rotation=True,
                       max_forward_mps=.80, max_reverse_mps=.30, max_reverse_acceleration_mps2=.15,
@@ -421,7 +446,8 @@ class DwaForwardTargetTests(unittest.TestCase):
         original = self.controller.sweep.check
 
         def check(grid, geometry, poses, *args, **kwargs):
-            if np.min(poses[:, 0]) < 1.9545:
+            # Both short arcs fit. Only the slower target can also brake to rest.
+            if np.min(poses[:, 0]) < 1.945:
                 return dict(status='occupied')
             return original(grid, geometry, poses, *args, **kwargs)
 
@@ -429,7 +455,7 @@ class DwaForwardTargetTests(unittest.TestCase):
             result = self.command([-.068, 0.], reverse_motion_evidence=True)
         self.assertIn([-.118, 0.], result['sampling']['choices'])
         self.assertEqual(result['velocity'], [-.10, 0.])
-        self.assertEqual(result['rejections'], {'sweep_occupied': 1})
+        self.assertEqual(result['rejections'], {'braking_sweep_occupied': 1})
 
         tolerance = self.controller.goal_settings['goal_position_tolerance_m']
         remaining = .10 * (self.controller.safety_settings['braking_response_s'] + .1)

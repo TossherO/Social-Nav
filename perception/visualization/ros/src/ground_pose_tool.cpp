@@ -400,7 +400,12 @@ class SessionPanel : public rviz::Panel {
   }
   void addGoalBagControls(QVBoxLayout* layout) {
     bag_enable_=new QCheckBox(QString::fromUtf8("按目标录包"));
-    layout->addWidget(bag_enable_);
+    bag_rgb_=new QCheckBox(QString::fromUtf8("包含 RGB"));
+    bag_rgb_->setToolTip(QString::fromUtf8("对下一个选点录包生效。共用 Agent 录包时以 Agent 设置为准。"));
+    auto* options=new QGridLayout();
+    options->addWidget(bag_enable_,0,0);
+    options->addWidget(bag_rgb_,0,1);
+    layout->addLayout(options);
     bag_status_=new QLabel();
     bag_status_->setTextFormat(Qt::PlainText);
     bag_status_->setWordWrap(true);
@@ -442,6 +447,9 @@ class SessionPanel : public rviz::Panel {
 
     connect(bag_enable_,&QCheckBox::clicked,this,[this](bool checked) {
       send(checked ? "bag_enable" : "bag_disable",{},true);
+    });
+    connect(bag_rgb_,&QCheckBox::clicked,this,[this](bool checked) {
+      send(checked ? "bag_rgb_on" : "bag_rgb_off",{},true);
     });
     connect(bag_segments_,qOverload<int>(&QComboBox::currentIndexChanged),this,[this]() {
       bag_name_->clear();
@@ -524,6 +532,8 @@ class SessionPanel : public rviz::Panel {
     const bool enabled=connected_ && goal_bag_.value("available").toBool() && pending_bag_request_.isEmpty();
     bag_enable_->setEnabled(enabled);
     bag_enable_->setChecked(goal_bag_.value("enabled").toBool());
+    bag_rgb_->setEnabled(enabled && bag_enable_->isChecked() && goal_bag_.contains("include_rgb"));
+    bag_rgb_->setChecked(goal_bag_.value("include_rgb").toBool());
     const bool has_segment=bag_segments_->currentData().isValid();
     bag_segments_->setToolTip(has_segment ? bag_segments_->currentText() : QString());
     bag_segments_->setEnabled(enabled && has_segment);
@@ -673,7 +683,7 @@ class SessionPanel : public rviz::Panel {
   QButtonGroup* map_buttons_;
   QPushButton *static_button_,*local_button_,*navigation_button_;
   QLabel *status_,*playback_,*shadow_,*chassis_,*map_source_,*map_legend_;
-  QCheckBox* bag_enable_;
+  QCheckBox *bag_enable_, *bag_rgb_;
   QComboBox* bag_segments_;
   QLineEdit* bag_name_;
   QPushButton *bag_rename_,*bag_delete_;

@@ -46,8 +46,6 @@ GOAL = parameters({
     'initial_yaw': dict(type='number',description='仅点目标使用。用户明确指定的首次停靠地图 yaw，单位为弧度。'),
     'required_yaw': dict(type='number',description='用户硬性指定的完成朝向，使用地图 yaw 弧度。视觉调整仍须遵守。'),
     'facing': dict(type='string',description='仅用户要求面向时填写一个已标注点或区域的正式ID字符串，不是ID数组；依据位置、通道和观察自主判断朝向，不强制指向几何中心。硬性视觉条件使用semantic_conditions，尽力满足的视觉偏好使用visual_preferences。'),
-    # Read the old internal shape for recorded tool replay. The model schema below omits this field.
-    'position_rule': dict(type='string',enum=['region_centroid']),
     'max_distance_m': dict(type='number',exclusiveMinimum=0,maximum=50,description='仅用户明确指定参考对象的距离上限时填写，单位为米。'),
     'nearby_stop': dict(NEARBY_STOP,description='仅 point 且用户明确允许附近停车时登记。优先原点。'),
     'checkpoints': dict(type='array',items=CHECKPOINT,minItems=2,maxItems=16,description='sequence 的有序地点要求，最后一项为原终点。'),
@@ -206,7 +204,7 @@ TOOL_SPECS = {
                                    'orientation_source':dict(type='string',enum=['user','semantic','autonomous'],description='从 selected_goal.allowed_orientation_sources 选终点朝向来源。'),
                                    'waypoints':dict(type='array',minItems=2,maxItems=32,items=XY,description='地图米制 [[x,y],…]，相邻点须不同。sequence 按顺序覆盖尚未实测经过的 checkpoints，每个 any_of 选一项，并在原终点结束。仅要求返回时才将指定的返回位置列为末点。'),
                                    'final_yaw':dict(type='number',description='终点base_link地图yaw弧度；用户没有朝向或视觉要求时可省略。'),
-                                   'waypoint_reason':dict(type='string',minLength=1,maxLength=512,description='不同位置数超过 max(3, 指定检查点数 + 2) 时必填。说明额外途经点的任务或地图依据，点位仍须通过占据检查。')},
+                                   'waypoint_reason':dict(type='string',minLength=1,maxLength=512,description='不同位置数超过 max(3, 指定检查点数 + 2) 时必填。逐一说明删去额外点后会错过的必经地点或选错的通道。仅为描出圆弧或返回未指定的原点时请删去多余点。')},
                                   ['goal_id','view_id','orientation_source','waypoints'])),
     'check_goal': ('结合当前任务、三图和监控事件判断当前子任务是否完成；提交你的结论和依据。导航或跟随阶段仍须有对应完成和停稳反馈；独立observation阶段须停稳并读取该阶段开始后的RGB。硬性视觉条件必须用当前RGB判断。证据不足选择unknown；completed才可推进。',
                    parameters({'goal_id':dict(TEXT,description='当前未完成子任务的goal_id。'),

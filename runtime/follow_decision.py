@@ -79,6 +79,7 @@ class FollowDecisionWorker:
             image_preparer_factory=lambda:ImagePreparer(image_policy,camera_calibration)
         self.preparer_factory=image_preparer_factory;self.preparer=None
         self.warmup_attempted=False
+        self.warmup_done=threading.Event()
         if jpeg_quality is not None and (type(jpeg_quality) is not int or not 1<=jpeg_quality<=95):
             raise ValueError('T2 JPEG quality must be an integer in 1..95')
         self.jpeg_quality=jpeg_quality
@@ -377,6 +378,7 @@ class FollowDecisionWorker:
             if self.metrics is not None:self.metrics.trace('t2_yolo_warmup_done',error=error)
             with self.lock:
                 self.inflight=False;self.agent_frame_error=error
+            self.warmup_done.set()
             return
         lease=item['lease'];outcome=None
         if item['preview']:

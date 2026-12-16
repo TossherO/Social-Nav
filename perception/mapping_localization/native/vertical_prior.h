@@ -13,15 +13,17 @@ struct SurveyedSlope {
     std::vector<Eigen::Vector2f> polygon;
     Eigen::Vector2f gradient;
     double measuredThrough;
+    std::vector<Eigen::Vector2f> gravityPolygon;
 
     bool contains(const Eigen::Vector2f& position, double stamp) const
     {
         if (stamp < measuredThrough)
             return false;
+        const auto& vertices = gravityPolygon.empty() ? polygon : gravityPolygon;
         bool inside = false;
-        for (size_t i = 0, j = polygon.size()-1; i < polygon.size(); j = i++) {
-            const auto& a = polygon[j];
-            const auto& b = polygon[i];
+        for (size_t i = 0, j = vertices.size()-1; i < vertices.size(); j = i++) {
+            const auto& a = vertices[j];
+            const auto& b = vertices[i];
             if ((a.y() > position.y()) != (b.y() > position.y()))
                 inside ^= position.x() < a.x() + (b.x()-a.x())*(position.y()-a.y())/(b.y()-a.y());
         }

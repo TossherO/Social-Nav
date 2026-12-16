@@ -215,6 +215,79 @@ class IndoorGoalTests(AgentCase):
         session.tick()
         self.assertEqual(session.state['assisted_passage']['phase'], 'waiting')
 
+    def test_waiting_suggestion_preserves_required_clearance_at_a_narrow_approach(self):
+        from decision.agent.passage_site import passage_sites, passage_waiting_area, refine_waiting_suggestion
+        from perception.environment.layers import GridSnapshot
+        site = passage_sites(stitched_catalog(self.catalog))[NORTH_DOOR_ID]
+        geometry = VehicleGeometry([[-.28,-.33],[.82,-.33],[.82,.33],[-.28,.33]], np.eye(4),
+                                   source='unit_fixture', assumed=False)
+        xy = site.map_point(0., -2.5)
+        cells = np.zeros((40,40),np.int8)
+        grid = GridSnapshot(dict(origin_xy=[v-2 for v in xy],resolution=.1,shape=[40,40]),dict(occupancy=cells))
+        def suggestion():
+            area = passage_waiting_area(site, xy)
+            refine_waiting_suggestion(site, area, grid, geometry, 0.)
+            return area
+        np.testing.assert_allclose(suggestion()['suggested_xy'], xy)
+        cells[:,26:] = 100
+        area = suggestion()
+        self.assertNotIn('suggested_xy',area)
+        np.testing.assert_allclose(area['suggested_pose'], [*xy,np.pi/2])
+        cells[24,:] = -1
+        self.assertNotIn('suggested_pose',suggestion())
+
+    def test_ramp_is_transit_only_and_waiting_stop_is_reused(self):
+        from decision.agent.core.navigation_actions import _reject_ramp_stop
+        base = stitched_catalog(self.catalog)
+        ramp = dict(region_id='a-03', name='坡道', polygon=[[34.8,25.3],[36.,25.3],[36.,33.8],[34.8,33.8]])
+        catalog = Catalog(dict(base.value, regions=[*base.value['regions'], ramp]))
+        goals = TaskGoals(catalog)
+        with self.assertRaisesRegex(ValueError, '坡道'):
+            goals.record([dict(goal_id='bad',stage='region',description='坡道',target=dict(id='a-03'))])
+        self.nav.scope = 'live'
+        self.nav.geometry = VehicleGeometry([[-.5,-.3],[.5,-.3],[.5,.3],[-.5,.3]], np.eye(4),
+                                            source='unit_fixture', assumed=False)
+        self.nav.state.update(localization_status='valid', origin_frame_id='map', origin_pose=[8.105,49.332,1.76],
+                              map_binding=dict(valid=True), chassis_state='armed', stop_observation=True,
+                              chassis_status_fresh=True, stop_measurement_stamp_s=10., handle={'call_id':'arrival'})
+        session = AgentSession('经过坡道到路口1后人工通过凸起', catalog, self.nav, self.store)
+        self.assertTrue(_reject_ramp_stop(session, [35.36,30.]))
+        self.assertTrue(_reject_ramp_stop(session, [35.36,34.]))
+        self.assertIsNone(_reject_ramp_stop(session, [8.105,49.332]))
+        route = dict(goal_id='via',stage='sequence',description='经坡道到路口1',
+                     target=dict(checkpoints=['a-03','a-04-1']))
+        session.task_goals.record([route,passage('cross',RIDGE_ID)])
+        session.skill.record.update(status='held',handle={'call_id':'arrival'})
+        session._complete_stage('via', {}, {}, {})
+        self.assertEqual(session.state['assisted_passage']['entry_pose'], self.nav.state['origin_pose'])
+        self.assertEqual(session.task_goals.goals[1]['completion']['proof']['source'], 'localized_waiting_stop')
+
+    def test_joystick_at_valid_waiting_stop_preserves_passage_through_disconnect(self):
+        self.nav.scope = 'live'
+        self.nav.geometry = VehicleGeometry([[-.28,-.33],[.82,-.33],[.82,.33],[-.28,.33]], np.eye(4),
+                                            source='unit_fixture', assumed=False)
+        self.nav.clear_passage_target = Mock()
+        self.nav.state.update(localization_status='valid', origin_frame_id='map', origin_pose=[8.105,49.332,1.764],
+                              map_binding=dict(valid=True), chassis_state='armed', chassis_status_fresh=True,
+                              chassis_arm_revision=4, stop_measurement_stamp_s=10., goal_idle=False)
+        session = AgentSession('到凸起前人工接管', stitched_catalog(self.catalog), self.nav, self.store)
+        session.task_goals.record([passage('cross',RIDGE_ID)])
+        session._enter_current_stage()
+        session.skill.record.update(status='running',handle={'call_id':'approach'})
+        self.nav.state.update(handle={'call_id':'approach'}, chassis_state='disarmed', chassis_reason='joystick_takeover')
+        session.tick()
+        self.assertEqual(session.state['status'], 'waiting_passage')
+        self.assertEqual(self.nav.state['status'], 'stopping')
+        self.nav.state.update(chassis_state='unavailable',chassis_reason='chassis_serial_reconnecting',
+                              chassis_status_fresh=False, stopped=False)
+        session.tick()
+        self.assertEqual(session.state['assisted_passage']['phase'],'releasing')
+        self.nav.state.update(chassis_state='disarmed',chassis_reason=None,chassis_status_fresh=True,
+                              stopped=True,goal_idle=True,stop_measurement_stamp_s=10.25)
+        session.tick()
+        self.assertEqual(session.state['assisted_passage']['phase'],'waiting')
+        self.assertFalse(session.skill.record['context_lost'])
+
     def test_ridge_handoff_waits_for_body_clearance_and_rearm_then_finishes_return_disarmed(self):
         catalog = stitched_catalog(self.catalog)
         self.nav.scope = 'live'
@@ -223,7 +296,9 @@ class IndoorGoalTests(AgentCase):
         self.nav.clear_passage_target = Mock()
         self.nav.release_passage_execution = Mock()
         self.nav.state.update(localization_status='valid', origin_frame_id='map', origin_pose=[8., 48.6, 0.],
-                              map_binding=dict(valid=True), goal_idle=True, chassis_state='armed',
+                              map_binding=dict(valid=True, map_id='floor1',map_frame='map',map_revision=0,
+                                               association_session='roll',association_generation=1),
+                              goal_idle=True, chassis_state='armed',
                               chassis_status_fresh=True, chassis_arm_revision=4, stop_measurement_stamp_s=10.,
                               idle_stop_observation=True)
         session = AgentSession('过地面凸起后返回', catalog, self.nav, self.store)
@@ -251,12 +326,24 @@ class IndoorGoalTests(AgentCase):
         self.assertIsNone(session.state['assisted_passage']['ready_arm_revision'])
         self.assertIn('正在重连', operator_status(session, self.nav.snapshot())['operator_instruction'])
         self.nav.state.update(chassis_state='disarmed', chassis_status_fresh=True, chassis_reason=None)
-        self.nav.state.update(stopped=True, stop_measurement_stamp_s=10.4)
+        binding = dict(self.nav.state['map_binding'], association_generation=2)
+        self.nav.state.update(map_binding=dict(binding,map_id='other'), origin_stamp_s=10.5,
+                              association_measurement_stamp_s=10.5, stop_measurement_stamp_s=10.5)
+        session.tick()
+        self.assertIsNone(session.state['assisted_passage']['ready_arm_revision'])
+        self.nav.state.update(map_binding=binding, association_measurement_stamp_s=10.)
+        session.tick()
+        self.assertIsNone(session.state['assisted_passage']['ready_arm_revision'])
+        self.nav.state.update(association_measurement_stamp_s=10.75, origin_stamp_s=10.78,
+                              stop_measurement_stamp_s=10.78)
         session.tick()
         self.assertEqual(session.state['assisted_passage']['ready_arm_revision'], 4)
+        self.assertEqual(session.skill.context['map_binding'],binding)
         self.assertEqual(session.state['status'], 'waiting_passage')
+        self.nav.state.update(chassis_state='arming')
+        session.tick()
         self.nav.state.update(chassis_state='armed', chassis_arm_revision=5, idle_stop_observation=True,
-                              stop_measurement_stamp_s=10.5)
+                              stop_measurement_stamp_s=10.95)
         self.assertIn('已重新使能', operator_status(session, self.nav.snapshot())['operator_instruction'])
         session.tick()
         self.assertEqual(session.state['status'], 'ready')
@@ -265,9 +352,9 @@ class IndoorGoalTests(AgentCase):
         self.assertEqual(area['current_side'], 'northwest')
         session._complete_stage(back_wait['requirement']['goal_id'], {}, {}, {})
         session.tick()
-        self.nav.state.update(chassis_state='disarmed', idle_stop_observation=False, stop_measurement_stamp_s=10.7)
+        self.nav.state.update(chassis_state='disarmed', idle_stop_observation=False, stop_measurement_stamp_s=11.1)
         session.tick()
-        self.nav.state.update(origin_pose=[8., 48.6, 0.], stop_measurement_stamp_s=10.8)
+        self.nav.state.update(origin_pose=[8., 48.6, 0.], stop_measurement_stamp_s=11.2)
         session.tick()
         self.assertEqual(session.state['status'], 'succeeded')
         self.assertEqual(session.task_goals.goals[-1]['completion']['proof']['target_id'], RIDGE_ID)

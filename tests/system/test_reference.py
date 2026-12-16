@@ -5,17 +5,14 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import Mock
 
 import numpy as np
 
 from navigation.planning.continuity import reference_envelope
 from navigation.planning.reference import ReferenceRuntime
 from navigation.planning.runtime import ReferenceQuery, Worker
-from perception.environment.layers import GridSnapshot, load_config as environment_config
+from perception.environment.layers import load_config as environment_config
 from perception.environment.scene import assemble_scene
-from runtime.control import ControlLoop
 from runtime.planning_record import PlanningRecorder
 
 from tests.fixtures.maps import observation
@@ -27,12 +24,10 @@ from tests.fixtures.reference import reference_fixture
 
 class SearchSceneTests(unittest.TestCase):
     def test_fused_scene_reuses_host_evidence_with_or_without_expiry(self):
-        from perception.environment.navigation import safety_capsule
         from perception.environment.obstacle_memory import EXPIRY_LAYER
 
         config = dict(environment_config(), window_m=6.)
         asset = surveyed_asset()
-        reference_fields = ('coverage', 'ground_support', 'last_observed', 'current_obstacle_hits')
         for expiry, person_background in ((False, False), (False, True), (True, False), (True, True)):
             with self.subTest(expiry=expiry, person_background=person_background):
                 cells = np.zeros((60,60),np.int8)
@@ -42,12 +37,8 @@ class SearchSceneTests(unittest.TestCase):
                 if person_background:
                     fused.layers['person_background_free'] = np.zeros(cells.shape,bool)
                     fused.layers['person_background_free'].flags.writeable = False
-                host = safety_capsule(fused, extra_fields=reference_fields)
-                scene = assemble_scene(host, clock_domain='synthetic', settings=config['scene'], stamp_ns=10100000000)
-                device = SimpleNamespace(metadata=fused.metadata, _layers=fused.layers, materialize=Mock())
-                search = ControlLoop._search_scene(SimpleNamespace(device=device), scene)
-                self.assertIs(search.verify(), scene)
-                device.materialize.assert_not_called()
+                search = assemble_scene(fused, clock_domain='synthetic', settings=config['scene'], stamp_ns=10100000000)
+                self.assertIs(search.verify().geometry, fused)
                 dates = search.geometry.layers['navigation_source_stamp']
                 self.assertEqual(np.count_nonzero(dates == 10.1),3600-expiry)
                 self.assertEqual(dates[25,25],1. if expiry else 10.1)
@@ -55,14 +46,6 @@ class SearchSceneTests(unittest.TestCase):
                 self.assertEqual(search.record['as_of'], 10.1)
                 self.assertEqual(search.geometry.layers[EXPIRY_LAYER][25,25],expiry)
                 self.assertTrue(all(not layer.flags.writeable for layer in search.geometry.layers.values()))
-
-                partial = GridSnapshot(host.metadata, {k:v for k,v in host.layers.items() if k != 'coverage'})
-                bound = assemble_scene(partial, clock_domain='synthetic', settings=config['scene'], stamp_ns=10100000000)
-                device.materialize.return_value = GridSnapshot(fused.metadata, {'coverage': fused.layers['coverage']})
-                extended = ControlLoop._search_scene(SimpleNamespace(device=device, metrics=None), bound).verify()
-                device.materialize.assert_called_once_with(consumer='reference_search', fields=['coverage'], metrics=None)
-                self.assertEqual(extended.record, search.record)
-                self.assertEqual(extended.geometry.layers.keys(), host.layers.keys())
 
 
 class SharedReferenceTests(unittest.TestCase):
@@ -339,8 +322,8 @@ class PlanningRecordTests(unittest.TestCase):
             packet=dict(sequence_id=1,stamp_s=10.,packet_binding='test-packet',scene_binding=f.scene.record['input_fingerprint'])
             job=dict(job_id=1,epoch=0,request=f.req,now=10.,clock_rate=1.,sent_mono=100.,scene=f.scene)
             reply=(job,dict(job_id=1,result=f.reference,error=None,compute_s=.01))
-            self.assertTrue(recorder.submit(packet,f.scene,None,f.reference,None,job,reply,dt=.1,timing={}))
-            self.assertTrue(recorder.submit(dict(packet,sequence_id=2,stamp_s=10.1),f.scene,None,f.reference,None,job,reply,dt=.1,timing={}))
+            self.assertTrue(recorder.submit(packet,f.scene,f.reference,None,job,reply,dt=.1,timing={}))
+            self.assertTrue(recorder.submit(dict(packet,sequence_id=2,stamp_s=10.1),f.scene,f.reference,None,job,reply,dt=.1,timing={}))
             report=recorder.close();self.assertTrue(report['complete'],report)
             self.assertEqual((report['written'],report['scenes'],report['replies']),(2,1,1))
             self.assertEqual(report['queries'],1)

@@ -262,7 +262,14 @@ class ManualWindow(QtWidgets.QMainWindow):
         if self.replay:self.cross_floor.setVisible(False)
         self.record_bag=QtWidgets.QCheckBox('任务执行时自动录制传感器 bag')
         self.record_bag.setToolTip('任务登记后开始录制导航原始话题；任务结束后自动关闭并检查 bag。')
-        if self.replay:self.record_bag.setVisible(False)
+        self.bag_rgb=QtWidgets.QCheckBox('包含 RGB')
+        self.bag_rgb.setChecked(True)
+        self.bag_rgb.setEnabled(False)
+        self.bag_rgb.setToolTip('仅控制 bag 内是否保存前视图像，不改变实时相机和模型输入。')
+        self.record_bag.toggled.connect(self.bag_rgb.setEnabled)
+        if self.replay:
+            self.record_bag.hide()
+            self.bag_rgb.hide()
         self.model = QtWidgets.QComboBox()
         for model_name in MODEL_EFFORTS:
             self.model.addItem(model_name, model_name)
@@ -312,7 +319,8 @@ class ManualWindow(QtWidgets.QMainWindow):
             form.addWidget(self.reuse_button,5,2);form.addWidget(self.reuse_clear,5,3)
         else:
             for widget in (self.reuse_label,self.reuse_button,self.reuse_clear):widget.hide()
-        form.addWidget(self.record_bag,6,1,1,3)
+        form.addWidget(self.record_bag,6,1,1,2)
+        form.addWidget(self.bag_rgb,6,3)
         outer.addWidget(QtWidgets.QLabel('任务、地图、实时状态和 RGB 可能发送至已配置的托管模型服务。'))
         self.status_label=QtWidgets.QPlainTextEdit('未连接');self.status_label.setReadOnly(True)
         self.status_label.setFixedHeight(self.status_label.fontMetrics().lineSpacing()*2+14)
@@ -555,7 +563,9 @@ class ManualWindow(QtWidgets.QMainWindow):
               '--monitor-thinking-mode',self.monitor_thinking.currentData()]
         if self.reuse_plan is not None:args.extend(['--reuse-session',self.reuse_path,'--reuse-digest',self.reuse_plan['digest']])
         if self.cross_floor.isChecked():args.append('--cross-floor')
-        if not self.replay and self.record_bag.isChecked():args.append('--record-bag')
+        if not self.replay and self.record_bag.isChecked():
+            args.append('--record-bag')
+            if not self.bag_rgb.isChecked():args.append('--bag-without-rgb')
         if self.replay:args.append('--require-bag')
         if self.replay and self.auto_follow:args.append('--auto-follow')
         if self.replay and self.auto_follow_single_person:args.append('--auto-follow-single-person')
@@ -1100,6 +1110,7 @@ class ManualWindow(QtWidgets.QMainWindow):
         self.start_button.setEnabled(self.process.state()==QtCore.QProcess.NotRunning)
         self.history_button.setEnabled(self.process.state()==QtCore.QProcess.NotRunning)
         editable=self.process.state()==QtCore.QProcess.NotRunning
+        self.bag_rgb.setEnabled(editable and self.record_bag.isChecked())
         for field in (self.socket,self.catalog,self.instruction,self.duration,self.floor,self.cross_floor,self.record_bag,self.reuse_button,self.reuse_clear,*self.browse_buttons):field.setEnabled(editable)
         for field in (self.model, self.execution_thinking, self.monitor_thinking):
             field.setEnabled(editable)

@@ -9,6 +9,7 @@
 {"goals":[{"goal_id":"g1","stage":"sequence","description":"经过甲到乙","target":{"checkpoints":["甲的ID","乙的ID"]}},{"goal_id":"g2","stage":"follow","description":"跟随红衣人直到他举手"}]}
 
 阶段与目标
+• 坡道只可途经，禁止安排坡中停车、等待或复核。把坡道和下一处平地合为一个 sequence。例如从北门经坡道去路口1，使用 target.checkpoints=["a-03","a-04-1"]，终点选在路口1凸起前的平地，再登记人工通行。返程同样应驶离坡道后才结束阶段。
 • point 到明确点，region 进入标注区域，reference 在对象附近自主选停车位。无标注的 reference 需保留可观察的视觉要求。
 • “到大厅中央”“停在等候区靠右侧”等要求登记为 region，在 description 保留位置要求，具体坐标由执行阶段结合现场选择。明确要到某个标注点或用户明确给出的坐标时，登记为 point。
 • route 用于自主选途经点，如绕区域。sequence 用于用户指定的有序地点，仅把这些正式 ID 按顺序放入 target.checkpoints。保留用户对路线和终点的要求，具体选点留给执行。manual 和 live 都可执行有序路线。用户要求依次停靠多个位置时，可登记为多项。

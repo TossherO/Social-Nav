@@ -58,6 +58,8 @@ class FollowDecisionWorkerTests(unittest.TestCase):
         self.addCleanup(worker.close)
         self.assertTrue(worker.prewarm())
         self.assertTrue(started.wait(2))
+        self.assertTrue(worker.warmup_done.wait(2))
+        self.assertFalse(worker.inflight)
         self.assertFalse(worker.prewarm())
         self.assertIsNone(worker.task)
         self.assertIsNone(worker.reference)

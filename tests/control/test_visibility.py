@@ -11,7 +11,7 @@ from navigation.planning.people import PeopleModel
 from perception.environment.flat_map import CURRENT_HIT, LOCAL_FREE, STATIC_FREE
 from perception.environment.person_objects import circle_indices
 from scripts.pedestrian_avoidance_review import simulate as sim
-from scripts.pedestrian_avoidance_review.near_simulation import CASES, CLEARING, dense_holdout
+from scripts.pedestrian_avoidance_review.near_simulation import CASES, CLEARING, ONCOMING, dense_holdout
 
 
 def geometry():
@@ -155,6 +155,19 @@ def test_actuator_holds_previous_target_and_applies_subtick_delay():
     assert [interval[2][0] for interval in intervals] == [.5, .3, 0.]
     assert first['applied_s'] == .27
     assert second['applied_s'] == .37
+
+
+def test_oncoming_control_and_mirror_share_the_same_approach():
+    cases = {case.name: case for case in ONCOMING}
+    assert len(cases) == len(ONCOMING) == 16
+    late = cases['head_on_step_22']
+    assert late.actors == cases['head_on_step_22_10hz'].actors
+    times = np.arange(0., 6., .1)
+    xy = late.actors[0].at(times)
+    mirror = cases['head_on_step_22_mirror'].actors[0].at(times)
+    np.testing.assert_allclose(xy[:, 0], mirror[:, 0])
+    np.testing.assert_allclose(xy[:, 1] + mirror[:, 1], 8.)
+    np.testing.assert_allclose(xy[times <= 2.2], cases['head_on_uncooperative'].actors[0].at(times[times <= 2.2]))
 
 
 def test_dense_holdout_is_reproducible_and_includes_more_than_four_people():

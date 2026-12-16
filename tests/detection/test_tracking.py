@@ -78,13 +78,10 @@ class DetectorExportTests(unittest.TestCase):
         detector.reset_history()
         self.assertEqual(detector.predict(frame()).shape, (0, 8))
 
-        legacy_settings = {key: CONFIG['detector'][key] for key in ('config', 'checkpoint', 'extension_root', 'precision')}
-        detector.output_filter = validate_output_filter(legacy_settings.get('output_filter'))
-        detector.reset_history()
-        np.testing.assert_array_equal(detector.predict(frame()), torch.cat((raw_boxes, scores[:, None]), dim=1).numpy())
-
     def test_invalid_output_filter_fails_before_model_initialization(self):
-        for value in ({}, {'min_score': 1.1, 'min_box_height_m': 1.3},
+        with self.assertRaisesRegex(ValueError, 'output_filter'):
+            SimpleDet3dDetector({})
+        for value in (None, {}, {'min_score': 1.1, 'min_box_height_m': 1.3},
                       {'min_score': 0.3, 'min_box_height_m': float('inf')}):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'output_filter'):
                 SimpleDet3dDetector({'output_filter': value})

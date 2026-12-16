@@ -36,9 +36,6 @@ def file_sha256(path):
 
 
 def validate_output_filter(value):
-    """Missing policy preserves the behavior of saved legacy detector settings."""
-    if value is None:
-        return None
     if not isinstance(value, dict) or set(value) != {'min_score', 'min_box_height_m'}:
         raise ValueError('Detector output_filter requires min_score and min_box_height_m')
     score, height = value['min_score'], value['min_box_height_m']
@@ -51,7 +48,7 @@ def validate_output_filter(value):
 
 def filter_final_predictions(prediction, policy):
     """Select final boxes, scores, and labels in model order after NMS."""
-    if policy is None or not len(prediction['pred_boxes']):
+    if not len(prediction['pred_boxes']):
         return prediction
     # LiDAR boxes are [x, y, z, dx, dy, dz, yaw].
     keep = ((prediction['pred_scores'].float() >= policy['min_score'])
@@ -246,9 +243,8 @@ class SimpleDet3dDetector:
             'candidate_score_threshold': float(cfg.MODEL.POST_PROCESSING.SCORE_THRESH),
             'point_cloud_range': list(cfg.DATA_CONFIG.POINT_CLOUD_RANGE),
             'extensions': extension_records,
+            'output_filter': dict(self.output_filter),
         }
-        if self.output_filter is not None:
-            self.metadata['output_filter'] = dict(self.output_filter)
 
     def reset_history(self):
         self.sweeps.reset()

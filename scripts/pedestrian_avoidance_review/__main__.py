@@ -18,13 +18,14 @@ from navigation.planning.inputs import load_config
 from navigation.planning.motion import load_motion_config, planning_motion_constraints
 from perception.environment.layers import load_config as load_environment_config
 
-from .near_simulation import CASES, REGRESSION, evaluate
+from .near_simulation import CASES, ONCOMING, REGRESSION, evaluate
 from .simulate import (BACKGROUND_COVERAGE, DEFAULT_SCAN_PATTERN, DENSE_SCAN_MAX_RAYS, DETECTION_COVERAGE,
                        DT, FLOOR_Z, PROFILE, ROOT, SCAN_ASSOCIATION_AGE_S, SCAN_ASSOCIATION_DISTANCE_M,
                        SCAN_AZIMUTH_STEP_DEG, SCAN_PATTERNS, TRACK_TIMEOUT_S, TRUTH_DT)
 
 
 REGRESSION_NAMES = {case.name for case in REGRESSION}
+BY_NAME = {case.name: case for case in (*CASES, *ONCOMING)}
 NATIVE_EXTENSIONS = ('.c', '.cc', '.cpp', '.cu', '.h', '.hpp', '.cuh')
 
 
@@ -111,8 +112,10 @@ def run(args):
                     thread_limits={name: os.environ.get(name)
                                    for name in ('OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS')})
     dataset = dict(schema_version=2, metadata=metadata, scenarios=[])
-    jobs = [(case, planning, motion, geometry, args.duration, args.scan_pattern)
-            for case in CASES if not args.case or case.name in args.case]
+    cases = ONCOMING if args.oncoming else CASES
+    if args.case:
+        cases = [case for name, case in BY_NAME.items() if name in args.case]
+    jobs = [(case, planning, motion, geometry, args.duration, args.scan_pattern) for case in cases]
     if args.jobs == 1:
         dataset['scenarios'].extend(map(simulation, jobs))
     else:
@@ -132,7 +135,9 @@ def main():
     evaluate_cmd = commands.add_parser('run', help='Run closed-loop pedestrian simulations')
     evaluate_cmd.add_argument('--pose-library', required=True, type=Path)
     evaluate_cmd.add_argument('--out', required=True, type=Path)
-    evaluate_cmd.add_argument('--case', action='append', choices=[case.name for case in CASES])
+    selection = evaluate_cmd.add_mutually_exclusive_group()
+    selection.add_argument('--case', action='append', choices=BY_NAME)
+    selection.add_argument('--oncoming', action='store_true', help='Run only head-on, mirrored and delay cases')
     evaluate_cmd.add_argument('--scan-pattern', choices=SCAN_PATTERNS, default=DEFAULT_SCAN_PATTERN)
     evaluate_cmd.add_argument('--jobs', type=int, default=1)
     evaluate_cmd.add_argument('--duration', type=float, default=32.)

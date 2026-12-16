@@ -16,7 +16,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from navigation.control.chassis import (
-    COMMAND_PERIOD_S, ChassisProcess, DriveState, _command_due, _owner, _read_available,
+    COMMAND_PERIOD_S, SERIAL_RELEASE_S, ChassisProcess, DriveState, _command_due, _owner, _read_available,
 )
 from navigation.control.chassis_protocol import decode_feedback
 from navigation.control.commissioning import CommissioningPlan, ramp_duration
@@ -281,6 +281,22 @@ class SerialPacingTests(unittest.TestCase):
                 self.assertLess(len(times), 65)
                 self.assertTrue(all(b-a >= COMMAND_PERIOD_S-.005 for a,b in zip(times,times[1:])))
                 self.assertTrue(all(not r['units'][0] and not r['units'][1] for r in writes))
+                cleanup, restore, closed = [r for r in rows if r['kind'] in
+                                            ('serial_cleanup', 'serial_restore', 'serial_closed')]
+                self.assertLessEqual(restore['mono'], closed['mono'])
+                self.assertIsInstance(cleanup['restore_hupcl'], bool)
+                trailing = [r for r in rows if r['kind']=='feedback' and r.get('cleanup')]
+                self.assertTrue(trailing)
+                self.assertTrue(all(cleanup['mono'] <= r['mono'] <= restore['mono']
+                                    and r['feedback']['mode_raw']==3 for r in trailing))
+                stops = [r for r in writes if r['mono'] >= cleanup['mono']]
+                self.assertGreaterEqual(len(stops), 15)
+                self.assertTrue(all(r['units']==[0,0,3] for r in stops))
+                quiet, end = [r for r in rows if r['kind'] in ('serial_quiet', 'serial_quiet_end')]
+                self.assertLessEqual(stops[-1]['mono'], quiet['mono'])
+                self.assertGreaterEqual(restore['mono'] - quiet['mono'], SERIAL_RELEASE_S - .01)
+                self.assertTrue(end['zero_mode3_observed'])
+                self.assertFalse(any(r['kind']=='wire_target' and r['mono'] >= quiet['mono'] for r in rows))
                 self.assertFalse(any('BlockingIOError' in str(r.get('reason')) for r in states))
         finally:
             if driver is not None:

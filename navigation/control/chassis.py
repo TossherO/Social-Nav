@@ -17,6 +17,8 @@ from .vehicle import FEEDBACK_REVERSE_SPEED_FIELD, controller_settings
 
 COMMAND_PERIOD_S = .05
 SERIAL_RETRY_S = .25
+# Observed to preserve manual indication on this chassis. Not a firmware timeout.
+SERIAL_RELEASE_S = 8.
 
 
 class SerialDisconnected(RuntimeError):
@@ -359,6 +361,26 @@ def _owner(channel_fd, port, output, motion, commissioning=None, vehicle_limits=
             recorder.status(dict(row, status_mono=now, telemetry=recorder.summary()))
             status_at = now
 
+    release_feedback = deque(maxlen=4)
+
+    def record_feedback(*, cleanup=False):
+        data = _read_available(fd)
+        if data is None:
+            return
+        received = time.monotonic()
+        for row in parser.feed(data):
+            if cleanup:
+                release_feedback.append((received, row))
+            else:
+                state.observe(row, received)
+                if (serial_link is not None and not serial_link.value % 2 and
+                        row['candidate_checksum_matches']):
+                    # Only live feedback can mark a reopened link ready.
+                    serial_link.value += 1
+            recorder.emit('feedback', mono=received, feedback=row,
+                          timestamp_source='host_receive_monotonic',
+                          device_measurement_stamp_s=None, cleanup=cleanup)
+
     def run_port():
         nonlocal fd, original, next_write
         fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
@@ -387,21 +409,9 @@ def _owner(channel_fd, port, output, motion, commissioning=None, vehicle_limits=
                     state.receive(packet, received)
                     recorder.emit('authorization', mono=received, packet=packet)
             if fd in ready:
-                data = _read_available(fd)
-                if data is not None:
-                    received = time.monotonic()
-                    for row in parser.feed(data):
-                        state.observe(row, received)
-                        if (serial_link is not None and not serial_link.value % 2 and
-                                row['candidate_checksum_matches']):
-                            # A new link only becomes visible after a frame has
-                            # been received on the reopened descriptor.
-                            serial_link.value += 1
-                        recorder.emit('feedback', mono=received, feedback=row,
-                                      timestamp_source='host_receive_monotonic',
-                                      device_measurement_stamp_s=None)
+                record_feedback()
             now = time.monotonic()
-            if stopping[0] and state.commissioning_attempted:
+            if stopping[0]:
                 state.stop('shutdown')
             command = state.command(now)
             # Send stops immediately, even between periodic commands. A readable
@@ -413,21 +423,59 @@ def _owner(channel_fd, port, output, motion, commissioning=None, vehicle_limits=
             # No IPC, GPU operation or telemetry write grants additional validity.
             if state.heartbeat is not None and time.monotonic()-state.heartbeat > 1.:
                 raise RuntimeError('Safety process disconnected')
+    def listen_before_release():
+        # Stay disarmed and read only. No new commands, even on missing feedback.
+        deadline = time.monotonic() + SERIAL_RELEASE_S
+        release_feedback.clear()
+        recorder.emit('serial_quiet', wall_ns=time.time_ns())
+        while (remaining := deadline - time.monotonic()) > 0:
+            try:
+                if select.select([fd], [], [], remaining)[0]:
+                    record_feedback(cleanup=True)
+            except (OSError, SerialDisconnected) as error:
+                recorder.emit('cleanup_read_error', reason=str(error))
+                break
+        now = time.monotonic()
+        confirmed = len(release_feedback) == 4 and all(
+            now - stamp <= .25 and row['candidate_checksum_matches'] and row['mode_raw'] == 3
+            and not any(row['velocity_mps_rps']) for stamp, row in release_feedback)
+        recorder.emit('serial_quiet_end', zero_mode3_observed=confirmed)
+
     def close_port(*, retrying=False):
         nonlocal fd, original
         state.stop('shutdown' if stopping[0] else state.reason)
         if fd is not None and original is not None:
+            recorder.emit('serial_cleanup', wall_ns=time.time_ns(), retrying=retrying,
+                          restore_hupcl=bool(original[2] & termios.HUPCL))
             end = time.monotonic()+1.
+            monitor = not retrying and stopping[0]
             while True:
                 try: write((0, 0, 3), None, cleanup_reason=state.reason or 'serial_owner_cleanup')
-                except (OSError, RuntimeError): break
+                except (OSError, RuntimeError) as error:
+                    recorder.emit('cleanup_write_error', reason=str(error))
+                    monitor = False
+                    break
+                # Only drain queued bytes. Never wait for a reply or rearm on shutdown.
+                wake = time.monotonic()+COMMAND_PERIOD_S
+                if monitor:
+                    try:
+                        if select.select([fd], [], [], 0)[0]:
+                            record_feedback(cleanup=True)
+                    except (OSError, SerialDisconnected) as error:
+                        recorder.emit('cleanup_read_error', reason=str(error))
+                        monitor = False
                 if retrying or time.monotonic() >= end:
                     break
-                time.sleep(.05)
+                time.sleep(max(0., wake-time.monotonic()))
+            if monitor:
+                listen_before_release()
+            recorder.emit('serial_restore', wall_ns=time.time_ns())
             try: termios.tcsetattr(fd, termios.TCSANOW, original)
-            except (OSError, termios.error): pass
+            except (OSError, termios.error) as error:
+                recorder.emit('serial_restore_error', reason=str(error))
         if fd is not None:
             os.close(fd)
+            recorder.emit('serial_closed', wall_ns=time.time_ns())
         fd = original = None
 
     try:
@@ -481,7 +529,7 @@ class ChassisProcess:
     def close(self):
         try: self.channel.send(b'{"close":true}')
         except OSError: pass
-        self.process.join(timeout=2)
+        self.process.join(timeout=2 + SERIAL_RELEASE_S)
         if self.process.is_alive(): self.process.terminate(); self.process.join(timeout=2)
         if self.process.is_alive(): self.process.kill(); self.process.join(timeout=1)
         self.channel.close()

@@ -481,6 +481,8 @@ class FlatMapEnvironment:
     def reset(self):
         self.key = self.last_pose = self.stamp = None
         self.history = None
+        # Absolute map cells only. Confirmed drops live in history, not in this cache.
+        self.pending_drops = {}
         self.bands = None
         self.parking_ray_at = None
         self.parking_probe_at = None
@@ -530,6 +532,50 @@ class FlatMapEnvironment:
     def _grounded(self, observed, model):
         return observed
 
+    def _update_drops(self, drop_time, counts, grounded, model, window, lidar, stamp):
+        """Block immediately. Require repeated far returns over surveyed free floor."""
+        drop_time[grounded & (counts == 0)] = -np.inf
+        hits = counts >= 2
+        if self.asset is None:
+            drop_time[hits] = stamp
+            return
+
+        # Expire provisional hits even if the rolling window has moved away.
+        # A clean ground observation above also cancels the previous votes.
+        pending = self.pending_drops
+        history = self.history[6]
+        for key, (_, last) in list(pending.items()):
+            if history[key] != last:
+                del pending[key]
+            elif stamp - last > self.config['obstacle_ttl_s']:
+                history[key] = -np.inf
+                del pending[key]
+
+        # Use the ground fitting radius as the near-field boundary. Never
+        # expire a previously confirmed drop or infer free space from silence.
+        y, x = np.nonzero(hits)
+        if not len(y):
+            return
+        xy = model.origin + (np.column_stack((x, y)) + .5) * model.resolution
+        far = np.linalg.norm(xy - lidar[:2, 3], axis=1) > self.config['ground_fit_radius_m']
+        provisional = far & model.measured[y, x] & ~model.manual[y, x]
+        if not self.fixed:
+            provisional &= model.dates[y, x] <= stamp
+        interval = self.obstacle_timing['obstacle_confirmation_window_s'] + HIT_TIME_TOLERANCE_S
+        for row, col, eligible in zip(y, x, provisional):
+            key = (window[0].start + row, window[1].start + col)
+            votes = pending.pop(key, None)
+            if not eligible:
+                continue
+            if votes is None:
+                if not np.isfinite(drop_time[row, col]):
+                    pending[key] = (-np.inf, stamp)
+            elif stamp - votes[0] > interval:
+                pending[key] = (votes[1], stamp)
+            # Otherwise three scans agree on the same cell. Keep the drop
+            # until new ground evidence clears it, regardless of elapsed time.
+        drop_time[hits] = stamp
+
     def _update_cells(self, points, origins, lidar, stamp, crop, window, measured, transform, boxes, predicted, moving):
         config, model = self.config, crop
         occupancy, floor = model.occupancy, _available_floor(model,stamp,self.fixed)
@@ -562,8 +608,7 @@ class FlatMapEnvironment:
         below = relative < -config['ground_tracking'].get('height_tolerance_m', .20)
         counts.fill(0)
         np.add.at(counts, (y[below], x[below]), 1)
-        drop_time[grounded & (counts == 0)] = -np.inf
-        drop_time[counts >= 2] = stamp
+        self._update_drops(drop_time, counts, grounded, model, window, lidar, stamp)
         grounded = self._grounded(grounded, model)
         parking_mask = getattr(self.asset, 'parking_mask', None)
         parking = None if self.parking_revoked is None else parking_mask[window]

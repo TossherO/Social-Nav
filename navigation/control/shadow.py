@@ -75,11 +75,27 @@ def observed_feedback(rows,scene,geometry,motion,*,now,continuation_evidence=Fal
     return result
 
 
-class _ShadowOutput:
-    """Source and clock envelope for non-executing DWA recommendations."""
-    def __init__(self,motion,geometry,asset,settings):
-        self.geometry,self.motion,self.asset=geometry,motion,asset;self.settings=settings or load_config()
-        self.clock=ClockWatch(self.settings['clock_stall_s']);self.producer=uuid.uuid4().hex;self.sequence=0
+class DwaShadowController:
+    """Build a timestamped DWA proposal. Only the independent supervisor can authorize it."""
+
+    def __init__(self, planning, motion, geometry, *, asset=None, settings=None, dwa_settings=None,
+                 device_batch=None, execution=False, commissioning=None):
+        from .dwa import DwaController
+
+        self.geometry, self.motion, self.asset = geometry, motion, asset
+        self.settings = settings or load_config()
+        self.clock = ClockWatch(self.settings['clock_stall_s'])
+        self.producer = uuid.uuid4().hex
+        self.sequence = 0
+        self.controller = DwaController(planning, motion, geometry, asset=asset,
+                                        settings=dwa_settings, device_batch=device_batch)
+        self.goal_stop_hold = GoalStopHold(self.controller.goal_settings, motion, max_gap_s=self.settings['packet_timeout_s'])
+        self.commissioning = None
+        if commissioning is not None:
+            from .commissioning import CommissioningWindow
+            if not execution:
+                raise ValueError('Commissioning requires hardware execution')
+            self.commissioning = CommissioningWindow(commissioning)
 
     def _output(self,request,scene,began,*,now,clock_domain,**fields):
         self.sequence+=1
@@ -89,26 +105,6 @@ class _ShadowOutput:
             scope='shadow_recommendation_not_execution',executable=False,task_completed=False)
         out['packet_binding']=fingerprint(out)
         return out
-
-
-class DwaShadowController(_ShadowOutput):
-    """Direct bounded velocity selection, sharing the existing private wire envelope."""
-    def __init__(self,planning,motion,geometry,*,asset=None,settings=None,dwa_settings=None,device_batch=None,execution=False,commissioning=None):
-        from .dwa import DwaController
-        super().__init__(motion,geometry,asset,settings)
-        self.controller=DwaController(planning,motion,geometry,asset=asset,settings=dwa_settings,device_batch=device_batch)
-        self.goal_stop_hold = GoalStopHold(self.controller.goal_settings, motion, max_gap_s=self.settings['packet_timeout_s'])
-        self.last_offered=None
-        self.commissioning=None
-        if commissioning is not None:
-            from .commissioning import CommissioningWindow
-            if not execution:raise ValueError('Commissioning requires hardware execution')
-            self.commissioning=CommissioningWindow(commissioning)
-
-    def accept(self,result,request,scene,*,now,clock_domain):
-        if result is None:return False
-        binding=result['binding'];changed=binding!=self.last_offered;self.last_offered=binding
-        return changed
 
     def clear(self):
         self.controller.clear()

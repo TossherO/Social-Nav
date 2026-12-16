@@ -89,6 +89,24 @@ class RollingReferenceTests(unittest.TestCase):
         self.assertEqual(tail,self.tick()['result'])
         self.assertEqual(self.route['goal'],tail['result']['request']['goal'])
 
+    def test_free_corner_uses_visit_radius(self):
+        self.route.update(route_waypoints=[[1.,3.],[5.,3.],[5.,6.],[19.,3.]])
+        self.update(index=1)
+        result=self.solve()[0]['result']
+        self.assertEqual(result['status'],'path_found')
+        x,y,yaw=result['path'][-1]
+        self.assertLess(x,5.)
+        self.assertGreater(y,3.)
+        self.assertLessEqual(np.hypot(x-5.,y-3.),.250001)
+        self.assertAlmostEqual(yaw,np.pi/4,delta=.2)
+
+    def test_checkpoint_keeps_original_position_on_bend(self):
+        self.route.update(route_waypoints=[[1.,3.],[5.,3.],[5.,6.],[19.,3.]],route_checkpoint_indices=[1])
+        self.update(index=1)
+        result=self.solve()[0]['result']
+        self.assertEqual(result['status'],'path_found')
+        np.testing.assert_allclose(result['path'][-1][:2],[5.,3.])
+
     def test_prefetch_cannot_cross_fixed_map_barrier_to_next_waypoint(self):
         self.asset.passage_keepout_segments=([[10.,0.],[10.,7.2]],[[16.,0.],[16.,7.2]])
         self.route.update(route_waypoints=[[5.,3.],[19.,3.]])

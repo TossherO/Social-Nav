@@ -108,6 +108,22 @@ def guide_heading(route, arc, distance, lookahead):
     return float(np.arctan2(delta[1],delta[0])) if np.hypot(*delta)>1e-6 else None
 
 
+def through_corner(route, arc, outgoing, lookahead):
+    """Return a tangent and the inward shift of a quadratic corner midpoint."""
+    if outgoing is None or arc[-1] < lookahead:
+        return outgoing, None
+    incoming = guide_heading(route, arc, arc[-1]-lookahead, lookahead)
+    if incoming is None:
+        return outgoing, None
+    turn = wrap(outgoing-incoming)
+    if abs(turn) >= np.pi * .75:
+        return outgoing, None
+    tangent = float(wrap(incoming + .5*turn))
+    # Keep at least half the 0.5 m free-waypoint visit radius for tracking.
+    offset = np.clip(.5*lookahead*np.sin(.5*turn), -.25, .25)
+    return tangent, offset*np.array([-np.sin(tangent), np.cos(tangent)])
+
+
 def relevant_releases(points, tail, radius):
     """Select released cells near a plausible route between the splice and endpoint."""
     start, finish = tail[[0, -1], :2]

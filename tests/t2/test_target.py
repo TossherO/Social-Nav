@@ -230,15 +230,18 @@ class FollowTargetTests(AgentCase):
         metadata,_,_=reference(self.obs,1,'目标',task_id='x',revision=1,goal_id='g')
         self.assertIsNone(metadata['track'])
 
-    def test_missing_3d_identity_keeps_only_visual_candidates(self):
+    def test_missing_identity_or_measurement_time_keeps_only_visual_candidates(self):
         from perception.environment.scene import assemble_scene
         from perception.environment.layers import load_config
-        row=copy.deepcopy(self.row)
-        del row['tracks'][0]['lifecycle_generation']
-        scene=assemble_scene(self.scene.geometry,clock_domain='synthetic',people=row,settings=load_config()['scene'])
-        result=candidates(scene,self.arrays['rgb'],9.98,self.detections,self.association,detector={})
-        self.assertEqual(result['association_status'],'track_identity_unavailable')
-        self.assertIsNone(result['candidates'][0]['track'])
+        for field in ('lifecycle_generation', 'last_observed_stamp_s'):
+            with self.subTest(field=field):
+                row=copy.deepcopy(self.row)
+                del row['tracks'][0][field]
+                scene=assemble_scene(self.scene.geometry,clock_domain='synthetic',people=row,settings=load_config()['scene'])
+                result=candidates(scene,self.arrays['rgb'],9.98,self.detections,self.association,detector={})
+                if field == 'lifecycle_generation':
+                    self.assertEqual(result['association_status'],'track_identity_unavailable')
+                self.assertIsNone(result['candidates'][0]['track'])
 
     def test_agent_model_input_receives_numbered_image_and_candidate_binding(self):
         from decision.agent.core.model import Model

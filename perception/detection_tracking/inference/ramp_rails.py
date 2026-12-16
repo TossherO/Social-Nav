@@ -6,16 +6,20 @@ from .geometry import corners_xy, transform_boxes, validate_transform
 
 
 SIDE_WIDTH_M = .25
+INNER_MARGIN_M = .18
 END_EXTENSION_M = .25
-RAIL_HEIGHT_M = (.60, .95)
+RAIL_HEIGHT_M = (.48, 1.20)
 GROUND_RETURN_HEIGHT_M = .12
 MIN_RAIL_RETURNS = 20
 MAX_OTHER_RETURNS = 1
 
 
 class RampRailFilter:
-    def __init__(self, asset, max_association_age_s):
+    def __init__(self, asset, max_association_age_s, *, body_box=None, base_from_lidar=None):
         self.grid = asset.snapshot
+        self.body_box = body_box
+        if body_box is not None:
+            self.base_from_lidar = validate_transform(base_from_lidar)
         self.max_association_age_s = max_association_age_s
         self.flanks = []
         for polygon in asset.ramp_polygons:
@@ -26,8 +30,8 @@ class RampRailFilter:
             if length >= 2 * width > 0:
                 start, end = low[0]-END_EXTENSION_M, high[0]+END_EXTENSION_M
                 self.flanks.extend((
-                    (axes, np.array([start, low[1]-SIDE_WIDTH_M]), np.array([end, low[1]])),
-                    (axes, np.array([start, high[1]]), np.array([end, high[1]+SIDE_WIDTH_M])),
+                    (axes, np.array([start, low[1]-SIDE_WIDTH_M]), np.array([end, low[1]+INNER_MARGIN_M])),
+                    (axes, np.array([start, high[1]-INNER_MARGIN_M]), np.array([end, high[1]+SIDE_WIDTH_M])),
                 ))
 
     def mask(self, boxes, local_from_lidar, association, row, stamp, points):
@@ -66,14 +70,22 @@ class RampRailFilter:
             in_box = (np.abs(c*delta[:, 0]+s*delta[:, 1]) <= box[3]/2)
             in_box &= (np.abs(-s*delta[:, 0]+c*delta[:, 1]) <= box[4]/2)
             in_box &= (np.abs(delta[:, 2]) <= box[5]/2)
-            returns = xyz[in_box] @ mapped[:3, :3].T + mapped[:3, 3]
+            sample = xyz[in_box]
+            if self.body_box is not None:
+                # A nearby box may include chair returns excluded from detector input.
+                x0, y0, x1, y1 = self.body_box
+                base = self.base_from_lidar
+                bx, by = (sample @ base[:2, :3].T + base[:2, 3]).T
+                own = (bx > x0) & (bx < x1) & (by > y0) & (by < y1) & (sample[:, 2] <= .02)
+                sample = sample[~own]
+            returns = sample @ mapped[:3, :3].T + mapped[:3, 3]
             indices = np.floor((returns[:, :2]-meta['origin_xy'])/meta['resolution']).astype(int)
             if len(returns) < MIN_RAIL_RETURNS or (
                     (indices < 0) | (indices >= np.asarray(ground.shape[::-1]))).any():
                 continue
             x, y = indices.T
             heights = returns[:, 2]-ground[y, x]
-            if not np.isfinite(heights).all():
+            if not np.isfinite(heights).all() or np.any(heights > RAIL_HEIGHT_M[1]):
                 continue
             elevated = heights > GROUND_RETURN_HEIGHT_M
             plausible_height = (heights >= RAIL_HEIGHT_M[0]) & (heights <= RAIL_HEIGHT_M[1])

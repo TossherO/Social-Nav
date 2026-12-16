@@ -267,8 +267,18 @@ def waypoint_occupancy_diagnostics(inputs, points, margin, *, rolling_config=Non
             and np.linalg.norm(points[-1] - points[-2]) > rolling_config['reference']['rolling_horizon_m']):
         from navigation.planning.costmap import build_costmap
         from navigation.planning.inputs import cell_of
+        from navigation.planning.rolling import cropped_occupancy
 
         def guide_cell(snapshot, position, cache=None):
+            resolution = snapshot.metadata['resolution']
+            required = geometry.inscribed_radius + rolling_config['safety_margin_m'] + math.sqrt(2)*resolution
+            # Keep artificial crop edges beyond the blocking distance. Index
+            # in the original raster first to avoid rounding at cell borders.
+            padding = max(required + resolution, rolling_config['reference']['rolling_horizon_m'])
+            x, y = cell_of(snapshot, position)
+            snapshot, (ys, xs) = cropped_occupancy(
+                snapshot, np.asarray(position)[None, :2], padding, max_cells=rolling_config['max_cells'])
+            x, y = x - xs.start, y - ys.start
             if cache is None:
                 costs, clearance = build_costmap(snapshot, geometry.inscribed_radius, rolling_config, return_clearance=True)
             else:
@@ -278,11 +288,10 @@ def waypoint_occupancy_diagnostics(inputs, points, margin, *, rolling_config=Non
                     cache.clear()
                     cache[key] = build_costmap(snapshot, geometry.inscribed_radius, rolling_config, return_clearance=True)
                 costs, clearance = cache[key]
-            x, y = cell_of(snapshot, position)
-            required = (geometry.inscribed_radius + rolling_config['safety_margin_m']
-                        + math.sqrt(2) * snapshot.metadata['resolution'])
+            distance = float(clearance[y, x])
             return dict(passable=bool(costs[y, x] < 253),
-                        clearance_m=round(float(clearance[y, x]), 3),
+                        clearance_m=round(min(distance, padding), 3),
+                        clearance_is_lower_bound=distance >= padding,
                         required_clearance_m=round(required, 3))
 
         guide=guide_cell(grid,points[-1],static_guide_cache)

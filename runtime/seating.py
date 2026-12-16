@@ -382,7 +382,7 @@ class SeatingWorker:
             if table and phase == 'park':
                 result['mapped_round_table'] = dict(table, min_clearance_m=self.seating['table_clearance_m'])
             proposal = (phase, map_pose, table, binding, since, stamp)
-            result.update(self._check(value['selection_id'], epoch, proposal))
+            result.update(self._check(value['selection_id'], epoch, proposal, refresh_expired=True))
         except Exception as error:
             result.update(status='unavailable',
                           reason=str(error)[:240] if isinstance(error, ValueError) else type(error).__name__)
@@ -407,7 +407,7 @@ class SeatingWorker:
         except ValueError:
             return False
 
-    def _check(self, selection_id, epoch, proposal):
+    def _check(self, selection_id, epoch, proposal, *, refresh_expired=False):
         phase, pose, table, binding, since, stamp = proposal
         scene, now = self._current(epoch, binding, since, stamp)
         current_from_map = np.linalg.inv(self._map_from_local(scene))
@@ -453,8 +453,12 @@ class SeatingWorker:
             self._audit_view(scene, route, current, current_from_map)
         elif not route.get('current_path_valid'):
             raise ValueError('seating_local_path_'+route.get('local_check', {}).get('status', 'unavailable'))
-        _, checked_now = self._current(epoch, binding, since, scene.record['as_of'])
+        latest, checked_now = self._current(epoch, binding, since, scene.record['as_of'])
         if checked_now-scene.record['as_of'] > self.tracking['observation_max_age_s']:
+            # A cold path search can outlive its input. Only the background
+            # worker may repeat the full geometry check, once at the same stop.
+            if refresh_expired and latest.record['as_of'] > scene.record['as_of']:
+                return self._check(selection_id, epoch, proposal)
             raise ValueError('seating_checked_geometry_expired')
         revised = request.get('use_local_approach') and footprint_status(
             navigation_grid(self.asset), self.geometry, pose, margin) in ('occupied', 'unknown')

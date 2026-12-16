@@ -66,7 +66,8 @@ def _apply_command(engine, arm, chassis, kind, value, *, vehicle_limits=None):
 
 def _run(control,pose_fd,output_fd,buffer_fd,owner,slots,slot_bytes,scene_overrun,planning,motion,geometry,clock_domain,
          asset_path,navigation_window,shadow_settings,chassis_fd=None,trace_timing=False,commissioning=None,vehicle_limits=None,
-         asset_identity=None,ramp_polygons=(),passage_keepout_segments=(),parking_polygons=(),serial_link=None):
+         asset_identity=None,ramp_polygons=(),passage_keepout_segments=(),parking_polygons=(),serial_link=None,
+         surveyed_slopes=()):
     signal.signal(signal.SIGINT,signal.SIG_IGN)
     os.environ['CUDA_VISIBLE_DEVICES']=''
     from navigation.safety.shadow import ShadowSafety,chassis_authorization
@@ -80,6 +81,7 @@ def _run(control,pose_fd,output_fd,buffer_fd,owner,slots,slot_bytes,scene_overru
         if (asset.manifest['snapshot_id'],asset.manifest['layers_sha256'])!=asset_identity:
             raise ValueError('Static map changed before independent safety startup')
         asset.ramp_polygons=ramp_polygons
+        asset.surveyed_slopes=surveyed_slopes
         asset.passage_keepout_segments=passage_keepout_segments
         asset.parking_polygons=parking_polygons
         from perception.environment.context import layer_binding
@@ -318,7 +320,8 @@ class SafetyProcess:
                 None if asset is None else asset.navigation_window,settings,
                 None if self.chassis is None else DupFd(self.chassis.channel.fileno()),trace_timing,commissioning,vehicle_limits,
                 asset_identity,getattr(asset,'ramp_polygons',()),getattr(asset,'passage_keepout_segments',()),
-                getattr(asset,'parking_polygons',()),getattr(self.chassis,'serial_link',None)),daemon=True)
+                getattr(asset,'parking_polygons',()),getattr(self.chassis,'serial_link',None),
+                getattr(asset,'surveyed_slopes',())),daemon=True)
             self.ready=False;self.pending={}
             self.scene_sequence=0;self.scenes_dropped=0
             self.send_lock=threading.Lock()

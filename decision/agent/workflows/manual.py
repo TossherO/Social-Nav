@@ -165,7 +165,8 @@ def run(args):
                         transient_sink=transient_sink if getattr(args,'gui_commands',False) else None)
         if getattr(args,'record_bag',False):
             from .task_bag import TaskBagRecorder
-            recorder=TaskBagRecorder(output,session,emit,output_root=getattr(args,'bag_output_root','/home/tl/rosbag'))
+            recorder=TaskBagRecorder(output,session,emit,output_root=getattr(args,'bag_output_root','/home/tl/rosbag'),
+                                     include_rgb=not getattr(args,'bag_without_rgb',False))
             actor.before_request=recorder.before_request
             session.elevator_start_ready=lambda:recorder.before_request(actor)
         last=None

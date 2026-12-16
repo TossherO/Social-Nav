@@ -5,6 +5,7 @@ import math
 
 NORTH_DOOR_ID = 'p-02-2'
 RIDGE_ID = 'a-06'
+RAMP_ID = 'a-03'
 PASSAGE_IDS = (NORTH_DOOR_ID, RIDGE_ID)
 NORTH_DOOR_MAP_SNAPSHOT_ID = 'manual_static:0f0d22a9a599a731cadc233612fbb648b2e2b2301c5ec5d9232e57189366e030'
 NORTH_DOOR_LOCALIZATION_MAP_ID = 'roll:2e8d086411f6b4fde54bce4a9a4af77ce51b1addd4f7eb268ff65d2bb8d4dc74'
@@ -49,6 +50,11 @@ def _official_map(catalog):
     return (value.get('map_snapshot_id') == NORTH_DOOR_MAP_SNAPSHOT_ID and
             value.get('localization_map_id') == NORTH_DOOR_LOCALIZATION_MAP_ID and value.get('floor_id') == 'floor1' and
             value.get('frame_id') == 'map' and catalog.condition == 'complete')
+
+
+def transit_ramp(catalog):
+    if _official_map(catalog):
+        return catalog.regions.get(RAMP_ID)
 
 
 def _ridge_segment(polygon):
@@ -131,6 +137,25 @@ def passage_waiting_pose(site, area, pose, geometry, *, minimum_clearance_m=.50)
     if len(pose) != 2 and not _pose_valid(pose, 3):
         return False
     return bool(_body_clearance(site, pose[:3], geometry, sign) >= minimum_clearance_m)
+
+
+def refine_waiting_suggestion(site, area, grid, geometry, margin):
+    """Prefer free yaw, otherwise suggest a checked approach facing the passage."""
+    import numpy as np
+    from navigation.planning.footprint import footprint_status, polygon_status
+
+    xy = area.pop('suggested_xy')
+    if geometry is None or geometry.assumed:
+        return
+    square = geometry.radius * np.array([[-1,-1],[1,-1],[1,1],[-1,1]])
+    if passage_waiting_pose(site, area, xy, geometry) and polygon_status(grid, square + xy, margin) == 'free':
+        area['suggested_xy'] = xy
+        return
+    center = site.map_point(0., 0.)
+    yaw = math.atan2(center[1] - xy[1], center[0] - xy[0])
+    pose = [*xy, yaw]
+    if passage_waiting_pose(site, area, pose, geometry) and footprint_status(grid, geometry, pose, margin) == 'free':
+        area['suggested_pose'] = pose
 
 
 def passage_exit_reached(site, entry_xy, current_pose, geometry, *, exit_side=None):

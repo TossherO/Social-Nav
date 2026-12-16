@@ -9,6 +9,7 @@ import time
 from urllib.parse import urlsplit
 import numpy as np
 from runtime.export import drain_worker
+from runtime.metrics import trace_slow
 from runtime.transport import exchange_request
 from interfaces.runtime import AGENT_IMAGE_MAX_BYTES, rgb_age_s
 from ..tools.observations import Observation
@@ -165,14 +166,15 @@ class ObservationWorker:
                 return
             scene, image, stamp, frame, camera_info, stamp_ns,clock,epoch = item
             try:
-                sensors = sensor_context(self.geometry,camera_info,rgb_shape=image.shape,rgb_frame=frame,rgb_stamp=stamp,rgb_stamp_ns=stamp_ns)
-                observation = Observation.from_scene(scene, geometry=self.geometry, rgb=dict(pixels=image, stamp_s=stamp, stamp_ns=stamp_ns, frame_id=frame,
-                    source=dict(kind='runtime_shared_host_rgb_copy', observation_id=scene.record['observation_id'])), sensors=sensors,
-                    include_local_grid=True, fast_png=True)
+                with trace_slow(self.metrics, 'agent_observation'):
+                    sensors = sensor_context(self.geometry,camera_info,rgb_shape=image.shape,rgb_frame=frame,rgb_stamp=stamp,rgb_stamp_ns=stamp_ns)
+                    observation = Observation.from_scene(scene, geometry=self.geometry, rgb=dict(pixels=image, stamp_s=stamp, stamp_ns=stamp_ns, frame_id=frame,
+                        source=dict(kind='runtime_shared_host_rgb_copy', observation_id=scene.record['observation_id'])), sensors=sensors,
+                        include_local_grid=True, fast_png=True)
                 if len(observation.image) > AGENT_IMAGE_MAX_BYTES:
                     self._drop('image_exceeds_ipc_budget')
                     continue
-                with self.observation_lock:
+                with trace_slow(self.metrics, 'agent_publish'), self.observation_lock:
                     if epoch!=self.observation_epoch:continue
                     if self.seating is not None:
                         self.seating.observe(scene,observation,clock)

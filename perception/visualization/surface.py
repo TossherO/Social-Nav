@@ -1,10 +1,8 @@
 """Read-only ground heights for display; never supplies navigation evidence."""
-from collections import OrderedDict
 
 import numpy as np
 
 from navigation.planning.inputs import navigation_grid as static_navigation_grid
-from perception.environment.layers import MAP_EVIDENCE_LAYER
 
 
 FREE_COLOR = 0x9EA9B4
@@ -21,52 +19,21 @@ DISPLAY_LINE_CLEARANCE_M = .04
 
 
 class DisplayGrids:
-    """Download selected display layers once per snapshot in the display worker."""
-    def __init__(self,metrics=None,*,asset=None):
-        self.cache=OrderedDict();self.metrics=metrics;self.asset=asset
-        self.host_layers=()
+    """The display thread reuses views of the latest immutable host grid."""
+    def __init__(self, *, asset=None):
+        self.asset = asset
+        self.source = None
+        self.views = {}
 
-    def remember_host(self,source,host):
-        """The map producer supplies the immutable host fields of this exact device snapshot."""
-        if host.metadata['snapshot_id']!=source.metadata['snapshot_id']:return
-        fields=('occupancy','ground_z','ground_support','navigation_occupancy','navigation_source',
-                'observed','obstacle_expiry_unknown','ground_conflict',MAP_EVIDENCE_LAYER)
-        layers={name:host.layers[name] for name in fields if name in host.layers and not host.layers[name].flags.writeable}
-        # One producer replaces the tuple. The display worker reads one consistent pair of entries.
-        self.host_layers=((source.owner,layers),)+self.host_layers[:1]
-
-    def get(self,source,*,navigation=True,ground=True):
-        if source is None:return None
-        if not hasattr(source,'materialize'):
-            return navigation_grid(source,self.asset,ground=ground) if navigation else source
-        host = getattr(source, 'host', None)
-        if host is not None:
-            return navigation_grid(host,self.asset,ground=ground) if navigation else host
-        from perception.environment.layers import GridSnapshot
-        key=getattr(source,'owner',source.metadata['snapshot_id'])
-        raw,views=self.cache.get(key,(None,{}))
-        if ground:
-            fields=('occupancy','ground_z','ground_support','navigation_occupancy','navigation_source',
-                    'observed','obstacle_expiry_unknown','ground_conflict',MAP_EVIDENCE_LAYER)
-        else:
-            fields=('occupancy','navigation_occupancy') if navigation else ('occupancy',)
-        host=next((layers for owner,layers in self.host_layers if owner==key),{})
-        missing=[name for name in fields if (name in source._layers or name in host)
-                 and (raw is None or name not in raw.layers)]
-        if missing and host:
-            shared={name:host[name] for name in missing if name in host}
-            if shared:
-                raw=GridSnapshot(source.metadata,{**(raw.layers if raw is not None else {}),**shared})
-                missing=[name for name in missing if name not in shared]
-        if missing:
-            selected=source.materialize(consumer='optional_ros_display',fields=missing,metrics=self.metrics)
-            raw=selected if raw is None else GridSnapshot(raw.metadata,{**raw.layers,**selected.layers})
-        self.cache[key]=(raw,views)
-        self.cache.move_to_end(key)
-        if len(self.cache)>2:self.cache.popitem(last=False)
-        if not navigation:return raw
-        if ground not in views:views[ground]=navigation_grid(raw,self.asset,ground=ground)
-        return views[ground]
+    def get(self, source, *, navigation=True, ground=True):
+        if source is None or not navigation:
+            return source
+        if self.source is not source:
+            self.source = source
+            self.views.clear()
+        if ground not in self.views:
+            self.views[ground] = navigation_grid(source, self.asset, ground=ground)
+        return self.views[ground]
 
 
 def navigation_grid(raw,asset=None,*,ground=True):

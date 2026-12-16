@@ -8,9 +8,9 @@ from .export import drain_worker
 
 
 class PlanningRecorder:
-    def __init__(self,directory,*,metrics=None):
+    def __init__(self,directory):
         self.directory=Path(directory);self.directory.mkdir(parents=True,exist_ok=False)
-        self.metrics=metrics;self.queue=queue.Queue(8);self.error=None
+        self.queue=queue.Queue(8);self.error=None
         self.safety_dropped=0
         self.written=self.dropped=0
         self.scene_count=self.query_count=self.reply_count=0
@@ -23,12 +23,12 @@ class PlanningRecorder:
         try:self.queue.put_nowait(('safety_scene',scene))
         except queue.Full:self.safety_dropped+=1
 
-    def submit(self,packet,scene,device,reference,trajectory,job,reply,*,dt,timing,capture_required=False,
+    def submit(self,packet,scene,reference,trajectory,job,reply,*,dt,timing,capture_required=False,
                preview_reference=None):
         if self.error:return False
         periodic=scene is not None and packet['stamp_s']>=self.next_capture
         capture=scene is not None and (periodic or capture_required)
-        item=(packet,scene,device if capture else None,reference,trajectory,job,reply,dt,dict(timing),capture,preview_reference)
+        item=(packet,scene if capture else None,reference,trajectory,job,reply,dt,dict(timing),preview_reference)
         try:self.queue.put_nowait(item)
         except queue.Full:self.dropped+=1;return False
         if periodic:self.next_capture=packet['stamp_s']+.5
@@ -49,7 +49,6 @@ class PlanningRecorder:
         with path.open('x') as stream:json.dump(value,stream,allow_nan=False,separators=(',',':'))
 
     def _work(self):
-        stream=None
         try:
             with (self.directory/'cycles.jsonl').open('x') as output, (self.directory/'safety_grids.jsonl').open('x') as grids:
                 while True:
@@ -63,7 +62,7 @@ class PlanningRecorder:
                             grid_layer_binding=geometry['layer_binding'],grid_snapshot_id=geometry['snapshot_id']))+'\n')
                         grids.flush()
                         continue
-                    packet,scene,device,reference,trajectory,job,reply,dt,timing,capture,preview_reference=item
+                    packet,scene,reference,trajectory,job,reply,dt,timing,preview_reference=item
                     row=dict(sequence_id=packet['sequence_id'],stamp_s=packet['stamp_s'],dt=dt,
                         packet_binding=packet['packet_binding'],scene_binding=packet.get('scene_binding'),
                         reference_binding=None if reference is None else reference['binding'],
@@ -75,18 +74,8 @@ class PlanningRecorder:
                             path = self.directory/'references'/(envelope['binding']+'.json')
                             if not path.is_file():
                                 self._json(path,envelope)
-                    if capture:
-                        name=self._save_scene(scene);row['saved_scene']=name
-                        if device is not None:
-                            if device.metadata['snapshot_id']!=scene.geometry.metadata['snapshot_id']:
-                                raise ValueError('Planning record device/scene mismatch')
-                            path=self.directory/'scenes'/name/'display_layers.npz'
-                            if not path.exists():
-                                import torch
-                                if stream is None:stream=torch.cuda.Stream(device=next(iter(device._layers.values())).device)
-                                with torch.cuda.stream(stream):
-                                    grid=device.materialize(consumer='planning_record',metrics=self.metrics)
-                                grid.save(path)
+                    if scene is not None:
+                        row['saved_scene']=self._save_scene(scene)
                     query_path = self.directory/'queries'/(str(job['job_id'])+'.json') if job is not None else None
                     if query_path is not None and not query_path.is_file():
                         name=self._save_scene(job['scene'])

@@ -18,7 +18,7 @@ from .map_keepout import local_segments, map_segments, sweep_hits_segments
 from .mapped_footprint import FootprintView
 from perception.environment.footprint_evidence import prepare_footprint_evidence
 from perception.environment.person_objects import observed_objects
-from perception.environment.navigation import navigation_geometry
+from perception.environment.navigation import navigation_geometry, planar_projection_allowed
 from .overlay import (
     add_unsupported_people_contact, current_contact, flat_navigation, mapped_people_background,
     native_reference_overlay_cells, projected_unresolved_obstacles, reference_overlay_cells,
@@ -283,7 +283,8 @@ class ReferenceRuntime:
             grid=navigation_geometry(scene,now=now,asset=asset,check_asset=True,include_confirmed_free=True)
         mapped=frame!=scene.record['frame_id']
         if mapped and (association_status(scene,asset,self.planning) or
-                       scene.record['prior']['map_from_local'][2][2]<np.cos(.15)):
+                       not planar_projection_allowed(np.asarray(scene.record['prior']['map_from_local']),
+                                                     asset, scene.geometry.metadata.get('world_from_lidar'))):
             return 'reference_unconfirmed_by_new_observation'
         poses=self._remaining_path(envelope,scene,frame) if poses is None else poses
         # Recheck local-frame paths against the fixed lines after a new association.

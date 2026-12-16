@@ -3,6 +3,7 @@ import numpy as np
 
 from perception.environment.context import fingerprint
 from perception.environment.geometry import square_overlaps
+from perception.environment.navigation import planar_projection_allowed
 from perception.environment.layers import MAP_EVIDENCE_LAYER, GridSnapshot, map_evidence_window
 
 
@@ -259,7 +260,7 @@ def add_unsupported_people_contact(prior, local, contact, raw, transform, y, x, 
     return int(supported.sum())
 
 
-def reference_overlay(prior, local, raw, local_from_map, scene, *, people_contact=None, flat_prior=None):
+def reference_overlay(prior, local, raw, local_from_map, scene, *, people_contact=None, flat_prior=None, asset=None):
     """Caller checks scene/association/asset first; reuse the planner's base SE2."""
     transform=np.asarray(local_from_map)
     report=dict(source_scene=scene.record['input_fingerprint'],source_as_of=scene.record['as_of'],
@@ -269,7 +270,7 @@ def reference_overlay(prior, local, raw, local_from_map, scene, *, people_contac
         persistent=False,hard_static_occupied_preserved=True,
         free_source='raw_local_free_and_verified_navigation_free')
     association=np.asarray(scene.record['prior']['map_from_local'])
-    if np.arccos(np.clip(association[2,2],-1.,1.))>.15:
+    if not planar_projection_allowed(association, asset, scene.geometry.metadata.get('world_from_lidar')):
         return prior,dict(report,status='unavailable',reason='map_local_tilt_exceeds_planar_limit')
     native=native_reference_overlay_cells(prior,local,scene.geometry,transform,
                                           people_contact=people_contact,flat_prior=flat_prior)

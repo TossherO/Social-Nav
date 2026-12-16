@@ -18,7 +18,7 @@ from .context import robot_context, selected_goal_context
 from .model_projection import ModelReferenceNames
 from .store import encode
 from ..adapters.shadow import observation_rgb_key
-from ..passage_site import RIDGE_ID, passage_sites, passage_waiting_area
+from ..passage_site import RIDGE_ID, passage_sites, passage_waiting_area, refine_waiting_suggestion
 from ..tools.framework import FOLLOW_RESTART_TOOLS, TOOL_SPECS, follow_supervision_active, validate_call
 from ..tools.navigation import NavigationSkill, spatial_context
 from ..tools.spatial import SpatialView, ReferenceMap, spatial_source_binding, layer_binding, static_sightline
@@ -546,6 +546,8 @@ class AgentSession:
                 self.monitor.watch(requirement['goal_id'],options.get('focus',focus))
             if requirement.get('stage_type') == 'assisted_passage':
                 assisted_passage.start(self, stage)
+            elif stage.get('assisted_passage_for'):
+                assisted_passage.reuse_waiting_stop(self, stage, state)
 
     def _sync_candidates(self, inputs, feedback):
         source = spatial_source_binding(inputs)
@@ -1758,7 +1760,13 @@ class AgentSession:
         pending_blockage=self.skill.record.get('blockage') or {}
         awaiting_blockage=(s['status'] in ('waiting_navigation','waiting_monitor','waiting_observation') and
                            pending_blockage.get('current') is False)
-        changed = self.skill.tick(allow_disarmed_idle=self._final_passage_proof() is not None)
+        takeover = None
+        if stage and stage.get('assisted_passage_for') and self.navigation.scope == 'live':
+            takeover = lambda feedback: assisted_passage.reuse_waiting_stop(self, stage, feedback, takeover=True)
+        changed = self.skill.tick(allow_disarmed_idle=self._final_passage_proof() is not None,
+                                  on_joystick_takeover=takeover)
+        if s.get('assisted_passage'):
+            return s
         updated_blockage=self.skill.record.get('blockage') or {}
         changed=(changed or awaiting_blockage and updated_blockage.get('current') is True and
                  updated_blockage.get('episode')==pending_blockage.get('episode'))
@@ -2050,6 +2058,13 @@ class AgentSession:
                 self.task_goals, stage, now, requires_review=self._visual_adjustment_requires_review(stage))
             area = self._passage_waiting_area(stage, now)
             if area is not None:
+                if area['status'] == 'available' and hasattr(self.navigation, 'reference_grid'):
+                    from navigation.planning.inputs import load_config
+                    from navigation.planning.reference import planning_config
+                    site = passage_sites(self.catalog)[area['target_id']]
+                    refine_waiting_suggestion(
+                        site, area, self.navigation.reference_grid(), getattr(self.navigation, 'geometry', None),
+                        planning_config(load_config())['safety_margin_m'])
                 current['passage_waiting_area'] = area
             requirement = stage['requirement']
             if (requirement.get('stage_type') == 'seating' and self.seating_active is None and

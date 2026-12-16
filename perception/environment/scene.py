@@ -1,5 +1,5 @@
 """One causal observation envelope for geometry, RGB, people and optional prior."""
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 import copy
 import hashlib
 
@@ -59,21 +59,6 @@ class SceneInputs:
         if binding != record['geometry']['layer_binding']:
             raise ValueError('Scene geometry changed after observation binding')
         return binding
-
-    def with_additional_geometry_layers(self, layers):
-        """Bind additional read-only layers from the same source observation."""
-        self._verify_geometry_binding()
-        if self.geometry.layers.keys() & layers.keys():
-            raise ValueError('Cannot replace bound scene geometry layers')
-        shape = tuple(self.geometry.metadata['shape'])
-        if any(values.shape != shape or values.flags.writeable for values in layers.values()):
-            raise ValueError('Additional scene layers must match the grid and be read-only')
-        geometry = replace(self.geometry, layers={**self.geometry.layers, **layers}, _binding_cache=None)
-        record = copy.deepcopy(self.record)
-        record.pop('input_fingerprint')
-        record['geometry']['layer_binding'] = layer_binding(geometry)
-        record['input_fingerprint'] = fingerprint(record)
-        return SceneInputs(record, geometry, self.rgb, self.prior_geometry)
 
     def with_rgb(self, rgb, settings):
         """Add the optional source image without rebuilding other scene inputs."""

@@ -9,12 +9,11 @@ except ImportError:
 
 def build_costmap(snapshot, radius, config, *, return_clearance=False):
     cells = snapshot.layers['occupancy']
-    error = 'Unsupported occupancy or grid budget exceeded'
     if cells.size > config['max_cells']:
-        raise ValueError(error)
+        raise ValueError(f"Costmap grid budget exceeded: shape={cells.shape}, cells={cells.size}, limit={config['max_cells']}")
     free_cells = cells == 0
     if not ((cells == -1) | free_cells | (cells == 100)).all():
-        raise ValueError(error)
+        raise ValueError('Unsupported costmap occupancy: expected only -1, 0 or 100')
     resolution = float(snapshot.metadata['resolution'])
     # Exterior is blocked. Subtract both cell half-diagonals so an accepted cell
     # contains only circle-safe positions, not just a safe cell centre.

@@ -34,7 +34,9 @@ if 'load_vehicle_profile' in source and os.environ.get('TEST_PROFILE_FAIL'): sys
 if 'rosgraph' in source and os.environ.get('TEST_CLOCK_FAIL'): sys.exit(1)
 if 'follow_settings' in source: sys.exit('fixture stopped at T2 asset validation')
 if 's.bind(' in source and not os.environ.get('TEST_REPLAY_CONFIG'): sys.exit('fixture stopped before ROS starts')
-if 'yaml.safe_load' in source and 'catalog' in source: sys.exit('fixture stopped after selecting the floor preset')
+if 'yaml.safe_load' in source and 'catalog' in source:
+    if os.environ.get('TEST_REPLAY_CONFIG') != 'command': sys.exit('fixture stopped after selecting the floor preset')
+    print('fixture_catalog.json')
 ''')
         fake.chmod(0o755)
         taskset=self.root/'taskset'
@@ -133,6 +135,22 @@ with pathlib.Path(os.environ['TEST_LAUNCH_LOG']).open('a') as out: out.write('ta
                 self.assertIn('fixture stopped after selecting the floor preset',result.stderr)
                 self.assertIn(repr(f'navigation/commissioning/{preset}'),self.calls())
                 self.log.unlink()
+
+    def test_follow_replay_uses_the_vehicle_limits_without_enabling_the_chassis(self):
+        bag = self.root / 'fixture.bag'
+        bag.touch()
+        core = self.root / 'roscore'
+        core.write_text('#!/bin/sh\nexit 0\n')
+        core.chmod(0o755)
+        result = self.run_script('scripts/t2_bag_replay.sh', '--bag', str(bag), '--t2-backend', 'dspark',
+                                 '--trace-timing', '--replay-live-scheduling', TEST_REPLAY_CONFIG='command')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        command = next(line for line in self.calls().splitlines() if 'runtime.interactive' in line)
+        self.assertIn("'--vehicle-profile', 'configs/wheelchair_vehicle.yaml'", command)
+        self.assertIn("'--trace-timing'", command)
+        self.assertIn("'--replay-live-scheduling'", command)
+        for option in ('--execute', '--live', '--chassis-port'):
+            self.assertNotIn(repr(option), command)
 
     def test_invalid_mode_never_starts(self):
         for kind,argument in [('observe','--execute'),('execute','--start')]:

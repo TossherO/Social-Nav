@@ -1,18 +1,31 @@
 """Current static-support geometry and independent navigation consumption checks."""
-import copy
 import numpy as np
 from .obstacle_memory import EXPIRY_LAYER
 
 from .context import fingerprint
-from .layers import GridSnapshot, MAP_EVIDENCE_LAYER, MAP_EVIDENCE_WINDOW
+from .layers import GridSnapshot, MAP_EVIDENCE_WINDOW
 from perception.detection_tracking.inference.geometry import validate_transform
 
 
 NAVIGATION_DTYPES = dict(navigation_occupancy=np.int8, navigation_source=np.uint8,
                          navigation_source_stamp=np.float64)
-CAPSULE_FIELDS = ('occupancy', 'person_background_free', 'ground_conflict', 'current_obstacle_hits', EXPIRY_LAYER,
-                  MAP_EVIDENCE_LAYER, *NAVIGATION_DTYPES)
 STATIC_GROUND_TOLERANCE_M = .20
+
+
+def planar_projection_allowed(transform, asset, world_from_lidar):
+    """Use the same ramp transition geometry as the localization gravity gate."""
+    cosine = transform[2, 2]
+    if cosine >= np.cos(.15):
+        return True
+    patches = getattr(asset, 'surveyed_slopes', ())
+    ramps = (tuple(patch.get('gravity_polygon_xy', patch['polygon_xy']) for patch in patches)
+             if patches else getattr(asset, 'ramp_polygons', ()))
+    if not ramps or world_from_lidar is None or not cosine >= np.cos(np.deg2rad(10.)):
+        return False
+    import cv2
+    sensor = transform @ np.asarray(world_from_lidar, dtype=float)
+    xy = tuple(map(float, sensor[:2, 3]))
+    return any(cv2.pointPolygonTest(np.asarray(region, np.float32), xy, False) >= 0 for region in ramps)
 
 
 def transform_plane(plane, transform):
@@ -73,7 +86,7 @@ def association_reason(snapshot, asset, max_age, *, now=None):
     try:
         transform = validate_transform(a['map_from_local'])
     except (KeyError, ValueError): return 'association_transform_invalid'
-    if np.arccos(np.clip(transform[2, 2], -1., 1.)) > .15:
+    if not planar_projection_allowed(transform, asset, m.get('world_from_lidar')):
         return 'map_local_tilt_exceeds_planar_limit'
     return None
 
@@ -249,12 +262,6 @@ def _background_geometry(scene, *, now=None, asset=None, check_asset=False, _lay
             raise ValueError('navigation_prior_future_or_stale')
     view = 'flat_scan_only' if proof.get('method') == 'flat_local_scan' else 'historical_support_not_new_measurement'
     return collision_view(raw.metadata, raw.layers['navigation_occupancy'], view)
-
-
-def safety_capsule(snapshot, *, extra_fields=()):
-    """Keep the current consumer fields in a separate metadata envelope."""
-    return GridSnapshot(copy.deepcopy(snapshot.metadata),
-        {k:v for k,v in snapshot.layers.items() if k in CAPSULE_FIELDS or k in extra_fields})
 
 
 def _navigation_geometry(scene, *, now=None, asset=None, check_asset=False):

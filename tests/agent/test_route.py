@@ -17,6 +17,31 @@ from tests.fixtures.sessions import AgentCase
 
 
 class RollingTerminalClearanceTests(unittest.TestCase):
+    def test_large_static_map_checks_only_terminal_neighborhood(self):
+        from navigation.planning.footprint import VehicleGeometry
+        from navigation.planning.inputs import load_config
+        from navigation.planning.reference import planning_config
+        from perception.environment.layers import GridSnapshot
+
+        planning = planning_config(load_config())
+        geometry = VehicleGeometry([[-.28,-.33],[.82,-.33],[.82,.33],[-.28,.33]], np.eye(4), source='synthetic')
+        cells = np.zeros((2379,2480), np.int8)
+        self.assertGreater(cells.size, planning['max_cells'])
+        grid = GridSnapshot(dict(frame_id='map', shape=list(cells.shape), resolution=.1,
+                                 origin_xy=[-111.,-94.]), dict(occupancy=cells))
+        cache = {}
+
+        def terminal(goal):
+            return waypoint_occupancy_diagnostics(
+                dict(global_grid=grid, geometry=geometry), [[35.36,29.5],goal], planning['safety_margin_m'],
+                rolling_config=planning, static_guide_cache=cache)['waypoints'][-1]
+
+        self.assertTrue(terminal([8.4,49.2])['rolling_guide']['passable'])
+        self.assertEqual(terminal([-110.95,49.2])['reason'], 'waypoint_outside_map')
+        for value in (-1,100):
+            cells[1436,1194] = value
+            self.assertEqual(terminal([8.45,49.25])['reason'], 'route_terminal_insufficient_guide_clearance')
+
     def test_long_route_endpoint_requires_guide_clearance(self):
         from navigation.planning.footprint import VehicleGeometry
         from navigation.planning.inputs import load_config

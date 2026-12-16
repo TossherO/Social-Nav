@@ -20,6 +20,7 @@ class SelectedGoal:
     request: dict
     selected_mono: float
     record: bool
+    include_rgb: bool
     segment_id: str = None
     external: dict = None
     sent_mono: float = None
@@ -44,6 +45,7 @@ class GoalRecording:
         self.prepare_timeout, self.stop_timeout = prepare_timeout, stop_timeout
         self.lock = Lock()
         self.enabled = self.closed = self.pin = False
+        self.include_rgb = False
         self.pending = self.active = self.last_segment = None
         self.latest_intent_stamp = None
         self.message = ''
@@ -56,6 +58,11 @@ class GoalRecording:
             self.message = ('已开启选点录包。' if enabled else
                             '已关闭新目标的自动录包。')
             return self.message
+
+    def set_rgb(self, enabled):
+        with self.lock:
+            self.include_rgb = enabled
+            return '下一个独立选点包将包含 RGB。' if enabled else '下一个独立选点包将省略 RGB。'
 
     def manage(self, command, segment_id, name=None):
         if not isinstance(segment_id, str) or not segment_id:
@@ -88,7 +95,7 @@ class GoalRecording:
                 self._cancel_submitted()
             self._discard_pending('replaced')
             self._remember_intent(request)
-            self.pending = SelectedGoal(request, self.clock(), self.enabled)
+            self.pending = SelectedGoal(request, self.clock(), self.enabled, self.include_rgb)
             self.message = '正在准备目标录包，目标尚未发送。' if self.enabled else '正在结束上一个片段。'
             return dict(accepted=True, state='pending', message=self.message, request=request,
                         executable=False, execution_feedback=False)
@@ -210,7 +217,7 @@ class GoalRecording:
                                     initial_localization=control.get('localization'),
                                     initial_scene_binding=control.get('scene_binding'))
                     if capture is None:
-                        goal.segment_id = self.store.start(metadata)
+                        goal.segment_id = self.store.start(dict(metadata, include_rgb=goal.include_rgb))
                     else:
                         goal.external = capture
                         goal.segment_id = self.store.index_external(dict(metadata, shared_capture=capture))
@@ -378,4 +385,5 @@ class GoalRecording:
                 message = (segment or {}).get('error') or {
                     'saved': '录包已保存。', 'needs_review': '录包及索引需要检查。', 'failed': '录包失败。'}[state]
             items = [{k: row.get(k) for k in ('id', 'name', 'status', 'manageable')} for row in self.store.items()]
-            return dict(available=True, enabled=self.enabled, status=state, message=message, items=items)
+            return dict(available=True, enabled=self.enabled, include_rgb=self.include_rgb,
+                        status=state, message=message, items=items)

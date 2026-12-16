@@ -166,6 +166,10 @@ class SurveyedSlopePriorTests(unittest.TestCase):
                    return_value={'map': 'matching'}):
             bind_surveyed_slopes(self.config, self.asset)
         slope, = self.config['roll']['localizationSlopePatches']
+        np.testing.assert_array_equal(slope['polygon_xy'], self.asset.ramp_polygons[0])
+        region = np.array(slope['gravity_polygon_xy'])
+        np.testing.assert_allclose(region.min(axis=0), [-.5, -1.], atol=1e-5)
+        np.testing.assert_allclose(region.max(axis=0), [2.5, 7.], atol=1e-5)
         np.testing.assert_allclose(slope['gradient'], [0., .06], atol=1e-12)
         self.assertEqual(slope['measured_through_s'], 21.5)
         self.assertEqual(self.config['roll']['localizationVerticalPriorTimeConstant'], 1.2)

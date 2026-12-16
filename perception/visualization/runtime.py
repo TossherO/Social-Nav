@@ -119,7 +119,7 @@ class DisplayBuffer:
 
 class RuntimeDisplay:
     def __init__(self,settings,geometry,planning,*,asset=None,reference_max_age_s=5.,trajectory_max_age_s=.5,
-                 metrics=None,clock_rate=1.,publish_static=True,replay=False):
+                 clock_rate=1.,publish_static=True,replay=False):
         import rospy
         from sensor_msgs.msg import PointCloud2,Image
         from nav_msgs.msg import Path,OccupancyGrid
@@ -158,7 +158,7 @@ class RuntimeDisplay:
             vehicle_clearance_m=settings['vehicle_clearance_m'],
             height_mode=settings['height_mode'],ground_plane_radius_m=settings['ground_plane_radius_m'],
             reference_max_age_s=reference_max_age_s,trajectory_max_age_s=trajectory_max_age_s)
-        self.grids=DisplayGrids(metrics,asset=asset);self.last_navigation_grid=None
+        self.grids=DisplayGrids(asset=asset);self.last_navigation_grid=None
         self.clock_rate=clock_rate;self.max_grid_age=planning['max_geometry_age_s'];self.publish_static=publish_static
         self.search_surface=None;self.local_surface=None
         self.layer_state={};self.local_frame=None;self.environment_meta=None
@@ -185,7 +185,7 @@ class RuntimeDisplay:
     def observe_localization(self,row,clock,association):
         self.buffer.observe(row,clock,association)
 
-    def submit(self,points,row,people,*,rgb=None,rgb_frame=None,grid=None,clock=None,association=None,
+    def submit(self,points,row,people,*,rgb=None,rgb_frame=None,clock=None,association=None,
                observe_localization=True):
         began=time.monotonic();identity=tuple(row[k] for k in ('session_id','generation','frame_id','stamp_s'))
         if observe_localization:
@@ -197,18 +197,15 @@ class RuntimeDisplay:
             self.buffer.offer('people',identity,lambda:(copy.deepcopy(people),dict(row)),now=began)
         else:
             self.buffer.clear_hidden_people()
-        if grid is not None:
-            self.environment(grid,now=began)
         if rgb is not None and self.subscribed('rgb'):
             self.buffer.offer('rgb',(rgb_frame,people.get('rgb_stamp_s')),
                 lambda:(np.array(rgb,copy=True),people.get('rgb_stamp_s'),rgb_frame),now=began)
         with self.navigation_lock:navigation=self.navigation_result
-        if navigation is None:self.buffer.offer('navigation',identity,lambda:(dict(row),None,grid),now=began)
+        if navigation is None:self.buffer.offer('navigation',identity,lambda:(dict(row),None,None),now=began)
         self.submit_ms.append((time.monotonic()-began)*1000)
 
-    def environment(self,grid,*,now=None,host=None):
-        if host is not None:self.grids.remember_host(grid,host)
-        self.buffer.offer('map',grid.metadata['snapshot_id'],lambda:grid,now=time.monotonic() if now is None else now)
+    def environment(self,grid):
+        self.buffer.offer('map',grid.metadata['snapshot_id'],lambda:grid,now=time.monotonic())
 
     def clear_environment(self,frame,stamp):
         self.buffer.clear_environment(frame,stamp)
@@ -217,7 +214,7 @@ class RuntimeDisplay:
         self.buffer.frozen_basemap(paused,snapshot,row,grid=grid,review_epoch=review_epoch)
 
     def navigation(self,result,reference,request,scene,row,control,reason,*,now,clock_domain,clock_rate,clock_mono,
-                   grid=None,goal_hint=None,search_map=None,route_visited_count=None):
+                   goal_hint=None,search_map=None,route_visited_count=None):
         # Finalized results are replaced, never mutated after publication.
         if self.buffer.settings['navigation_hz']==0:return
         def make_item():
@@ -232,7 +229,7 @@ class RuntimeDisplay:
                     # Only keep immutable host metadata, without retaining device-backed grids.
                     packet['risk_source']=(scene.record,scene.geometry.metadata)
             with self.navigation_lock:self.navigation_result=True
-            return dict(row),packet,grid
+            return dict(row),packet,None if scene is None else scene.geometry
         self.buffer.offer('navigation',('control',now),make_item,now=time.monotonic())
 
     def _header(self,message,frame,stamp):
@@ -448,7 +445,7 @@ class RuntimeDisplay:
             return
         if self.frozen and not new and not reconnected:return
         if new or reconnected:
-            # Plane-mode paths and the search diagnostics need no device terrain.
+            # Plane-mode paths and search diagnostics need no terrain.
             source=self.frozen_grid
             if source is None:
                 source=self.last_navigation_source if self.last_navigation_source is not None else self.last_environment_grid

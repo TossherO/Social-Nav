@@ -176,6 +176,31 @@ class LiveIntentTests(unittest.TestCase):
 
 
 class LiveRouteProgressTests(unittest.TestCase):
+    def test_recovered_localization_waits_for_its_map_without_reusing_old_scene(self):
+        from runtime.control import GoalAssociation
+        binding = dict(valid=True, map_id='floor', map_frame='map', map_revision=0,
+                       association_session='roll', association_generation=1)
+        context = dict(clock_domain='runtime_live', local_identity=['s', 0, 'odom'], map_binding=binding)
+        row = dict(session_id='s', generation=0, frame_id='odom', health=0, stamp_s=10., status='LOCAL_ONLY')
+        for outcome in ('fresh', 'late', 'different_map', 'still_lost'):
+            with self.subTest(outcome=outcome):
+                gate = GoalAssociation(context)
+                self.assertEqual(gate.update(None, row, now=10., mono=0., environment_fault=None), 'waiting')
+                if outcome == 'still_lost':
+                    self.assertEqual(gate.update(None, dict(row,stamp_s=12.), now=12., mono=2.,
+                                                 environment_fault=None), 'failed')
+                    continue
+                restored = dict(row, status='PRIOR_ASSOCIATED', has_map_pose=True, stamp_s=11.9)
+                self.assertEqual(gate.update(None, restored, now=11.95, mono=1.95, environment_fault=None), 'waiting')
+                self.assertEqual(gate.update(None, restored, now=12.05, mono=2.05, environment_fault=None), 'waiting')
+                stamp = 12.6 if outcome == 'late' else 12.15
+                updated = dict(binding, association_generation=2)
+                if outcome == 'different_map':
+                    updated['map_id'] = 'another'
+                mapped = dict(context, map_binding=updated, association_stamp_s=stamp-.05)
+                self.assertEqual(gate.update(mapped, dict(restored,stamp_s=stamp), now=stamp, mono=stamp-10.,
+                                             environment_fault=None), 'recovered' if outcome == 'fresh' else 'failed')
+
     def test_association_pause_requires_new_evidence_and_preserves_route_progress(self):
         from decision.agent.core.route import validate_route_progress
         from runtime.control import GoalAssociation, RouteProgress

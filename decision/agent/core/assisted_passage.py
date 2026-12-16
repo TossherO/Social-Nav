@@ -25,19 +25,80 @@ def start(session, stage, *, follow=None, entry_pose=None):
     session._save('assisted_passage_entered')
 
 
-def _stopped(session, passage, feedback):
+def _stopped(session, context, feedback):
     stamp = feedback.get('stop_measurement_stamp_s')
     return (feedback.get('stopped') is True and not feedback.get('input_stale') and
             not feedback.get('environment_fault') and feedback.get('localization_status') == 'valid' and
             feedback.get('origin_frame_id') == session.catalog.value['frame_id'] and
             feedback.get('origin_pose') is not None and (feedback.get('map_binding') or {}).get('valid') is True and
-            spatial_context(feedback) == passage['context'] and
+            spatial_context(feedback) == context and
             type(stamp) in (int, float) and math.isfinite(stamp))
 
 
 def _disarmed(feedback):
     return (feedback.get('chassis_state') == 'disarmed' and feedback.get('chassis_status_fresh') is True and
             type(feedback.get('chassis_arm_revision')) is int)
+
+
+def _recover_waiting_map(session, passage, feedback):
+    """Refresh only the association generation of a released, idle manual crossing."""
+    from navigation.planning.inputs import same_association_lineage
+
+    previous = passage['context']
+    current = spatial_context(feedback)
+    if (session.skill.context != previous or current == previous or
+            not _disarmed(feedback) or feedback.get('goal_idle') is not True or
+            session.skill.record['handle'] is not None or session.skill.record['context_lost'] or
+            current['local_identity'] != previous['local_identity'] or
+            current['clock_domain'] != previous['clock_domain'] or
+            not same_association_lineage(previous['map_binding'], current['map_binding']) or
+            current['map_binding']['association_generation'] <= previous['map_binding']['association_generation'] or
+            not _stopped(session, current, feedback)):
+        return
+    now = feedback['stamp_s']
+    stamps = (feedback.get('origin_stamp_s'), feedback.get('association_measurement_stamp_s'),
+              feedback['stop_measurement_stamp_s'])
+    if any(type(t) not in (float, int) or not passage['ready_stamp_s'] < t <= now or now - t > .5 for t in stamps):
+        return
+    passage.setdefault('entry_context', previous)
+    passage.update(context=current, ready_arm_revision=None)
+    session.skill.context = current
+    session.skill.record['association_epoch'] += 1
+    session._clear_spatial_evidence()
+    session.monitor.reset_runtime()
+    if session.memory is not None:
+        session.memory.invalidate(**current)
+    session._save('assisted_passage_association_recovered')
+
+
+def reuse_waiting_stop(session, stage, feedback, *, takeover=False):
+    """Only the generated approach can be satisfied by a measured stop on the entry side."""
+    if (session.navigation.scope != 'live' or not stage.get('assisted_passage_for') or
+            session.skill.record['context_lost'] or session.skill.record['association_waiting'] or
+            not _stopped(session, session.skill.context, feedback) or
+            not 0 <= feedback['stamp_s'] - feedback['stop_measurement_stamp_s'] <= .5):
+        return False
+    if takeover:
+        if (not _disarmed(feedback) or feedback.get('chassis_reason') != 'joystick_takeover' or
+                session.state['status'] not in ('ready', 'waiting_navigation', 'waiting_monitor', 'waiting_observation') or
+                session.skill.record['status'] not in ('running', 'held', 'blocked', 'idle')):
+            return False
+    elif not session._confirmed_live_hold(feedback):
+        return False
+    area = session._passage_waiting_area(stage, feedback)
+    site = passage_sites(session.catalog)[area['target_id']]
+    pose = feedback['origin_pose']
+    if not passage_waiting_pose(site, area, pose, getattr(session.navigation, 'geometry', None)):
+        return False
+    if takeover and session.skill.record['handle'] is not None:
+        session.skill.cancel(reason='assisted_passage_release')
+    proof = dict(source='localized_waiting_stop', pose=pose, stopped=True, scope='live',
+                 stop_measurement_stamp_s=feedback['stop_measurement_stamp_s'], context=session.skill.context)
+    session._complete_stage(stage['requirement']['goal_id'], proof, dict(stopped=True, entry_side=True),
+                            dict(source=proof['source']))
+    session.state['assisted_passage']['entry_pose'] = copy.deepcopy(pose)
+    session._save('assisted_passage_waiting_stop_reused', proof)
+    return True
 
 
 def maybe_start_follow(session, stage, feedback):
@@ -67,7 +128,7 @@ def maybe_start_follow(session, stage, feedback):
     stamp, now = report.get('stamp_s'), feedback.get('stamp_s')
     if (site is None or exit_side not in site.exit_sides or crossing.get('exit_side') not in (None, exit_side) or
             type(stamp) not in (int, float) or type(now) not in (int, float) or not 0 <= now-stamp <= .5 or
-            not _stopped(session, dict(context=session.skill.context), feedback) or
+            not _stopped(session, session.skill.context, feedback) or
             feedback.get('chassis_state') != 'armed' or feedback.get('chassis_status_fresh') is not True):
         return False
     pose = feedback['origin_pose']
@@ -106,8 +167,11 @@ def operator_status(session, feedback):
             hint = '原跟随任务已中断。请保持停稳。'
         else:
             hint = f'正在结束{name}人工通行。'
-    elif feedback.get('chassis_reason') == 'chassis_serial_reconnecting':
+    elif feedback.get('chassis_reason') == 'chassis_serial_reconnecting' or passage.get('reconnecting'):
         hint = '底盘串口正在重连。请保持停稳，连接恢复后再核对通行状态。'
+    elif (passage['phase'] == 'waiting' and session.navigation.scope == 'live' and
+          not passage.get('follow') and spatial_context(feedback) != passage['context']):
+        hint = '地图关联已变化。请保持停稳并退出使能，等待原地图恢复。若已更换地图或重启定位，请取消并重新发起任务。'
     elif passage['phase'] == 'releasing':
         hint = '正在清除导航目标并等待停稳。请等待手柄接管提示。'
         if passage.get('entry_invalid'):
@@ -154,6 +218,8 @@ def _complete(session, passage, feedback):
                  entry_pose=passage['entry_pose'], pose=feedback['origin_pose'], stamp_s=feedback['stamp_s'],
                  stop_measurement_stamp_s=feedback['stop_measurement_stamp_s'],
                  resumed_arm_revision=feedback.get('chassis_arm_revision') if passage['ready_arm_revision'] is not None else None)
+    if 'entry_context' in passage:
+        proof['entry_context'] = passage['entry_context']
     evidence = f"定位显示整车已通过{passage['target_name']}并停稳"
     session.state.pop('assisted_passage')
     session.state.update(status='ready', reason=None)
@@ -254,8 +320,19 @@ def tick(session):
         passage['ready_arm_revision'] = None
         return
     stopping = state['status'] == 'stopping'
-    stopped = _stopped(session, passage, feedback)
     following = passage.get('follow')
+    if navigation.scope == 'live' and not following and not stopping:
+        if (feedback.get('chassis_reason') == 'chassis_serial_reconnecting' or
+                feedback.get('chassis_state') == 'unavailable'):
+            passage.update(reconnecting=True, ready_arm_revision=None)
+            return
+        if passage.get('reconnecting'):
+            if not feedback.get('chassis_status_fresh'):
+                return
+            passage.pop('reconnecting')
+        if passage['phase'] == 'waiting':
+            _recover_waiting_map(session, passage, feedback)
+    stopped = _stopped(session, passage['context'], feedback)
     if following and not stopping and not feedback.get('input_stale'):
         follow = feedback.get('follow_status') or {}
         ended = follow.get('handle') == following['handle'] and follow.get('status') in ('failed', 'preempted')

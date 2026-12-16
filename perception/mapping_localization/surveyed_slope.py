@@ -7,6 +7,20 @@ import numpy as np
 from .results import map_fingerprint
 
 
+def _gravity_region(polygon):
+    """Extend the ramp along its annotated long axis, independent of crossfall."""
+    import cv2
+    vertices = np.asarray(polygon, np.float32)
+    box = cv2.boxPoints(cv2.minAreaRect(vertices))
+    edges = np.diff(box, axis=0)
+    axis = edges[np.argmax(np.linalg.norm(edges, axis=1))]
+    axis = axis / np.linalg.norm(axis)
+    side = np.array([-axis[1], axis[0]], np.float32)
+    offsets = np.array([end * axis + flank * side
+                        for end in (-1., 1.) for flank in (-.5, .5)], np.float32)
+    return cv2.convexHull((vertices[:, None] + offsets).reshape(-1, 2)).reshape(-1, 2)
+
+
 def _ground_patch(prior, polygon):
     """Fit one continuous surface from measured free-floor cells in a region."""
     resolution = prior.resolution
@@ -49,7 +63,8 @@ def _ground_patch(prior, polygon):
     support, _ = np.histogram(longitudinal, bins=4)
     if (support < 5).any():
         return None
-    return dict(polygon_xy=polygon.tolist(), gradient=plane[:2].tolist(),
+    return dict(polygon_xy=polygon.tolist(), gravity_polygon_xy=_gravity_region(polygon).tolist(),
+                gradient=plane[:2].tolist(),
                 measured_through_s=float(times.max()))
 
 

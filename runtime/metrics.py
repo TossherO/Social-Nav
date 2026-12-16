@@ -2,6 +2,7 @@
 
 from collections import Counter, deque
 from contextlib import contextmanager
+import gc
 import json
 from pathlib import Path
 import sys
@@ -9,6 +10,22 @@ import threading
 import time
 
 import numpy as np
+
+
+SLOW_SECONDS = .020
+
+
+@contextmanager
+def trace_slow(metrics, stage):
+    """Only record slow operations, including time spent waiting for other threads."""
+    if getattr(metrics, 'trace_path', None) is None:
+        yield
+        return
+    start, cpu = time.monotonic(), time.thread_time()
+    try:
+        yield
+    finally:
+        metrics.record_slow(stage, start, cpu)
 
 
 class Metrics:
@@ -28,9 +45,29 @@ class Metrics:
         self.trace_count = self.written = self.peak_queued = 0
         self.closing = False
         self.trace_error = None
+        self._gc_start = None
         if self.trace_path is not None:
             self.writer = threading.Thread(target=self._stream, name='timing-writer', daemon=True)
             self.writer.start()
+
+    def watch_gc(self):
+        if self.trace_path is not None and not self.closing and self._on_gc not in gc.callbacks:
+            gc.callbacks.append(self._on_gc)
+
+    def _on_gc(self, phase, info):
+        if phase == 'start':
+            self._gc_start = time.monotonic(), time.thread_time()
+        elif self._gc_start is not None:
+            start, cpu = self._gc_start
+            self._gc_start = None
+            self.record_slow('gc', start, cpu, generation=info['generation'], collected=info['collected'])
+
+    def record_slow(self, stage, start, cpu, **fields):
+        end = time.monotonic()
+        if end - start >= SLOW_SECONDS:
+            self.trace('slow_stage', stage=stage, started_mono=start, ended_mono=end,
+                       wall_ms=(end-start)*1000, thread_cpu_ms=(time.thread_time()-cpu)*1000,
+                       thread_id=threading.get_native_id(), **fields)
 
     def trace(self, event, **fields):
         """Never wait for the disk. Count rows displaced by a full writer queue."""
@@ -66,6 +103,8 @@ class Metrics:
         """Stop once all producers have stopped, draining the last partial batch."""
         if self.trace_path is None or self.closing:
             return
+        if self._on_gc in gc.callbacks:
+            gc.callbacks.remove(self._on_gc)
         with self.trace_lock:
             self.closing = True
             self.trace_lock.notify()

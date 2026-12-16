@@ -2,6 +2,7 @@
 import argparse
 from collections import Counter
 from contextlib import ExitStack
+import gc
 import json
 import os
 from pathlib import Path
@@ -275,18 +276,22 @@ def _run(args, resources, handles):
     from navigation.control.shadow import DwaShadowController,load_config as shadow_config
     from navigation.planning.runtime import Worker
     from .safety import SafetyProcess,SafetyTelemetry
-    from .export import SceneExporter,materialize_scene
+    from .export import SceneExporter
     from .command import CommandInbox
     from .control import ControlLoop
     clock_domain='runtime_live' if args.live else 'runtime_bag'
     output=Path(args.output).resolve();output.mkdir(parents=True,exist_ok=False)
     metrics=Metrics(trace_path=output/'timing.jsonl' if args.trace_timing else None);startup=time.perf_counter();device=torch.device('cuda:0')
     handles.callback(metrics.write_trace)
+    if args.trace_timing:
+        metrics.watch_gc()
     warm_polygon_status()
     det_cfg=detection_config()
     has_ramps=asset is not None and bool(asset.ramp_polygons)
     log=handles.enter_context((output/'detector.log').open('x'))
     ramp=(dict(directory=args.static_map,catalog_path=args.catalog,ramp_regions=args.ramp_regions,
+               body_box=None if geometry.assumed else geometry.axis_aligned_box,
+               base_from_lidar=geometry.base_from_lidar.tolist(),
                max_association_age_s=planning['max_association_age_s']) if has_ramps else None)
     detector = resources['detector'] = DetectorProcess(
         det_cfg, ramp=ramp, trace_timing=args.trace_timing,
@@ -300,7 +305,7 @@ def _run(args, resources, handles):
     journal = resources['journal'] = AsyncScanJournal(output/'environment/scans.sqlite',env_config['scan_recording'],dict(config=env_config,
         sensor_frame=det_cfg['ros']['localization_child_frame'],evidence='frontend_accepted_deskewed_points_not_feature_keyframes')) if record_scans else None
     display=None
-    exporter = resources['exporter'] = SceneExporter(output/'scenes',env_config['scene'],metrics=metrics,prior_directory=args.static_map) if args.record_views else None
+    exporter = resources['exporter'] = SceneExporter(output/'scenes',env_config['scene'],prior_directory=args.static_map) if args.record_views else None
     decision_recorder=None
     if args.record_decision_inputs:
         from .decision import DecisionRecorder
@@ -340,7 +345,7 @@ def _run(args, resources, handles):
     planning_recorder=None
     if args.record_planning:
         from .planning_record import PlanningRecorder
-        planning_recorder = resources['planning_recorder'] = PlanningRecorder(output/'planning',metrics=metrics)
+        planning_recorder = resources['planning_recorder'] = PlanningRecorder(output/'planning')
         reference.diagnostics=controller.controller.diagnostics=True
         (output/'planning/config.json').write_text(json.dumps(dict(planning=reference.planning,motion=motion,
             reference=reference.settings,dwa=controller.controller.settings,safety=controller.controller.safety_settings,
@@ -352,7 +357,7 @@ def _run(args, resources, handles):
         reference.display_enabled=asset is not None and settings['display']['navigation_hz']>0
         display = resources['display'] = RuntimeDisplay(settings['display'],geometry,planning,asset=asset,
             reference_max_age_s=reference.settings['max_age_s'],
-            trajectory_max_age_s=controller.controller.safety_settings['max_input_age_s'],metrics=metrics,
+            trajectory_max_age_s=controller.controller.safety_settings['max_input_age_s'],
             clock_rate=args.rate,publish_static=not args.interactive_session,replay=not args.live)
         reference.display_subscribed=lambda:display.subscribed('reference_search_map')
     state_parent, state_input = _socket_pair(handles)
@@ -382,7 +387,7 @@ def _run(args, resources, handles):
             display.on_review_displayed=interactive.confirm_review_display
     commands = resources['commands'] = CommandInbox(output/'commands.sock',safety,session=interactive,agent_execution=args.agent_execution,
                           follow_enabled=args.agent_follow_candidates,follow_backend=args.t2_backend,asset=asset,
-                          geometry=geometry)
+                          geometry=geometry,metrics=metrics)
     commands.agent_state.configure_vehicle(geometry,motion)
     agent_observer=None
     follow_decision=None
@@ -416,14 +421,17 @@ def _run(args, resources, handles):
                                              jpeg_quality=args.t2_jpeg_quality,raw_rgb=args.t2_raw_rgb,
                                              preview_requested=commands.agent_state.follow_candidates_requested,
                                              reid_weights=args.t2_reid_weights,reid_device=device)
+        # Loading both TensorRT engines while processing scans can stall the
+        # map worker. Only an explicitly enabled local follow session pays this
+        # startup cost. Keep CUDA setup on the thread that will run inference.
+        if args.t2_backend == 'reid':
+            follow_decision.prewarm()
         commands.prewarm_follow = follow_decision.prewarm
     state_parent.close()
     parent, child = _socket_pair(handles)
     wire = Connection(parent)
     worker = reader = None
     names=('localization','people','control','safety','reference')+(('route',) if route_replay is not None else ())
-    if args.trace_timing:
-        names += ('timing_map',)
     streams = {name: handles.enter_context((output / (name + '.jsonl')).open('x')) for name in names}
     def record(name,value):
         streams[name].write(json.dumps(value,allow_nan=False,separators=(',',':'))+'\n')
@@ -436,7 +444,7 @@ def _run(args, resources, handles):
         initial_goal=dict(request_id='runtime-goal',task_id='runtime-shadow',goal_revision=0,mode='mapped' if args.goal_frame=='map' else 'local',
             goal=args.goal,frame_id=args.goal_frame,target_reference='base_link',algorithm='hybrid_astar',goal_behavior='stop',motion_intent='forward_preferred')
         if asset is not None:initial_goal['map_snapshot_id']=asset.manifest['snapshot_id']
-    counts=dict(scans=0,maps=0,controls=0,safety=0);source_metrics=None;last_device=None;failure=None;run_start=None;cpu_start=None
+    counts=dict(scans=0,maps=0,controls=0,safety=0);source_metrics=None;failure=None;run_start=None;cpu_start=None
     reset_map = environment.reset
     def compute_map(job):
         nonlocal map_stream
@@ -455,13 +463,7 @@ def _run(args, resources, handles):
             capsule = environment.update(job['points'],job['pose'],job['stamp'],job['identity'],
                 observation_id=job['observation_id'],stamp_ns=job['stamp_ns'],**options)
             support_counts[capsule.metadata['navigation_support_status']] += 1
-            layers = {}
-            for name in ('occupancy','navigation_occupancy'):
-                if name in capsule.layers:
-                    values = torch.from_numpy(capsule.layers[name].copy()).pin_memory()
-                    layers[name] = values.to(device, non_blocking=True)
-                    metrics.transfer('h2d',capsule.layers[name].nbytes,'flat_navigation_dwa')
-            grid = DeviceGridSnapshot.seal(capsule.metadata,layers,host=capsule)
+            grid = DeviceGridSnapshot.upload(capsule, device, metrics)
             current = assemble_scene(capsule,clock_domain=clock_domain,people=job['people'],
                                      stamp_ns=job['stamp_ns'],settings=env_config['scene'])
             if args.trace_timing:
@@ -474,16 +476,13 @@ def _run(args, resources, handles):
         current,grid=result
         metrics.trace('map_publish_start',measurement_stamp_s=current.record['as_of'],scene_binding=current.record['input_fingerprint'])
         safety_sent=safety.scene(current)
-        if args.trace_timing:
-            record('timing_map', dict(measurement_stamp_s=current.record['as_of'],
-                monotonic_s=time.monotonic(), safety_sent=safety_sent))
-        if interactive is not None and args.live and planning_recorder is not None:
-            interactive.note_safety_scene(current if safety_sent else None)
         metrics.trace('map_safety_sent' if safety_sent else 'map_safety_dropped',
                       measurement_stamp_s=current.record['as_of'],scene_binding=current.record['input_fingerprint'])
+        if interactive is not None and args.live and planning_recorder is not None:
+            interactive.note_safety_scene(current if safety_sent else None)
         control_loop.offer(current,grid);counts['maps']+=1
         metrics.add('scan_to_map_publish',time.monotonic()-job['source_mono'])
-        if display is not None:display.environment(grid,host=current.geometry)
+        if display is not None:display.environment(current.geometry)
         if agent_pipeline:
             packet, arrays = job['agent_inputs']
             if current.record['stamp_ns'] != packet['state']['stamp_ns']:
@@ -499,6 +498,11 @@ def _run(args, resources, handles):
                 safety.poll();reference.worker.poll()
                 if time.monotonic()>deadline:raise RuntimeError('CPU worker startup exceeded its budget')
                 time.sleep(.01)
+            if follow_decision is not None and args.t2_backend == 'reid':
+                if not follow_decision.warmup_done.wait(max(0.,deadline-time.monotonic())):
+                    raise TimeoutError('Local T2 model warmup exceeded the startup budget')
+                if follow_decision.agent_frame_error:
+                    print('T2 model warmup failed:',follow_decision.agent_frame_error,file=sys.stderr,flush=True)
             safety_telemetry = resources['safety_telemetry'] = SafetyTelemetry(safety,record)
             control_loop = resources['control'] = ControlLoop(reference,controller,batch,safety,main_pose,commands,settings,env_config['scene'],metrics,record,asset=asset,initial_goal=initial_goal,clock_domain=clock_domain,display=display,route_replay=route_replay,planning_recorder=planning_recorder,session=interactive,follow_decision=follow_decision)
             # Archives retain every selected scan and its matching optional inputs.
@@ -529,6 +533,14 @@ def _run(args, resources, handles):
             child_env=dict(os.environ,PYTHONNOUSERSITE='1',PYTHONPATH=str(ROOT)+':/opt/ros/noetic/lib/python3/dist-packages')
             child_env['LD_LIBRARY_PATH']='/opt/ros/noetic/lib:'+str(ROOT/'outputs/perception/dependencies/gtsam/lib')+':'+child_env.get('LD_LIBRARY_PATH','')
             worker_log = handles.enter_context((output / 'input.log').open('x'))
+            # Freeze the startup graph before receiving scans, including when
+            # dependencies already froze some objects. Runtime cycles stay collectable.
+            if gc.isenabled():
+                restore = not gc.get_freeze_count()
+                gc.collect()
+                gc.freeze()
+                if restore:
+                    handles.callback(gc.unfreeze)
             worker=subprocess.Popen(command,cwd=ROOT,env=child_env,pass_fds=pass_fds,stdout=worker_log,stderr=subprocess.STDOUT,start_new_session=True)
             if args.agent_follow_candidates:camera_input.close()
             if interactive is not None and interactive.child is not None:interactive.child.close()
@@ -550,37 +562,21 @@ def _run(args, resources, handles):
                     row=dict(row,**{key:packet[key] for key in ('source_mono','source_clock_s','producer_complete_mono') if key in packet})
                 record('localization',row)
             limit_detector = args.replay_live_scheduling or args.live
-            same_scan_required = agent_pipeline or env_config['dynamic']['enabled']
-            early_map = limit_detector and map_worker is not None and not same_scan_required
             from .scan_inbox import LatestScanInbox,ScanCadence
-            map_rate=ScanCadence(env_config['update_hz'],centered=True)
+            map_rate=ScanCadence(env_config['update_hz'])
             detector_rate=ScanCadence(settings['live_detector_hz'])
             detector_reset_count=0
-            latest_people=None
 
-            def map_job(packet, arrays, pose, people, *, same_scan_people):
-                row=packet['state'];stamp=packet['stamp_s']
+            def map_job(packet, arrays, pose, people):
+                row=packet['state']
                 map_rate.record(row)
-                return dict(points=arrays['deskewed'][:,:3],pose=pose,stamp=stamp,
+                return dict(points=arrays['deskewed'][:,:3],pose=pose,stamp=packet['stamp_s'],
                     stamp_ns=row['stamp_ns'],observation_id=packet['observation_id'],source_mono=packet['source_mono'],
                     identity=(row['session_id'],row['generation']),people=people,
                     options=dict(frame=row['frame_id'],association=packet['association'],
                         scan_duration=packet['scan_duration_s'],ray_origins=arrays.get('ray_origins'),
-                        people=people if same_scan_people else None,clock_domain=clock_domain,
+                        people=people,clock_domain=clock_domain,
                         localization_source=row['source'],sensor_frame=packet['sensor_frame']))
-
-            def queue_map(job, source_mono):
-                # Only copy the views that outlive the input slot lease.
-                points=job['points']=job['points'].copy()
-                points.flags.writeable=False
-                origins=job['options']['ray_origins']
-                if origins is not None:
-                    origins=job['options']['ray_origins']=origins.copy()
-                    origins.flags.writeable=False
-                metrics.transfer('host_copy',points.nbytes+(0 if origins is None else origins.nbytes),'environment_job')
-                metrics.add('scan_to_map_submit',time.monotonic()-source_mono)
-                metrics.trace('map_submit',measurement_stamp_s=job['stamp'])
-                map_worker.submit(job,identity=(*job['identity'],job['options']['frame']))
 
             def invalidate_scan(row):
                 if map_worker is not None:
@@ -615,17 +611,6 @@ def _run(args, resources, handles):
                     row=packet['state']
                     if limit_detector and display is not None:
                         display.observe_localization(row,(packet['source_clock_s'],packet['source_mono']),packet['association'])
-                    if not early_map or row['health']!=0 or not map_rate.due(row):return
-                    arrays=reader.arrays(frame_ref(packet['buffer']))
-                    if 'deskewed' not in arrays:return
-                    pose=pose_matrix(row['position'],row['quaternion_xyzw'])
-                    # Earlier tracks can inform prediction but cannot claim
-                    # or remove returns from this scan. Scene assembly checks
-                    # their original source age and localization identity.
-                    tracked=latest_people
-                    people=tracked[1] if tracked is not None and tracked[0]==packet['_input_epoch'] else None
-                    job=map_job(packet,arrays,pose,people,same_scan_people=False)
-                    queue_map(job,packet['source_mono'])
                 scan_inbox = resources['scan_inbox'] = LatestScanInbox(wire,observe_scan,invalidate_scan,settings['finalization_timeout_s'])
             while True:
                 with metrics.span('input_wait'):packet=wire.recv() if scan_inbox is None else scan_inbox.recv()
@@ -640,7 +625,7 @@ def _run(args, resources, handles):
                     continue
                 ref=frame_ref(packet['buffer']);arrays=reader.arrays(ref);began=time.monotonic()
                 leased_to_map=False
-                agent_job=None
+                job=None
                 try:
                     row=dict(packet['state'],clock_domain=clock_domain);stamp=packet['stamp_s'];counts['scans']+=1
                     if control_loop.error:raise RuntimeError(control_loop.error)
@@ -652,13 +637,12 @@ def _run(args, resources, handles):
                     elif packet['_input_epoch']!=input_epoch:
                         detector_reset_count+=1;input_epoch=packet['_input_epoch']
                         detector_rate=ScanCadence(settings['live_detector_hz'])
-                        if agent_pipeline:
-                            map_rate=ScanCadence(env_config['update_hz'],centered=True)
+                        map_rate=ScanCadence(env_config['update_hz'])
                     if limit_detector:
                         if not detector_rate.due(row):
                             if scan_inbox is None and row['health'] != 0:
                                 detector_reset_count+=1;reset_map();control_loop.offer(None,None)
-                                scene,last_device=None,None
+                                scene=None
                                 if commands.agent_state.seating is not None:
                                     commands.agent_state.seating.update_scene(None,(packet['source_clock_s'],packet['source_mono']))
                             metrics.event('detector_rate_skipped')
@@ -692,35 +676,27 @@ def _run(args, resources, handles):
                         with metrics.span('agent_previous_map_wait'):
                             map_worker.flush()
                         if not scan_inbox.current(packet):continue
-                    if early_map and people['health']=='valid':
-                        latest_people=(packet['_input_epoch'],people)
                     if pose is None:
-                        # The scan inbox already invalidated asynchronous map work
-                        # before making this failed localization observable here.
+                        # The inbox has already invalidated pending work on localization failure.
                         if scan_inbox is None:reset_map();control_loop.offer(None,None)
-                        scene=None;last_device=None
-                    elif (not early_map and (scan_inbox is None or scan_inbox.current(packet)) and
-                            'deskewed' in arrays and map_rate.due(row,
-                                selected_by=detector_rate if limit_detector and same_scan_required else None)):
-                        job=map_job(packet,arrays,pose,people,same_scan_people=True)
+                        scene=None
+                    elif ('deskewed' in arrays and (scan_inbox is None or scan_inbox.current(packet))
+                            and map_rate.due(row,selected_by=detector_rate if limit_detector else None)):
+                        job=map_job(packet,arrays,pose,people)
                         if map_worker is None:
                             metrics.trace('map_submit',measurement_stamp_s=stamp)
                             result=compute_map(job)
-                            publish_map(result, job)
-                            scene,last_device=result if isinstance(result,tuple) else (None,None)
-                        elif agent_pipeline:
-                            agent_job=job
-                        else:
-                            scan_inbox.submit_if_current(packet,lambda:queue_map(job,packet['source_mono']))
+                            publish_map(result,job)
+                            scene=result[0]
                         if journal is not None:
-                            if not journal.submit(arrays['deskewed'][:,:3],pose,row['stamp_ns'],last_device.metadata,
+                            if not journal.submit(arrays['deskewed'][:,:3],pose,row['stamp_ns'],scene.geometry.metadata,
                                 arrays.get('ray_origins'),arrays['deskewed'][:,4]):raise RuntimeError('Scan journal failed: '+str(journal.summary()))
                         if (exporter is not None and scene is not None and scene.record['stamp_ns']==row['stamp_ns']
                                 and stamp>=next_export-1e-6):
                             rgb=None if 'rgb' not in arrays else dict(pixels=arrays['rgb'].copy(),stamp_s=packet['rgb_stamp'],
                                 frame_id=packet['rgb_frame'],stamp_ns=packet['rgb_stamp_ns'],
                                 reference=dict(source='live' if args.live else 'bag',bag=None if bag is None else str(bag),stamp_s=packet['rgb_stamp']))
-                            exporter.submit(last_device,scene,rgb=rgb,name=packet['observation_id'])
+                            exporter.submit(scene,rgb=rgb,name=packet['observation_id'])
                             next_export=stamp+1/settings['scene_export_hz']
                     clock=(packet['source_clock_s'],packet['source_mono'])
                     current_scene=scene if scene is not None and scene.record['stamp_ns']==row['stamp_ns'] else None
@@ -733,22 +709,25 @@ def _run(args, resources, handles):
                     if display is not None:
                         display.submit(arrays['raw'],row,people,rgb=arrays.get('rgb'),rgb_frame=packet['rgb_frame'],
                             clock=clock,association=packet['association'],observe_localization=not limit_detector)
-                    if agent_pipeline:
-                        if agent_job is not None:
-                            # Move the lease only after the last foreground reader.
-                            agent_job['agent_inputs'] = packet, arrays.copy()
-                            metrics.trace('map_submit',measurement_stamp_s=stamp)
-                            leased_to_map = scan_inbox.submit_if_current(packet, lambda: map_worker.submit(
-                                agent_job, identity=(*agent_job['identity'],row['frame_id']),
-                                release=lambda packet=packet:scan_inbox.release(packet)))
-                        elif follow_decision is not None and pose is not None:
-                            scan_inbox.submit_if_current(packet,lambda:follow_decision.submit(
-                                people,arrays,scene=None,image_metadata=None))
+                    if map_worker is not None and job is not None:
+                        # Transfer the scan lease after the last foreground reader. Only
+                        # Agent needs the remaining sensor views for same-scan delivery.
+                        if agent_pipeline:
+                            job['agent_inputs'] = packet, arrays.copy()
+                        metrics.add('scan_to_map_submit',time.monotonic()-job['source_mono'])
+                        metrics.trace('map_submit',measurement_stamp_s=stamp)
+                        leased_to_map = scan_inbox.submit_if_current(packet, lambda: map_worker.submit(
+                            job, identity=(*job['identity'],row['frame_id']),
+                            release=lambda packet=packet:scan_inbox.release(packet)))
+                    elif agent_pipeline and follow_decision is not None and pose is not None:
+                        scan_inbox.submit_if_current(packet,lambda:follow_decision.submit(
+                            people,arrays,scene=None,image_metadata=None))
                     now=packet['source_clock_s']+(time.monotonic()-packet['source_mono'])*args.rate
                     metrics.add('sensor_ready_to_compute_complete',time.monotonic()-packet['source_mono'])
                     metrics.add('source_observation_age',max(0.,now-stamp))
                     metrics.add('scan_consumer_compute',time.monotonic()-began)
                 finally:
+                    job=None
                     arrays.clear()
                     if scan_inbox is None:wire.send(dict(slot=ref.slot,epoch=ref.epoch))
                     elif not leased_to_map:scan_inbox.release(packet)
@@ -756,10 +735,9 @@ def _run(args, resources, handles):
             if worker.returncode:raise RuntimeError('Native input worker failed: '+str(worker.returncode))
             if map_worker is not None:
                 map_worker.flush();latest=map_worker.latest()
-                scene,last_device=(None,None) if latest is None else latest
-            if last_device is not None:
-                final_scene=materialize_scene(last_device,scene,consumer='final_review',metrics=metrics)
-                final_scene.save(output/'final_scene')
+                scene=None if latest is None else latest[0]
+            if scene is not None:
+                scene.save(output/'final_scene')
     except (Exception,KeyboardInterrupt) as error:
         failure=type(error).__name__+': '+str(error);raise
     finally:

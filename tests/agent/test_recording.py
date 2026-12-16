@@ -71,10 +71,18 @@ class TaskBagTests(unittest.TestCase):
             self.recorder.stop()
             self.assertIsNone(current_task_bag(self.output,self.session.navigation.ros_master_uri))
 
+    def test_rgb_can_be_excluded_from_task_bag(self):
+        recorder=TaskBagRecorder(self.output,self.session,self.events.append,output_root=str(self.output),
+                                 include_rgb=False,popen=self.popen)
+        recorder.start()
+        self.assertIn('--without-rgb',self.popen.call_args[0][0])
+        recorder.stop()
+
     def test_failure_before_start_stops_task_without_retry(self):
         self.session.task_goals.goals=[{'goal':'first'}]
         self.assertFalse(self.recorder.before_request(None))
         self.status('failed',error='missing sensor')
+        self.assertNotIn('--without-rgb',self.popen.call_args[0][0])
         self.proc.code=1
         self.assertFalse(self.recorder.before_request(None))
         self.session.stop.assert_called_with('needs_clarification','agent_bag_recording_unavailable')

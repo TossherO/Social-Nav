@@ -113,6 +113,50 @@ class SeatingUpdateTests(unittest.TestCase):
             self.assertEqual(rechecked['reason'], 'seating_local_footprint_occupied')
             infer.assert_called_once()
 
+    def test_slow_selection_checks_new_geometry_once_without_repeating_the_model(self):
+        from runtime.seating import Planner
+        query = Planner.query
+        newer = scene_at(10.6)
+
+        def slow_first_search(planner, *args, **kwargs):
+            route = query(planner, *args, **kwargs)
+            if kwargs['scene'] is self.scene:
+                self.clock.return_value += .6
+                self.feedback(newer, [10.1, 10.2, 10.3, 10.4, 10.5, 10.6])
+                self.offer(newer)
+            return route
+
+        with patch('runtime.seating.request_direct', side_effect=self.respond) as infer, \
+                patch.object(Planner, 'query', autospec=True, side_effect=slow_first_search) as search:
+            result = self.finish_selection(self.selection('cold'))
+        self.assertEqual(result['status'], 'selected', result)
+        self.assertEqual(result['source_rgb_stamp_s'], 10.)
+        self.assertEqual(result['geometry_stamp_s'], 10.6)
+        self.assertEqual(result['geometry_scene_binding'], newer.record['input_fingerprint'])
+        self.assertEqual(search.call_count, 2)
+        infer.assert_called_once()
+
+    def test_a_second_expiry_does_not_extend_the_geometry_deadline(self):
+        from runtime.seating import Planner
+        query = Planner.query
+
+        def slow_search(planner, *args, **kwargs):
+            route = query(planner, *args, **kwargs)
+            start = kwargs['scene'].record['as_of']
+            self.clock.return_value += .6
+            newer = scene_at(start + .6)
+            self.feedback(newer, [start + i / 10 for i in range(1, 7)])
+            self.offer(newer)
+            return route
+
+        with patch('runtime.seating.request_direct', side_effect=self.respond) as infer, \
+                patch.object(Planner, 'query', autospec=True, side_effect=slow_search) as search:
+            result = self.finish_selection(self.selection('timeout'))
+        self.assertEqual(result['reason'], 'seating_checked_geometry_expired', result)
+        self.assertEqual(search.call_count, 2)
+        self.assertIsNone(self.worker.proposal)
+        infer.assert_called_once()
+
     def test_unmarked_l_counter_accepts_an_offset_approach_and_rejects_its_corner(self):
         from decision.vlm.t3.direct import _decode
 

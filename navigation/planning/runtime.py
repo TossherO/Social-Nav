@@ -91,6 +91,8 @@ def _asset_packet(asset):
     from .map_keepout import asset_segment_records
     return None if asset is None else dict(directory=str(asset.directory),manifest=asset.manifest,
                                             navigation_window=asset.navigation_window,
+                                            ramp_polygons=tuple(np.asarray(p).tolist() for p in getattr(asset,'ramp_polygons',())),
+                                            surveyed_slopes=getattr(asset,'surveyed_slopes',()),
                                             passage_keepout_segments=asset_segment_records(asset),
                                             parking_polygons=getattr(asset,'parking_polygons',()))
 
@@ -107,6 +109,9 @@ def _load_asset(packet,asset=None):
         asset=StaticEnvironmentMap(packet['directory'],navigation_window=packet['navigation_window'])
         asset.passage_keepout_segments=tuple(validate_segment(segment) for segment in segments)
         asset.parking_polygons=parking
+    # The raster alone does not contain the registered or surveyed tilt regions.
+    asset.ramp_polygons=packet['ramp_polygons']
+    asset.surveyed_slopes=packet['surveyed_slopes']
     if asset.manifest!=packet['manifest']:raise ValueError('Static asset metadata changed')
     return asset
 
@@ -158,9 +163,9 @@ def _worker(connection,handle,owner,slots,slot_bytes,planning,geometry,initial_a
 
 
 class Worker:
-    def __init__(self,planning,geometry,*,scene_factory=None,metrics=None,initial_asset=None):
+    def __init__(self,planning,geometry,*,metrics=None,initial_asset=None):
         self.planning,self.geometry=planning,geometry;self.job=None;self.description=None
-        self.scene_factory=scene_factory;self.metrics=metrics
+        self.metrics=metrics
         self.initial_asset=_asset_packet(initial_asset)
         self.launch()
 
@@ -173,7 +178,6 @@ class Worker:
 
     def send(self,job):
         if not self.ready or self.job is not None:raise RuntimeError('Reference worker is not idle')
-        if self.scene_factory is not None:job=dict(job,scene=self.scene_factory(job['scene']))
         wire={k:v for k,v in job.items() if k!='scene'}
         wire['asset']=_asset_packet(job['asset'])
         self.description=self.scenes.publish(job['scene'],'reference');wire['shared_scene']=self.description

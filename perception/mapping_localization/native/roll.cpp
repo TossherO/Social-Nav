@@ -336,6 +336,14 @@ public:
                 slope.measuredThrough = patch["measured_through_s"].as<double>();
                 for (const auto& xy : patch["polygon_xy"])
                     slope.polygon.emplace_back(xy[0].as<float>(), xy[1].as<float>());
+                if (const auto region = patch["gravity_polygon_xy"]) {
+                    for (const auto& xy : region)
+                        slope.gravityPolygon.emplace_back(xy[0].as<float>(), xy[1].as<float>());
+                    if (slope.gravityPolygon.size() < 3 ||
+                        std::any_of(slope.gravityPolygon.begin(), slope.gravityPolygon.end(),
+                                    [](const auto& xy) { return !xy.allFinite(); }))
+                        throw std::invalid_argument("Invalid ROLL slope gravity region");
+                }
                 if (slope.polygon.size() < 3 || !slope.gradient.allFinite() || slope.gradient.norm() < .035f ||
                     slope.gradient.norm() > .2f || !std::isfinite(slope.measuredThrough) ||
                     std::any_of(slope.polygon.begin(), slope.polygon.end(),
@@ -464,7 +472,7 @@ static thread_local string rollError;
 // Bits 0/1: tracing and robust closure; bit 2: loop quality options.
 // Bit 3: relative vertical pose prior in fixed-map localization.
 // Bit 4: reduce that prior near surveyed slopes in the fixed map.
-extern "C" int sn_roll_capabilities(){return 63;}
+extern "C" int sn_roll_capabilities(){return 127;}
 extern "C" const char* sn_roll_error(){return rollError.c_str();}
 extern "C" void* sn_roll_create(const char* path){try{return new NativeRoll(YAML::LoadFile(path));}catch(const exception& e){rollError=e.what();return nullptr;}}
 extern "C" void sn_roll_destroy(void* p){delete static_cast<NativeRoll*>(p);}

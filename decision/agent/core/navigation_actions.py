@@ -5,12 +5,23 @@ import math
 
 import numpy as np
 
-from ..passage_site import passage_sites, passage_waiting_pose
+from ..passage_site import passage_sites, passage_waiting_pose, transit_ramp
 from ..tools.navigation import spatial_context
 from .completion import same_pose, stage_evidence
 from .route import (repeated_route_segment, route_replacement_evidence, visited_checkpoints,
                     waypoint_occupancy_diagnostics)
-from .tasks import EXACT_POINT_TOLERANCE_M, goal_requires_heading, inside
+from .tasks import EXACT_POINT_TOLERANCE_M, distance_to_region, goal_requires_heading, inside
+
+
+def _reject_ramp_stop(session, pose):
+    ramp = transit_ramp(session.catalog)
+    if ramp is None:
+        return
+    geometry = getattr(session.navigation, 'geometry', None)
+    # An XY goal can finish at any heading. Keep the entire body clear.
+    if geometry is None or distance_to_region(pose[:2], ramp['polygon']) <= geometry.radius:
+        return dict(status='refused', reason='ramp_transit_only',
+                    explanation='坡道只可途经。请选择整车离开坡道后的平地作为终点。')
 
 
 def submit_point(session, goal, feedback, view_id, orientation_source, pose, point_id, yaw, point_ids):
@@ -26,6 +37,9 @@ def submit_point(session, goal, feedback, view_id, orientation_source, pose, poi
         point=session.catalog.destination(point_id,session.navigation.scope)
         pose=list(point['pose'][:2])
         if yaw is not None:pose.append(yaw)
+    refusal = _reject_ramp_stop(session, pose)
+    if refusal:
+        return refusal
     area = session._passage_waiting_area(goal, feedback)
     if area is not None:
         site = passage_sites(session.catalog)[area['target_id']]
@@ -179,6 +193,9 @@ def submit_route(session, current, state, inputs, view_id, orientation_source, w
         return dict(status='refused',reason='route_has_duplicate_consecutive_points')
     if requirement['kind'] not in ('route','sequence'):
         return dict(status='refused',reason='task_does_not_require_a_route')
+    refusal = _reject_ramp_stop(session, points[-1])
+    if refusal:
+        return refusal
     previous=current['selected']
     original=(previous or {}).get('route')
     blockage=route_replacement_evidence(current)

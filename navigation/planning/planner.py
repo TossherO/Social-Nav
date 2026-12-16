@@ -17,7 +17,7 @@ from .inputs import (association_status, scene_status, cell_of, validate_grid, r
 from .curvature import motion_valid,reference_tails
 from .rollout import distinct_reference_indices,project_action,project_progress,reference_actions,shared_suffix,verified_translation_tail
 from .rolling import (MappedGuide, cropped_occupancy, cropped_search_grid, eligible, guide_heading,
-                      next_target, required_score_gain, splice_matches)
+                      next_target, required_score_gain, splice_matches, through_corner)
 
 
 def se2(pose):
@@ -174,17 +174,8 @@ class Planner:
         self.backend = backend
         self.require_actual_start = require_actual_start
         self.retain_reference_prefix=retain_reference_prefix
-        # One immutable input's private costmap is reused for algorithm comparisons.
-        self._cost_binding, self._costs, self._clearance = None, None, None
-        self._mapped_cost_input=None
-        self._reference_work=None
-        self._pose_binding,self._pose_grid=None,None
-        self._pose_backend=None
         self._local_planner=None
-        self._prior_revisions=PriorRevisions()
-        self._prior_clock_domain=None
-        self._previous_reference=None
-        self._rolling_guide=MappedGuide(self)
+        self.reset()
 
     def _footprint_backend(self):
         if self._pose_backend is None:
@@ -215,13 +206,13 @@ class Planner:
                     required_gain_m=required_score_gain(self.config['reference'],old['path_score_m']))
 
     def reset(self):
-        """An explicit replay seek starts a fresh computational history."""
+        """Start with empty map, search and reference caches, including after a replay seek."""
         self._cost_binding,self._costs,self._clearance=None,None,None
         self._mapped_cost_input=None
         self._reference_work=None
         self._pose_binding,self._pose_grid=None,None
         self._pose_backend=None
-        self._prior_revisions.reset()
+        self._prior_revisions=PriorRevisions()
         self._prior_clock_domain=None
         self._previous_reference=None
         self._rolling_guide=MappedGuide(self)
@@ -273,7 +264,7 @@ class Planner:
             self._mapped_cost_input=None
         revised=self._revise_prior(scene,source,remembered_free(scene,asset=asset))
         measured,overlay=reference_overlay(revised,contact if people_background is None else people_background,
-            scene.geometry.layers['occupancy'],local_from_map,scene,
+            scene.geometry.layers['occupancy'],local_from_map,scene,asset=asset,
             people_contact=contact if people_background is not None else None,
             flat_prior=asset.flat_prior if flat_navigation(scene.geometry) else None)
         measured=apply_map_keepout(measured,keepout_cells)
@@ -692,7 +683,15 @@ class Planner:
                 lookahead=rolling_settings['rolling_overlap_m']
                 if reaches_target:
                     next_goal,_=next_target(r,plan_index+1)
-                    preferred_yaw=self._rolling_guide.outgoing_heading(grid,costs,goal,next_goal,lookahead)
+                    outgoing=self._rolling_guide.outgoing_heading(grid,costs,goal,next_goal,lookahead)
+                    preferred_yaw,shift=through_corner(guide,arc,outgoing,lookahead)
+                    if (shift is not None and plan_index>0 and plan_index not in r.get('route_checkpoint_indices',())
+                            and not rolling.get('expand') and not rolling.get('detour')
+                            and np.linalg.norm(next_goal[:2]-goal)>=lookahead):
+                        rounded=goal+shift
+                        if (not outside(grid,rounded) and goal_cell_issue(grid,self.geometry,rounded,margin) is None
+                                and footprint_status(grid,self.geometry,[*rounded,preferred_yaw],margin)=='free'):
+                            goal=rounded
                 else:
                     preferred_yaw=guide_heading(guide,arc,distance,lookahead)
                     # The static guide can end beside a live obstacle where
@@ -811,7 +810,7 @@ class Planner:
             if preferred_yaw is not None:
                 score_inputs['preferred_yaw']=preferred_yaw
             for endpoint in alternatives or [goal]:
-                candidate,detail=self._pose_grid.search(start,endpoint,guide=poses,max_search_s=limit,**score_inputs)
+                candidate,detail=self._pose_grid.search(start,endpoint,max_search_s=limit,**score_inputs)
                 detail['geometry_cache_reused']=reused
                 attempts.append(dict(backend='bounded_curvature_hybrid_astar',**detail))
                 goal=endpoint

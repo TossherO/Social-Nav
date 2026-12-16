@@ -44,7 +44,7 @@ Qwen 的 `tool_calls` 和 OpenAI Responses 的 `function_call` 进入同一套�
 | Qwen | `off`、`low`、`medium` | low | off | off |
 | GPT | `off`、`low`、`medium`、`high`、`xhigh` | low | low | low |
 
-客户端默认用稳定的请求前缀复用服务端隐式缓存，Qwen 也支持显式标记。会话记录保存服务端 `usage`、实际模型及强度，缺失用量保持未知。对照耗时可用 `timing.call_id` 将 `api_response`、`model_result_consumed` 和 `model_tool_processed` 对齐。模型处理时序和观察源时间分别保存。[推理速度记录](../推理速度记录.md#外层-agent-托管-api)
+客户端默认用稳定的请求前缀复用服务端隐式缓存，Qwen 也支持显式标记。会话记录保存服务端 `usage`、实际模型及强度，缺失用量保持未知。对照耗时可用 `timing.call_id` 将 `api_response`、`model_result_consumed` 和 `model_tool_processed` 对齐。模型处理时序和观察源时间分别保存。[历史测速记录](感知导航离线开发记录.md#运行时重构的服务器对照)
 
 ## 任务执行与反馈
 

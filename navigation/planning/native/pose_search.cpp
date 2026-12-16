@@ -710,24 +710,28 @@ static bool initialize_motion(Search& s,const double* initial_motion) {
   return std::isfinite(s.initial_stop_cost);
 }
 
-// v2 params: radius (0 for differential-drive arcs), margin, max_states, max_expanded, seconds,
+static ScoreSettings score_settings(const double* values) {
+  return {values[0],values[1],values[2],values[3],values[4],values[5]};
+}
+
+extern "C" int social_nav_pose_abi_version() noexcept {return 2;}
+
+// Params: radius (0 for differential-drive arcs), margin, max_states, max_expanded, seconds,
 // capability flags (bit 0 reverse, bit 1 in-place rotation), preferred final straight, state resolution.
-// stats: elapsed_ms, expanded, visited, collision_checks, heuristic_ms, joins, reason.
-// The cached entry appends connector, motion, loop timings and a cache-hit flag.
-// The v2 entry appends the incumbent score in equivalent forward metres.
-static int plan_search(HeuristicCache* cache,int options,const int8_t* cells,const uint8_t* costs,const float* clearance,
+// Optional initial_motion is [v, omega, signed braking travel, signed braking yaw].
+extern "C" int social_nav_pose_plan_v2(void* context,const int8_t* cells,const uint8_t* costs,const float* clearance,
     int width,int height,double resolution,const double* origin,const double* polygon,int vertices,
-    const double* start,const double* goal,int yaw_mode,const double* params,const ScoreSettings& settings,
-    double* output,int capacity,double* stats,int stats_size,const double* initial_motion=nullptr) noexcept {
+    const double* start,const double* goal,int yaw_mode,const double* params,const double* settings,
+    double* output,int capacity,double* stats,int options,const double* initial_motion) noexcept {
   try {
-    if(!costs||!start||!goal||!params||!output||!stats||capacity<2||yaw_mode<0||yaw_mode>2)return -1;
+    if(!costs||!start||!goal||!params||!settings||!output||!stats||capacity<2||yaw_mode<0||yaw_mode>2)return -1;
     for(int i=0;i<8;++i)if(!std::isfinite(params[i]))return -1;
     for(int i=0;i<3;++i)if(!std::isfinite(start[i])||!std::isfinite(goal[i]))return -1;
     if(params[0]<0||params[5]<0||params[5]>3||(params[0]==0.&&!(int(params[5])&2))||
         params[2]<1||params[2]>600000||params[3]<1||params[3]>params[2]||params[4]<=0||params[4]>5||
         params[6]<0||params[7]<=0||params[7]>1)return -1;
-    Search s(cache);s.cache_enabled=options&1;s.profile=options&2;
-    if(!initialize_grid(s,cells,clearance,width,height,resolution,origin,polygon,vertices,params[1],settings)||
+    Search s(static_cast<HeuristicCache*>(context));s.cache_enabled=options&1;s.profile=options&2;
+    if(!initialize_grid(s,cells,clearance,width,height,resolution,origin,polygon,vertices,params[1],score_settings(settings))||
         !initialize_motion(s,initial_motion))return -1;
     s.costs=costs;s.radius=params[0];s.max_states=int(params[2]);s.max_expanded=int(params[3]);s.budget=params[4];
     s.reverse=int(params[5])&1;s.spin=int(params[5])&2;
@@ -741,26 +745,11 @@ static int plan_search(HeuristicCache* cache,int options,const int8_t* cells,con
     const double elapsed=std::chrono::duration<double,std::milli>(Clock::now()-s.began).count();
     const double values[12]={elapsed,double(s.expanded),double(visited),double(s.checks),s.heuristic_ms,
       double(s.joins),double(s.code),s.connect_ms,s.motion_ms,s.search_loop_ms,double(s.heuristic_cached),incumbent_cost};
-    std::copy(values,values+stats_size,stats);
+    std::copy_n(values,12,stats);
     if(int(result.size())>capacity)return -2;
     for(size_t i=0;i<result.size();++i)for(int j=0;j<3;++j)output[3*i+j]=result[i][j];
     return int(result.size());
   }catch(...){return -3;}
-}
-
-static ScoreSettings score_settings(const double* values) {
-  return {values[0],values[1],values[2],values[3],values[4],values[5]};
-}
-
-extern "C" int social_nav_pose_abi_version() noexcept {return 2;}
-
-extern "C" int social_nav_pose_plan_v2(void* context,const int8_t* cells,const uint8_t* costs,const float* clearance,
-    int width,int height,double resolution,const double* origin,const double* polygon,int vertices,
-    const double* start,const double* goal,int yaw_mode,const double* params,const double* settings,
-    double* output,int capacity,double* stats,int options,const double* initial_motion) noexcept {
-  if(!settings)return -1;
-  return plan_search(static_cast<HeuristicCache*>(context),options,cells,costs,clearance,width,height,resolution,
-    origin,polygon,vertices,start,goal,yaw_mode,params,score_settings(settings),output,capacity,stats,12,initial_motion);
 }
 
 extern "C" int social_nav_pose_score_v2(const int8_t* cells,const float* clearance,
@@ -784,19 +773,6 @@ extern "C" int social_nav_pose_score_v2(const int8_t* cells,const float* clearan
   }catch(...){return -3;}
 }
 
-// Legacy symbols keep their fixed buffer sizes for previously built clients.
-// Their ratio is interpreted as a speed ratio without the v2 vehicle profile.
-static int plan_legacy(HeuristicCache* cache,int options,const int8_t* cells,const uint8_t* costs,const float* clearance,
-    int width,int height,double resolution,const double* origin,const double* polygon,int vertices,
-    const double* start,const double* goal,int hard_yaw,const double* params,
-    double* output,int capacity,double* stats,int stats_size,const double* initial_motion=nullptr) noexcept {
-  if(!params||!std::isfinite(params[6])||params[6]<1.)return -1;
-  const double bounds[8]={params[0],params[1],params[2],params[3],params[4],params[5],params[8],params[9]};
-  const ScoreSettings settings{.8,.8/params[6],.8,.35,.8,params[7]};
-  return plan_search(cache,options,cells,costs,clearance,width,height,resolution,origin,polygon,vertices,
-    start,goal,hard_yaw!=0,bounds,settings,output,capacity,stats,stats_size,initial_motion);
-}
-
 extern "C" void* social_nav_pose_create() noexcept {
   try{return new HeuristicCache;}catch(...){return nullptr;}
 }
@@ -804,28 +780,4 @@ extern "C" int social_nav_pose_supports_rotation() noexcept {return 1;}
 extern "C" int social_nav_pose_supports_differential_arcs() noexcept {return 1;}
 extern "C" void social_nav_pose_destroy(void* context) noexcept {
   delete static_cast<HeuristicCache*>(context);
-}
-extern "C" int social_nav_pose_plan_cached(void* context,const int8_t* cells,const uint8_t* costs,const float* clearance,
-    int width,int height,double resolution,const double* origin,const double* polygon,int vertices,
-    const double* start,const double* goal,int hard_yaw,const double* params,
-    double* output,int capacity,double* stats,int options) noexcept {
-  if(!context)return -1;
-  return plan_legacy(static_cast<HeuristicCache*>(context),options,cells,costs,clearance,width,height,resolution,
-    origin,polygon,vertices,start,goal,hard_yaw,params,output,capacity,stats,11);
-}
-// Optional initial_motion is [v, omega, signed braking travel, signed braking yaw].
-extern "C" int social_nav_pose_plan_cached_with_start_motion(void* context,const int8_t* cells,const uint8_t* costs,const float* clearance,
-    int width,int height,double resolution,const double* origin,const double* polygon,int vertices,
-    const double* start,const double* goal,int hard_yaw,const double* params,
-    double* output,int capacity,double* stats,int options,const double* initial_motion) noexcept {
-  if(!context||!initial_motion)return -1;
-  return plan_legacy(static_cast<HeuristicCache*>(context),options,cells,costs,clearance,width,height,resolution,
-    origin,polygon,vertices,start,goal,hard_yaw,params,output,capacity,stats,11,initial_motion);
-}
-extern "C" int social_nav_pose_plan(const int8_t* cells,const uint8_t* costs,const float* clearance,
-    int width,int height,double resolution,const double* origin,const double* polygon,int vertices,
-    const double* start,const double* goal,int hard_yaw,const double* params,
-    double* output,int capacity,double* stats) noexcept {
-  return plan_legacy(nullptr,0,cells,costs,clearance,width,height,resolution,origin,polygon,vertices,
-    start,goal,hard_yaw,params,output,capacity,stats,7);
 }

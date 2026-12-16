@@ -6,7 +6,7 @@ import unicodedata
 import numpy as np
 from navigation.control.tracking import load_config
 from perception.environment.context import fingerprint
-from ..passage_site import NORTH_DOOR_ID, RIDGE_ID, passage_sites
+from ..passage_site import NORTH_DOOR_ID, RIDGE_ID, RAMP_ID, passage_sites, transit_ramp
 from ..tools.framework import GOAL_VALIDATOR, REGISTRATION_GOAL_VALIDATOR
 from .elevator_links import LIVE_ELEVATOR_DEPARTURES
 
@@ -84,16 +84,9 @@ def next_unfinished_goal(goals):
 
 
 def normalize_registration(goal):
-    """Convert the advertised registration contract to the internal record.
-
-    Legacy fixture and historical actions use the internal shape directly.
-    This is a field mapping, not a repair of malformed model arguments.
-    """
+    """Normalize model goals once. Reused plans already contain internal requirements."""
     if 'stage' not in goal:
-        result = copy.deepcopy(goal)
-        if result.get('kind') == 'region' and result.get('position_rule') == 'region_centroid':
-            del result['position_rule']
-        return result
+        return copy.deepcopy(goal)
     REGISTRATION_GOAL_VALIDATOR.validate(goal)
     stage=goal['stage']
     navigation=stage in ('point','region','reference','route','sequence')
@@ -336,6 +329,10 @@ class TaskGoals:
             raise ValueError('Elevator monitoring supports independent frame events and interval_s while localization is paused')
         target = goal['target_id']
         sites = passage_sites(catalog)
+        if transit_ramp(catalog) and (goal.get('robot_inside_region_id') == RAMP_ID or
+                goal['kind'] == 'region' and target == RAMP_ID or
+                goal['kind'] == 'sequence' and goal.get('checkpoints', [])[-1:] == [RAMP_ID]):
+            raise ValueError('坡道只能途经，请把坡道与下一处平地合为一个 sequence，禁止在坡道上结束阶段')
         if 'follow_passage' in goal and (not self.follow_passage_enabled or RIDGE_ID not in sites):
             raise ValueError('follow_passage requires live OSNet following at the mapped junction 1 passage')
         if 'table_id' in goal:
@@ -414,8 +411,6 @@ class TaskGoals:
                 sites.keys() & set(checkpoint['any_of'] if isinstance(checkpoint, dict) else (checkpoint,))
                 for checkpoint in goal['checkpoints']):
             raise ValueError('Split assisted passage from the navigation sequence and preserve the remaining ordered destinations')
-        if 'position_rule' in goal:
-            raise ValueError('The legacy position rule only applies to recorded region goals')
         if goal.get('checkpoints') and goal['kind'] != 'sequence':
             raise ValueError('Checkpoints apply only to sequences')
         if 'max_distance_m' in goal and goal['kind'] != 'reference':

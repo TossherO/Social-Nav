@@ -124,6 +124,35 @@ def dense_holdout(seed):
 
 
 CASES = (*REGRESSION, *REPRESENTATIVE, *VISIBILITY_AND_DELAY, dense_holdout(4319), dense_holdout(7027))
+
+
+def _sidestep(start, *, mirror=False):
+    """Vary only the onset or the side. Keep the full 1.7 s lateral motion."""
+    side = -1 if mirror else 1
+    name = f'head_on_step_{round(10 * start)}' + ('_mirror' if mirror else '')
+    actor = sim.Actor(6.3, 4. + side * .03, ((0., start, -.63, 0.),
+                       (start, start + 1.7, -.59, -side * .76), (start + 1.7, 11., -.55, 0.)))
+    return replace(HEAD_ON, name=name, title=f'迎面 {start:.1f} s 开始侧让' + (' · 镜像' if mirror else ''),
+                   actors=(actor,))
+
+
+_STRAIGHT = next(case for case in CASES if case.name == 'head_on_uncooperative')
+# The 10 Hz cases approximate the measured observation-to-write and
+# write-to-feedback intervals. They do not reproduce the chassis dynamics.
+ONCOMING = (
+    HEAD_ON, _STRAIGHT,
+    *(_sidestep(t) for t in (1.6, 2., 2.2)),
+    *(_sidestep(t, mirror=True) for t in (1.8, 2., 2.2)),
+    *(replace(HEAD_ON, name=f'head_on_actuation_{ms}', title=f'迎面 · 指令延迟 {ms} ms',
+              actuation_latency_s=ms / 1000) for ms in (150, 250)),
+    *(replace(HEAD_ON, name=f'head_on_observation_{ms}', title=f'迎面 · 观测延迟 {ms} ms',
+              observation_latency_s=ms / 1000) for ms in (200, 400)),
+    *(replace(case, name=case.name + '_10hz', title=case.title + ' · 10 Hz',
+              observation_period_s=.1, observation_latency_s=.1, background_period_s=.1,
+              actuation_latency_s=.3) for case in (HEAD_ON, _STRAIGHT, _sidestep(2.), _sidestep(2.2))),
+)
+
+
 FIELDS = (
     ('通过主行人（s）', 'pass_s'), ('任务到达（s）', 'arrival_s'), ('首次降速（s）', 'first_brake_s'),
     ('首个降速指令生效（s）', 'first_brake_effective_s'),

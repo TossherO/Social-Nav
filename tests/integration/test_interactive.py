@@ -167,6 +167,16 @@ class PlaybackTests(unittest.TestCase):
             with self.subTest(extra=extra), self.assertRaisesRegex(ValueError,'replay-live-scheduling'):
                 _runtime_inputs(parser().parse_args(common+extra))
 
+    def test_interactive_replay_forwards_scheduling_only_when_requested(self):
+        from runtime.interactive import parser, runtime_command
+        config = dict(map='map', static_map='prior')
+        for extra in ([], ['--replay-live-scheduling', '--trace-timing']):
+            args = parser().parse_args(['--bag', 'bag', '--output', 'example', *extra])
+            command = runtime_command(args, config, [0.] * 6)
+            self.assertEqual('--replay-live-scheduling' in command, bool(extra))
+            self.assertEqual('--trace-timing' in command, bool(extra))
+            self.assertNotIn('--execute', command)
+
     def test_reid_weights_are_frozen_for_floor_handoff_without_jpeg(self):
         from runtime.config import resolve_agent_options
         from runtime.interactive import parser,runtime_command

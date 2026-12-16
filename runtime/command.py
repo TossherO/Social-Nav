@@ -16,6 +16,7 @@ from interfaces.runtime import AGENT_IMAGE_MAX_BYTES
 from navigation.planning.manual_goal import direct_rviz_goal
 from navigation.planning.map_keepout import SEGMENT_FIELDS, map_segments
 from .transport import Connection, exchange_request
+from .metrics import trace_slow
 
 
 ACTIVE_FOLLOW_STATES = ('starting', 'running', 'searching', 'observing_passage')
@@ -132,9 +133,10 @@ class AgentState:
         if image is not None and len(image) > AGENT_IMAGE_MAX_BYTES:
             raise ValueError('Agent observation exceeds IPC budget')
         encoded = None if image is None else base64.b64encode(image).decode()
+        snapshot = copy.deepcopy(record)
         with self.lock:
-            if not self._environment_observation_current(record):return
-            self.observation, self.image = copy.deepcopy(record), encoded
+            if not self._environment_observation_current(snapshot):return
+            self.observation, self.image = snapshot, encoded
 
     def follow_candidate(self,observation_id,candidate_binding):
         with self.lock:
@@ -369,7 +371,8 @@ def validate_agent_route(request, *, preview=False):
 
 class CommandInbox:
     def __init__(self,path,safety,*,session=None,agent_execution=False,follow_enabled=False,follow_backend=None,
-                 asset=None,geometry=None):
+                 asset=None,geometry=None,metrics=None):
+        self.metrics=metrics
         self.agent_state=AgentState()
         self.path=Path(path);self.safety=safety;self.session=session;self.pending=deque();self.lock=threading.Lock();self.done=False
         if agent_execution and (session is None or not session.live or not session.execute):
@@ -1213,16 +1216,20 @@ class CommandInbox:
             return items
 
     def _send_agent_state(self, connection, *, live, with_image, with_follow_candidates, known_observation=None):
-        state = self.agent_state.snapshot(with_image=with_image,with_follow_candidates=with_follow_candidates,
-                                          known_observation=known_observation)
-        if live:
-            with self.lock:
-                state['agent_owner'] = copy.deepcopy(self.agent_owner)
-                observer=self.follow_observer
-                state['follow_passage_observer'] = (observer['handle']['call_id']
-                    if self._follow_observer_active(observer,time.monotonic()) else None)
-            state.update(scope='live_observation',chassis=self.session.status().get('chassis'))
-        connection.send(state)
+        with trace_slow(self.metrics, 'agent_snapshot'):
+            state = self.agent_state.snapshot(with_image=with_image,with_follow_candidates=with_follow_candidates,
+                                              known_observation=known_observation)
+            if live:
+                with self.lock:
+                    state['agent_owner'] = copy.deepcopy(self.agent_owner)
+                    observer=self.follow_observer
+                    state['follow_passage_observer'] = (observer['handle']['call_id']
+                        if self._follow_observer_active(observer,time.monotonic()) else None)
+                read = getattr(self.session, 'chassis_status', None)
+                chassis = read() if read is not None else self.session.status().get('chassis')
+                state.update(scope='live_observation',chassis=chassis)
+        with trace_slow(self.metrics, 'agent_encode_send'):
+            connection.send(state)
 
     def _work_images(self):
         while True:

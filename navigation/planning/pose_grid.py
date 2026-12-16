@@ -15,7 +15,7 @@ class PoseGrid:
         self.backend=backend or FootprintSearch(config['pose_search'].get('native_library',config['native_library']),
             cache_heuristic=config['pose_search'].get('cache_heuristic',True))
 
-    def search(self,start,goal,guide=None,*,max_search_s=None,start_motion=None,preferred_yaw=None):
+    def search(self,start,goal,*,max_search_s=None,start_motion=None,preferred_yaw=None):
         # The reverse wavefront uses the full current grid rather than a short
         # list of waypoints; one search can follow arbitrarily many bends.
         config=self.config if max_search_s is None else dict(self.config,

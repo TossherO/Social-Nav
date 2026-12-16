@@ -45,10 +45,14 @@ def route_context_matches(request, mapped):
 class GoalAssociation:
     """Pause an owned map goal while a healthy local session reacquires its map."""
 
+    RECOVERY_S = 2.
+    SCENE_WAIT_S = .5
+
     def __init__(self, context):
         self.context = context
         self.lost_at = None
         self.lost_stamp = None
+        self.pose_restored_at = None
         self.status = 'tracking'
 
     def update(self, mapped, row, *, now, mono, environment_fault):
@@ -60,9 +64,18 @@ class GoalAssociation:
                 or not 0 <= now - row['stamp_s'] <= .5):
             self.status = 'failed'
             return self.status
-        if self.lost_at is not None and mono - self.lost_at >= 2.:
-            self.status = 'failed'
-            return self.status
+        if self.lost_at is not None:
+            # A recovered localization row can precede the first new map by
+            # one or more scans. Never extend the wait for a missing pose.
+            elapsed = mono - self.lost_at
+            if row.get('status') != 'PRIOR_ASSOCIATED' or not row.get('has_map_pose'):
+                self.pose_restored_at = None
+            elif self.pose_restored_at is None and elapsed < self.RECOVERY_S and row['stamp_s'] > self.lost_stamp:
+                self.pose_restored_at = mono
+            if elapsed >= self.RECOVERY_S and (
+                    self.pose_restored_at is None or mono - self.pose_restored_at >= self.SCENE_WAIT_S):
+                self.status = 'failed'
+                return self.status
         if (row.get('status') in ('LOCAL_ONLY', 'ASSOCIATING') or mapped is None or environment_fault):
             if self.lost_at is None:
                 self.lost_at = mono
@@ -78,6 +91,7 @@ class GoalAssociation:
         elif self.lost_at is not None or after != before:
             self.context = dict(context, map_binding=after)
             self.lost_at = self.lost_stamp = None
+            self.pose_restored_at = None
             self.status = 'recovered'
         return self.status
 
@@ -176,7 +190,6 @@ class ControlLoop:
         if commands.follow_enabled:
             from .follow import FollowRunner
             self.follow=FollowRunner(reference.planning,controller.geometry)
-        self.reference.worker.scene_factory=self._search_scene
         if initial_goal is not None:
             if type(getattr(safety, 'serial_link_epoch', None)) is int:
                 self.commands.queue_initial_goal(initial_goal)
@@ -186,6 +199,8 @@ class ControlLoop:
         self.worker=threading.Thread(target=self._work,name='runtime-control',daemon=True);self.worker.start()
 
     def offer(self,scene,device):
+        if (scene is None) != (device is None) or (scene is not None and device.metadata != scene.geometry.metadata):
+            raise ValueError('Control/device observation mismatch')
         with self.lock:
             if self.follow is not None:
                 try:self.follow.observe(scene)
@@ -213,30 +228,6 @@ class ControlLoop:
             if self.direct_goal_evidence is not None:self.direct_goal_evidence.reset()
         return epoch,fault,offered
 
-    def _search_scene(self,scene):
-        from perception.environment.navigation import CAPSULE_FIELDS
-        from perception.environment.obstacle_memory import EXPIRY_LAYER
-
-        device = self.device
-        host = scene.geometry
-        observation_fields = ('snapshot_id', 'stamp_s', 'session_id', 'generation', 'frame_id',
-                              'shape', 'resolution', 'origin_xy', 'geometry_status', 'world_from_lidar',
-                              'association', 'navigation_fusion', 'map_evidence_window')
-        if any(device.metadata.get(name) != host.metadata.get(name) for name in observation_fields):
-            raise ValueError('Reference/device observation mismatch')
-        fused = 'navigation_fusion' in host.metadata
-        associated = scene.record['prior'].get('valid')
-        names = CAPSULE_FIELDS if fused else ('occupancy', 'person_background_free', EXPIRY_LAYER)
-        if not fused or associated:
-            names += ('ground_support', 'coverage')
-        if associated:
-            names += ('last_observed', 'near_field_free')
-        missing = [name for name in names if name not in host.layers and name in device._layers]
-        if not missing:
-            return scene
-        grid = device.materialize(consumer='reference_search', fields=missing, metrics=self.metrics)
-        return scene.with_additional_geometry_layers(grid.layers)
-
     def _preview_frozen(self, token, environment_epoch, request, *, shadow=False, review_epoch=None, row=None):
         """Publish the search raster only for the preview accepted by the bag session."""
         row=self.rows[-1] if row is None else row
@@ -247,7 +238,7 @@ class ControlLoop:
         self.preview_token=key
         display_options=dict(row=row)
         if review_epoch is not None:
-            display_options.update(grid=self.device,review_epoch=review_epoch)
+            display_options.update(grid=self.scene.geometry,review_epoch=review_epoch)
         if self.display is not None:
             self.display.frozen_basemap(True,**display_options)
         if request is None:
@@ -264,8 +255,7 @@ class ControlLoop:
                 mapped.append((grid,local_from_map))
 
             self.batch.bind(self.device)
-            scene=self._search_scene(self.scene)
-            result=preview(request,scene,[r for r in self.rows if r['stamp_s']<=row['stamp_s']],self.controller.controller,
+            result=preview(request,self.scene,[r for r in self.rows if r['stamp_s']<=row['stamp_s']],self.controller.controller,
                 self.reference.planning,asset=self.asset,dt=self.settings['control_period_s'],
                 scope=request['source'] if shadow else 'frozen_bag_observation',
                 on_mapped_grid=capture if self.display is not None and self.reference.display_enabled else None)
@@ -276,10 +266,9 @@ class ControlLoop:
                 snapshot=encode_display_map(grid,local_from_map,token,result['reference'])
             if self.display is not None:
                 from perception.visualization.interactive import preview_geometry
-                from perception.visualization.surface import DisplayGrids
+                from perception.visualization.surface import navigation_grid
 
-                # A query-only copy avoids sharing the display thread's mutable cache.
-                grid=DisplayGrids(self.metrics,asset=self.asset).get(self.device)
+                grid=navigation_grid(self.scene.geometry,self.asset)
                 result['display']=preview_geometry(result,grid,self.asset,self.display.buffer.settings)
         with self.lock, self.session.lock:
             if environment_epoch!=self.environment_epoch or not self.session.pause_requested:
@@ -687,6 +676,7 @@ class ControlLoop:
                         r=None if self.scene is None else self.scene.record
                         self.metrics.trace('control_cycle',sequence_id=packet['sequence_id'],now=now,
                             control_started_mono=mono,scene_offered_mono=offered_mono,
+                            controller_started_mono=control_begin,controller_ended_mono=control_compute_end,
                             controller_wall_ms=1000*(control_compute_end-control_begin),
                             controller_thread_cpu_ms=control_cpu_ms,
                             reference_epoch=self.reference.epoch,
@@ -708,7 +698,7 @@ class ControlLoop:
                         if self.scene is not None:
                             ground=self.scene.geometry.metadata.get('ground_tracking',{})
                             capture_required|=bool(ground.get('history_suspended') or ground.get('reference_pending'))
-                        self.planning_recorder.submit(packet,self.scene,self.device,control_reference,
+                        self.planning_recorder.submit(packet,self.scene,control_reference,
                             self.controller.controller.result,self.reference.worker.job,self.reference.last_reply,dt=dt,
                             capture_required=capture_required,
                             preview_reference=available_reference if preview_request is not None else None,
@@ -764,7 +754,7 @@ class ControlLoop:
                         self.display.navigation(self.controller.controller.result,available_reference,
                             display_request,self.scene,self.rows[-1],packet,
                             self.reference.reason if status is None else status['reason'],now=now,clock_domain=self.clock_domain,
-                            clock_rate=self.clock['clock_rate'],clock_mono=mono,grid=None if self.scene is None else self.device,
+                            clock_rate=self.clock['clock_rate'],clock_mono=mono,
                             search_map=self.reference.display_map if status is not None else None,
                             goal_hint=planning_request if follow_key is not None else None,
                             route_visited_count=None if route_evidence is None else len(route_evidence['visits']))

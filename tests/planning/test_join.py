@@ -34,6 +34,17 @@ class ReferenceJoinTests(unittest.TestCase):
         return self.controller.command(self.req if request is None else request,
             self.scene,feedback,reference,now=now,clock_domain='synthetic')
 
+    def test_moving_projection_rechecks_full_gap(self):
+        self.req=dict(self.req,goal=[5.,2.,0.])
+        reference=self.reference([[2.,2.,0.],self.req['goal']])
+        self.assertEqual(self.step(reference,[2.,2.,0.],[.4,0.])['status'],'candidate')
+        result=self.step(reference,[2.1,2.261,.236],[.4,0.])
+        self.assertEqual(result.get('reference_join'),'recertified_projection',result)
+        self.controller.sweep.check=Mock(return_value=dict(status='occupied'))
+        blocked=self.step(reference,[2.14,2.261,.236],[.4,0.])
+        self.assertEqual(blocked['velocity'],[0.,0.])
+        self.assertTrue(self.controller.sweep.check.called)
+
     def test_blocked_handoff_does_not_consume_route_section(self):
         self.req=dict(self.req,goal=[2.,4.,np.pi/2])
         reference=self.reference([[2.4,2.,0.],[2.,2.,0.],[2.,2.,np.pi/2],self.req['goal']])

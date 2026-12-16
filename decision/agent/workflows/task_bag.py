@@ -11,7 +11,8 @@ from ..adapters.runtime import navigation_ros_master
 
 
 class TaskBagRecorder:
-    def __init__(self,output,session,emit,*,output_root='/home/tl/rosbag',popen=subprocess.Popen):
+    def __init__(self,output,session,emit,*,output_root='/home/tl/rosbag',include_rgb=True,popen=subprocess.Popen):
+        self.include_rgb=include_rgb
         self.output=Path(output).resolve();self.session=session;self.emit=emit
         self.output_root=str(Path(output_root).expanduser().absolute())
         self.popen=popen;self.process=None;self.revision=None;self.status_file=None
@@ -73,6 +74,7 @@ class TaskBagRecorder:
         command=['bash',str(ROOT/'perception/capture/record_navigation.sh'),
                  '--output-root',self.output_root,'--status-file',str(self.status_file),
                  '--parent-pid',str(os.getpid()),'--note','Agent session: '+str(self.output)]
+        if not self.include_rgb:command.append('--without-rgb')
         with self.log_file.open('x',encoding='utf-8') as log:
             self.process=self.popen(command,cwd=str(ROOT),stdout=log,stderr=subprocess.STDOUT,
                                     start_new_session=True,

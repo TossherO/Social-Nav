@@ -467,7 +467,7 @@ class NavigationSkill:
             return False
         return None
 
-    def tick(self, *, allow_disarmed_idle=False):
+    def tick(self, *, allow_disarmed_idle=False, on_joystick_takeover=None):
         r = self.record
         try:
             feedback = self.navigation.tick()
@@ -496,6 +496,9 @@ class NavigationSkill:
             self._emit('follow_failed_stopping')
         idle_disarmed = (allow_disarmed_idle and r['handle'] is None and feedback.get('goal_idle') is True and
                          feedback.get('chassis_state') == 'disarmed')
+        if (on_joystick_takeover is not None and feedback.get('chassis_reason') == 'joystick_takeover'
+                and on_joystick_takeover(feedback)):
+            return True
         if (self.navigation.scope == 'live' and not r['context_lost'] and
                 (feedback.get('chassis_status_fresh') is not True or
                  (feedback.get('chassis_state') != 'armed' and not idle_disarmed))):

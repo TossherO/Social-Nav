@@ -451,6 +451,18 @@ class RampSpeedTests(unittest.TestCase):
         stale = dict(association, measurement_stamp_s=9.)
         self.assertTrue(filter_.mask(boxes, np.eye(4), stale, row, 10., points).all())
 
+        # The near box covers both rail echoes and the chair. Returns from
+        # outside the body or above the rail must still protect a pedestrian.
+        pose = np.eye(4)
+        pose[:3,3] = [2.,2.6,.8]
+        front = RampRailFilter(self.asset,.5,body_box=(-.28,-.33,.82,.33),
+                               base_from_lidar=[[1,0,0,.67],[0,1,0,.33],[0,0,1,-.2],[0,0,0,1]])
+        box = np.array([[-.1,-.62,0.,.6,.9,1.6,0.,.8]])
+        points = np.array([[0.,-.48,.27],[0.,-.75,-.28],[-.2,-.40,-.15]]*12)
+        self.assertFalse(front.mask(box,pose,association,row,10.,points)[0])
+        for extra in ([0.,-.72,.55],[.18,-.4,-.15]):
+            self.assertTrue(front.mask(box,pose,association,row,10.,np.vstack([points,extra,extra]))[0])
+
     def test_contact_limits_both_gears_until_the_entire_footprint_leaves(self):
         for gear, entry, rear_overlap, clear in ((1, 2.45, 3.65, 4.25), (-1, 3.65, 2.45, 1.85)):
             for x in (entry, 3., rear_overlap):

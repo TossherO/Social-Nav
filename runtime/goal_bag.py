@@ -312,6 +312,8 @@ class GoalBagStore:
                            '--status-file', str(segment.directory/STATUS),
                            '--parent-pid', str(os.getpid()),
                            '--note', 'RViz goal segment '+segment.view['id']]
+                if segment.view['metadata'].get('include_rgb'):
+                    command.append('--with-rgb')
                 with self._directory(segment) as fd:
                     handle = os.open('capture.log', os.O_WRONLY | os.O_CREAT | os.O_EXCL,
                                      0o600, dir_fd=fd)
