@@ -4,7 +4,7 @@ import torch.nn as nn
 
 from ..ops.iou3d_nms import iou3d_nms_utils
 from ..utils.spconv_utils import find_all_spconv_keys
-from .vfe import MeanVFE
+from .vfe import HardVFE, MeanVFE
 from .backbones_3d import VoxelResBackBone8x
 from .backbones_2d import BaseBEVBackbone, HeightCompression
 from .center_head import CenterHead
@@ -25,10 +25,11 @@ class CenterPoint(nn.Module):
         num_point_features = dataset.point_feature_encoder.num_point_features
 
         if model_cfg.get('VFE', None) is not None:
-            self.vfe = MeanVFE(model_cfg.VFE, num_point_features, point_cloud_range, voxel_size, grid_size)
+            vfe_type = {'MeanVFE': MeanVFE, 'HardVFE': HardVFE}[model_cfg.VFE.NAME]
+            self.vfe = vfe_type(model_cfg.VFE, num_point_features, point_cloud_range, voxel_size, grid_size)
             num_point_features = self.vfe.get_output_feature_dim()
 
-        self.backbone_3d = VoxelResBackBone8x(model_cfg.BACKBONE_3D, num_point_features, grid_size, voxel_size=voxel_size, point_cloud_range=point_cloud_range)
+        self.backbone_3d = self.build_backbone_3d(num_point_features, dataset)
         num_point_features = self.backbone_3d.num_point_features
 
         self.map_to_bev = HeightCompression(model_cfg.MAP_TO_BEV, num_point_features=num_point_features, grid_size=grid_size)
@@ -49,6 +50,10 @@ class CenterPoint(nn.Module):
         self.module_list = nn.ModuleList([
             self.vfe, self.backbone_3d, self.map_to_bev, self.backbone_2d, self.dense_head
         ])
+
+    def build_backbone_3d(self, channels, dataset):
+        return VoxelResBackBone8x(self.model_cfg.BACKBONE_3D, channels, dataset.grid_size,
+                                 voxel_size=dataset.voxel_size, point_cloud_range=dataset.point_cloud_range)
 
     def update_global_step(self):
         self.global_step += 1

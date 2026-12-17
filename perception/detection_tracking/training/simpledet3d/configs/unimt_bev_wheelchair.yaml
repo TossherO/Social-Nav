@@ -1,0 +1,129 @@
+# 单相机 UniMTBEV。样本索引必须提供当前帧的 image_path 和 lidar2img。
+CLASS_NAMES: [Pedestrian, Cyclist]
+PRECISION: fp32
+
+DATA_CONFIG:
+    DATA_PATH: data/wheelchair
+    RAW_DATA_PATH: data/wheelchair_raw
+    MAX_SWEEPS: 3
+    MAX_SWEEP_TIME_LAG: 0.35
+    SWEEP_SELECT_MODE: near
+    INTENSITY_NORMALIZATION: 255.0
+    LOAD_PAIRED_RGB: true
+    DATA_SPLIT: {train: train, test: val}
+    INFO_PATH:
+        train: [wheelchair_infos_train.pkl]
+        test: [wheelchair_infos_val.pkl]
+    POINT_CLOUD_RANGE: [0.0, -7.6, -2.0, 15.2, 7.6, 4.0]
+    BALANCED_RESAMPLING: false
+    # 仅变换点云会破坏相机投影关系。
+    DATA_AUGMENTOR:
+        DISABLE_AUG_LIST: []
+        AUG_CONFIG_LIST: []
+    POINT_FEATURE_ENCODING:
+        encoding_type: absolute_coordinates_encoding
+        used_feature_list: [x, y, z, intensity, timestamp]
+        src_feature_list: [x, y, z, intensity, timestamp]
+    DATA_PROCESSOR:
+        - NAME: mask_points_and_boxes_outside_range
+          REMOVE_OUTSIDE_BOXES: true
+        - NAME: shuffle_points
+          SHUFFLE_ENABLED: {train: true, test: false}
+        - NAME: transform_points_to_voxels
+          VOXEL_SIZE: [0.05, 0.05, 0.15]
+          MAX_POINTS_PER_VOXEL: 20
+          MAX_NUMBER_OF_VOXELS: {train: 60000, test: 80000}
+
+MODEL:
+    NAME: UniMTBEV
+    VFE:
+        NAME: HardVFE
+        NUM_FILTERS: [16, 16]
+    BACKBONE_3D:
+        NAME: UniMTFusionBackbone
+    IMAGE:
+        DEPTHS: [2, 2, 8, 2]
+        DIMS: [80, 160, 320, 640]
+    FUSION:
+        CHANNELS: 128
+        NUM_HEADS: 8
+        NUM_POINTS: 8
+        IMAGE_WINDOW: [13, 13, 1]
+        VOXEL_WINDOW: [13, 13, 4]
+        IMAGE_GROUP: 1024
+        VOXEL_GROUP: 512
+        OUTPUT_GROUP: 256
+        DIFFUSION_RATIO: 0.2
+        # 回投搜索半径以 16 倍下采样的图像网格为单位。
+        PATCH_RADIUS: 1.0
+        STATE_DIM: 16
+        CONV_WIDTH: 4
+        EXPAND: 2
+        DROP_PATH: 0.2
+        ATTENTION_DROPOUT: 0.1
+    MAP_TO_BEV:
+        NAME: HeightCompression
+        NUM_BEV_FEATURES: 384
+    BACKBONE_2D:
+        NAME: BaseBEVBackbone
+        LAYER_NUMS: [1, 2, 2]
+        LAYER_STRIDES: [1, 2, 2]
+        NUM_FILTERS: [128, 128, 256]
+        UPSAMPLE_STRIDES: [1, 2, 4]
+        NUM_UPSAMPLE_FILTERS: [128, 128, 128]
+
+    # 第一阶段使用 0.2 m 网格，预测热力图与完整三维框。
+    DENSE_HEAD:
+        NAME: CenterHead
+        CLASS_AGNOSTIC: false
+        CLASS_NAMES_EACH_HEAD: [[Pedestrian, Cyclist]]
+        SHARED_CONV_CHANNEL: 64
+        USE_BIAS_BEFORE_NORM: true
+        NUM_HM_CONV: 2
+        SEPARATE_HEAD_CFG:
+            HEAD_ORDER: [center, center_z, dim, rot]
+            HEAD_DICT:
+                center: {out_channels: 2, num_conv: 2}
+                center_z: {out_channels: 1, num_conv: 2}
+                dim: {out_channels: 3, num_conv: 2}
+                rot: {out_channels: 2, num_conv: 2}
+        TARGET_ASSIGNER_CONFIG:
+            FEATURE_MAP_STRIDE: 4
+            NUM_MAX_OBJS: 500
+            GAUSSIAN_OVERLAP: 0.1
+            MIN_RADIUS: 2
+        LOSS_CONFIG:
+            LOSS_WEIGHTS:
+                cls_weight: 1.0
+                loc_weight: 2.0
+                code_weights: [1, 1, 1, 1, 1, 1, 1, 1]
+
+    # 第二阶段按第一阶段候选中心的平面距离匹配，回归框残差。
+    DECODER:
+        NUM_QUERIES: 100
+        NUM_LAYERS: 6
+        MATCH_DISTANCE_M: 0.5
+        CLS_WEIGHT: 2.0
+        BOX_WEIGHT: 0.25
+        # x, y, z, log(dx), log(dy), log(dz), cos(yaw), sin(yaw)
+        CODE_WEIGHTS: [2, 2, 1, 1, 1, 1, 1, 1]
+    POST_PROCESSING:
+        RECALL_THRESH_LIST: [0.3, 0.5, 0.7]
+        SCORE_THRESH: 0.3
+
+OPTIMIZATION:
+    BATCH_SIZE_PER_GPU: 2
+    NUM_EPOCHS: 20
+    OPTIMIZER: adam_onecycle
+    LR: 0.003
+    WEIGHT_DECAY: 0.01
+    MOMENTUM: 0.9
+    MOMS: [0.95, 0.85]
+    PCT_START: 0.4
+    DIV_FACTOR: 10
+    DECAY_STEP_LIST: [35, 45]
+    LR_DECAY: 0.1
+    LR_CLIP: 0.0000001
+    LR_WARMUP: false
+    WARMUP_EPOCH: 1
+    GRAD_NORM_CLIP: 10

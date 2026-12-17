@@ -307,16 +307,15 @@ class CenterHead(nn.Module):
         return y
 
     def get_loss(self):
-        pred_dicts = self.forward_ret_dict['pred_dicts']
-        target_dicts = self.forward_ret_dict['target_dicts']
+        return self.loss_from_predictions(self.forward_ret_dict['pred_dicts'], self.forward_ret_dict['target_dicts'])
 
+    def loss_from_predictions(self, pred_dicts, target_dicts):
         tb_dict = {}
         loss = 0
 
         for idx, pred_dict in enumerate(pred_dicts):
-            pred_dict['hm'] = self.sigmoid(pred_dict['hm'])
             hm_loss = self.hm_loss_func(
-                pred_dict['hm'], target_dicts['heatmaps'][idx],
+                self.sigmoid(pred_dict['hm']), target_dicts['heatmaps'][idx],
                 mask=target_dicts['heatmap_masks'][idx],
             )
             hm_loss *= self.model_cfg.LOSS_CONFIG.LOSS_WEIGHTS['cls_weight']
@@ -478,13 +477,14 @@ class CenterHead(nn.Module):
             roi_labels[bs_idx, :num_boxes] = pred_dicts[bs_idx]['pred_labels']
         return rois, roi_scores, roi_labels
 
+    def forward_dense(self, spatial_features_2d):
+        """Return the shared BEV and raw predictions before target assignment or decoding."""
+        x = self.shared_conv(spatial_features_2d)
+        return x, [head(x) for head in self.heads_list]
+
     def forward(self, data_dict):
         spatial_features_2d = data_dict['spatial_features_2d']
-        x = self.shared_conv(spatial_features_2d)
-
-        pred_dicts = []
-        for head in self.heads_list:
-            pred_dicts.append(head(x))
+        _, pred_dicts = self.forward_dense(spatial_features_2d)
 
         if self.training:
             target_dict = self.assign_targets(

@@ -41,6 +41,9 @@ class CodaDataset(torch_data.Dataset):
         super().__init__()
         self.dataset_cfg = dataset_cfg
         self.training = training
+        if (training and dataset_cfg.get('LOAD_PAIRED_RGB', False)
+                and dataset_cfg.DATA_AUGMENTOR.AUG_CONFIG_LIST):
+            raise ValueError('Paired RGB requires joint augmentation of points and camera projection')
         self.class_names = class_names
         self.logger = logger if logger is not None else logging.getLogger(__name__)
         self.root_path = _dataset_path(root_path if root_path is not None else self.dataset_cfg.DATA_PATH)
@@ -333,6 +336,21 @@ class CodaDataset(torch_data.Dataset):
             # converter token to avoid evaluation-map collisions.
             'frame_id': info.get('token', Path(info['lidar_path']).stem),
         }
+
+        if self.dataset_cfg.get('LOAD_PAIRED_RGB', False):
+            import cv2
+            if not info.get('image_path') or info.get('lidar2img') is None:
+                raise ValueError(f"{input_dict['frame_id']} requires paired image_path and lidar2img")
+            matrix = np.asarray(info['lidar2img'], dtype=np.float32)
+            if (matrix.shape not in ((3, 4), (4, 4)) or not np.isfinite(matrix[:3]).all()
+                    or not matrix[2, :3].any()):
+                raise ValueError('Expected a finite LiDAR-to-pixel projection with a depth axis')
+            path = (self.raw_data_path or self.root_path) / info['image_path']
+            image = cv2.imread(str(path), cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION)
+            if image is None:
+                raise ValueError(f'Cannot read paired image {path}')
+            input_dict['images'] = np.ascontiguousarray(image.transpose(2, 0, 1)[::-1], dtype=np.float32) / 255.
+            input_dict['lidar2img'] = matrix[:3]
 
         if 'gt_boxes' in info:
             num_gt = len(info['gt_boxes'])

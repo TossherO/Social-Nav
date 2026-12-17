@@ -142,6 +142,42 @@ class MeanVFE(nn.Module):
         return batch_dict
 
 
+class HardVFE(nn.Module):
+    """PointNet on valid points of precomputed voxels, including the sweep time lag."""
+    def __init__(self, model_cfg, num_point_features, point_cloud_range, voxel_size, grid_size):
+        super().__init__()
+        if num_point_features != 5:
+            raise ValueError('HardVFE requires x, y, z, intensity and time lag in seconds')
+        self.register_buffer('origin', torch.as_tensor(point_cloud_range[:3], dtype=torch.float32), persistent=False)
+        self.register_buffer('size', torch.as_tensor(voxel_size, dtype=torch.float32), persistent=False)
+        hidden, self.channels = model_cfg.NUM_FILTERS
+        self.local = nn.Sequential(nn.Linear(num_point_features + 6, hidden, bias=False),
+                                   nn.BatchNorm1d(hidden, eps=1e-3, momentum=.01), nn.ReLU())
+        self.aggregate = nn.Sequential(nn.Linear(2 * hidden, self.channels, bias=False),
+                                       nn.BatchNorm1d(self.channels, eps=1e-3, momentum=.01), nn.ReLU())
+
+    def get_output_feature_dim(self):
+        return self.channels
+
+    def forward(self, batch):
+        voxels = batch['voxels']
+        counts = batch['voxel_num_points'].long()
+        centres = self.origin + (batch['voxel_coords'][:, [3, 2, 1]] + .5) * self.size
+        rows, cols = (torch.arange(voxels.size(1), device=voxels.device) < counts[:, None]).nonzero(as_tuple=True)
+        points = voxels[rows, cols].float()
+        xyz = points[:, :3]
+        means = torch.zeros_like(centres).index_add_(0, rows, xyz) / counts[:, None].clamp_min(1)
+        local = self.local(torch.cat((points, xyz - means[rows], xyz - centres[rows]), -1))
+
+        def pool(features):
+            out = features.new_zeros(len(counts), features.size(1))
+            return out.scatter_reduce_(0, rows[:, None].expand_as(features), features, 'amax', include_self=False)
+
+        merged = self.aggregate(torch.cat((local, pool(local)[rows]), -1))
+        batch['voxel_features'] = pool(merged)
+        return batch
+
+
 class DynamicVoxelVFE(nn.Module):
     def __init__(self, model_cfg, num_point_features, voxel_size, grid_size,
                  point_cloud_range, max_num_voxels=None, **kwargs):
