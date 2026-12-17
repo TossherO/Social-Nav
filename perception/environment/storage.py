@@ -82,6 +82,7 @@ class StaticEnvironmentMap:
             raise ValueError('Select navigation annotations or a preselected window')
         self.directory = Path(directory)
         self.ramp_polygons = ()
+        self.ground_adjustment_polygons = ()
         self.passage_keepout_segments = ()
         self.parking_polygons = ()
         self.no_long_obstacle_polygons = ()
@@ -158,6 +159,19 @@ class StaticEnvironmentMap:
         for polygon in polygons:
             mask |= grid_polygon_mask(mask.shape, prior.origin, prior.resolution, polygon)
         return mask
+
+    @cached_property
+    def ground_adjustment_labels(self):
+        """Keep distinct surfaces separate. Ambiguous boundary cells use the original survey."""
+        if not self.ground_adjustment_polygons:
+            return None
+        labels = np.zeros(self.flat_prior.floor.shape, np.int32)
+        for index, polygon in enumerate(self.ground_adjustment_polygons, 1):
+            mask = self._region_mask((polygon,))
+            labels[mask] = np.where(labels[mask] == 0, index, -1)
+        labels[~self.flat_prior.measured | self.flat_prior.manual | (labels < 0)] = 0
+        labels.flags.writeable = False
+        return labels
 
     @cached_property
     def no_long_obstacle_mask(self):

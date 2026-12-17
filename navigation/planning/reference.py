@@ -364,9 +364,8 @@ class ReferenceRuntime:
                 # circle remains in all motion and braking checks.
                 background=navigation_geometry(scene,include_people=False,include_confirmed_free=True)
         local=contact if background is None else background
-        flat_prior=asset.flat_prior if flat else None
         native=native_reference_overlay_cells(prior,local,scene.geometry,transform,
-            people_contact=contact if background is not None else None,flat_prior=flat_prior,bounds=bounds,
+            people_contact=contact if background is not None else None,bounds=bounds,
             person_objects=person_objects)
         if native is None:
             raw=scene.geometry.layers['occupancy']
@@ -377,8 +376,7 @@ class ReferenceRuntime:
             y,x,points,hit,free,_=reference_overlay_cells(prior,local,raw,transform,bounds=bounds)
             if background is not None and len(x):
                 add_unsupported_people_contact(prior,local,contact,raw,transform,y,x,points,hit,free)
-            pending=projected_unresolved_obstacles(prior,local,transform,y,x,points,scene.geometry,
-                                                  flat_prior=flat_prior)
+            pending=projected_unresolved_obstacles(prior,local,transform,points,scene.geometry)
             cleared = np.zeros(len(x), bool)
         else:
             y,x,hit,free,pending,_,cleared=native

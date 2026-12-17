@@ -18,7 +18,7 @@ import yaml
 
 from .transport import Connection,frame_ref
 from .metrics import Metrics
-from .config import add_agent_options, resolve_agent_options, runtime_settings
+from .config import REGION_OPTIONS, add_agent_options, resolve_agent_options, runtime_settings
 
 ROOT=Path(__file__).resolve().parents[1]
 
@@ -43,12 +43,8 @@ def parser():
     p.add_argument('--replay-fixed-map', action='store_true',
                    help='Bag localization only: use the selected static map as a retrospective test fixture, including later survey observations')
     p.add_argument('--catalog',help='Fixed annotation catalog for the selected static map navigation window')
-    p.add_argument('--ramp-region', action='append', dest='ramp_regions',
-                   help='Semantic region ID with a ramp speed limit; repeat for more regions')
-    p.add_argument('--parking-region', action='append', dest='parking_regions',
-                   help='Semantic region ID with revocable vehicle occupancy; repeat for more regions')
-    p.add_argument('--no-long-obstacle-region', action='append', dest='no_long_obstacle_regions',
-                   help='Semantic region ID where new obstacles use ordinary retention only')
+    for key, option in REGION_OPTIONS.items():
+        p.add_argument(option, action='append', dest=key, help='Semantic region ID (repeatable)')
     p.add_argument('--goal-frame',default='odom');p.add_argument('--coverage');p.add_argument('--record-views',action='store_true')
     p.add_argument('--record-planning',action='store_true',help='Bounded asynchronous planning evidence: 2 Hz maps plus footprint/ground/budget failure snapshots; preserves normal map scheduling')
     p.add_argument('--trace-timing',action='store_true',help='Stream timing events in background batches, without maps or images')
@@ -87,12 +83,9 @@ def _runtime_inputs(args):
         raise ValueError('--replay-fixed-map requires nonexecuting bag playback and --static-map')
     if args.catalog and not args.static_map:
         raise ValueError('--catalog requires --static-map')
-    if args.ramp_regions and not args.static_map:
-        raise ValueError('--ramp-region requires --static-map')
-    if args.parking_regions and not args.static_map:
-        raise ValueError('--parking-region requires --static-map')
-    if args.no_long_obstacle_regions and not args.static_map:
-        raise ValueError('--no-long-obstacle-region requires --static-map')
+    for key, option in REGION_OPTIONS.items():
+        if getattr(args, key) and not args.static_map:
+            raise ValueError(option+' requires --static-map')
     if args.execute and (not args.live or not args.interactive_session or not args.vehicle_profile or not args.chassis_port):
         raise ValueError('--execute requires --live --interactive-session --vehicle-profile and --chassis-port')
     if args.commissioning_request is not None:
@@ -220,9 +213,8 @@ def _run(args, resources, handles):
     is_commissioning = args.commissioning_request is not None
     from .static_map import load_static_map
     from perception.mapping_localization.surveyed_slope import bind_surveyed_slopes
-    asset=load_static_map(args.static_map,args.catalog,ramp_regions=args.ramp_regions,
-                          parking_regions=args.parking_regions,
-                          no_long_obstacle_regions=args.no_long_obstacle_regions) if args.static_map else None
+    regions = {key: getattr(args, key) for key in REGION_OPTIONS}
+    asset=load_static_map(args.static_map, args.catalog, **regions) if args.static_map else None
     bind_surveyed_slopes(config, asset)
     if asset is not None:
         asset.surveyed_slopes = tuple(config['roll'].get('localizationSlopePatches', ()))
@@ -289,7 +281,7 @@ def _run(args, resources, handles):
     det_cfg=detection_config()
     has_ramps=asset is not None and bool(asset.ramp_polygons)
     log=handles.enter_context((output/'detector.log').open('x'))
-    ramp=(dict(directory=args.static_map,catalog_path=args.catalog,ramp_regions=args.ramp_regions,
+    ramp=(dict(directory=args.static_map,catalog_path=args.catalog,**regions,
                body_box=None if geometry.assumed else geometry.axis_aligned_box,
                base_from_lidar=geometry.base_from_lidar.tolist(),
                max_association_age_s=planning['max_association_age_s']) if has_ramps else None)
@@ -810,6 +802,8 @@ def _run(args, resources, handles):
                 time_policy=map_time_policy)
             if asset.ramp_polygons:
                 manifest['static_navigation']['ramp_polygons_map_xy_m']=[p.tolist() for p in asset.ramp_polygons]
+            if asset.ground_adjustment_polygons:
+                manifest['static_navigation']['ground_adjustment_polygons_map_xy_m']=asset.ground_adjustment_polygons
             if asset.passage_keepout_segments:
                 manifest['static_navigation']['passage_keepout_segments_map_xy_m']=asset.passage_keepout_segments
             if asset.parking_polygons:

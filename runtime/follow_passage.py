@@ -119,6 +119,7 @@ class FollowPassage:
 
     def begin_observation(self, observer, runner):
         self.phase='observing'
+        self.exit_side=observer.get('exit_side',self.exit_side)
         self.waiting_goal=None
         self.local_goal_binding=self.mapped_goal=self.motion_binding=None
         self.motion_revision=0

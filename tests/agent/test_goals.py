@@ -77,7 +77,26 @@ class IndoorGoalTests(AgentCase):
                     with self.assertRaisesRegex(ValueError, 'verbatim'):
                         task.record([goal], user_messages=[instruction])
 
-    def start_stitched_follow(self):
+    def test_history_checks_current_follow_passage_support(self):
+        from decision.agent.core.reuse import verify_registered_task
+
+        catalog = stitched_catalog(self.catalog)
+        instruction = '跟着穿红衣的人，过路口1后继续跟着他'
+        goal = dict(goal_id='person', stage='follow', description=instruction,
+                    follow_passage=dict(target_id=RIDGE_ID, instruction_quote=instruction))
+        task = TaskGoals(catalog, follow_passage_enabled=True)
+        task.record([goal], user_messages=[instruction])
+        assets = {'floor1': dict(frame_id='map', localization_map_id=NORTH_DOOR_LOCALIZATION_MAP_ID,
+                                 global_binding={'fixture': True}, annotations=catalog.annotations())}
+        plan = dict(initial_floor='floor1', assets=assets, instruction=instruction,
+                    clarifications=[], goals=[task.goals[0]['requirement']])
+        args = plan, {'floor1': catalog}, 'floor1'
+        with patch('decision.agent.core.reuse.catalog_assets', return_value=assets):
+            with self.assertRaisesRegex(ValueError, 'requires live OSNet'):
+                verify_registered_task(*args)
+            self.assertEqual(verify_registered_task(*args, follow_passage_enabled=True), assets)
+
+    def start_stitched_follow(self, *, door=False):
         nav = self.nav
         nav.scope = 'live'
         nav.follow_passage_enabled = True
@@ -98,9 +117,15 @@ class IndoorGoalTests(AgentCase):
                          stop_measurement_stamp_s=10., idle_stop_observation=False)
         nav.state.update(zip(('session_id', 'generation', 'frame_id'), obs.record['local_identity']))
         instruction = '跟着穿红衣的人去食堂，路口1由我用手柄通过，过去后继续跟着他'
+        goals=[dict(goal_id='f', stage='follow', description=instruction,
+                    follow_passage=dict(target_id=RIDGE_ID, instruction_quote=instruction))]
+        if door:
+            quote='跟着红衣人到北门'
+            instruction=quote+'，我手动出门，再自主导航到食堂门'
+            goals=[dict(goal_id='f',stage='follow',description=quote,follow_until_door=quote),
+                   passage('door',NORTH_DOOR_ID,exit_side='outside'),point_goal('p-02-3')]
         session = AgentSession(instruction, stitched_catalog(self.catalog), nav, self.store)
-        result = session.call('record_task', goals=[dict(goal_id='f', stage='follow', description=instruction,
-            follow_passage=dict(target_id=RIDGE_ID, instruction_quote=instruction))])
+        result = session.call('record_task', goals=goals)
         self.assertEqual(result['status'], 'recorded', result)
         session.call('observe_scene')
         selected = session.call('select_follow_target', _context=session.context(), goal_id='f',
@@ -115,6 +140,69 @@ class IndoorGoalTests(AgentCase):
                       reference_id=reference_id, stamp_s=10.)
         nav.state.update(handle=old, status='running', follow_status=dict(handle=old, status='running', passage=report))
         return nav, session, old, report
+
+    def test_door_handoff_cannot_skip_independent_requirements(self):
+        quote='跟随红衣人到北门'
+        follow=dict(goal_id='f',stage='follow',description=quote,follow_until_door=quote)
+        door=passage('door',NORTH_DOOR_ID)
+        for goals in ([follow,point_goal('p-02-3'),door],
+                      [dict(follow,monitor=dict(focus='等待举手')),door]):
+            with self.assertRaisesRegex(ValueError,'follow_until_door'):
+                TaskGoals(stitched_catalog(self.catalog)).record(goals,user_messages=[quote])
+
+    def test_joystick_ends_door_follow_only_after_crossing(self):
+        nav,session,old,_=self.start_stitched_follow(door=True)
+        nav.state.update(origin_pose=[8.,14.,1.57],origin_stamp_s=10.,stopped=False,
+                         follow_status=dict(status='running',handle=old,target_identity=[1,2]))
+        session.tick()
+        nav.state.update(chassis_state='disarmed',chassis_reason='operator_disarmed',goal_idle=True,
+                         follow_status=dict(handle=old,status='failed',joystick_stamp_s=10.15,
+                             reason='follow_owner_arming_or_agent_heartbeat_lost'))
+        session.tick()
+        self.assertEqual(session.state['status'],'waiting_passage')
+        session.tick()
+        nav.state.update(origin_pose=[8.,18.,1.57],origin_stamp_s=10.35,stopped=True,stop_measurement_stamp_s=10.35)
+        session.tick()
+        self.assertEqual([g['status'] for g in session.task_goals.goals],['pending']*4)
+        nav.state.update(chassis_state='armed',chassis_arm_revision=5,idle_stop_observation=True,
+                         origin_stamp_s=10.45,stop_measurement_stamp_s=10.45)
+        session.tick()
+        self.assertEqual([g['status'] for g in session.task_goals.goals],['completed']*3+['pending'])
+        self.assertIsNone(session.follow_reference)
+        self.assertEqual(session.state['status'],'ready')
+
+    def test_joystick_during_ridge_approach_preserves_follow(self):
+        nav,session,old,report=self.start_stitched_follow()
+        report.update(phase='approach',exit_side=None)
+        nav.state.update(stopped=False,chassis_state='disarmed',chassis_reason='joystick_takeover')
+        session.tick()
+        nav.take_over_follow_passage.assert_called_once_with(old)
+        report.update(phase='observing',exit_side='northwest')
+        nav.state['follow_status']['status']='observing_passage'
+        nav.state.update(goal_idle=True,follow_passage_observer=old['call_id'],chassis_arm_revision=5)
+        session.tick()
+        self.assertEqual(session.state['assisted_passage']['phase'],'waiting')
+        nav.state.update(origin_pose=[5.8,53.4,0.],stopped=True,stop_measurement_stamp_s=10.25)
+        report['exit_stop_stamp_s']=10.25
+        session.tick()
+        nav.state.update(chassis_state='armed',chassis_arm_revision=6,idle_stop_observation=True,
+                         stop_measurement_stamp_s=10.35)
+        session.tick()
+        nav.resume_follow_passage.assert_called_once()
+        self.assertEqual(session.task_goals.goals[0]['follow_passage_proof']['reference_id'],report['reference_id'])
+
+    def test_agent_recognizes_runtime_first_handoff_after_joystick_release(self):
+        nav,session,old,report=self.start_stitched_follow()
+        report.update(phase='observing')
+        nav.state['follow_status']['status']='observing_passage'
+        nav.state.update(stopped=False,chassis_state='disarmed',chassis_reason='operator_disarmed',
+                         goal_idle=True,follow_passage_observer=old['call_id'],origin_pose=[6.85,51.28,0.],
+                         joystick_passage_entry=dict(pose=[8.,48.6,0.],exit_side='northwest'))
+        session.tick()
+        session.tick()
+        handoff=session.state['assisted_passage']
+        self.assertEqual(handoff['phase'],'waiting')
+        self.assertEqual(handoff['entry_pose'],[8.,48.6,0.])
 
     def test_follow_passage_retains_selected_person_and_resumes_after_full_clearance_and_rearm(self):
         nav, session, old, report = self.start_stitched_follow()
@@ -269,7 +357,7 @@ class IndoorGoalTests(AgentCase):
         self.nav.clear_passage_target = Mock()
         self.nav.state.update(localization_status='valid', origin_frame_id='map', origin_pose=[8.105,49.332,1.764],
                               map_binding=dict(valid=True), chassis_state='armed', chassis_status_fresh=True,
-                              chassis_arm_revision=4, stop_measurement_stamp_s=10., goal_idle=False)
+                              chassis_arm_revision=4, origin_stamp_s=10., stop_measurement_stamp_s=10., goal_idle=False)
         session = AgentSession('到凸起前人工接管', stitched_catalog(self.catalog), self.nav, self.store)
         session.task_goals.record([passage('cross',RIDGE_ID)])
         session._enter_current_stage()
@@ -287,6 +375,50 @@ class IndoorGoalTests(AgentCase):
         session.tick()
         self.assertEqual(session.state['assisted_passage']['phase'],'waiting')
         self.assertFalse(session.skill.record['context_lost'])
+        self.assertEqual(session.task_goals.goals[0]['status'],'pending')
+        self.nav.state.update(origin_pose=[5.8,53.4,0.],origin_stamp_s=10.35,stop_measurement_stamp_s=10.35)
+        session.tick()
+        self.assertEqual(session.state['status'],'succeeded')
+        self.assertEqual(self.nav.state['chassis_state'],'disarmed')
+
+    def test_moving_door_takeover_waits_for_clear_side_and_rearm(self):
+        self.nav.scope = 'live'
+        self.nav.geometry = VehicleGeometry([[-.5,-.3],[.5,-.3],[.5,.3],[-.5,.3]], np.eye(4),
+                                            source='unit_fixture', assumed=False)
+        self.nav.clear_passage_target = Mock()
+        self.nav.state.update(localization_status='valid', origin_frame_id='map', origin_pose=[8.,14.,1.57],
+                              map_binding=dict(valid=True), chassis_state='disarmed', chassis_status_fresh=True,
+                              chassis_arm_revision=4, origin_stamp_s=10., goal_idle=True, stopped=False,
+                              chassis_reason='joystick_takeover')
+        session = AgentSession('过北门再返回', stitched_catalog(self.catalog), self.nav, self.store)
+        session.task_goals.record([passage('out',NORTH_DOOR_ID),passage('back',NORTH_DOOR_ID)])
+        session._enter_current_stage()
+        goals = session.task_goals.goals
+        def sample(y, armed=False):
+            stamp=10.+self.nav.t+.05
+            self.nav.state.update(origin_pose=[8.,y,1.57],origin_stamp_s=stamp,stop_measurement_stamp_s=stamp,
+                stopped=True,chassis_state='armed' if armed else 'disarmed',idle_stop_observation=armed)
+            if armed:
+                self.nav.state['chassis_arm_revision']+=1
+            session.tick()
+        session.tick()
+        session.tick()
+        self.assertEqual(session.state['assisted_passage']['phase'],'waiting')
+        sample(16.5)
+        sample(16.5,True)
+        self.assertIsNone(session.state['assisted_passage']['ready_arm_revision'])
+        sample(14.)
+        sample(14.,True)
+        self.assertNotIn('assisted_passage',session.state)
+        self.assertEqual(goals[0]['status'],'pending')
+        sample(14.)
+        sample(16.5)
+        sample(18.)
+        self.assertEqual([g['status'] for g in goals[:2]],['pending','pending'])
+        sample(18.,True)
+        self.assertEqual([g['status'] for g in goals],['completed','completed','pending','pending'])
+        self.assertEqual(goals[0]['completion']['proof']['source'],'manual_approach_handoff')
+        self.assertEqual(goals[1]['completion']['proof']['resumed_arm_revision'],7)
 
     def test_ridge_handoff_waits_for_body_clearance_and_rearm_then_finishes_return_disarmed(self):
         catalog = stitched_catalog(self.catalog)

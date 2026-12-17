@@ -5,6 +5,7 @@ import time
 from time import perf_counter
 import jsonschema
 from .async_model import AsyncModel
+from . import recovery
 from .assisted_passage import operator_status
 from .model import ModelTemporarilyUnavailable
 from .session import TERMINAL
@@ -30,6 +31,7 @@ class AgentLoop:
         self.before_model = None
         self.before_request = None
         self.model_retry_at = None
+        self.save_exit = False
         self.model_retry_delay = MODEL_RETRY_DELAY_S
 
     @property
@@ -37,7 +39,21 @@ class AgentLoop:
         return self.session.state
 
     def event(self, name, text=None):
-        self.session.event(name, text)
+        if name == 'save_exit':
+            if (self.session.navigation.scope != 'live' or not self.session.task_goals.goals or
+                    self.state.get('assisted_passage') or self.state.get('elevator_active') or
+                    self.state.get('pending_continue') or self.state.get('waiting_floor_arm') or
+                    self.state['status'] in TERMINAL or self.state['status']=='waiting_user' or
+                    self.state['status']=='stopping' and not self.state.get('recovery')):
+                raise ValueError('当前阶段无法保存退出，请先完成交接或处理等待中的请求')
+            if self.state['status'] not in ('paused','stopping'):
+                self.session.event('pause')
+            if self.state.get('recovery'):
+                self.state['recovery']['auto'] = False
+            self.save_exit = True
+        else:
+            self.session.event(name, text)
+            self.save_exit = False
         self.model.invalidate()
         self.refusals.clear()
         self.missing_action_for = None
@@ -48,6 +64,11 @@ class AgentLoop:
                         if g['status'] not in ('completed', 'skipped')), None)
         ride_phase = session.elevator.transition.status if self.state.get('elevator_active') else None
         return (self.state['task_id'], self.state['revision'], goal_id, ride_phase)
+
+    def _model_error(self, reason, fallback='needs_clarification'):
+        if reason == 'model_request_limit' or not recovery.pause(
+                self.session, reason, self.session.navigation.snapshot()):
+            self.session.stop(fallback, reason)
 
     def _handle_text_reply(self, reply, transient):
         stage = self._decision_stage()
@@ -66,7 +87,7 @@ class AgentLoop:
             if registration:
                 self.session.stop('needs_clarification', 'model_text_without_task_registration')
             else:
-                self.session.stop('paused', 'model_action_missing')
+                self._model_error('model_action_missing', 'paused')
         elif registration and self.requests >= self.max_requests:
             self.session.stop('needs_clarification', 'model_request_limit')
             record.update(correction_requested=False, reason='model_request_limit')
@@ -120,6 +141,13 @@ class AgentLoop:
                 if on_tick is not None:
                     on_tick(self)
                 state = self.state
+                if self.save_exit and (state.get('recovery') or {}).get('disconnected'):
+                    self.exit_reason = 'progress_saved_stop_unconfirmed'
+                    emit(dict(event=self.exit_reason))
+                    break
+                if self.save_exit and state['status']=='paused' and not self.session.skill.record['handle']:
+                    self.exit_reason = 'progress_saved'
+                    break
                 passage = operator_status(self.session, self.session.navigation.snapshot()) if state.get('assisted_passage') else {}
                 key = (state['status'], state['revision'], self.session.skill.record['status'],
                        state.get('assistant_text'),state.get('reason'),passage)
@@ -167,10 +195,13 @@ class AgentLoop:
                 # Keep an outstanding cancel and the user's original intent;
                 # a timeout or lost ACK must not resend it during shutdown.
                 if session.state['status'] != 'stopping':
-                    session.state.update(status='stopping', stop_target='cancelled', reason=reason)
+                    target = 'paused' if session.navigation.scope=='live' and session.task_goals.goals else 'cancelled'
+                    session.state.update(status='stopping', stop_target=target, reason=reason)
                     session._save('task_stop_requested')
             else:
-                session.stop('cancelled', reason)
+                target = ('paused' if session.navigation.scope=='live' and session.task_goals.goals
+                          and reason in ('wall_time_limit','run_error','keyboard_interrupt') else 'cancelled')
+                session.stop(target, reason)
         deadline = time.monotonic()+timeout_s
         while session.skill.record['handle'] is not None and time.monotonic() < deadline:
             session.tick()
@@ -180,7 +211,7 @@ class AgentLoop:
 
     def tick(self):
         s = self.session.tick()
-        if s.get('assisted_passage'):
+        if s.get('assisted_passage') or s.get('recovery'):
             if self.model.busy:
                 self.model.invalidate()
                 self.model.poll()
@@ -245,7 +276,7 @@ class AgentLoop:
                 else:
                     reason=('model_request_limit' if result['error_type']==ModelTemporarilyUnavailable.__name__
                             else 'model_'+result['error_type'])
-                    self.session.stop('needs_clarification',reason)
+                    self._model_error(reason)
                     self.session._save('model_failed', dict(automatically_retried=False))
             else:
                 if s.get('reason')==MODEL_RETRY_REASON:
@@ -328,7 +359,7 @@ class AgentLoop:
                         self.session.wait_for_event('navigation')
                         self.session._save('await_navigation_after_acceptance')
                 except (ValueError, KeyError, TypeError, jsonschema.ValidationError) as error:
-                    self.session.stop('needs_clarification', 'model_protocol_rejected')
+                    self._model_error('model_protocol_rejected')
                     self.session._save('model_protocol_rejected', dict(error_type=type(error).__name__))
         if self.model.busy or s['status'] != 'ready' or self.session.skill.record['context_lost'] or not self.session.skill.record['connected']:
             return s

@@ -77,7 +77,8 @@ def navigation_facts(session, goal, state, selected, proofs, *, require_final_ya
             checkpoints=goal['requirement']['checkpoints']
             count=visited_checkpoints(goal.get('route_attempts',[]),checkpoints,session.task_goals.checkpoint_met,
                                      current_visits=progress['visits'],handle=proof['handle'],context=proof['context'],
-                                     route_map_bindings=proof.get('route_map_bindings'))
+                                     route_map_bindings=proof.get('route_map_bindings'),
+                                     start=goal.get('resume_checkpoint_count',0))
             checks['sequence_checkpoint_progress']=dict(confirmed_count=count,required_count=len(checkpoints))
             if count!=len(checkpoints):
                 return dict(status='unproven',reason='ordered_user_checkpoint_evidence_incomplete',checks=checks)

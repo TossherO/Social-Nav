@@ -39,4 +39,27 @@ int main() {
     assert(gate.begin(identity));
     assert(!gate.accept(identity, tilted, identity, .20, .04, 9. * degree));
     assert(gate.rejectionMask == 2u);
+
+    // The seed protects initialization only. A later re-entry must not reset
+    // the confirmed gravity reference and allow incremental tilt drift.
+    gate.reset();
+    gate.confirmationMatches = 2;
+    auto pitch = [&](double degrees) {
+        return Eigen::Affine3f(Eigen::AngleAxisf(degrees * degree, Eigen::Vector3f::UnitY()));
+    };
+    auto match = [&](double predicted, double measured) {
+        assert(gate.begin(pitch(predicted)));
+        return gate.accept(pitch(predicted), pitch(measured), identity, .95, .02);
+    };
+    assert(!match(0, 4));
+    assert(!match(4, 9) && gate.rejectionMask == 128u);
+    assert(!match(0, 4));
+    assert(match(4, 4));
+    assert(match(4, 10));
+    gate.missing();
+    assert(!match(10, 10));
+    assert(match(10, 10));
+    assert(!match(10, 13) && gate.rejectionMask == 128u);
+    gate.reset();
+    assert(!match(0, 8.4) && gate.rejectionMask == 128u);
 }

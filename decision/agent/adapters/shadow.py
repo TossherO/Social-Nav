@@ -644,6 +644,7 @@ class RuntimeLiveNavigation(RuntimeShadowNavigation):
                       chassis_arm_revision=chassis.get('arm_revision'),chassis_reason=chassis.get('reason'),goal_idle=goal_idle,
                       goal_association=control.get('goal_association') if match else None,
                       follow_passage_observer=copy.deepcopy(passage_observer),
+                      joystick_passage_entry=copy.deepcopy(self.value.get('joystick_passage_entry')),
                       planning_status=control.get('planning_status'),planning_reason=control.get('planning_reason'),
                       planning_observation=planning,
                       goal=dict(task_id=evidence.get('task_id'),goal_revision=evidence.get('goal_revision')) if arrival else None,

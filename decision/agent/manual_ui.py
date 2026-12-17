@@ -314,11 +314,8 @@ class ManualWindow(QtWidgets.QMainWindow):
         model_label.setBuddy(self.model)
         form.addWidget(model_label, 4, 0)
         form.addLayout(model_settings, 4, 1, 1, 3)
-        if not self.execute:
-            form.addWidget(QtWidgets.QLabel('历史任务'),5,0);form.addWidget(self.reuse_label,5,1)
-            form.addWidget(self.reuse_button,5,2);form.addWidget(self.reuse_clear,5,3)
-        else:
-            for widget in (self.reuse_label,self.reuse_button,self.reuse_clear):widget.hide()
+        form.addWidget(QtWidgets.QLabel('历史任务'),5,0);form.addWidget(self.reuse_label,5,1)
+        form.addWidget(self.reuse_button,5,2);form.addWidget(self.reuse_clear,5,3)
         form.addWidget(self.record_bag,6,1,1,2)
         form.addWidget(self.bag_rgb,6,3)
         outer.addWidget(QtWidgets.QLabel('任务、地图、实时状态和 RGB 可能发送至已配置的托管模型服务。'))
@@ -406,6 +403,11 @@ class ManualWindow(QtWidgets.QMainWindow):
             button=QtWidgets.QPushButton(label);button.clicked.connect(lambda _=False,n=name:self.send_command(n))
             controls.addWidget(button);self.buttons[name]=button
             if self.execute and name in ('arrived','skip'):button.hide()
+        if self.execute:
+            button=QtWidgets.QPushButton('暂停并保存退出')
+            button.clicked.connect(lambda: self.send_command('save_exit'))
+            controls.addWidget(button)
+            self.buttons['save_exit']=button
         self.message=QtWidgets.QLineEdit();self.message.setPlaceholderText('需要澄清时输入答复，或输入用于替换任务的新指令')
         controls.addWidget(self.message,1)
         for name,label in [('answer','发送答复'),('replace','替换任务')]:
@@ -504,7 +506,13 @@ class ManualWindow(QtWidgets.QMainWindow):
         if self.process.state()!=QtCore.QProcess.NotRunning:return
         path,_=QtWidgets.QFileDialog.getOpenFileName(self,'选择历史任务会话',str(ROOT/'outputs/decision/agent'),'SQLite (*.sqlite)')
         if not path:return
-        try:plan=self.read_worker_data('decision.agent.core.reuse', 'load_registered_task', path)
+        resume=False
+        if self.execute:
+            mode,ok=QtWidgets.QInputDialog.getItem(self,'历史任务','执行方式',
+                ['恢复任务进度','复用计划，从第一项重新执行'],0,False)
+            if not ok:return
+            resume=mode=='恢复任务进度'
+        try:plan=self.read_worker_data('decision.agent.core.reuse', 'load_resume_task' if resume else 'load_registered_task', path)
         except (ValueError,OSError) as error:
             QtWidgets.QMessageBox.warning(self,'无法复用历史任务',str(error));return
         details=['原任务：'+plan['instruction'],'起始楼层：'+str(plan['initial_floor']),'']
@@ -515,7 +523,11 @@ class ManualWindow(QtWidgets.QMainWindow):
             details.append('\n登记时的澄清：')
             for item in plan['clarifications']:
                 details.append('问题：'+str(item.get('question',''))+'\n答复：'+str(item.get('answer','')))
-        details.append('\n将从第一项重新执行。历史位置、路径和完成进度不会复用。开始时会核对当前地图和标注。')
+        if resume:
+            progress=plan['progress']
+            details.insert(0,f"将在 {progress['floor']} 从第 {len(progress['completed'])+1} 项重新决策，已核实中间检查点 {progress['checkpoint_count']} 个。")
+        else:
+            details.append('将从第一项重新执行。开始时会核对当前地图和标注。')
         dialog=QtWidgets.QDialog(self);dialog.setWindowTitle('预览历史任务');dialog.resize(760,650)
         layout=QtWidgets.QVBoxLayout(dialog);preview=QtWidgets.QPlainTextEdit();preview.setReadOnly(True)
         preview.setPlainText('\n'.join(details));layout.addWidget(preview)
@@ -528,7 +540,11 @@ class ManualWindow(QtWidgets.QMainWindow):
         self.reuse_label.setText(Path(path).parent.name+' / '+Path(path).name)
         self.instruction.setText(plan['instruction']);self.instruction.setReadOnly(True)
         self.planning_thinking.setEnabled(False)
-        self.notice.setText('已选择历史登记；开始时从第一项执行，不再次分解任务。')
+        if resume:
+            self.reuse_label.setText(f"恢复第 {len(progress['completed'])+1} 项 · {Path(path).parent.name}")
+            self.notice.setText('请核对当前楼层，定位后停稳并使能，再启动恢复。')
+        else:
+            self.notice.setText('已选择历史登记，开始时从第一项执行。')
 
     def clear_reuse(self):
         self.reuse_path=self.reuse_plan=None
@@ -561,7 +577,9 @@ class ManualWindow(QtWidgets.QMainWindow):
               '--planning-thinking-mode',self.planning_thinking.currentData(),
               '--execution-thinking-mode',self.execution_thinking.currentData(),
               '--monitor-thinking-mode',self.monitor_thinking.currentData()]
-        if self.reuse_plan is not None:args.extend(['--reuse-session',self.reuse_path,'--reuse-digest',self.reuse_plan['digest']])
+        if self.reuse_plan is not None:
+            flag='--resume-session' if 'progress' in self.reuse_plan else '--reuse-session'
+            args.extend([flag,self.reuse_path,'--reuse-digest',self.reuse_plan['digest']])
         if self.cross_floor.isChecked():args.append('--cross-floor')
         if not self.replay and self.record_bag.isChecked():
             args.append('--record-bag')
@@ -582,6 +600,9 @@ class ManualWindow(QtWidgets.QMainWindow):
             except (ValueError,UnicodeDecodeError):continue
             if not isinstance(value,dict):continue
             event=value.get('event')
+            if event=='progress_saved_stop_unconfirmed':
+                self.task_failure='导航连接已断开，进度已保存，但停车未确认。请核对现场状态，必要时按物理急停。'
+                self.notice.setText(self.task_failure)
             if value.get('reason')=='destination_observation_exited_after_rebind':
                 self.task_failure='目标楼层运行时在会话切换后退出，任务已终止。请检查目标楼层运行日志。'
                 self.notice.setText(self.task_failure)
@@ -965,6 +986,10 @@ class ManualWindow(QtWidgets.QMainWindow):
             if self.execute:
                 ref=str(s.get('planning_reason') or s.get('planning_status') or '等待目标')
                 route+=f" ｜ 底盘：{s.get('chassis_state') or '未知'}"
+                if s.get('recovery_auto') is not None:
+                    task=('等待撤销目标并停稳' if s.get('status')=='stopping' else
+                          '已暂停，停稳后重新使能即可续跑' if s['recovery_auto'] else
+                          '已暂停，核对定位、停稳并使能后点击恢复')
             mode=self.mode
             self.set_status_text(f"{mode} ｜ 定位：{loc} ｜ 位姿：{pose} ｜ Agent：{task} ｜ "
                 f"静止估计：{stopped} ｜ 导航：{nav} ｜ 模型：{'请求中' if s.get('model_busy') else '空闲'}{route}"
@@ -1098,11 +1123,17 @@ class ManualWindow(QtWidgets.QMainWindow):
                     enabled=enabled and self.status.get('goal_id') is not None and status in ('ready','waiting_navigation','waiting_observation','waiting_monitor')
             elif name=='skip':enabled=enabled and self.status.get('goal_id') is not None and status not in ('waiting_user','stopping','succeeded','partial','failed','cancelled') and not (self.status.get('elevator_status') or self.status.get('assisted_passage_for'))
             elif name=='resume':enabled=enabled and status=='paused'
+            elif name=='save_exit':
+                enabled=enabled and status not in ('waiting_user','succeeded','partial','failed','cancelled') and (
+                    status!='stopping' or self.status.get('recovery_auto') is not None)
             elif name=='continue':enabled=enabled and status=='waiting_user'
             elif name=='answer':enabled=enabled and status=='needs_clarification'
             elif name=='pause':enabled=enabled and status not in ('paused','stopping','succeeded','partial','failed','cancelled')
             elif name in ('cancel','replace'):enabled=enabled and status not in ('stopping','succeeded','partial','failed','cancelled')
             if name=='replace' and (self.status or {}).get('elevator_status'):enabled=False
+            if self.execute and (self.status or {}).get('recovery_auto') is not None:
+                if name=='cancel':enabled=fresh and not busy
+                elif name not in ('resume','save_exit'):enabled=False
             if passage and name in ('arrived','review','skip','replace'):
                 enabled=False
             if (self.replay or self.execute) and name in ('arrived','skip'):enabled=False
@@ -1157,10 +1188,10 @@ class ManualWindow(QtWidgets.QMainWindow):
 
     def closeEvent(self,event):
         if self.process.state()!=QtCore.QProcess.NotRunning:
-            if self.status is not None and not self.pending:self.send_command('cancel')
             if self.execute:
-                self.notice.setText('请等任务停止后再关闭窗口。可在 RViz 点击“取消 / 退出使能”。')
+                self.notice.setText('请先点击“暂停并保存退出”或“取消任务”，等待进程结束后关闭窗口。')
                 event.ignore();return
+            if self.status is not None and not self.pending:self.send_command('cancel')
             if not self.process.waitForFinished(2000):
                 self.process.terminate()
                 if not self.process.waitForFinished(1000):self.process.kill();self.process.waitForFinished(1000)
@@ -1205,8 +1236,6 @@ def main():
         parser.error('--auto-follow 要求 --replay、--reuse-session、--runtime-socket 和 --catalog')
     if args.auto_follow_single_person and not args.auto_follow:
         parser.error('--auto-follow-single-person 要求 --auto-follow')
-    if args.execute and args.reuse_session:
-        parser.error('自主执行目前只支持新任务')
     app=QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
     if args.floor and (args.runtime_socket or args.catalog):parser.error('--floor 不能与 --runtime-socket 或 --catalog 同时使用')
     window=ManualWindow(args.runtime_socket,args.catalog,args.duration,args.floor,replay=args.replay,

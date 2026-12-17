@@ -6,13 +6,13 @@ from perception.environment.storage import ROOT, StaticEnvironmentMap
 
 
 def load_static_map(directory, catalog_path=None, *, ramp_regions=None, parking_regions=None,
-                    no_long_obstacle_regions=None):
+                    no_long_obstacle_regions=None, ground_adjustment_regions=None):
     from decision.agent.passage_site import NORTH_DOOR_MAP_SNAPSHOT_ID, PASSAGE_IDS, RIDGE_ID, passage_sites
 
     # A deployed scene can register fixed annotations beside its raster.
     # Read this binding even for direct runtime invocations using --static-map.
     directory = Path(directory).resolve()
-    registered = dict(ramp_regions=ramp_regions, parking_regions=parking_regions,
+    registered = dict(ramp_regions=ramp_regions, parking_regions=parking_regions, ground_adjustment_regions=ground_adjustment_regions,
                       no_long_obstacle_regions=no_long_obstacle_regions)
     preset = directory.parent/'scene.yaml'
     if preset.is_file():
@@ -84,6 +84,7 @@ def load_static_map(directory, catalog_path=None, *, ramp_regions=None, parking_
             selected.append(polygon if key == 'ramp_regions' else tuple(map(tuple, polygon.tolist())))
         polygons[key] = tuple(selected)
     asset.ramp_polygons = polygons['ramp_regions']
+    asset.ground_adjustment_polygons = polygons['ground_adjustment_regions']
     asset.parking_polygons = polygons['parking_regions']
     asset.no_long_obstacle_polygons = polygons['no_long_obstacle_regions']
     return asset

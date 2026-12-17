@@ -12,11 +12,12 @@ def direct_rviz_goal(request):
 
 
 class ManualGoals:
-    def __init__(self,send,*,task_id,frame='odom',map_snapshot_id=None):
+    def __init__(self,send,*,task_id,frame='odom',map_snapshot_id=None,ramp_polygons=(),geometry=None):
         if not isinstance(task_id,str) or not task_id:raise ValueError('A task_id is required')
         if frame not in ('map','odom'):raise ValueError('Select map or odom; implicit transforms are not supported')
         if frame=='map' and not map_snapshot_id:raise ValueError('Map goals need a verified static environment package')
         self.send,self.task_id,self.frame,self.map_snapshot_id=send,task_id,frame,map_snapshot_id
+        self.ramp_polygons, self.geometry = ramp_polygons, geometry
         self.revision=0;self.last_submitted=None;self.lock=threading.RLock()
 
     def goal(self,*,frame,position,quaternion,stamp_s):
@@ -44,6 +45,9 @@ class ManualGoals:
         return self._prepare(list(position[:2]),stamp_s,'rviz_clicked_point')
 
     def _prepare(self,goal,stamp_s,source):
+        from .regions import ramp_stop_conflict
+        if self.frame == 'map' and ramp_stop_conflict(goal, self.ramp_polygons, self.geometry):
+            raise ValueError('坡道只可途经，请在整车离开坡道后的平地选点。')
         with self.lock:
             self.revision+=1
             request=dict(request_id='rviz-'+uuid.uuid4().hex,task_id=self.task_id,goal_revision=self.revision,

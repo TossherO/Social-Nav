@@ -100,14 +100,18 @@ class FixedNavigationExtentTests(unittest.TestCase):
         annotation = dict(frame_id='map', floor_id='test', map_snapshot_id='fixed:source',
                           places=[], regions=[dict(region_id='r', name='斜坡', polygon=polygon)])
         catalog.write_text(json.dumps(annotation))
-        preset = dict(static_map=str(self.path), catalog=str(catalog), ramp_regions=['r'])
+        preset = dict(static_map=str(self.path), catalog=str(catalog), ramp_regions=['r'],
+                      ground_adjustment_regions=['r'])
         scene.write_text(yaml.safe_dump(preset))
         for selected in (None, catalog):
             asset = load_static_map(self.path, selected)
             np.testing.assert_array_equal(asset.ramp_polygons[0], polygon)
+            np.testing.assert_array_equal(asset.ground_adjustment_polygons[0], polygon)
             self.assertFalse(asset.ramp_polygons[0].flags.writeable)
         with self.assertRaisesRegex(ValueError, 'differ from the deployed'):
             load_static_map(self.path, catalog, ramp_regions=[])
+        with self.assertRaisesRegex(ValueError, 'differ from the deployed'):
+            load_static_map(self.path, catalog, ground_adjustment_regions=['other'])
         with self.assertRaisesRegex(ValueError, 'catalog differs'):
             load_static_map(self.path, self.path/'other.json')
         scene.write_text(yaml.safe_dump(dict(preset, ramp_regions=['missing'])))

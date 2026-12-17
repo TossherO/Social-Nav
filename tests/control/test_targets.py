@@ -267,6 +267,12 @@ class DwaForwardTargetTests(unittest.TestCase):
         self.use_path([[2., 2., 0.], [3.4, 2., 0.]])
         self.controller.clear()
         self.assertEqual(self.command(feedback, bounded_reverse_travel_m=.008)['sampling']['choices'], [[0., 0.]])
+        self.command([.12, 0.], forward_motion_evidence=True)
+        resumed = self.command(feedback, bounded_reverse_travel_m=.008, reverse_motion_evidence=True)
+        self.assertEqual(resumed['sampling']['initial'], feedback)
+        self.assertIn([.10, 0.], resumed['sampling']['choices'])
+        blocked = self.command(feedback, bounded_reverse_travel_m=.021, reverse_motion_evidence=True)
+        self.assertEqual(blocked['sampling']['choices'], [[0., 0.]])
 
     def test_follow_restart_checks_the_retreat_before_recent_deceleration(self):
         self.fixture.req['completion_policy'] = 'continuous'

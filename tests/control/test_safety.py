@@ -399,9 +399,11 @@ class RampSpeedTests(unittest.TestCase):
             with self.subTest(gear=gear):
                 _, far_flat = self.command(far, gear, .65, source=self.flat)
                 _, far_ramp = self.command(far, gear, .65, source=self.asset)
+                self.assertFalse(far_ramp['ramp_speed']['active'])
                 self.assertEqual(far_ramp['velocity'], far_flat['velocity'])
                 _, near_flat = self.command(near, gear, .65, source=self.flat)
                 _, near_ramp = self.command(near, gear, .65, source=self.asset)
+                self.assertTrue(near_ramp['ramp_speed']['active'])
                 self.assertGreater(self.speed(near_flat, gear), LIMIT)
                 self.assertLess(self.speed(near_ramp, gear), self.speed(near_flat, gear))
 
@@ -428,6 +430,14 @@ class RampSpeedTests(unittest.TestCase):
         snapshot.metadata.update(origin_xy=[0., 0.], resolution=.1)
         snapshot.layers['ground_z'] = np.zeros((64, 64), dtype=np.float32)
         filter_ = RampRailFilter(self.asset, .5)
+        # Sampling one edge more densely must not move the rail strips.
+        polygon = self.asset.ramp_polygons[0]
+        self.asset.ramp_polygons = (np.vstack([polygon, [1., 2.98]]),)
+        sampled = RampRailFilter(self.asset, .5)
+        for original, dense in zip(filter_.flanks, sampled.flanks, strict=True):
+            for a, b in zip(original, dense):
+                np.testing.assert_allclose(a, b, atol=1e-6)
+        self.asset.ramp_polygons = (polygon,)
         association = dict(valid=True, map_id=snapshot.metadata['map_id'],
                            map_frame=snapshot.metadata['frame_id'], local_session_id='test',
                            local_generation=0, local_frame='odom', stamp_s=10., measurement_stamp_s=9.9,

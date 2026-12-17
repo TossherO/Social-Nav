@@ -42,6 +42,7 @@ GOAL = parameters({
     'to_floor': dict(TEXT,description='仅乘梯阶段填写目标楼层身份；由用户的跨楼层任务确定。'),
     'exit_side': dict(TEXT,description='仅人工通行阶段使用，取值以地图目录的 exit_sides 为准。未指定方向时省略。'),
     'follow_passage': dict(FOLLOW_PASSAGE, description='仅在支持该功能的现场 OSNet 跟随阶段登记。人工通过路口1护线槽后自动继续跟随同一人。'),
+    'follow_until_door': dict(TEXT,description='仅跟随到北门即结束且下一项人工过门时，逐字引用跟随至北门的原话。有其他结束条件时省略。'),
     'table_id': dict(TEXT,description='目标桌在本楼层地图上有正式 place_id 时填写。'),
     'initial_yaw': dict(type='number',description='仅点目标使用。用户明确指定的首次停靠地图 yaw，单位为弧度。'),
     'required_yaw': dict(type='number',description='用户硬性指定的完成朝向，使用地图 yaw 弧度。视觉调整仍须遵守。'),
@@ -132,6 +133,7 @@ REGISTRATION_GOAL = parameters({
     'to_floor': GOAL['properties']['to_floor'],
     'exit_side': GOAL['properties']['exit_side'],
     'follow_passage': GOAL['properties']['follow_passage'],
+    'follow_until_door': GOAL['properties']['follow_until_door'],
     'monitor': GOAL['properties']['monitor'],
     'execution_notes': GOAL['properties']['execution_notes'],
 }, ['goal_id','stage','description'])

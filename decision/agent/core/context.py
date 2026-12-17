@@ -24,6 +24,8 @@ def selected_goal_context(goals, stage, feedback, *, requires_review):
     result = dict(goal_id=requirement['goal_id'], selection=selection,
                   allowed_orientation_sources=goals.orientation_sources(requirement, visual_adjustment=after_initial))
     attempts = stage.get('route_attempts')
+    if stage.get('resume_checkpoint_count'):
+        result['historical_checkpoint_count'] = stage['resume_checkpoint_count']
     if attempts:
         result['route_attempts'] = [dict(handle=item['handle'], waypoints=item['route']['waypoints'],
             final_yaw=item['route']['final_yaw'], failed_index=item['failed_index'],
@@ -33,7 +35,7 @@ def selected_goal_context(goals, stage, feedback, *, requires_review):
         if requirement['kind'] == 'sequence':
             result['historical_checkpoint_count'] = visited_checkpoints(
                 attempts, requirement['checkpoints'], goals.checkpoint_met, context=spatial_context(feedback),
-                handle=(selected or {}).get('handle'))
+                handle=(selected or {}).get('handle'), start=stage.get('resume_checkpoint_count',0))
     if requirement['kind'] not in ('point', 'region', 'reference'):
         return result
     result['heading_required'] = goal_requires_heading(requirement, visual_adjustment=after_initial)

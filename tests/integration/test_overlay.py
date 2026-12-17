@@ -39,8 +39,7 @@ class ReferenceOverlayTests(unittest.TestCase):
         self.assertFalse(result.layers['occupancy'].flags.writeable)
         np.testing.assert_array_equal(self.prior.layers['occupancy'],original)
 
-    def test_flat_pending_overlap_cannot_erase_supported_destination_cell(self):
-        from types import SimpleNamespace
+    def test_pending_overlap_blocks_even_surveyed_free_cells(self):
         from perception.environment.obstacle_memory import EXPIRY_LAYER
         from navigation.planning.overlay import projection, projected_unresolved_obstacles
 
@@ -54,20 +53,9 @@ class ReferenceOverlayTests(unittest.TestCase):
         transform = np.eye(3)
         transform[0,2] = .03
         y,x,points = projection(self.prior,self.local,transform)
-        measured = np.zeros_like(cells,dtype=bool)
-        dates = np.full_like(cells,3.,dtype=float)
-        flat_prior = SimpleNamespace(measured=measured,manual=np.zeros_like(measured),
-                                     dates=dates,manual_available_from=dates)
-        base = projected_unresolved_obstacles(self.prior,self.local,transform,y,x,points,raw,
-                                              flat_prior=flat_prior)
-        candidates = np.flatnonzero(base)
-        self.assertGreaterEqual(len(candidates),2)
-        yy,xx = y[candidates],x[candidates]
-        measured[yy,xx]=True
-        dates[yy[0],xx[0]]=1.
-        fixed = projected_unresolved_obstacles(self.prior,self.local,transform,y,x,points,raw,
-                                               flat_prior=flat_prior)
-        np.testing.assert_array_equal(np.flatnonzero(fixed),candidates[1:])
+        blocked = projected_unresolved_obstacles(self.prior,self.local,transform,points,raw)
+        self.assertGreaterEqual(blocked.sum(),2)
+        self.assertTrue((self.prior.layers['occupancy'][y[blocked], x[blocked]] == 0).any())
 
     def test_native_flat_overlay_preserves_person_contact_without_verified_background(self):
         from perception.environment.person_objects import circle_view

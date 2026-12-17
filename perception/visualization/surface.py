@@ -404,8 +404,7 @@ class NavigationGridSurface:
         world=np.asarray(local.metadata['world_from_lidar'])
         local_from_map=se2(geometry.pose(world))@np.linalg.inv(se2(geometry.pose(map_from_local@world)))
         flat=flat_navigation(raw)
-        flat_prior=self.asset.flat_prior if flat else None
-        native=native_reference_overlay_cells(self.static,local,raw,local_from_map,flat_prior=flat_prior)
+        native=native_reference_overlay_cells(self.static,local,raw,local_from_map)
         if native is not None:
             y,x,hit,free,unknown,_,cleared=native
             soft=(self.static.layers['occupancy'][y,x]!=100)|cleared
@@ -417,8 +416,7 @@ class NavigationGridSurface:
             soft=prior!=100
             if conditional is not None and not flat:
                 soft|=conditional[y,x]
-            unknown=projected_unresolved_obstacles(self.static,local,local_from_map,y,x,local_xy,raw,
-                                                  flat_prior=flat_prior)&soft
+            unknown=projected_unresolved_obstacles(self.static,local,local_from_map,local_xy,raw)&soft
             conflict=raw.layers.get('ground_conflict')
             if conflict is not None and conflict.any():
                 conflict=conflict&(local.layers['occupancy']==-1)

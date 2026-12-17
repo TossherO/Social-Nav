@@ -490,15 +490,16 @@ class NavigationSkill:
             if r['status']=='blocked':
                 r.update(status='running',reason=None)
         follow=(feedback.get('follow_status') or {}) if r['stage_type']=='follow' else {}
+        if (on_joystick_takeover is not None and (feedback.get('chassis_reason') == 'joystick_takeover'
+                or feedback.get('joystick_passage_entry') or follow.get('joystick_stamp_s') is not None)
+                and on_joystick_takeover(feedback)):
+            return True
         if (r['handle'] is not None and follow.get('handle')==r['handle'] and follow.get('status')=='failed' and
                 r['status']!='stopping'):
             r.update(status='stopping',reason=follow.get('reason') or 'follow_failed',pending_completion=None)
             self._emit('follow_failed_stopping')
         idle_disarmed = (allow_disarmed_idle and r['handle'] is None and feedback.get('goal_idle') is True and
                          feedback.get('chassis_state') == 'disarmed')
-        if (on_joystick_takeover is not None and feedback.get('chassis_reason') == 'joystick_takeover'
-                and on_joystick_takeover(feedback)):
-            return True
         if (self.navigation.scope == 'live' and not r['context_lost'] and
                 (feedback.get('chassis_status_fresh') is not True or
                  (feedback.get('chassis_state') != 'armed' and not idle_disarmed))):

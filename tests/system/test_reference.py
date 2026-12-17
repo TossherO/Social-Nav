@@ -5,6 +5,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
@@ -41,7 +42,11 @@ class SearchSceneTests(unittest.TestCase):
                 self.assertIs(search.verify().geometry, fused)
                 dates = search.geometry.layers['navigation_source_stamp']
                 self.assertEqual(np.count_nonzero(dates == 10.1),3600-expiry)
-                self.assertEqual(dates[25,25],1. if expiry else 10.1)
+                if expiry:
+                    self.assertTrue(np.isnan(dates[25,25]))
+                    self.assertEqual(search.geometry.layers['navigation_occupancy'][25,25], -1)
+                else:
+                    self.assertEqual(dates[25,25], 10.1)
                 self.assertEqual(search.record['stamp_ns'], 10100000000)
                 self.assertEqual(search.record['as_of'], 10.1)
                 self.assertEqual(search.geometry.layers[EXPIRY_LAYER][25,25],expiry)
@@ -63,7 +68,7 @@ class SharedReferenceTests(unittest.TestCase):
             runtime.worker.reply(envelope)
             latest = scene_at(10.1)
             runtime.update(req, latest, None, source, now=10.1)
-            with unittest.mock.patch.object(runtime, '_new_geometry_issue',
+            with patch.object(runtime, '_new_geometry_issue',
                     side_effect=ValueError('navigation_prior_future_or_stale')):
                 runtime.tick(now=10.1, clock_domain='synthetic')
             self.assertIsNone(runtime.worker.job)
@@ -239,7 +244,7 @@ class SharedReferenceTests(unittest.TestCase):
                         else:
                             runtime.worker.reply(envelope)
                         status = observe(second)
-                        if case in ('occupied', 'unknown', 'support_lost'):
+                        if case in ('occupied', 'unknown', 'support_lost', 'pending_on_static_free'):
                             self.assertIsNone(status['result'])
                             self.assertIsNone(status['planning_observation'])
                             reason = ('reference_obstructed_by_new_observation' if case == 'occupied'

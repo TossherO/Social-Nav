@@ -2,6 +2,7 @@
 
 import numpy as np
 
+from perception.mapping_localization.surveyed_slope import ramp_axes
 from .geometry import corners_xy, transform_boxes, validate_transform
 
 
@@ -23,7 +24,7 @@ class RampRailFilter:
         self.max_association_age_s = max_association_age_s
         self.flanks = []
         for polygon in asset.ramp_polygons:
-            _, _, axes = np.linalg.svd(polygon - polygon.mean(axis=0), full_matrices=False)
+            axes = ramp_axes(polygon).astype(float)
             projected = polygon @ axes.T
             low, high = projected.min(axis=0), projected.max(axis=0)
             length, width = high - low

@@ -4,13 +4,14 @@ import copy
 import math
 
 import numpy as np
+from navigation.planning.regions import ramp_stop_conflict
 
 from ..passage_site import passage_sites, passage_waiting_pose, transit_ramp
 from ..tools.navigation import spatial_context
 from .completion import same_pose, stage_evidence
 from .route import (repeated_route_segment, route_replacement_evidence, visited_checkpoints,
                     waypoint_occupancy_diagnostics)
-from .tasks import EXACT_POINT_TOLERANCE_M, distance_to_region, goal_requires_heading, inside
+from .tasks import EXACT_POINT_TOLERANCE_M, goal_requires_heading, inside
 
 
 def _reject_ramp_stop(session, pose):
@@ -18,8 +19,7 @@ def _reject_ramp_stop(session, pose):
     if ramp is None:
         return
     geometry = getattr(session.navigation, 'geometry', None)
-    # An XY goal can finish at any heading. Keep the entire body clear.
-    if geometry is None or distance_to_region(pose[:2], ramp['polygon']) <= geometry.radius:
+    if ramp_stop_conflict(pose, (ramp['polygon'],), geometry):
         return dict(status='refused', reason='ramp_transit_only',
                     explanation='坡道只可途经。请选择整车离开坡道后的平地作为终点。')
 
@@ -234,7 +234,8 @@ def submit_route(session, current, state, inputs, view_id, orientation_source, w
     checkpoint_waypoint_indices=[]
     if requirement['kind']=='sequence':
         index=visited_checkpoints(attempts,requirement['checkpoints'],session.task_goals.checkpoint_met,
-                                  context=spatial_context(state),handle=prior_handle)
+                                  context=spatial_context(state),handle=prior_handle,
+                                  start=current.get('resume_checkpoint_count',0))
         for waypoint_index,point in enumerate(points):
             if index<len(requirement['checkpoints']) and session.task_goals.checkpoint_met(requirement['checkpoints'][index],point):
                 checkpoint_waypoint_indices.append(waypoint_index)

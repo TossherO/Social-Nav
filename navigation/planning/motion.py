@@ -187,7 +187,23 @@ def reference_start_motion(state, scene, limits):
                 source_binding=source_binding, velocity_and_stopping_travel=velocity.tolist() + travel.tolist())
 
 
-def _continuous_history_before(rows, boundary, selected, max_gap, required_span):
+def _pose_jump(poses, rates, dt, config):
+    # Reject an implausible adjacent pose before its rate can be hidden by the median.
+    ratio = config.get('max_initial_profile_ratio', 1.)
+    longitudinal = max(ratio * max(config['max_forward_mps'], config['max_reverse_mps']),
+                       config.get('execution_max_longitudinal_speed_mps', 0.),
+                       config.get('execution_max_reverse_speed_mps', 0.))
+    planar = np.hypot(longitudinal, config['max_initial_lateral_mps'])
+    angular = max(ratio * config['max_angular_rps'], config.get('execution_max_angular_rps', 0.))
+    position_noise = config.get('pose_position_noise_m', config['stationary_position_span_m'])
+    return (np.any(np.linalg.norm(np.diff(poses[:, :2], axis=0), axis=1) >
+               planar * dt + 2. * position_noise) or
+            np.any(abs(rates[:, 2]) * dt > angular * dt + 2. * config['stationary_yaw_span_rad']))
+
+
+def _continuous_history_before(rows, boundary, selected, geometry, config, required_span):
+    """Return only the contiguous suffix whose adjacent poses satisfy the motion model."""
+    max_gap = config['state_max_gap_s']
     latest = selected[-1]['stamp_s']
     earlier = []
     next_stamp = selected[0]['stamp_s']
@@ -202,23 +218,28 @@ def _continuous_history_before(rows, boundary, selected, max_gap, required_span)
         if latest - stamp >= required_span:
             break
         next_stamp = stamp
+    if not earlier:
+        return [], np.array([selected[0]['stamp_s']]), np.empty((0, 3))
     earlier.reverse()
-    return earlier
+    times = np.array([row['stamp_s'] for row in earlier] + [selected[0]['stamp_s']])
+    dt = np.diff(times)
+    poses = np.asarray([geometry.measured_pose(row) for row in [*earlier, selected[0]]])
+    rates = twists(poses, dt)
+    if _pose_jump(poses, rates, dt, config):
+        return [], times[-1:], rates[:0]
+    return earlier, times, rates
 
 
-def _earlier_longitudinal_motion(rows, boundary, selected, poses, steps, geometry, config):
+def _earlier_longitudinal_motion(rows, boundary, selected, steps, geometry, config):
     """Extend direction evidence across continuous history without changing the velocity window."""
     latest = selected[-1]['stamp_s']
     reverse_tolerance = config['reverse_tolerance_mps']
     noise_span = config.get('pose_position_noise_m', config['stationary_position_span_m'])
     required_span = max(config['state_window_s'], noise_span / reverse_tolerance)
-    earlier = _continuous_history_before(rows, boundary, selected, config['state_max_gap_s'], required_span)
+    earlier, times, prior_rates = _continuous_history_before(rows, boundary, selected, geometry, config, required_span)
     if not earlier:
         return {}, False, 0.
-    times = np.array([row['stamp_s'] for row in earlier] + [selected[0]['stamp_s']])
-    earlier_poses = [geometry.measured_pose(row) for row in earlier]
-    earlier_dt = np.diff(times)
-    earlier_steps = twists([*earlier_poses, poses[0]], earlier_dt)[:, 0] * earlier_dt
+    earlier_steps = prior_rates[:, 0] * np.diff(times)
     net_reverse = -np.cumsum(earlier_steps[::-1])[::-1] - steps.sum()
     available_span = latest - times[:-1]
     recent_reverse_rate = -steps.sum() / (latest - selected[0]['stamp_s'])
@@ -242,20 +263,18 @@ def _earlier_longitudinal_motion(rows, boundary, selected, poses, steps, geometr
     return provenance, available_span[0] >= required_span, ongoing_reverse
 
 
-def _bounded_follow_reverse(rows, boundary, selected, poses, steps, geometry, config, limit):
+def _bounded_follow_reverse(rows, boundary, selected, steps, geometry, config, limit):
     """Bound the latest retreat without treating deceleration as a pause."""
     tolerance = config['reverse_tolerance_mps']
     pause_window = config['stationary_min_window_s']
     required_span = limit / tolerance + pause_window
-    earlier = _continuous_history_before(rows, boundary, selected, config['state_max_gap_s'], required_span)
+    earlier, prior_times, prior_rates = _continuous_history_before(rows, boundary, selected, geometry, config, required_span)
     selected_start = len(earlier)
     history = [*earlier, *selected]
     times = np.asarray([row['stamp_s'] for row in history])
     history_steps = steps
     if earlier:
-        earlier_intervals = np.diff(times[:selected_start + 1])
-        earlier_poses = [geometry.measured_pose(row) for row in earlier]
-        earlier_steps = twists([*earlier_poses, poses[0]], earlier_intervals)[:, 0] * earlier_intervals
+        earlier_steps = prior_rates[:, 0] * np.diff(prior_times)
         history_steps = np.r_[earlier_steps, steps]
     reverse_travel = np.r_[0., np.cumsum(np.maximum(0., -history_steps))]
 
@@ -277,7 +296,7 @@ def _bounded_follow_reverse(rows, boundary, selected, poses, steps, geometry, co
     return dict(result, bounded_reverse_travel_m=float(distance))
 
 
-def _longitudinal_direction_evidence(rates, dt, config, *, stationary, rows, boundary, selected, poses, geometry,
+def _longitudinal_direction_evidence(rates, dt, config, *, stationary, rows, boundary, selected, geometry,
                                      follow_restart_reverse_span_m=0.):
     """Distinguish bounded sign changes from coherent longitudinal travel."""
     if len(dt) < 2 or dt.sum() < config['stationary_min_window_s'] - 1e-7:
@@ -314,10 +333,10 @@ def _longitudinal_direction_evidence(rates, dt, config, *, stationary, rows, bou
     ongoing_reverse = 0.
     if backward_travel > forward_travel and not reverse_drawdown:
         provenance, sufficient_history, ongoing_reverse = _earlier_longitudinal_motion(
-            rows, boundary, selected, poses, steps, geometry, config)
+            rows, boundary, selected, steps, geometry, config)
         recent.update(provenance)
     if follow_restart and not forward_recovered:
-        recent.update(_bounded_follow_reverse(rows, boundary, selected, poses, steps, geometry, config,
+        recent.update(_bounded_follow_reverse(rows, boundary, selected, steps, geometry, config,
                                               follow_restart_reverse_span_m))
     if (recent.get('reverse_motion_evidence') or reverse_drawdown or
             (ongoing_reverse > noise_span and not forward_recovered)):
@@ -335,7 +354,7 @@ def _longitudinal_direction_evidence(rates, dt, config, *, stationary, rows, bou
     return dict(recent, forward_start_evidence=True)
 
 
-def _progress_before_bounded_drift(rows, boundary, selected, poses, rates, dt, velocity, geometry, config):
+def _progress_before_bounded_drift(rows, boundary, selected, rates, dt, velocity, geometry, config):
     """Require sustained signed travel immediately before a small opposing excursion."""
     v = velocity[0]
     noise_span = config.get('pose_position_noise_m', config['stationary_position_span_m'])
@@ -354,16 +373,10 @@ def _progress_before_bounded_drift(rows, boundary, selected, poses, rates, dt, v
     first_opposite = int(np.flatnonzero(opposing)[0])
     # The preceding progress can extend beyond the short window used for the
     # median. Stop at a gap, identity change, or loss of same-direction travel.
-    earlier = _continuous_history_before(rows, boundary, selected, config['state_max_gap_s'],
+    earlier, prior_times, prior_rates = _continuous_history_before(rows, boundary, selected, geometry, config,
                                          2. * config['state_window_s'])
-    if earlier:
-        previous_poses = [geometry.measured_pose(row) for row in earlier]
-        earlier_dt = np.diff([row['stamp_s'] for row in [*earlier, selected[0]]])
-        preceding_rates = np.concatenate((twists([*previous_poses, poses[0]], earlier_dt), rates[:first_opposite]))
-        preceding_dt = np.r_[earlier_dt, dt[:first_opposite]]
-    else:
-        preceding_rates = rates[:first_opposite]
-        preceding_dt = dt[:first_opposite]
+    preceding_rates = np.concatenate((prior_rates, rates[:first_opposite]))
+    preceding_dt = np.r_[np.diff(prior_times), dt[:first_opposite]]
     preceding_speed = direction * preceding_rates[:, 0]
     # A short near-zero interval can separate deceleration from the first
     # opposite sample. It must not hide an older pause or a direction change.
@@ -387,6 +400,28 @@ def _progress_before_bounded_drift(rows, boundary, selected, poses, rates, dt, v
                 source_binding=fingerprint(evidence))
 
 
+def _lateral_check(rows, boundary, selected, rates, dt, geometry, config, noise):
+    """Recheck a borderline median using coherent travel, never a clipped velocity."""
+    limit = config['max_initial_lateral_mps']
+    span = dt.sum()
+    if span < config['stationary_min_window_s'] - 1e-7:
+        return None
+    # Even a short burst must fit inside the position uncertainty budget.
+    excess = np.maximum(0., np.abs(rates[:, 1]) - limit) @ dt
+    if excess > noise:
+        return None
+    earlier, prior_times, prior_rates = _continuous_history_before(rows, boundary, selected, geometry, config,
+                                         span + config['stationary_min_window_s'] - 1e-7)
+    if not earlier or selected[0]['stamp_s'] - earlier[0]['stamp_s'] < config['stationary_min_window_s'] - 1e-7:
+        return None
+    intervals = np.diff(prior_times)
+    lateral = prior_rates[:, 1]
+    travel = lateral @ intervals + rates[:, 1] @ dt
+    speed = float(travel / (span + intervals.sum()))
+    if abs(speed) <= limit:
+        return speed, float(excess), earlier
+
+
 def estimate_motion(rows,scene,geometry,config,*,continuation_evidence=False,follow_restart_reverse_span_m=0.):
     """Past-only median interval twists; an invalid boundary ends the usable history."""
     cutoff=scene.record['as_of'];key=identity(scene);selected=[];reason='insufficient_pose_history'
@@ -406,24 +441,24 @@ def estimate_motion(rows,scene,geometry,config,*,continuation_evidence=False,fol
         else:
             poses=np.array([geometry.measured_pose(r) for r in selected])
             rates=twists(poses,dt)
-            # Reject an implausible adjacent pose before its rate can be hidden by the median.
-            ratio = config.get('max_initial_profile_ratio', 1.)
-            longitudinal = max(ratio * max(config['max_forward_mps'], config['max_reverse_mps']),
-                               config.get('execution_max_longitudinal_speed_mps', 0.),
-                               config.get('execution_max_reverse_speed_mps', 0.))
-            planar = np.hypot(longitudinal, config['max_initial_lateral_mps'])
-            angular = max(ratio * config['max_angular_rps'], config.get('execution_max_angular_rps', 0.))
             position_noise = config.get('pose_position_noise_m', config['stationary_position_span_m'])
-            if (np.any(np.linalg.norm(np.diff(poses[:, :2], axis=0), axis=1) >
-                       planar * dt + 2. * position_noise) or
-                    np.any(abs(rates[:, 2]) * dt > angular * dt + 2. * config['stationary_yaw_span_rad'])):
+            if _pose_jump(poses, rates, dt, config):
                 return dict(status='unavailable', reason='pose_history_jump', local_identity=key,
                             clock_domain=scene.record['clock_domain'])
             velocity=np.median(rates,axis=0)
+            history = selected
+            lateral = None
+            if abs(velocity[1]) > config['max_initial_lateral_mps']:
+                lateral = _lateral_check(rows, boundary, selected, rates, dt, geometry, config, position_noise)
+                if lateral is not None:
+                    velocity[1], excess, earlier = lateral
+                    history = [*earlier, *selected]
             result=dict(status='valid',source='causal_algorithm_pose_intervals',stamp_s=float(times[-1]),
                 local_identity=key,clock_domain=scene.record['clock_domain'],velocity=velocity.tolist(),
                 window_s=[float(times[0]),float(times[-1])],samples=len(selected),
-                input_fingerprint=fingerprint(selected),assumed=False)
+                input_fingerprint=fingerprint(history),assumed=False)
+            if lateral is not None:
+                result.update(lateral_excess_m=excess, lateral_start_s=history[0]['stamp_s'])
             span=float(times[-1]-times[0])
             position_span=float(np.linalg.norm(poses[:,:2]-poses[0,:2],axis=1).max())
             angles=np.unwrap(poses[:,2]);yaw_span=float(np.ptp(angles))
@@ -432,11 +467,11 @@ def estimate_motion(rows,scene,geometry,config,*,continuation_evidence=False,fol
                     position_span<=config['stationary_position_span_m'] and yaw_span<=config['stationary_yaw_span_rad'] and
                     linear<=config['stationary_max_linear_mps'] and angular<=config['stationary_max_angular_rps'])
             result.update(_longitudinal_direction_evidence(rates, dt, config, stationary=stationary,
-                rows=rows, boundary=boundary, selected=selected, poses=poses, geometry=geometry,
+                rows=rows, boundary=boundary, selected=selected, geometry=geometry,
                 follow_restart_reverse_span_m=follow_restart_reverse_span_m if velocity[0]<0. else 0.))
             if (continuation_evidence and not stationary and
                     not (result.get('forward_motion_evidence') or result.get('reverse_motion_evidence'))):
-                progress = _progress_before_bounded_drift(rows, boundary, selected, poses, rates, dt, velocity, geometry, config)
+                progress = _progress_before_bounded_drift(rows, boundary, selected, rates, dt, velocity, geometry, config)
                 if progress is not None:
                     result['progress_before_bounded_drift'] = progress
             if stationary:
@@ -448,20 +483,23 @@ def estimate_motion(rows,scene,geometry,config,*,continuation_evidence=False,fol
 
 
 def motion_uncertainty_margin(state,geometry,horizon_s):
-    """Allow for stationary pose scatter or bounded longitudinal drift."""
+    """Keep the rechecked lateral displacement in the swept footprint."""
+    extra = state.get('lateral_excess_m', 0.)
+    if not np.isfinite(extra) or extra < 0.:
+        raise ValueError('Invalid lateral uncertainty envelope')
     evidence=state.get('stationary_evidence')
     if evidence is None:
         drift=state.get('progress_before_bounded_drift')
-        if not drift:return 0.
+        if not drift:return extra
         travel=drift['opposing_travel_m']
         error=drift.get('opposing_speed_error_mps',0.)
         if not np.isfinite([travel,error,horizon_s]).all() or min(travel,error,horizon_s)<0.:
             raise ValueError('Invalid longitudinal uncertainty envelope')
-        return float(travel+horizon_s*error)
+        return float(extra+travel+horizon_s*error)
     values=np.asarray([evidence[k] for k in ('position_span_m','yaw_span_rad','linear_bound_mps','angular_bound_rps')],float)
     if not np.isfinite(values).all() or (values<0).any() or not np.isfinite(horizon_s) or horizon_s<0:
         raise ValueError('Invalid stationary uncertainty envelope')
-    return float(evidence['position_span_m']+geometry.radius*evidence['yaw_span_rad']+
+    return float(extra+evidence['position_span_m']+geometry.radius*evidence['yaw_span_rad']+
         horizon_s*(evidence['linear_bound_mps']+geometry.radius*evidence['angular_bound_rps']))
 
 

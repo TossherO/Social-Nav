@@ -15,7 +15,7 @@ import numpy as np
 import yaml
 
 from .command import send_request
-from .config import add_agent_options, resolve_agent_options, runtime_settings
+from .config import REGION_OPTIONS, add_agent_options, resolve_agent_options, runtime_settings
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MAP_PRESET = ROOT / 'navigation/commissioning/interactive.yaml'
@@ -36,15 +36,12 @@ def session_inputs(config_path):
               motion_config=str(resolve(config['motion_config'])) if config.get('motion_config') else None,
               coverage=str(resolve(config['coverage'])) if config.get('coverage') else None,
               catalog=str(resolve(config['catalog'])) if config.get('catalog') else None,
-              ramp_regions=config.get('ramp_regions'),
-              parking_regions=config.get('parking_regions'),
-              no_long_obstacle_regions=config.get('no_long_obstacle_regions'),
+              **{key: config.get(key) for key in REGION_OPTIONS},
               motion_profile=config.get('motion_profile'))
     if not Path(config['map'], 'COMPLETE').is_file():
         raise ValueError('Select a complete localization map')
-    asset = load_static_map(config['static_map'], config['catalog'], ramp_regions=config['ramp_regions'],
-                            parking_regions=config['parking_regions'],
-                            no_long_obstacle_regions=config['no_long_obstacle_regions'])
+    asset = load_static_map(config['static_map'], config['catalog'],
+                            **{key: config[key] for key in REGION_OPTIONS})
     fingerprint = map_fingerprint(config['map'])
     if asset.manifest['source'].get('map_fingerprint') != fingerprint:
         raise ValueError('Static environment and localization map do not match')
@@ -295,12 +292,9 @@ def runtime_command(args, config, pose):
                '--output', str(Path(args.output)/'run'), '--display', '--interactive-session', '--record-planning']
     if config.get('coverage'):command += ['--coverage', config['coverage']]
     if config.get('catalog'):command += ['--catalog', config['catalog']]
-    for region in config.get('ramp_regions') or ():
-        command += ['--ramp-region', region]
-    for region in config.get('parking_regions') or ():
-        command += ['--parking-region', region]
-    for region in config.get('no_long_obstacle_regions') or ():
-        command += ['--no-long-obstacle-region', region]
+    for key, option in REGION_OPTIONS.items():
+        for region in config.get(key) or ():
+            command += [option, region]
     if profile is not None:command += ['--motion-profile', profile]
     if args.live:
         command += ['--live']
@@ -446,13 +440,19 @@ def main(argv=None):
     if not args.live:
         try:suggested = bag_initial_pose(config['initial_pose_hint'],config,bag=args.bag,start=args.start)
         except ValueError:pass  # A different bag/offset has no validated start hint.
+    goal_geometry_profile = None
     if args.vehicle_profile:
         from navigation.control.vehicle import load_vehicle_profile
         from navigation.planning.motion import load_motion_config
         motion_path, profile = motion_selection(config, path=args.motion_config, profile=args.motion_profile,
                                                 vehicle_profile=args.vehicle_profile)
-        load_vehicle_profile(resolve(args.vehicle_profile), load_motion_config(motion_path,profile=profile,live=args.live),
+        goal_geometry_profile, _, _ = load_vehicle_profile(resolve(args.vehicle_profile), load_motion_config(motion_path,profile=profile,live=args.live),
                              require_execution=args.execute, commissioning=commissioning)
+    elif asset.ramp_polygons:
+        from navigation.control.vehicle import load_observation_geometry
+        profile_path = runtime_settings(resolve(args.runtime_config or 'configs/runtime.yaml')).get('observation_vehicle_profile')
+        if profile_path:
+            goal_geometry_profile = load_observation_geometry(resolve(profile_path))
     output = resolve(args.output); output.mkdir(parents=True, exist_ok=False); args.output = str(output)
     (output/'session.json').write_text(json.dumps(dict(source='live' if args.live else 'bag', config=config,
         start=args.start, rate=args.rate, pause_at=args.pause_at, execute_requested=args.execute,
@@ -569,6 +569,7 @@ def main(argv=None):
         return send(kind, value, timeout=.25 if args.live and not commissioning else 2.)
 
     bridge = ManualGoals(send, task_id='interactive-'+uuid.uuid4().hex,
+                         ramp_polygons=asset.ramp_polygons, geometry=goal_geometry_profile,
                          frame=asset.manifest['frame_id'], map_snapshot_id=asset.manifest['snapshot_id'])
     operator_cancel_stamp_s=None
     goal_recording = None

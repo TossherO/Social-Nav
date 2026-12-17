@@ -6,7 +6,7 @@ import numpy as np
 from numba import njit, types
 
 from .flat_map import (COLLISION_COLUMN_PAD_M, CURRENT_HIT, GROUND_DROP, RETAINED, _floor_projection,
-                       _readonly, _verification_settings, confirmed_local_free, parking_cleared)
+                       _readonly, _verification_settings, collision_up_xy, confirmed_local_free, parking_cleared)
 from .layers import MAP_EVIDENCE_LAYER, map_evidence_window
 from .navigation import STATIC_GROUND_TOLERANCE_M, navigation_geometry
 
@@ -67,7 +67,7 @@ def _column_status(points, up_half, resolution, evidence, floor, datum):
         radius = half*(abs(nx)+abs(ny)) + abs(nx*up_half[0]+ny*up_half[1]) + 1e-10
         intervals[i,0], intervals[i,1] = nx, ny
         intervals[i,2], intervals[i,3] = projected.min()-radius, projected.max()+radius
-    supported, live_free, touched = True, True, False
+    supported, touched = True, False
     for y in range(lo[1], hi[1]+1):
         for x in range(lo[0], hi[0]+1):
             px, py = (x+.5)*resolution, (y+.5)*resolution
@@ -81,18 +81,19 @@ def _column_status(points, up_half, resolution, evidence, floor, datum):
                 continue
             touched = True
             if not (0 <= y < evidence.shape[0] and 0 <= x < evidence.shape[1]):
-                supported, live_free = False, False
+                supported = False
                 continue
             state = evidence[y,x]
             if state & 4:
                 return 100
-            supported &= bool(state & 1) and abs(floor[y,x]-datum) <= STATIC_GROUND_TOLERANCE_M
-            live_free &= bool(state & 2)
-    return 0 if touched and (supported or live_free) else -1
+            # As in the raster projection, each touched cell needs its own proof.
+            supported &= bool(state & 2) or (bool(state & 1) and
+                                            abs(floor[y,x]-datum) <= STATIC_GROUND_TOLERANCE_M)
+    return 0 if touched and supported else -1
 
 
 @njit(cache=True, nogil=True)
-def _status(polygon, margin, local, origin, resolution, linear, offset, up, scale, altitude,
+def _status(polygon, margin, local, origin, resolution, linear, offset, up, floor_shift, altitude,
             height_low, height_high, map_resolution, evidence, floor):
     lo = np.array([polygon[:,0].min(), polygon[:,1].min()])-margin
     hi = np.array([polygon[:,0].max(), polygon[:,1].max()])+margin
@@ -126,7 +127,7 @@ def _status(polygon, margin, local, origin, resolution, linear, offset, up, scal
                 datum = floor[cy,cx]
             shift = offset + middle
             if np.isfinite(datum):
-                shift = shift + up*((datum-altitude)/scale)
+                shift = shift + floor_shift*(datum-altitude)
             mapped = np.empty_like(part)
             for i in range(len(part)):
                 for d in range(2):
@@ -145,7 +146,7 @@ def warm_footprint_evidence():
         f = types.float64
         vector, matrix = _readonly(f,1), _readonly(f,2)
         _status.compile((matrix,f,_readonly(types.int8,2),vector,f,matrix,vector,vector,
-                         f,f,f,f,f,_readonly(types.uint8,2),_readonly(types.float32,2)))
+                         vector,f,f,f,f,_readonly(types.uint8,2),_readonly(types.float32,2)))
         _status.disable_compile()
 
 
@@ -201,5 +202,6 @@ def prepare_footprint_evidence(scene, asset):
     offset -= model.origin + np.array([x0-sx, y0-sy])*model.resolution
     config = _verification_settings()
     return FootprintEvidence((raw.layers['navigation_occupancy'], np.asarray(meta['origin_xy']),
-        float(meta['resolution']), linear, offset, transform[:2,2].copy(), float(transform[2,2]), altitude,
+        float(meta['resolution']), linear, offset, collision_up_xy(meta, transform),
+        transform[:2,2]/transform[2,2], altitude,
         config['min_obstacle_height_m'], config['max_height_m'], model.resolution, state, floor))

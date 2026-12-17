@@ -1,0 +1,123 @@
+"""Live task recovery using local scripted observations."""
+import copy
+from pathlib import Path
+import tempfile
+import unittest
+
+from decision.agent import CONFIG_DIR
+from decision.agent.core.loop import AgentLoop
+from decision.agent.core.recovery import checkpoint
+from decision.agent.core.reuse import load_resume_task, import_registered_task
+from decision.agent.core.session import AgentSession
+from decision.agent.core.store import Store
+from decision.agent.tools.places import Catalog
+from tests.fixtures.agent import ScriptedFeedback, navigate, point_goal
+
+
+class LiveRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        value=copy.deepcopy(Catalog.load(CONFIG_DIR/'simulation.json').value)
+        value.update(scope='development_prior', localization_map_id='lab', floor_id='floor2')
+        for place in value['places']:
+            place['status']='manual_annotation'
+        self.catalog=Catalog(value)
+        root=tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.path=Path(root.name)/'session.sqlite'
+        self.nav=ScriptedFeedback()
+        self.nav.scope='live'
+        self.nav.state.update(scope='live',origin_pose=[4.,4.,0.],origin_frame_id='sim_odom',
+            origin_stamp_s=10.,localization_status='valid',map_binding=dict(valid=True,map_id='lab'),
+            chassis_state='armed',chassis_status_fresh=True,chassis_arm_revision=1,goal_idle=True,
+            stop_measurement_stamp_s=10.,input_stale=False)
+        self.session=self.new(self.path)
+        self.plan=dict(goals=[point_goal('elevator'),point_goal('lobby_entrance')],
+            instruction='two stops',clarifications=[],source_task_id='old',source_revision=1,
+            source_event_seq=1,digest='test')
+        self.assets={'floor2':dict(localization_map_id='lab')}
+        import_registered_task(self.session,self.plan,self.assets,self.path)
+
+    def new(self,path,progress=None):
+        store=Store(path)
+        self.addCleanup(store.close)
+        return AgentSession('two stops',self.catalog,self.nav,store,progress=progress)
+
+    def test_takeover_requires_new_arm_idle_and_new_stop(self):
+        s=self.session
+        self.assertEqual(navigate(s,'elevator')['status'],'accepted')
+        self.nav.state.update(chassis_state='disarmed', chassis_reason='joystick_takeover', goal_idle=False)
+        s.tick()
+        self.assertEqual(s.state['status'],'stopping')
+        self.nav.state.update(goal_idle=True,stopped=True,handle=None)
+        s.tick()
+        self.assertEqual(s.state['status'],'stopping')
+        self.nav.state.update(stop_measurement_stamp_s=10.25)
+        s.tick()
+        self.assertEqual(s.state['status'],'paused')
+        self.nav.state.update(chassis_state='armed')
+        s.tick()
+        self.assertEqual(s.state['status'],'paused')
+        self.nav.state.update(chassis_arm_revision=2)
+        s.tick()
+        self.assertEqual(s.state['status'],'ready')
+        self.assertIsNone(s.skill.record['handle'])
+        self.assertIsNone(s.task_goals.goals[0]['selected'])
+        self.assertEqual(s.skill.record['goal_revision'],1)
+
+    def test_manual_pause_and_fault_require_explicit_resume(self):
+        s=self.session
+        s.event('pause')
+        self.nav.state.update(chassis_arm_revision=2,goal_idle=False)
+        with self.assertRaises(ValueError):
+            s.event('resume')
+        self.nav.state['goal_idle']=True
+        s.tick()
+        self.assertEqual(s.state['status'],'paused')
+        s.event('resume')
+        self.nav.state.update(chassis_state='disarmed',chassis_reason='serial_error')
+        s.tick()
+        self.nav.state.update(chassis_state='armed',chassis_arm_revision=3)
+        s.tick()
+        self.assertEqual(s.state['status'],'paused')
+        s.event('cancel')
+        with self.assertRaises(ValueError):
+            load_resume_task(self.path)
+
+    def test_resume_only_completed_prefix_in_fresh_session(self):
+        s=self.session
+        s.task_goals.complete('elevator',{'historical':True},{},'recorded')
+        s.event('pause')
+        plan=load_resume_task(self.path)
+        self.nav.state.update(origin_pose=[6.,5.,0.])
+        restored=self.new(self.path.with_name('new.sqlite'),plan['progress'])
+        import_registered_task(restored,plan,self.assets,self.path)
+        self.assertEqual([g['status'] for g in restored.task_goals.goals],['completed','pending'])
+        self.assertNotEqual(s.state['task_id'],restored.state['task_id'])
+        self.assertEqual(restored.state['task_start'],s.state['task_start'])
+        self.assertIsNone(restored.skill.record['handle'])
+        self.assertEqual(len(load_resume_task(self.path.with_name('new.sqlite'))['progress']['completed']),1)
+
+    def test_only_ordered_intermediate_visits_from_current_call_survive(self):
+        s=self.session
+        navigate(s,'elevator')
+        stage=s.task_goals.goals[0]
+        names=['elevator','lobby_entrance']
+        stage['requirement'].update(kind='sequence',checkpoints=names)
+        handle=s.skill.record['handle']
+        feedback=self.nav.snapshot()
+        visits=[dict(s.skill.context,handle=handle,index=i,stamp_s=9.+i,
+                     pose=self.catalog.places[name]['pose']) for i,name in enumerate(names)]
+        feedback.update(handle=handle,route_visits=[dict(visits[0],handle={})])
+        checkpoint(s,stage,feedback)
+        self.assertNotIn('verified_checkpoint_count',stage)
+        feedback.update(route_visits=visits)
+        checkpoint(s,stage,feedback)
+        self.assertEqual(stage['verified_checkpoint_count'],1)
+
+    def test_save_exit_makes_no_model_request(self):
+        actor=AgentLoop(self.session,lambda *_:self.fail('unexpected model call'))
+        self.addCleanup(actor.close)
+        actor.event('save_exit')
+        actor.run(timeout_s=1.)
+        self.assertEqual(actor.exit_reason,'progress_saved')
+        self.assertEqual(load_resume_task(self.path)['progress']['completed'],[])

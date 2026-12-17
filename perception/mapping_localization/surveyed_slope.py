@@ -7,15 +7,25 @@ import numpy as np
 from .results import map_fingerprint
 
 
-def _gravity_region(polygon):
-    """Extend the ramp along its annotated long axis, independent of crossfall."""
+def ramp_axes(polygon):
+    """Long and transverse unit axes independent of vertex sampling density."""
     import cv2
     vertices = np.asarray(polygon, np.float32)
     box = cv2.boxPoints(cv2.minAreaRect(vertices))
     edges = np.diff(box, axis=0)
     axis = edges[np.argmax(np.linalg.norm(edges, axis=1))]
-    axis = axis / np.linalg.norm(axis)
-    side = np.array([-axis[1], axis[0]], np.float32)
+    length = np.linalg.norm(axis)
+    if not np.isfinite(length) or length <= 0:
+        raise ValueError('Degenerate ramp polygon')
+    axis = axis / length
+    return np.array([axis, [-axis[1], axis[0]]], dtype=np.float32)
+
+
+def _gravity_region(polygon):
+    """Extend the ramp along its annotated long axis, independent of crossfall."""
+    import cv2
+    vertices = np.asarray(polygon, np.float32)
+    axis, side = ramp_axes(vertices)
     offsets = np.array([end * axis + flank * side
                         for end in (-1., 1.) for flank in (-.5, .5)], np.float32)
     return cv2.convexHull((vertices[:, None] + offsets).reshape(-1, 2)).reshape(-1, 2)

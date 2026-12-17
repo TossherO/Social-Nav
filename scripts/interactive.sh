@@ -192,8 +192,10 @@ from navigation.planning.motion import load_motion_config
 try:
     scene = yaml.safe_load(Path(sys.argv[1]).read_text())
     asset = None
-    if sys.argv[2] == 'floor1_outdoors' or 'no_long_obstacle_regions' in scene:
+    if sys.argv[2] == 'floor1_outdoors' or 'no_long_obstacle_regions' in scene or 'ground_adjustment_regions' in scene:
         scene, asset, _ = session_inputs(sys.argv[1])
+        if asset.ground_adjustment_polygons:
+            print(f'地面高度补偿已登记 {len(asset.ground_adjustment_polygons)} 处，覆盖 {(asset.ground_adjustment_labels > 0).sum()} 个实测空闲格。')
     if sys.argv[2] == 'floor1_outdoors':
         from decision.agent.passage_site import PASSAGE_IDS
         if not asset.ramp_polygons:

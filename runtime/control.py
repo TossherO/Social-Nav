@@ -70,13 +70,15 @@ class GoalAssociation:
             elapsed = mono - self.lost_at
             if row.get('status') != 'PRIOR_ASSOCIATED' or not row.get('has_map_pose'):
                 self.pose_restored_at = None
+                self.lost_stamp = max(self.lost_stamp, row['stamp_s'])
             elif self.pose_restored_at is None and elapsed < self.RECOVERY_S and row['stamp_s'] > self.lost_stamp:
                 self.pose_restored_at = mono
             if elapsed >= self.RECOVERY_S and (
                     self.pose_restored_at is None or mono - self.pose_restored_at >= self.SCENE_WAIT_S):
                 self.status = 'failed'
                 return self.status
-        if (row.get('status') in ('LOCAL_ONLY', 'ASSOCIATING') or mapped is None or environment_fault):
+        if (row.get('status') != 'PRIOR_ASSOCIATED' or not row.get('has_map_pose')
+                or mapped is None or environment_fault):
             if self.lost_at is None:
                 self.lost_at = mono
                 self.lost_stamp = row['stamp_s']
@@ -92,7 +94,8 @@ class GoalAssociation:
             self.context = dict(context, map_binding=after)
             self.lost_at = self.lost_stamp = None
             self.pose_restored_at = None
-            self.status = 'recovered'
+            self.status = 'tracking'
+            return 'recovered'
         return self.status
 
 
@@ -558,7 +561,7 @@ class ControlLoop:
                             mapped_pose, self.rows[-1], now=now, mono=mono, environment_fault=environment_fault)
                         if association_status in ('waiting', 'failed'):
                             association_fault = 'goal_association_' + association_status
-                        if prior_status != association_status or prior_context is not goal_association.context:
+                        if prior_status != goal_association.status or prior_context is not goal_association.context:
                             self.reference.invalidate('goal_association_' + association_status)
                             self.controller.clear()
                     if self.request is None or 'route_waypoints' not in self.request:
@@ -811,7 +814,8 @@ class ControlLoop:
         handle=observer['handle']
         # The inbox checked readiness before revoking the owner. An in-flight
         # control tick can still leave the local phase at stopping.
-        if passage is None or self.follow.handle!=handle or passage.phase not in ('stopping','ready'):
+        if (passage is None or self.follow.handle!=handle or
+                not (passage.phase in ('stopping','ready') or observer.get('joystick') and passage.phase=='approach')):
             self.commands.retire_follow_observer(handle)
             return
         target=observer['target']
@@ -895,13 +899,24 @@ class ControlLoop:
         self.commands.agent_state.publish_follow(dict(status='starting',handle=handle,reason=None,
             passage=passage.status(now),same_track_resume=continuing))
 
+    def _passage_takeover_pending(self, handle):
+        # Either process may observe the joystick edge first. The inbox checks
+        # the chassis, task ownership and map pose before switching to observation.
+        if self.commands.follow_observer_state(handle)=='observing':
+            return True
+        try:
+            self.commands.agent_follow('takeover',dict(call_id=handle['call_id']),live=True)
+        except (ValueError,RuntimeError):
+            return False
+        return True
+
     def _update_follow_passage_idle(self,passage,handle,worker,now):
         from decision.agent.passage_site import passage_waiting_area, passage_waiting_pose
 
         waiting_to_stop=passage.phase in ('stopping','ready')
         if waiting_to_stop:
             if not self.commands.follow_owner_valid(handle):
-                if self.commands.follow_observer_state(handle)=='observing':
+                if self._passage_takeover_pending(handle):
                     return
                 raise ValueError('follow_passage_owner_lost')
         else:
@@ -1023,6 +1038,8 @@ class ControlLoop:
                 self._update_follow_passage_idle(passage,handle,worker,now)
                 return
             if not self.commands.follow_owner_valid(handle):
+                if passage is not None and passage.phase=='approach' and self._passage_takeover_pending(handle):
+                    return
                 raise ValueError('follow_owner_arming_or_agent_heartbeat_lost')
             if worker is None:raise ValueError('follow_t2_worker_unavailable')
             mapped=None
@@ -1164,6 +1181,7 @@ class ControlLoop:
             self.follow_pending=None
             self.commands.agent_state.publish_follow(dict(status='failed' if target is not None else 'preempted',
                 handle=handle,reason=reason,cancelled_request=target,last_evidence=last_evidence,
+                joystick_stamp_s=now if stop and stop.get('joystick') else None,
                 recovery_available=False))
 
     def _publish_follow_preview(self,handle,request):

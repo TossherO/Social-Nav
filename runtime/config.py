@@ -9,6 +9,14 @@ from perception.mapping_localization.configuration import merge_config
 ROOT=Path(__file__).resolve().parents[1]
 
 
+REGION_OPTIONS = {
+    'ramp_regions': '--ramp-region',
+    'parking_regions': '--parking-region',
+    'no_long_obstacle_regions': '--no-long-obstacle-region',
+    'ground_adjustment_regions': '--ground-adjustment-region',
+}
+
+
 def add_agent_options(parser):
     """The RViz launcher and direct runtime accept the same Agent inputs."""
     group = parser.add_argument_group('Agent, T2 and T3')

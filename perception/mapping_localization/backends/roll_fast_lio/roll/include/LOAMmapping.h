@@ -57,7 +57,7 @@ class LOAMmapping : public ParamServer
             s.map_ms=a.map_ms+b.map_ms;s.match_ms=a.match_ms+b.match_ms;s.query_device_ms=a.query_device_ms+b.query_device_ms;return s;
         }
 #endif
-        void beginFrame(){cornerTime=surfTime=optTime=solveTime=0;iterCount=0;cudaFallbacks=0;ranMatch=false;
+        void beginFrame(){cornerTime=surfTime=optTime=solveTime=0;iterCount=frameIterations=0;cudaFallbacks=0;
 #ifdef SOCIAL_NAV_LIO_CUDA
             if(cudaCorner){cudaCorner->frame_begin();cudaSurface->frame_begin();}
 #endif
@@ -83,7 +83,7 @@ class LOAMmapping : public ParamServer
         vector<double> mapRegistrationError;
 
         
-        int iterCount = 0;
+        int iterCount = 0, frameIterations = 0;
         int lidarCloudCornerLastDSNum = 0;
         int lidarCloudSurfLastDSNum = 0;
 
@@ -93,7 +93,6 @@ class LOAMmapping : public ParamServer
         double inlier_ratio = 0;
         double inlier_ratio2 = 0;
         float cornerTime = 0, surfTime = 0, optTime = 0, solveTime=0;
-        bool ranMatch=false;
         double regiError;
 
         double minEigen = 1e+6;
@@ -130,7 +129,7 @@ class LOAMmapping : public ParamServer
                    pcl::PointCloud<PointType>::Ptr lidarCloudSurfFromMapDSnew,
                    const Eigen::Affine3f affine_guess_new,
                    pcl::KdTreeFLANN<PointType>::Ptr cornerTree = {},
-                   pcl::KdTreeFLANN<PointType>::Ptr surfaceTree = {},uint64_t geometryRevision=0)
+                   pcl::KdTreeFLANN<PointType>::Ptr surfaceTree = {},uint64_t geometryRevision=0, bool retry=false)
         {
             // Matching only reads these clouds. The caller holds the map lock for
             // this match and invalidates the shared trees whenever geometry changes.
@@ -146,7 +145,7 @@ class LOAMmapping : public ParamServer
                     if(cudaUseCorners)cuda_map(*cudaCorner,*lidarCloudCornerFromMapDS);
                     cuda_map(*cudaSurface,*lidarCloudSurfFromMapDS);cudaMapRevision=geometryRevision;}}
 #endif
-            cudaFallbacks=0;
+            if (!retry) cudaFallbacks=0;
             if (!kdtreeCornerFromMap) {
                 kdtreeCornerFromMap.reset(new pcl::KdTreeFLANN<PointType>());
                 kdtreeCornerFromMap->setInputCloud(lidarCloudCornerFromMapDS);
@@ -176,10 +175,11 @@ class LOAMmapping : public ParamServer
             jacobianWorkspace.resize((corners + surfaces)*6);
             residualWorkspace.resize(corners + surfaces);
             edgePointCorrNum = surfPointCorrNum = iterCount = 0;
-            inlier_ratio = inlier_ratio2 = cornerTime = surfTime = optTime = solveTime = 0;
+            inlier_ratio = inlier_ratio2 = 0;
+            if (!retry) cornerTime = surfTime = optTime = solveTime = 0;
             regiError = -1; minEigen = 1e6; isDegenerate = false;
             degeneracyProjection.setIdentity();
-            iterationTrace.clear();
+            if (!retry) iterationTrace.clear();
             firstEigenvalues.setZero(); weakestDirection.setZero();
 
             std::fill(lidarCloudOriCornerFlag.begin(), lidarCloudOriCornerFlag.end(), false);
@@ -206,12 +206,14 @@ class LOAMmapping : public ParamServer
                 (lidarCloudSurfLastDSNum + lidarCloudCornerLastDSNum);
         }
 
-        void match(float relativePosePriorWeight = 0.f)
+        float neighborLimitSquared = 1.f;
+        void match(float relativePosePriorWeight = 0.f, float neighborRadius = 1.f)
         {
-            ranMatch=true;
+            neighborLimitSquared = neighborRadius * neighborRadius;
             iterCount = 0;
             for (; iterCount < optIteration; iterCount++)
             {
+                ++frameIterations;
                 collectCorrespondences();
                 // it is actually for map extension, otherwise cv error happens
                 // 0.2 or higher would seriously deteriarate the performance
@@ -300,7 +302,7 @@ class LOAMmapping : public ParamServer
 
             Eigen::Matrix3f matA1 = Eigen::Matrix3f::Identity();
                     
-            if (pointSearchSqDis[4] < 1.0) {
+            if (pointSearchSqDis[4] < neighborLimitSquared) {
                 float cx = 0, cy = 0, cz = 0;
                 for (int j = 0; j < 5; j++) {
                     cx += lidarCloudCornerFromMapDS->points[pointSearchInd[j]].x;
@@ -404,7 +406,7 @@ class LOAMmapping : public ParamServer
             if(cudaSurface&&cudaPlaneFit&&(cudaSurfaceMatches[i].flags&2))fallback_count++;
             if(cudaSurface&&cudaPlaneFit&&!(cudaSurfaceMatches[i].flags&3)){
                 const auto& m=cudaSurfaceMatches[i];
-                if(m.selected){coeff.x=m.normal[0];coeff.y=m.normal[1];coeff.z=m.normal[2];coeff.intensity=m.normal[3];
+                if(m.selected && m.distance[4] < neighborLimitSquared){coeff.x=m.normal[0];coeff.y=m.normal[1];coeff.z=m.normal[2];coeff.intensity=m.normal[3];
                     lidarCloudOriSurfVec[i]=pointOri;coeffSelSurfVec[i]=coeff;lidarCloudOriSurfFlag[i]=true;}
                 continue;
             }
@@ -434,7 +436,7 @@ class LOAMmapping : public ParamServer
             matB0.fill(-1);
             matX0.setZero();
 
-            if (pointSearchSqDis[4] < 1.0) {
+            if (pointSearchSqDis[4] < neighborLimitSquared) {
                 for (int j = 0; j < 5; j++) 
                 {
                     matA0(j, 0) = lidarCloudSurfFromMapDS->points[pointSearchInd[j]].x;

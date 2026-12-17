@@ -52,7 +52,7 @@ def surveyed_asset(cells=None, *, resolution=.1, survey_stamp=1., ground_z=-.85,
 
 def mapped_scan(source, *, stamp=10., measured=None, position=(2., 2., 0.), points=(),
                 ray_origins=None, config=None, association=None, replay_fixed_map=False,
-                cells=None, expiry=None):
+                cells=None, expiry=None, lidar_rotation=None):
     """Project a scan or injected map-lattice evidence through the real 2D mapper."""
     from perception.environment.flat_map import CURRENT_HIT, LOCAL_FREE, PENDING, FlatMapEnvironment
 
@@ -70,13 +70,15 @@ def mapped_scan(source, *, stamp=10., measured=None, position=(2., 2., 0.), poin
         engine._update_cells = evidence
     pose = np.eye(4)
     pose[:3, 3] = position
+    if lidar_rotation is not None:
+        pose[:3, :3] = lidar_rotation
     prior = dict(valid=True, status='PRIOR_ASSOCIATED', stamp_s=stamp,
                  measurement_stamp_s=stamp-.1 if measured is None else measured,
                  map_id=source.snapshot.metadata['map_id'], map_frame=source.snapshot.metadata['frame_id'],
                  map_from_local=np.eye(4).tolist(), local_session_id='test', local_generation=0,
                  local_frame='odom', association_session='association', association_generation=0, map_revision=0)
     prior.update(association or {})
-    sensor_points = np.asarray(points, np.float32).reshape(-1, 3) - pose[:3, 3]
+    sensor_points = (np.asarray(points, np.float32).reshape(-1, 3) - pose[:3, 3]) @ pose[:3, :3]
     return engine.update(sensor_points, pose, stamp, ('test', 0), frame='odom', association=prior,
                          localization_source='roll_fast_lio', sensor_frame='lidar', ray_origins=ray_origins)
 

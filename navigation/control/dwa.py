@@ -833,8 +833,14 @@ class _ControlStep:
             self.age + max(self.dt, self.safety_settings['feedback_max_age_s']) + self.safety_settings['braking_response_s'],
             self.safety_settings['ramp_speed_mps'],
         )
+        self.ramp_active = False
         if self.ramp is not None:
+            # Do not suppress pedestrian maneuvers elsewhere on a map containing a ramp.
+            self.ramp_active = self.ramp[0] <= 1e-9 or self.ramp[1] < max(
+                self.motion['max_forward_mps'], self.motion['max_reverse_mps'] if self.motion['allow_reverse'] else 0.
+            )
             self.out['ramp_speed'] = dict(
+                active=self.ramp_active,
                 footprint_clearance_m=self.ramp[0], command_limit_mps=self.ramp[1], observed_linear_mps=float(self.velocity[0])
             )
 
@@ -1435,7 +1441,12 @@ class _ControlStep:
                         self.choices.append(np.array([self.gear * self.minimum_speed, turn_sign * self.minimum['angular_rps']]))
                 elif (
                     self.gear > 0
-                    and self.request.get('completion_policy') == 'continuous'
+                    and (self.request.get('completion_policy') == 'continuous' or (
+                        self.adoption != 'new_route' and not self.advanced and not self.section_handoff
+                        and self.distance_left > self.settings['lookahead_m']
+                        and (self.actual_pending[0] > 0.0 or
+                             (self.controller.previous is not None and self.controller.previous[0] > 0.0))
+                    ))
                     and not (self.at_cusp or self.cusp_stop or self.approach_brake)
                 ):
                     reverse_travel = self.feedback.get('bounded_reverse_travel_m', 0.0)
@@ -1742,7 +1753,7 @@ class _ControlStep:
         offset_needed = False
         allow_deviation = (
             not self.cusp_stop
-            and self.ramp is None
+            and not self.ramp_active
             and self.request.get('completion_policy', 'goal') == 'goal'
             and not self.request.get('use_local_approach', False)
             and not any(
@@ -1760,7 +1771,7 @@ class _ControlStep:
             can_offset = waypoint_distance > self.geometry.radius + self.settings['lookahead_m']
         if (
             self.gear
-            and self.ramp is None
+            and not self.ramp_active
             and not (self.direction_blocked or self.approach_brake or self.at_goal)
             and self.speed > 0.0
             and (self.risk_model.tracks or self.bypassing)
@@ -1970,7 +1981,7 @@ class _ControlStep:
         if (
             self.timed is None
             and self.risk_model.tracks
-            and (self.groups or self.rotation_mode or self.ramp is not None or not np.any(self.choices[:, 0]))
+            and (self.groups or self.rotation_mode or self.ramp_active or not np.any(self.choices[:, 0]))
         ):
             end = self.now + self.settings['prediction_s']
             if end - self.risk_model.origin <= self.risk_model.config['horizon_s']:

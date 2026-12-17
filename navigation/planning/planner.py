@@ -250,7 +250,7 @@ class Planner:
     def _mapped_reference(self, scene, asset, contact, local_from_map, keepout_cells, follow_last_position,
                           people_background=None):
         from perception.environment.free_memory import remembered_free
-        from .overlay import apply_map_keepout,flat_navigation,reference_overlay
+        from .overlay import apply_map_keepout,reference_overlay
         source=navigation_grid(asset)
         r=scene.record
         key=(asset.manifest['snapshot_id'],asset.manifest['layers_sha256'],r['input_fingerprint'],
@@ -265,8 +265,7 @@ class Planner:
         revised=self._revise_prior(scene,source,remembered_free(scene,asset=asset))
         measured,overlay=reference_overlay(revised,contact if people_background is None else people_background,
             scene.geometry.layers['occupancy'],local_from_map,scene,asset=asset,
-            people_contact=contact if people_background is not None else None,
-            flat_prior=asset.flat_prior if flat_navigation(scene.geometry) else None)
+            people_contact=contact if people_background is not None else None)
         measured=apply_map_keepout(measured,keepout_cells)
         search=measured if follow_last_position else reference_grid(measured,geometry_only=True)
         # These snapshots contain only derived/static arrays, never a view into

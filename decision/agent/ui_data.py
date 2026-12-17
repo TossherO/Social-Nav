@@ -35,6 +35,10 @@ def goal_requirements(goal,names):
     lines=['要求：'+str(req.get('description') or req.get('goal_id') or '未提供'),
            '类型：'+kinds.get(kind,str(kind or '未提供'))]
     if target_name:lines.append('目标：'+str(target_name))
+    if req.get('follow_until_door'):
+        lines.append('北门手柄接管，过门后结束跟随（follow_until_door）')
+    if req.get('follow_passage'):
+        lines.append('路口 1 手柄接管，通过后续跟同一人（follow_passage）')
     if kind=='circuit':
         direction=req.get('direction')
         lines.append('用户要求方向：'+directions.get(direction,str(direction)) if direction else '用户要求方向：未指定')
@@ -374,7 +378,9 @@ def event_summary(event):
             '；选择 '+str(value['selection']) if value.get('selection') else '')+(
             '；'+str(value['reason']) if value.get('reason') else '')
     if kind=='subtask_skipped':return '操作者跳过当前子任务；该子任务未完成。'
-    if kind=='registered_task_imported':return '已复用历史登记，从第一项重新执行。'
+    if kind=='registered_task_imported':
+        if value.get('resumed_count') is not None:return f"已恢复历史进度，从第 {value['resumed_count']+1} 项重新决策。"
+        return '已复用历史登记，从第一项重新执行。'
     if kind=='task_monitor_event':
         labels={'navigation_state_changed':'导航状态变化','operator_review_requested':'用户请求复核',
                 'semantic_review_due':'周期复核','region_entered':'进入区域','no_measured_progress':'暂无测量进展',

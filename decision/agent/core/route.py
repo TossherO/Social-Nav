@@ -158,7 +158,7 @@ def repeated_route_segment(points, origin, attempts, tolerance):
 
 
 def visited_checkpoints(attempts, checkpoints, checkpoint_met, *, context, handle, current_visits=(),
-                        route_map_bindings=None):
+                        route_map_bindings=None, start=0):
     """Count ordered checkpoints from retired calls and, if supplied, the current call."""
     bindings = _route_bindings(route_map_bindings, context['map_binding'])
     if not bindings:
@@ -181,7 +181,7 @@ def visited_checkpoints(attempts, checkpoints, checkpoint_met, *, context, handl
             continue
         batches.append((attempt['visits'],len(checkpoints)-1,previous))
         bindings = previous
-    index=0
+    index=start
     previous_stamp=None
     for visits,limit,bindings in reversed(batches):
         for visit in visits:

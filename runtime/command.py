@@ -1001,18 +1001,40 @@ class CommandInbox:
         handle=follow.get('handle') or {}
         passage=follow.get('passage') or {}
         chassis=self.session.status().get('chassis') or {}
+        # The Agent and control loop may observe the same joystick edge in either order.
+        observer=self.follow_observer
+        if (self._follow_observer_active(observer,time.monotonic()) and observer.get('joystick') and
+                value==dict(call_id=observer['handle']['call_id'])):
+            return
+        joystick=(chassis.get('state')=='disarmed' and chassis.get('status_fresh') is True and
+                  chassis.get('reason')=='joystick_takeover')
         if (set(value)!={'call_id'} or owner is None or owner.get('kind')!='follow' or owner.get('held') or
                 owner['request_id']!=value['call_id'] or handle.get('call_id')!=value['call_id'] or
                 time.monotonic()-owner['heartbeat_mono']>3. or
-                not self._live_chassis_ready(chassis) or chassis['arm_revision']!=owner['arm_revision']):
+                not (joystick or self._live_chassis_ready(chassis)) or chassis.get('arm_revision')!=owner['arm_revision']):
             raise ValueError('follow_passage_takeover_unavailable')
-        if (passage.get('phase')!='ready' or not self.passage_stopped(state,control) or
-                not 0<=control['stamp_s']-passage['stamp_s']<=.5):
+        mapped=control.get('agent_mapped_pose') or {}
+        if joystick:
+            if (not self.agent_state.follow_passage_enabled or passage.get('phase') not in ('approach','stopping','ready')
+                    or passage.get('target_id')!=self.follow_passage_site.target_id
+                    or follow.get('status')!='running' or control.get('environment_fault')
+                    or state.get('received_age_s') is None or not 0 <= state['received_age_s'] <= .5
+                    or mapped.get('source')!='current_localization_and_scene_association'
+                    or mapped.get('local_identity')!=AgentState._local_identity(control)
+                    or mapped.get('clock_domain')!=control.get('clock_domain')
+                    or not (mapped.get('map_binding') or {}).get('valid')
+                    or mapped['map_binding']!=control.get('map_binding')
+                    or not 0<=control['stamp_s']-mapped['stamp_s']<=.5):
+                raise ValueError('follow_passage_takeover_unavailable')
+        elif passage.get('phase')!='ready' or not self.passage_stopped(state,control):
+            raise ValueError('follow_passage_takeover_observation_pending')
+        if not 0<=control['stamp_s']-passage['stamp_s']<=.5:
             raise ValueError('follow_passage_takeover_observation_pending')
         pose=control['agent_mapped_pose']['pose']
         area=passage_waiting_area(self.follow_passage_site,pose,passage['exit_side'])
         if not passage_waiting_pose(self.follow_passage_site,area,pose,self.geometry,minimum_clearance_m=.20):
             raise ValueError('follow_passage_entry_pose_unavailable')
+        exit_side=next(side for side in self.follow_passage_site.exit_sides if side!=area['current_side'])
         target=dict(task_id=owner['internal_task_id'],goal_revision=owner['internal_revision'])
         self.agent_owner=None
         self.operator_rearm_required=True
@@ -1020,8 +1042,8 @@ class CommandInbox:
         self.safety.command('operator_cancel',{})
         self.session.note_command('operator_cancel',{})
         self.follow_observer=dict(handle=copy.deepcopy(handle),target=target,context=self._passage_context(control),
-            entry_pose=copy.deepcopy(pose),exit_side=passage['exit_side'],heartbeat_mono=time.monotonic(),
-            release_stamp_s=control['idle_feedback']['stamp_s'],release_arm_revision=chassis['arm_revision'])
+            entry_pose=copy.deepcopy(pose),exit_side=exit_side,heartbeat_mono=time.monotonic(),joystick=joystick,
+            release_stamp_s=mapped['stamp_s'],release_arm_revision=chassis['arm_revision'])
         self.pending.append(('follow_takeover',copy.deepcopy(self.follow_observer)))
 
     def _follow_resume_locked(self,value,state,control):
@@ -1155,7 +1177,10 @@ class CommandInbox:
             chassis={} if not owner['live'] else self.session.status().get('chassis') or {}
             hold=bool(recoverable and owner['live'] and chassis.get('state')=='armed' and chassis.get('status_fresh') and
                 chassis.get('arm_revision')==owner['arm_revision'] and time.monotonic()-owner['heartbeat_mono']<=3.)
-            return dict(target=self._follow_stop_locked(owner,hold=hold),retained=hold)
+            joystick = (owner['live'] and chassis.get('state')=='disarmed' and chassis.get('status_fresh') is True
+                        and chassis.get('reason')=='joystick_takeover' and chassis.get('arm_revision')==owner['arm_revision']
+                        and time.monotonic()-owner['heartbeat_mono']<=3.)
+            return dict(target=self._follow_stop_locked(owner,hold=hold),retained=hold,joystick=joystick)
 
     @staticmethod
     def _held_goal_stopped(control,owner):
@@ -1225,6 +1250,8 @@ class CommandInbox:
                     observer=self.follow_observer
                     state['follow_passage_observer'] = (observer['handle']['call_id']
                         if self._follow_observer_active(observer,time.monotonic()) else None)
+                    if state['follow_passage_observer'] and observer.get('joystick'):
+                        state['joystick_passage_entry']=dict(pose=observer['entry_pose'],exit_side=observer['exit_side'])
                 read = getattr(self.session, 'chassis_status', None)
                 chassis = read() if read is not None else self.session.status().get('chassis')
                 state.update(scope='live_observation',chassis=chassis)

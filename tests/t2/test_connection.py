@@ -255,6 +255,12 @@ class FollowIpcTests(unittest.TestCase):
 
 class FollowPassageHandoffTests(unittest.TestCase):
     def test_stopped_follow_takeover_observer_and_rearm_reach_the_live_adapter(self):
+        self._exercise_handoff(joystick=False)
+
+    def test_moving_joystick_edge_before_agent_poll_uses_same_observer(self):
+        self._exercise_handoff(joystick=True)
+
+    def _exercise_handoff(self, *, joystick):
         site_catalog = stitched_catalog(Catalog(dict(places=[], frame_id='map')))
         site = passage_sites(site_catalog)[RIDGE_ID]
         geometry = VehicleGeometry([[-.35, -.3], [.65, -.3], [.65, .3], [-.35, .3]], np.eye(4),
@@ -337,23 +343,32 @@ class FollowPassageHandoffTests(unittest.TestCase):
             with self.assertRaisesRegex(IntentRejected, 'observation_pending'):
                 nav.take_over_follow_passage(old)
             self.assertFalse(nav.cancel_requested)
-            state.publish_follow(dict(status='running', handle=old, passage=dict(passage, phase='ready', stamp_s=10.1)))
-            publish(10.1, home, cancelled=cancelled)
+            phase='approach' if joystick else 'ready'
+            control.follow_passage.phase=phase
+            state.publish_follow(dict(status='running', handle=old, passage=dict(passage, phase=phase, stamp_s=10.1)))
+            publish(10.1, home, stopped=not joystick, cancelled=cancelled)
+            if joystick:
+                chassis.update(state='disarmed', reason='joystick_takeover')
+                control._update_follow(10.1)
+                chassis.update(reason='operator_disarmed',arm_revision=5)
 
             ready = nav.tick()
-            self.assertTrue(ready['stopped'])
-            self.assertFalse(ready['goal_idle'])
-            self.assertEqual(ready['follow_status']['passage']['phase'], 'ready')
+            self.assertEqual(ready['stopped'], not joystick)
+            self.assertEqual(ready['goal_idle'], joystick)
+            self.assertEqual(ready['follow_status']['passage']['phase'], phase)
+            if joystick:
+                self.assertEqual(ready['joystick_passage_entry']['exit_side'],'northwest')
             nav.take_over_follow_passage(old)
             self.assertTrue(nav.cancel_requested)
             self.assertEqual([kind for kind, _ in safety], ['operator_cancel'])
             control._update_follow(10.1)
-            self.assertEqual(control.follow_passage.phase, 'ready')
+            self.assertEqual(control.follow_passage.phase, phase)
             control._follow_passage_mapped.assert_not_called()
             [(action, observer)] = inbox.drain()
             self.assertEqual(action, 'follow_takeover')
             # A control tick already past the ownership check can finish in stopping.
-            control.follow_passage.phase = 'stopping'
+            if not joystick:
+                control.follow_passage.phase = 'stopping'
             control._begin_follow_passage(observer)
             self.assertEqual(control.follow_passage.phase, 'observing')
             self.assertIsNone(inbox.agent_owner)

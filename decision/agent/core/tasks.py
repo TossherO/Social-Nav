@@ -4,6 +4,7 @@ import math
 import re
 import unicodedata
 import numpy as np
+from navigation.planning.regions import inside, distance_to_region
 from navigation.control.tracking import load_config
 from perception.environment.context import fingerprint
 from ..passage_site import NORTH_DOOR_ID, RIDGE_ID, RAMP_ID, passage_sites, transit_ramp
@@ -113,7 +114,7 @@ def normalize_registration(goal):
     if not navigation:result['stage_type']=stage
     for key in ('position','checkpoints'):
         if key in target:result[key]=copy.deepcopy(target[key])
-    for key in ('floor_id','to_floor','exit_side','follow_passage','table_id','monitor','execution_notes'):
+    for key in ('floor_id','to_floor','exit_side','follow_passage','follow_until_door','table_id','monitor','execution_notes'):
         if key in goal:result[key]=copy.deepcopy(goal[key])
     conditions=goal.get('conditions',{})
     for key in ('initial_yaw','required_yaw','facing','max_distance_m','nearby_stop','robot_inside_region_id','wait_after'):
@@ -126,20 +127,6 @@ def normalize_registration(goal):
     return result
 
 
-def inside(point, polygon):
-    """Boundary-inclusive point in a simple, not necessarily convex polygon."""
-    p = np.asarray(point, float)
-    v = np.asarray(polygon, float)
-    crossed = False
-    for a, b in zip(v, np.roll(v, -1, axis=0)):
-        edge, delta = b-a, p-a
-        if abs(edge[0]*delta[1]-edge[1]*delta[0]) <= 1e-9 and np.dot(delta, p-b) <= 1e-9:
-            return True
-        if (a[1] > p[1]) != (b[1] > p[1]) and p[0] < a[0]+(p[1]-a[1])*edge[0]/edge[1]:
-            crossed = not crossed
-    return crossed
-
-
 def angle_error(a, b):
     return abs(math.atan2(math.sin(a-b), math.cos(a-b)))
 
@@ -148,19 +135,6 @@ def goal_requires_heading(requirement, *, visual_adjustment=False):
     return (requirement.get('stage_type')=='seating' or
             TaskGoals.heading_field(requirement, visual_adjustment=visual_adjustment) in requirement or
             any(requirement.get(key) for key in ('facing','semantic_conditions','visual_preferences')))
-
-
-def distance_to_region(point, polygon):
-    point = np.asarray(point,dtype=float)
-    if inside(point,polygon):
-        return 0.
-    vertices = np.asarray(polygon,dtype=float)
-    best = float('inf')
-    for a,b in zip(vertices,np.roll(vertices,-1,axis=0)):
-        edge=b-a; length=float(edge@edge)
-        t=0. if length == 0 else float(np.clip((point-a)@edge/length,0.,1.))
-        best=min(best,float(np.linalg.norm(point-(a+t*edge))))
-    return best
 
 
 class TaskGoals:
@@ -294,6 +268,18 @@ class TaskGoals:
             registered.append(self._pending(goal))
         if len(normalized) - imported_approaches > 16:
             raise ValueError('Use one to sixteen ordered requirements')
+        for index, entry in enumerate(registered):
+            req = entry['requirement']
+            if 'follow_until_door' not in req:
+                continue
+            quote = req['follow_until_door']
+            if (req.get('stage_type') != 'follow' or not user_quoted(quote, user_messages)
+                    or not re.search(r'跟[^。；]*北门|follow.*north (?:door|gate)', quote, re.I)
+                    or any(key in req for key in ('follow_passage','wait_after','semantic_conditions',
+                                                  'robot_inside_region_id','visual_preferences','monitor'))
+                    or index+1 >= len(registered) or not registered[index+1].get('assisted_passage_for')
+                    or registered[index+1]['requirement']['target_id'] != NORTH_DOOR_ID):
+                raise ValueError('follow_until_door 仅限跟随到北门即结束，下一项须为北门人工通行，不能附加其他结束条件')
         floor1 = self.floor_catalogs.get('floor1')
         if floor1 is not None and RIDGE_ID in passage_sites(floor1):
             _verify_dining_passage(registered, self.catalog.value.get('floor_id'))

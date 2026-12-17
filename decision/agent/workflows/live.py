@@ -1,5 +1,6 @@
 """Explicit live Agent: goal intents only; the operator separately arms the chassis."""
 import json
+import fcntl
 from pathlib import Path
 import queue
 import time
@@ -9,6 +10,8 @@ from ..core.assisted_passage import operator_status
 from ..core.session import AgentSession
 from ..core.store import Store, shared_budget
 from ..core.tasks import next_unfinished_goal
+from ..core.reuse import catalog_assets, load_registered_task, verify_registered_task, import_registered_task
+from ..core.recovery import can_restart
 from ..tools.places import Catalog
 from .common import emit, make_loop, model_options
 from .interaction import Console
@@ -41,15 +44,26 @@ def run(args):
     if args.duration <= 0:
         raise ValueError('Positive duration required')
     catalog = Catalog.load(args.catalog, condition=args.map_condition)
+    resume = getattr(args, 'resume_session', None)
+    history = resume or getattr(args, 'reuse_session', None)
+    plan = load_registered_task(history, resume=bool(resume)) if history else None
+    floor = catalog.value['floor_id']
+    if plan:
+        if plan['instruction'] != args.instruction or (args.reuse_digest and args.reuse_digest != plan['digest']):
+            raise ValueError('历史任务或进度已变化，请重新选择并核对')
+        if (plan.get('progress') or {}).get('floor', plan['initial_floor']) != floor:
+            raise ValueError('当前楼层与待执行阶段不一致')
     catalogs = configs = None
-    if getattr(args,'cross_floor',False):
-        if catalog.value['floor_id']!='floor2':
+    if getattr(args,'cross_floor',False) or plan and len(plan['assets'])>1:
+        if floor!='floor2' and not (resume and plan['initial_floor']=='floor2' and floor=='floor1'):
             raise ValueError('该自主跨楼层流程从二楼开始，并需要启用模型')
         from .floor_handoff import observation_owner, source_execution_options
         from .manual import floor_catalogs_for_manual
         observation_owner(args.runtime_socket,execute=True)
         source_execution_options(args.runtime_socket)
         catalogs,configs=floor_catalogs_for_manual(catalog)
+        if floor=='floor1':
+            configs=None
     navigation = RuntimeLiveNavigation(catalog, LiveRuntimeClient(args.runtime_socket))
     state = navigation.snapshot()
     deadline = time.monotonic()+3.
@@ -62,22 +76,32 @@ def run(args):
         raise ValueError('Current mapped localization and observation are required')
     if state.get('chassis_state') != 'armed' or not state.get('chassis_status_fresh'):
         raise ValueError('Operator must arm the chassis before starting Agent execution')
+    if plan and not can_restart(state, catalog):
+        raise ValueError('历史任务要求定位有效、已使能、无活动目标且已停稳')
+    if plan:
+        assets = verify_registered_task(plan, catalogs or {floor: catalog}, plan['initial_floor'],
+                                        follow_passage_enabled=navigation.follow_passage_enabled)
     output = Path(args.output)
     output.mkdir(parents=True, exist_ok=False)
     store = Store(output/'session.sqlite')
+    owner = (output/'session.sqlite').open('rb')
+    fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
     actor = None
     equipment = None
     recorder = None
     try:
         gui = getattr(args, 'gui_commands', False)
         session = AgentSession(args.instruction,catalog,navigation,store,use_memory=not args.no_memory,
-                               floor_catalogs=catalogs)
+                               floor_catalogs=catalogs, progress=plan.get('progress') if plan else None)
         if configs is not None:
-            from ..core.reuse import catalog_assets
             from .floor_handoff import ElevatorRide
             store.event('task_asset_provenance',dict(floors=catalog_assets(catalogs)))
             equipment=ElevatorRide(configs,args.runtime_socket,output)
             session.elevator=equipment
+        if plan:
+            if not can_restart(navigation.tick(), catalog):
+                raise ValueError('启动过程中导航状态已改变，请重新核对')
+            import_registered_task(session,plan,assets,history)
         transient=queue.Queue(maxsize=32)
 
         def transient_sink(value):
@@ -145,6 +169,7 @@ def run(args):
                 origin_pose=feedback.get('origin_pose'), source_stamp_s=feedback.get('origin_stamp_s'),
                 stopped=feedback.get('stopped'), chassis_state=feedback.get('chassis_state'),
                 planning_status=feedback.get('planning_status'), planning_reason=feedback.get('planning_reason'),
+                recovery_auto=(session.state.get('recovery') or {}).get('auto'),
                 route_count=route_count, route_visited_count=visited, **operator_status(session, feedback)))
 
         actor.run(console=Console(structured=gui) if args.interactive else None,
@@ -169,3 +194,4 @@ def run(args):
         if equipment:
             equipment.close()
         store.close()
+        owner.close()

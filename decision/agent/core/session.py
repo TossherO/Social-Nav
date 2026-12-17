@@ -12,7 +12,7 @@ from .trajectory import Trajectory
 from .route import route_replacement_evidence
 from .monitor import TaskMonitor
 from .completion import elevator_departure_evidence, same_pose, stage_evidence
-from . import assisted_passage
+from . import assisted_passage, recovery
 from .elevator_links import LIVE_ELEVATOR_DEPARTURES
 from .context import robot_context, selected_goal_context
 from .model_projection import ModelReferenceNames
@@ -30,7 +30,7 @@ CANDIDATE_YAW_TOLERANCE_RAD = .05
 
 
 class AgentSession:
-    def __init__(self, instruction, catalog, navigation, store, *, use_memory=True, floor_catalogs=None):
+    def __init__(self, instruction, catalog, navigation, store, *, use_memory=True, floor_catalogs=None, progress=None):
         self.store, self.navigation = store, navigation
         self.model_reference_names = ModelReferenceNames()
         self.elevator = None
@@ -60,7 +60,14 @@ class AgentSession:
         self._revalidated_view = None
         self.environment_epoch=0
         task_id = uuid.uuid4().hex
-        self.catalog = catalog.bind_start(navigation.snapshot(), task_id)
+        self.catalog = catalog.bind_start(navigation.snapshot(), task_id) if not progress else catalog
+        if progress and progress.get('task_start'):
+            start = progress['task_start']
+            origin = start.get('task_origin') or {}
+            if (origin.get('map_binding') or {}).get('map_id') == catalog.value.get('localization_map_id'):
+                value = copy.deepcopy(catalog.value)
+                value['places'] = [copy.deepcopy(start) if p['place_id']=='mission_start' else p for p in value['places']]
+                self.catalog = type(catalog)(value)
         self.keyframes = Keyframes(store,task_id)
         if hasattr(navigation, 'catalog'):
             navigation.catalog = self.catalog
@@ -77,6 +84,8 @@ class AgentSession:
                           scope=navigation.scope, history=[], clarifications=[], completed_revisions=[], waiting_binding=None,
                           stop_target=None, pending_instruction=None, task_start=copy.deepcopy(self.catalog.places.get('mission_start')),
                           initial_floor=self.catalog.value.get('floor_id'),catalog_fingerprint=self.catalog.fingerprint, assistant_text=None)
+        if progress:
+            self.state['task_start']=copy.deepcopy(progress.get('task_start'))
         self.skill = NavigationSkill(navigation, self.catalog, task_id, self._save)
         self.registry = {name: getattr(self, name) for name in TOOL_SPECS}
         self._save('task_created')
@@ -578,7 +587,7 @@ class AgentSession:
         return dict(status='available',floor_id=catalog.value.get('floor_id'),places=[{k:p[k] for k in fields if k in p} for p in catalog.lookup(name)],
                     regions=[r for r in annotations['regions'] if matches(r,'region_id')])
 
-    def record_task(self, goals):
+    def record_task(self, goals, *, enter=True):
         if self.skill.record['handle'] is not None:
             return dict(status='refused', reason='active_navigation')
         self.task_goals.follow_passage_enabled = self._follow_passage_enabled()
@@ -592,7 +601,8 @@ class AgentSession:
             self.memory = EvidenceMemory()
         self.observation = self.spatial_view = self.requested_bounds = None
         self._clear_candidates()
-        self._enter_current_stage()
+        if enter:
+            self._enter_current_stage()
         return dict(status='recorded', goals=self.task_goals.snapshot(),
                     original_instruction=self.state['instruction'], automatically_executed=False)
 
@@ -1529,6 +1539,13 @@ class AgentSession:
         previous_revision = s['revision']
         if s['status'] in TERMINAL:
             raise ValueError('Task already terminal')
+        if s.get('recovery'):
+            if name == 'resume' and s['status']=='paused':
+                recovery.poll(self, explicit=True)
+                return
+            if name != 'cancel':
+                raise ValueError('请先恢复或取消已暂停的任务')
+            s.pop('recovery')
         if s.get('assisted_passage') and name != 'cancel':
             assisted_passage.event(self, name)
             return
@@ -1561,6 +1578,8 @@ class AgentSession:
             if s['status']=='needs_clarification':s.update(status='ready',reason=None)
             self._save('manual_arrival_confirmation',confirmation)
         elif name in ('pause', 'cancel'):
+            if name == 'pause' and recovery.pause(self, name, self.navigation.snapshot()):
+                return
             self.stop('paused' if name == 'pause' else 'cancelled', name)
         elif name == 'skip' and self.navigation.scope == 'manual':
             if s.get('pending_continue'):
@@ -1714,6 +1733,9 @@ class AgentSession:
 
     def tick(self):
         s = self.state
+        if s.get('recovery') and s['status'] in ('paused','stopping'):
+            recovery.poll(self)
+            return s
         if s.get('assisted_passage') and s['status'] not in TERMINAL:
             assisted_passage.tick(self)
             return s
@@ -1761,8 +1783,11 @@ class AgentSession:
         awaiting_blockage=(s['status'] in ('waiting_navigation','waiting_monitor','waiting_observation') and
                            pending_blockage.get('current') is False)
         takeover = None
-        if stage and stage.get('assisted_passage_for') and self.navigation.scope == 'live':
-            takeover = lambda feedback: assisted_passage.reuse_waiting_stop(self, stage, feedback, takeover=True)
+        if stage and self.navigation.scope == 'live':
+            if stage.get('assisted_passage_for') or stage['requirement'].get('follow_until_door'):
+                takeover = lambda feedback: assisted_passage.take_over_approach(self, stage, feedback)
+            elif stage['requirement'].get('follow_passage'):
+                takeover = lambda feedback: assisted_passage.maybe_start_follow(self, stage, feedback, takeover=True)
         changed = self.skill.tick(allow_disarmed_idle=self._final_passage_proof() is not None,
                                   on_joystick_takeover=takeover)
         if s.get('assisted_passage'):
@@ -1771,6 +1796,14 @@ class AgentSession:
         changed=(changed or awaiting_blockage and updated_blockage.get('current') is True and
                  updated_blockage.get('episode')==pending_blockage.get('episode'))
         feedback=self.navigation.snapshot()
+        if self.navigation.scope == 'live' and s['status'] not in TERMINAL:
+            record = self.skill.record
+            if not record['connected'] or record['context_lost']:
+                reason = (record.get('reason') or 'spatial_context_changed') if record['connected'] else 'navigation_connection_lost'
+                if recovery.pause(self, reason, feedback):
+                    return s
+            else:
+                recovery.checkpoint(self, stage, feedback)
         association_waiting=self.skill.record['association_waiting']
         if (association_epoch!=self.skill.record['association_epoch'] or
                 was_association_waiting and not association_waiting):

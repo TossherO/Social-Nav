@@ -19,7 +19,7 @@ public:
     unsigned rejectionMask = 0;
     double candidateClearance = NAN, correctionStep = NAN, correctionAngle = NAN, gravityAngle = NAN;
 
-    void reset() { tracking = false; outside = false; pending = 0; anchorReady = false; }
+    void reset() { tracking = false; outside = false; pending = 0; anchorReady = anchorConfirmed = false; }
     float clearance(const Eigen::Vector3f& position) const {
         float best = -INFINITY;
         const Eigen::Vector2f p = position.head<2>();
@@ -51,7 +51,8 @@ public:
         return true;
     }
     bool accept(const Eigen::Affine3f& prediction, const Eigen::Affine3f& candidate,
-                const Eigen::Affine3f& local, double inlier, double residual, double slopeGravity = 0.) {
+                const Eigen::Affine3f& local, double inlier, double residual, double slopeGravity = 0.,
+                bool retry = false) {
         if (!enabled) return std::isfinite(residual) && residual >= 0 && std::isfinite(inlier) && inlier >= .3;
         const Eigen::Affine3f correction = candidate * local.inverse();
         if (!anchorReady) { anchor = prediction * local.inverse(); anchorReady = true; }
@@ -66,8 +67,8 @@ public:
         if (!std::isfinite(inlier) || inlier < minInlier) rejectionMask |= 2;
         if (!std::isfinite(residual) || residual < 0 || residual > maxResidual) rejectionMask |= 4;
         if (finiteCandidate && candidateClearance < -1e-5f) rejectionMask |= 8;
-        if (correctionStep > maxStep) rejectionMask |= 16;
-        if (angle > maxAngle) rejectionMask |= 32;
+        if (correctionStep > maxStep || (retry && correctionStep > consistencyDistance)) rejectionMask |= 16;
+        if (angle > maxAngle || (retry && angle > consistencyAngle)) rejectionMask |= 32;
         if (gravity > std::max(maxGravity, slopeGravity)) rejectionMask |= 128;
         if (rejectionMask) {
             tracking = false; pending = 0; reason = "coverage_match_quality_rejected"; return false;
@@ -78,12 +79,19 @@ public:
                 pending = 0;
             previous = correction;
             if (++pending < confirmationMatches) { reason = "coverage_match_confirming"; return false; }
+            // Keep the seed throughout initialization. Freeze the first confirmed
+            // map-from-odom correction even across losses and re-entry.
+            if (!anchorConfirmed) {
+                anchor = correction;
+                anchorConfirmed = true;
+            }
         }
         tracking = true; outside = false; pending = 0; return true;
     }
+    bool isTracking() const { return tracking; }
     void missing() { if (enabled) { tracking = false; pending = 0; reason = "coverage_match_unavailable"; } }
 private:
-    bool tracking = false, outside = false, anchorReady = false;
+    bool tracking = false, outside = false, anchorReady = false, anchorConfirmed = false;
     int pending = 0;
     Eigen::Affine3f previous = Eigen::Affine3f::Identity(), anchor = Eigen::Affine3f::Identity();
 };

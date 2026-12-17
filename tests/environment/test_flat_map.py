@@ -34,6 +34,59 @@ class FlatEnvironmentTest(unittest.TestCase):
         self.config = load_config()
         self.config['window_m'] = 4.
 
+    def test_survey_correction_preserves_steps_people_and_unregistered_hits(self):
+        from perception.environment.ground_adjustment import adjust_heights
+        x, y = np.meshgrid(np.arange(0., 7., .25), np.arange(-1., 1., .25))
+        xy = np.c_[x.ravel(), y.ravel()]
+        labels = np.where(xy[:, 1] < 0, 1, 2)
+        height = np.where(labels == 1, .05 + .03*xy[:, 0], -.05 - .03*xy[:, 0])
+        # Same scene, two independent slopes. Preserve a box, a drop and a person.
+        height[22] += .22
+        height[-3] -= .31
+        labels[19] = 0
+        person = np.array([[4., .5]])
+        corrected = adjust_heights(height, xy, labels.copy(), self.config, person, np.zeros(2))
+        self.assertAlmostEqual(corrected[22], .22)
+        self.assertAlmostEqual(corrected[-3], -.31)
+        self.assertEqual(corrected[19], height[19])
+        self.assertEqual(corrected[-12], height[-12])
+        self.assertAlmostEqual(corrected[24], 0.)
+        self.assertAlmostEqual(corrected[-5], 0.)
+        for surface in (.18, -.24):
+            step = np.full(len(xy), surface)
+            np.testing.assert_array_equal(
+                adjust_heights(step, xy, labels.copy(), self.config, [], np.zeros(2)), step)
+            step[xy[:, 0] < 3.] = 0.
+            np.testing.assert_array_equal(
+                adjust_heights(step, xy, labels.copy(), self.config, [], np.zeros(2)), step)
+
+    def test_lower_surface_fit_preserves_vehicle_returns_and_real_drop(self):
+        from perception.environment.ground_adjustment import adjust_heights
+        x, y = np.meshgrid(np.arange(0., 8., .25), np.arange(-2., 2., .25))
+        xy = np.c_[x.ravel(), y.ravel()]
+        height = -.03 * xy[:, 0]
+        vehicle = xy[:, 1] < 0
+        height[vehicle] = .25
+        height[-1] -= .25
+        adjusted = adjust_heights(height, xy, np.ones(len(xy), int), self.config, [], np.zeros(2))
+        np.testing.assert_array_equal(adjusted[vehicle], height[vehicle])
+        self.assertAlmostEqual(adjusted[-2], 0.)
+        self.assertLess(adjusted[-1], -.20)
+
+    def test_ground_adjustment_uses_only_this_scan_and_keeps_distant_points_aligned(self):
+        asset = flat_asset(width=100)
+        asset.ground_adjustment_labels = asset.flat_prior.measured.astype(np.int32)
+        engine = FlatMapEnvironment(asset, self.config)
+        points = [[x, y, -1 + .04 + .03*x] for x in np.arange(.05, 6., .25)
+                  for y in np.arange(-.95, 1., .25)]
+        target = [3.05, .05, -.82]
+        def evidence(scan, stamp):
+            grid = update(engine, stamp, scan)
+            x, y, *_ = grid.metadata['map_evidence_window']
+            return grid.layers['map_evidence'][20-y, 50-x]
+        self.assertNotEqual(evidence([[25., 0., 0.]] + points + [target], 2.), CURRENT_HIT)
+        self.assertEqual(evidence([target], 2.1), CURRENT_HIT)
+
     def test_projection_combines_static_and_local_free_support_within_one_cell(self):
         warm_projection()
         shape = (1, 2)
@@ -48,7 +101,7 @@ class FlatEnvironmentTest(unittest.TestCase):
         dynamic = np.array([[0, LOCAL_FREE]], np.uint8)
 
         def project(combine):
-            return _project(np.zeros(2), 1, .1, transform, (0., .12, 1.8), np.zeros(2), .1,
+            return _project(np.zeros(2), 1, .1, transform, (0., .12, 1.8, 0., 0.), np.zeros(2), .1,
                             hard, measured, manual, dates, floor, trusted, dynamic,
                             np.full(shape, 2.), combine)
 
@@ -342,6 +395,25 @@ class FlatEnvironmentTest(unittest.TestCase):
         cleared = self.scan_heights(engine,3.2,crossings=(.3,))
         self.assertEqual(cell(cleared,.65),0)
 
+    def test_unknown_accumulates_only_recent_uninterrupted_rays(self):
+        engine = FlatMapEnvironment(flat_asset(), self.config)
+        def scan(t, heights, surface=False, generation=0):
+            points = [[1.75, .05, z-1.] for z in heights]
+            origins = [[0., .05, z] for z in heights]
+            if surface:
+                points.extend([[1.14, .05, -1.], [1.16, .05, -1.]])
+                origins.extend([[0., .05, 0.]]*2)
+            return update(engine, t, points, origins=origins, generation=generation)
+        low, high = np.array_split(self.collision_heights(), 2)
+        self.assertEqual(cell(scan(2., low), 1.15), -1)
+        self.assertEqual(cell(scan(2.6, high, True), 1.15), -1)
+        cleared = scan(2.7, low)
+        self.assertEqual(cell(cleared, 1.15), 0)
+        self.assertEqual(cell(cleared, 1.15, field='navigation_source_stamp'), 2.6)
+        self.assertEqual(cell(scan(2.8, high, True, 1), 1.15), -1)
+        self.assertEqual(cell(update(engine, 2.9, [[1.15, .05, -.4]], generation=1), 1.15), 100)
+        self.assertNotEqual(cell(scan(3., low, True, 1), 1.15), 0)
+
     def test_confirmed_unknown_cell_stays_free_until_new_obstacle_or_association(self):
         from perception.environment.footprint_evidence import prepare_footprint_evidence
 
@@ -407,11 +479,11 @@ class FlatEnvironmentTest(unittest.TestCase):
         self.scan_heights(engine,5.2,hits=(1.2,))
         self.assertEqual(cell(update(engine,7.2),.65),100)
         expired = update(engine,7.21)
-        self.assertEqual(cell(expired,.65,field='navigation_source'),STATIC_FREE)
+        self.assertEqual(cell(expired,.65,field='navigation_source'),PENDING)
         self.assertEqual(cell(expired,.65,field='occupancy'),-1)
         self.assertTrue(cell(expired,.65,field='obstacle_expiry_unknown'))
         scene = assemble_scene(expired,clock_domain='runtime_live',settings=self.config['scene'])
-        self.assertEqual(cell(scene.verify_navigation(asset=engine.asset,check_asset=True),.65,field='occupancy'),0)
+        self.assertEqual(cell(scene.verify_navigation(asset=engine.asset,check_asset=True),.65,field='occupancy'),-1)
         new = self.scan_heights(engine,7.3,hits=(1.2,))
         self.assertEqual(cell(new,.65),100)
         self.assertFalse(cell(new,.65,field='obstacle_expiry_unknown'))

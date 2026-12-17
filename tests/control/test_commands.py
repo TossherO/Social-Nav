@@ -331,6 +331,22 @@ class MotionTests(unittest.TestCase):
 
 
 class NavigationPoseFeedbackTests(unittest.TestCase):
+    def test_lateral_recheck_requires_continuous_history_and_bounded_excursion(self):
+        scene, geometry, motion = bundle(), square_vehicle_geometry(), load_motion_config()
+        def check(steps):
+            rows = [dict(stamp_s=9.5+i*.1, health=0, session_id='test', generation=0, frame_id='odom',
+                         position=[i*.03, y, 0.], quaternion_xyzw=[0., 0., 0., 1.])
+                    for i, y in enumerate(np.cumsum([0., *steps]))]
+            return observed_feedback(rows, scene, geometry, motion, now=10.)
+        step = motion['max_initial_lateral_mps'] * .1
+        self.assertEqual(check([step-.001]*5)['status'], 'valid')
+        over = step+.001
+        result = check([0., 0., over, over, over])
+        self.assertEqual(result['status'], 'valid')
+        self.assertAlmostEqual(result['lateral_excess_m'], .003)
+        for steps in ([over]*5, [0., 0., step+.006, step+.006, 0.], [.22, -.22, over, over, over]):
+            self.assertEqual(check(steps)['reason'], 'lateral_motion_outside_model')
+
     def test_pose_jump_cannot_be_hidden_by_the_median(self):
         scene = bundle()
         geometry = square_vehicle_geometry()
@@ -345,7 +361,7 @@ class NavigationPoseFeedbackTests(unittest.TestCase):
             ('pose_history_jump', rows[:-1] + [dict(last, quaternion_xyzw=[0., 0., math.sin(.35), math.cos(.35)])]),
             ('pose_history_gap', [rows[0], *rows[2:]]),
             ('lateral_motion_outside_model',
-             [dict(row, position=[row['position'][0], .012 * index, 0.]) for index, row in enumerate(rows)]),
+             [dict(row, position=[row['position'][0], .014 * index, 0.]) for index, row in enumerate(rows)]),
             ('localization_invalid_or_stale', rows[:-1] + [dict(last, health=2)]),
             ('localization_invalid_or_stale', rows[:-1] + [dict(last, generation=1)]),
         )

@@ -20,6 +20,19 @@ from tests.fixtures.navigation import request
 
 
 class ManualGoalTests(unittest.TestCase):
+    def test_ramp_stop_reserves_arrival_tolerance_for_points_and_poses(self):
+        bridge = self.make_bridge(frame='map', map_snapshot_id='m', geometry=SimpleNamespace(radius=.50),
+                                  ramp_polygons=([[0.,0.],[2.,0.],[2.,1.],[0.,1.]],))
+        for x in (1., 2.55):
+            goal = dict(frame='map', position=[x,.5,0.], stamp_s=1.)
+            with self.assertRaisesRegex(ValueError, '坡道'):
+                bridge.point(**goal)
+            with self.assertRaisesRegex(ValueError, '坡道'):
+                bridge.goal(**goal, quaternion=[0,0,0,1])
+        self.assertFalse(self.sent)
+        bridge.point(frame='map', position=[2.59,.5,0.], stamp_s=2.)
+        self.assertEqual(len(self.sent), 1)
+
     def make_bridge(self,**kwargs):
         self.sent=[]
         def send(kind,value):

@@ -432,7 +432,7 @@ public:
             stage_begin=omp_get_wtime();downsampleCurrentScan();stages.downsample_ms=(omp_get_wtime()-stage_begin)*1000;
             stage_begin=omp_get_wtime();scan2MapOptimization();stages.matching_ms=(omp_get_wtime()-stage_begin)*1000;
             stages.corner_ms=matcher->cornerTime;stages.surface_ms=matcher->surfTime;stages.linear_solve_ms=matcher->solveTime;
-            stages.iterations=matcher->ranMatch?std::min(matcher->optIteration,matcher->iterCount+1):0;stages.fallbacks=matcher->cudaFallbacks;
+            stages.iterations=matcher->frameIterations;stages.fallbacks=matcher->cudaFallbacks;
 #ifdef SOCIAL_NAV_LIO_CUDA
             if(backend){auto s=matcher->cudaStats();stages.map_upload_ms=s.map_ms;stages.query_device_ms=s.query_device_ms;
                 stages.h2d_bytes=s.h2d_bytes;stages.d2h_bytes=s.d2h_bytes;}

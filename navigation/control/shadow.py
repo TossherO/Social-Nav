@@ -58,6 +58,8 @@ def observed_feedback(rows,scene,geometry,motion,*,now,continuation_evidence=Fal
     pose=geometry.measured_pose(latest)
     result=dict(out,status='valid',reason=None,stamp_s=stamp,pose=pose.tolist(),
         velocity=[estimate['velocity'][0],estimate['velocity'][2]],source_binding=estimate['input_fingerprint'])
+    if 'lateral_excess_m' in estimate:
+        result.update(lateral_excess_m=estimate['lateral_excess_m'], lateral_start_s=estimate['lateral_start_s'])
     if 'stationary_evidence' in estimate:
         result.update(stationary_evidence=estimate['stationary_evidence'],velocity_raw=np.asarray(estimate['velocity_raw'])[[0,2]].tolist())
     for evidence in ('forward_start_evidence', 'reverse_motion_evidence', 'forward_motion_evidence'):
@@ -138,7 +140,7 @@ class DwaShadowController:
             self.clear()
         else:
             follow_restart_span=(self.controller.goal_settings['follow_restart_reverse_span_m']
-                                 if self.commissioning is None and request.get('completion_policy')=='continuous' else 0.)
+                                 if self.commissioning is None else 0.)
             feedback=observed_feedback(rows,scene,self.geometry,self.motion,now=now,
                                        continuation_evidence=self.commissioning is None,
                                        follow_restart_reverse_span_m=follow_restart_span)

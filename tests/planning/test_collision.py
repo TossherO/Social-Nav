@@ -77,6 +77,17 @@ class FootprintEvidenceTests(unittest.TestCase):
         self.assertEqual(exact.status(polygon-[.25,0.],0.),'free')
         self.assertEqual(exact.status(polygon+[4.,0.],0.),'outside')
 
+        # Cancel the frame tilt with the measured body orientation. The same
+        # overhang no longer intersects, but a forward sweep still reaches it.
+        config = dict(load_config(), window_m=3.)
+        upright = mapped_scan(asset, config=config, cells=observed,
+                              association={'map_from_local':transform.tolist()},
+                              lidar_rotation=transform[:3,:3].T)
+        scene = assemble_scene(upright, clock_domain='synthetic', settings=config['scene'])
+        exact = prepare_footprint_evidence(scene, asset)
+        self.assertEqual(exact.status(polygon,0.), 'free')
+        self.assertEqual(exact.status(polygon+[.16,0.],0.), 'occupied')
+
     def test_unobserved_or_future_free_source_cannot_certify_a_vehicle(self):
         asset = surveyed_asset(survey_stamp=12.)
         # Keep an eligible patch under the LiDAR for initial association.

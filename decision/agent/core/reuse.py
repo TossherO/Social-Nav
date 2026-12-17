@@ -1,4 +1,4 @@
-"""Read an audited task registration as a fresh manual-session input."""
+"""Read a task registration and, on explicit request, verified live progress."""
 import copy
 import json
 from pathlib import Path
@@ -42,10 +42,47 @@ def _execution_clarifications(db, after, before):
     return None
 
 
-def load_registered_task(path):
+def load_resume_task(path):
+    return load_registered_task(path, resume=True)
+
+
+def _progress(state):
+    if state.get('scope') != 'live' or state['status'] in ('succeeded','partial','cancelled') or state.get('stop_target') == 'cancelled':
+        raise ValueError('仅支持恢复未完成、未主动取消的自主执行任务')
+    if state.get('pending_instruction') or state.get('pending_continue'):
+        raise ValueError('原会话尚有指令替换或等待用户继续的要求，不能自动越过')
+    completed = []
+    for entry in state['task_goals']:
+        if entry['status'] != 'completed':
+            break
+        if not entry.get('completion') or entry['binding'] != fingerprint(entry['requirement']):
+            raise ValueError('已完成阶段缺少匹配的记录')
+        completed.append(entry['completion'])
+    remaining = state['task_goals'][len(completed):]
+    if not remaining or any(g['status'] != 'pending' for g in remaining):
+        raise ValueError('没有连续可恢复的未完成阶段')
+    current = remaining[0]
+    req = current['requirement']
+    if state.get('elevator_active') or state.get('assisted_passage') or req.get('stage_type') == 'assisted_passage':
+        raise ValueError('人工通行或乘梯仍在进行，不能从历史状态推断已通过')
+    count = current.get('verified_checkpoint_count', 0)
+    if type(count) is not int or not 0 <= count < max(1,len(req.get('checkpoints',[]))):
+        raise ValueError('历史检查点进度无效')
+    return dict(completed=completed, checkpoint_count=count, task_start=state.get('task_start'),
+                floor=req.get('floor_id',state['initial_floor']), reason=state.get('reason') or 'session_interrupted')
+
+
+def load_registered_task(path, *, resume=False):
     """Use a consistent, read-only database snapshot; never load images or secrets."""
     path=Path(path).resolve()
     if not path.is_file():raise ValueError('历史会话文件不存在')
+    if resume:
+        import fcntl
+        with path.open('rb') as source:
+            try:
+                fcntl.flock(source, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ValueError('该会话仍在运行，请在原窗口恢复或先保存退出') from None
     try:
         db=sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=2.)
         try:
@@ -101,6 +138,9 @@ def load_registered_task(path):
                 raise ValueError('历史任务登记时的起始楼层或定位地图无法核实')
             result=dict(instruction=instruction,goals=goals,clarifications=clarifications,initial_floor=floor,
                         assets={key:assets[key] for key in needed},source_task_id=task_id,source_revision=revision,source_event_seq=seq)
+            if resume:
+                result['progress']=_progress(state)
+                result['registration_map_binding']=binding
             result['digest']=fingerprint(result)
             return result
         finally:db.close()
@@ -108,7 +148,7 @@ def load_registered_task(path):
         raise ValueError('无法读取完整的历史任务记录：'+type(error).__name__) from error
 
 
-def verify_registered_task(plan, catalogs, initial_floor):
+def verify_registered_task(plan, catalogs, initial_floor, *, follow_passage_enabled=False):
     if plan['initial_floor']!=initial_floor:raise ValueError('当前楼层与历史任务起始楼层不一致')
     if not set(plan['assets']).issubset(catalogs):raise ValueError('当前未配置历史任务所需的全部楼层')
     required_catalogs = {floor: catalogs[floor] for floor in plan['assets']}
@@ -126,7 +166,9 @@ def verify_registered_task(plan, catalogs, initial_floor):
         from .tasks import TaskGoals
         try:
             user_messages = [plan['instruction'], *(item['answer'] for item in plan['clarifications'])]
-            TaskGoals(catalogs[initial_floor], floor_catalogs=required_catalogs).record(
+            TaskGoals(catalogs[initial_floor], floor_catalogs=required_catalogs,
+                      live_elevator='progress' in plan,
+                      follow_passage_enabled=follow_passage_enabled).record(
                 plan['goals'], user_messages=user_messages)
         except ValueError as error:
             raise ValueError(f'历史登记需要按当前人工通行规则重新登记：{error}') from error
@@ -134,13 +176,28 @@ def verify_registered_task(plan, catalogs, initial_floor):
 
 
 def import_registered_task(session, plan, assets, source_path):
-    """Re-register requirements with a new task identity; preserve no execution progress."""
+    """Re-register under a new identity and restore only explicitly requested progress."""
     session.state['clarifications']=copy.deepcopy(plan['clarifications'])
-    result=session.record_task(copy.deepcopy(plan['goals']))
+    progress=plan.get('progress')
+    if progress:
+        session.state['initial_floor']=plan['initial_floor']
+        session.task_goals.catalog=session.task_goals.floor_catalogs[plan['initial_floor']]
+    result=session.record_task(copy.deepcopy(plan['goals']), enter=not progress)
+    if progress:
+        from .recovery import reset_stage
+        session.task_goals.catalog=session.catalog
+        stages=session.task_goals.goals
+        if [stage['requirement'] for stage in stages]!=plan['goals']:
+            raise ValueError('任务规则已变化，不能沿用历史进度')
+        for stage,completion in zip(stages,progress['completed']):
+            stage.update(status='completed',completion=copy.deepcopy(completion))
+        stages[len(progress['completed'])]['verified_checkpoint_count']=progress['checkpoint_count']
+        reset_stage(session,progress['reason'])
     if result.get('status')!='recorded':raise ValueError('历史任务重新登记失败')
     session._save('registered_task_imported',dict(task_id=session.state['task_id'],revision=session.state['revision'],
         instruction=plan['instruction'],goals=[copy.deepcopy(goal['requirement']) for goal in result['goals']],
         clarifications=copy.deepcopy(plan['clarifications']),
         assets=assets,source_session=str(Path(source_path).resolve()),source_task_id=plan['source_task_id'],
         source_revision=plan['source_revision'],source_event_seq=plan['source_event_seq'],source_digest=plan['digest'],
-        registration_map_binding=copy.deepcopy(session.navigation.snapshot().get('map_binding'))))
+        resumed_count=len(progress['completed']) if progress else None,
+        registration_map_binding=copy.deepcopy(plan.get('registration_map_binding') or session.navigation.snapshot().get('map_binding'))))
