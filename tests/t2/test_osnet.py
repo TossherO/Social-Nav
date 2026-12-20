@@ -531,6 +531,7 @@ class LocalFollowRuntimeTests(unittest.TestCase):
         self.assertGreater(self.states[-1]['visual_stamp_ns'],accepted)
         self.assertGreater(self.control.request['goal_revision'],fixed['goal_revision'])
         self.assertNotIn('allow_follow_goal_adjustment',self.control.request)
+        self.assertEqual(len(self.control.request['goal']), 2)
 
     def test_track_generation_cannot_change_without_another_visual_lock(self):
         self.feed(10.1)
@@ -572,6 +573,15 @@ class LocalFollowRuntimeTests(unittest.TestCase):
         self.assertEqual(self.control.follow.reid_last_evidence['position_xy_m'], [4., 2.])
         self.assertEqual(self.control.follow.last_evidence['position_xy_m'], [4.5, 2.])
 
+    def test_loss_faces_latest_measured_person_not_older_rgb(self):
+        self.feed(10.1)
+        self.feed(10.2)
+        self.feed(10.3, submit=False, position=[4., 2.2])
+        x, y = self.control.request['goal']
+        self.feed(10.4, submit=False, missing=True)
+        np.testing.assert_allclose(self.control.request['goal'],
+                                   [x, y, np.arctan2(2.2 - y, 4. - x)], atol=1e-6)
+
     def test_camera_only_and_total_loss_keep_last_standoff_request(self):
         self.feed(10.1, associated=True)
         self.feed(10.2, associated=True)
@@ -586,13 +596,102 @@ class LocalFollowRuntimeTests(unittest.TestCase):
         self.assertEqual(self.states[-1]['phase'],'approaching_last_goal')
         for check in ('request_id','goal_revision','goal','allow_follow_goal_adjustment'):
             self.assertEqual(fixed[check],self.control.request[check])
-        self.assertEqual(self.control.request['goal'],issued['goal'])
+        self.assertEqual(self.control.request['goal'], [*issued['goal'], 0.])
         self.assertFalse(self.pauses)
         self.assertGreater(self.control.request['valid_until_s'],issued['valid_until_s'])
         self.feed(10.8, associated=True, position=[4.7,2.])
         self.feed(11., associated=True, position=[4.9,2.])
         self.assertEqual(self.states[-1]['phase'],'tracking_3d')
         self.assertEqual(self.control.request['request_id'],issued['request_id'])
+
+    def test_short_prediction_gap_does_not_count_as_measured_still_time(self):
+        from runtime.follow import target_motion
+        key=('person',)
+        rows=[dict(people_stamp_s=10+i*.1,map_identity='map',tracks={key:(1,'observed')},
+                   observations={key:([2.,3.],[0.,0.])}) for i in range(19)]
+        def measure():
+            return target_motion(rows,key,1,10.,rows[-1]['people_stamp_s'],.5)
+        rows[8].update(tracks={key:(1,'predicted')},observations={})
+        self.assertAlmostEqual(measure()['stationary_s'],1.6)
+        self.assertTrue(measure()['stopped'])
+        rows[8]['tracks'][key]=(2,'predicted')
+        self.assertFalse(measure()['stopped'])
+        rows[-1]['tracks'][key]=(1,'predicted')
+        self.assertIsNone(measure())
+
+    def test_motion_requires_continuous_measurements_and_recent_identity(self):
+        for i in range(20):
+            self.feed(10.1+i*.1,associated=True,submit=i<3,velocity=[0.,0.,0.])
+        motion=self.states[-1]['target_motion']
+        self.assertTrue(motion['stopped'])
+        self.assertGreaterEqual(motion['follow_goal_distance_m'],0.)
+        self.assertGreaterEqual(motion['stationary_s'],1.5)
+        self.assertGreater(motion['stamp_s']-motion['visual_stamp_s'],1.)
+        self.feed(12.1,associated=True,submit=False,position=[4.35,2.],velocity=[0.,0.,0.])
+        self.assertFalse(self.states[-1]['target_motion']['stopped'])
+        for i in range(1,16):
+            self.feed(12.1+i*.1,associated=True,submit=False,position=[4.35,2.])
+        self.assertNotIn('target_motion',self.states[-1])
+        self.feed(13.7,associated=True,submit=False,predicted=True)
+        self.assertNotIn('target_motion',self.states[-1])
+
+    def test_search_pose_waits_for_total_loss_then_retires_on_reacquisition(self):
+        self.feed(10.1, associated=True)
+        self.feed(10.2, associated=True)
+        runner=self.control.follow
+        hint=dict(mode='mapped',frame_id='map',map_snapshot_id='floor',goal=[5.,3.,1.])
+        runner.set_search_pose(hint)
+        self.feed(10.4, associated=True)
+        self.assertEqual(self.states[-1]['search_pose']['state'],'standby')
+        self.assertEqual(self.control.request['mode'],'local')
+        self.feed(10.5, missing=True, associated=True)
+        self.assertEqual(self.states[-1]['phase'],'holding_visual_goal')
+        old=self.control.request
+        self.feed(10.6, lost=True, missing=True, associated=True)
+        active=self.control.request
+        self.assertEqual(active['goal'],hint['goal'])
+        self.assertTrue(active['manual_follow_search'])
+        self.assertEqual(active['request_id'],old['request_id'])
+        self.assertGreater(active['goal_revision'],old['goal_revision'])
+        self.assertFalse(active['allow_follow_goal_adjustment'])
+        self.assertEqual(runner.request['goal'],old['goal'])
+        self.feed(10.7, lost=True, missing=True, associated=True)
+        self.assertEqual(self.control.request['goal_revision'],active['goal_revision'])
+        self.feed(10.8, associated=True)
+        self.feed(11., associated=True)
+        self.assertEqual(self.states[-1]['phase'],'tracking_3d')
+        self.assertEqual(self.control.request['mode'],'local')
+        self.assertGreater(self.control.request['goal_revision'],active['goal_revision'])
+        self.assertIsNone(runner.search_pose)
+
+    def test_search_after_loss_replace_cancel_and_reselect(self):
+        self.feed(10.1, associated=True)
+        self.feed(10.2, associated=True)
+        runner=self.control.follow
+        hint=dict(mode='mapped',frame_id='map',map_snapshot_id='floor',goal=[5.,3.,1.])
+        runner.set_search_pose(hint)
+        runner.set_search_pose(None)
+        def lost(stamp):
+            self.feed(stamp,lost=True,missing=True,associated=True)
+        lost(10.3)
+        self.assertEqual(self.states[-1]['phase'],'approaching_last_goal')
+        runner.set_search_pose(hint)
+        lost(10.4)
+        first=self.control.request
+        runner.set_search_pose(dict(hint,goal=[6.,4.,0.]))
+        lost(10.5)
+        self.assertGreater(self.control.request['goal_revision'],first['goal_revision'])
+        self.assertEqual(self.control.request['goal'],[6.,4.,0.])
+        runner.set_search_pose(None)
+        lost(10.6)
+        lost(10.7)
+        self.assertIsNone(self.control.request)
+        self.assertEqual(self.states[-1]['reason'],'follow_search_cancelled')
+        runner.set_search_pose(hint)
+        lost(10.8)
+        self.assertEqual(self.control.request['goal'],hint['goal'])
+        runner.clear()
+        self.assertEqual(runner.search_status()['state'],'empty')
 
     def test_last_goal_lease_requires_fresh_navigation_geometry(self):
         self.feed(10.1, associated=True)
@@ -613,9 +712,9 @@ class LocalFollowRuntimeTests(unittest.TestCase):
         first=previews[-1]
         self.feed(10.3, lost=True, missing=True, associated=True)
         self.assertIsNone(self.control.request)
-        self.assertEqual(previews[-1]['goal'],first['goal'])
+        self.assertEqual(previews[-1]['goal'], [*first['goal'], 0.])
         self.assertGreater(previews[-1]['goal_revision'],first['goal_revision'])
         self.assertFalse(previews[-1]['allow_follow_goal_adjustment'])
         self.feed(10.4, ambiguous=True, associated=True)
         self.assertFalse(self.pauses)
-        self.assertEqual(previews[-1]['goal'],first['goal'])
+        self.assertEqual(previews[-1]['goal'], [*first['goal'], 0.])

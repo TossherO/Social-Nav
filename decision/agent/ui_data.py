@@ -35,6 +35,8 @@ def goal_requirements(goal,names):
     lines=['要求：'+str(req.get('description') or req.get('goal_id') or '未提供'),
            '类型：'+kinds.get(kind,str(kind or '未提供'))]
     if target_name:lines.append('目标：'+str(target_name))
+    if req.get('person_source_goal_id'):
+        lines.append('复用观察阶段 '+req['person_source_goal_id']+' 保存的人物，重新确认后跟随')
     if req.get('follow_until_door'):
         lines.append('北门手柄接管，过门后结束跟随（follow_until_door）')
     if req.get('follow_passage'):
@@ -62,6 +64,8 @@ def goal_requirements(goal,names):
             value=[names.get(item,item) if isinstance(item,str) else ' 或 '.join(names.get(i,i) for i in item['any_of'])
                    for item in value]
         lines.append(label+'：'+('、'.join(map(str,value)) if isinstance(value,list) and key!='position' else str(value)))
+    if req.get('target_stopped'):
+        lines.append('被跟随者需停下（三维实测累计）')
     if req.get('nearby_stop'):
         lines.append('附近停车许可：'+req['nearby_stop']['instruction_quote'])
     monitored=(req.get('monitor') or {}).get('continuous_region_id')

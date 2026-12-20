@@ -1,10 +1,13 @@
 """Ordered navigation and follow stages using explicit simulated live feedback."""
 
 import copy
-from unittest.mock import Mock
+import tempfile
+from pathlib import Path
+from unittest.mock import Mock, patch
 
 from decision.agent.core.loop import AgentLoop
 from decision.agent.core.session import AgentSession
+from decision.agent.core.store import Store
 from decision.agent.tools.navigation import spatial_context
 
 from tests.fixtures.agent import follow_goal, navigate, point_goal, reply
@@ -71,7 +74,8 @@ class CompositionTests(CompositionCase):
         self.nav.save_follow_reference = Mock(return_value=True)
         self.nav.start_follow = Mock(wraps=self.nav.start_follow)
         self.session.call('record_task', goals=[dict(goal_id='remember', stage='observation',
-            description='停稳并记住红衣人物'), point_goal('elevator'), follow_goal('person')])
+            description='停稳并记住红衣人物'), point_goal('elevator'),
+            dict(follow_goal('person'), person_source_goal_id='remember')])
         self.nav.state['idle_stop_observation'] = True
         self.nav.tick()
         observation = candidate_observation(self.nav.state['stamp_s'])
@@ -79,16 +83,36 @@ class CompositionTests(CompositionCase):
         self.nav.observe = lambda: observation if self.nav.want_follow_candidates else None
         self.assertEqual(self.session.call('observe_scene', with_follow_candidates=True)['status'], 'available')
         observation_id = observation.record['observation_id']
+        self.assertIn('saved_follow_reference', self.session.prompt()['current_state']['completion_evidence']['missing'])
         selected = self.session.call('select_follow_target', _context=self.session.context(), goal_id='remember',
             observation_id=observation_id, candidate_id=0, target_description='红衣人物')
         self.assertEqual(selected['status'], 'selected', selected)
         self.assertTrue(selected['reusable'])
         self.assertFalse(self.nav.want_follow_candidates)
         self.nav.start_follow.assert_not_called()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'session.sqlite'
+            db = Store(path)
+            self.store.db.backup(db.db)
+            db.close()
+            state = self.session.state
+            ids = [selected['reference_id']]
+            restored = Store.floor_references(path, state['task_id'], state['revision'], ids)
+            self.assertEqual(restored[ids[0]][0], self.session.saved_follow_references[ids[0]])
+            self.assertTrue(restored[ids[0]][1].startswith(b'\x89PNG'))
+            with self.assertRaises(ValueError):
+                Store.floor_references(path, state['task_id'], state['revision']+1, ids)
+            with self.assertRaises(ValueError):
+                Store.floor_references(path, state['task_id'], state['revision'], ['unconfirmed'])
         result = self.session.call('check_goal', _context=self.session.context(), goal_id='remember',
             observation_id=observation_id, semantic_result='satisfied', evidence='已保存红衣人物外观参考')
         self.assertEqual(result['status'], 'completed', result)
         self.assertEqual(self.finish_navigation('elevator')['status'], 'completed')
+        from decision.agent.core.recovery import reset_stage
+        reset_stage(self.session, 'test_recovery_before_follow')
+        self.assertIn(selected['reference_id'], self.session.saved_follow_references)
+        wrong = self.session.start_local_task('person', 'follow', reference_id='another-person')
+        self.assertEqual(wrong['reason'], 'original_observation_reference_required')
         result = self.session.call('start_local_task', goal_id='person', task_type='follow',
                                    reference_id=selected['reference_id'])
         self.assertEqual(result['status'], 'accepted', result)
@@ -122,6 +146,96 @@ class CompositionTests(CompositionCase):
         result=self.session.call('start_local_task',goal_id='person',task_type='follow',reference_id=ref)
         self.assertEqual(result['reason'],'agent_confirmed_follow_reference_required')
         self.assertIsNone(self.session.skill.record['handle'])
+
+    def test_region_only_follow_stops_before_review_without_visible_person(self):
+        self.session.catalog.value['frame_id'] = 'map'
+        first = candidate_observation(10., mapped=True)
+        self.nav.state.update(origin_frame_id='map', map_binding=first.record['map_binding'])
+        self.session.skill.context = spatial_context(self.nav.state)
+        goal = dict(follow_goal('person'), robot_inside_region_id='lobby_area')
+        self.session.call('record_task', goals=[goal])
+        self.nav.observe = lambda: first
+        self.session.call('observe_scene')
+        selected = self.session.call('select_follow_target', _context=self.session.context(), goal_id='person',
+            observation_id=first.record['observation_id'], candidate_id=0, target_description='红衣')
+        self.session.start_local_task('person', 'follow', '红衣', reference_id=selected['reference_id'])
+        self.session.tick()
+        self.nav.finish_follow = Mock(wraps=self.nav.finish_follow)
+        self.session.observation = None
+        self.nav.state['follow_status']['status'] = 'searching'
+        self.nav.state['origin_pose'] = [7., 4., 0.]
+        stale = self.nav.snapshot()
+        stale['origin_stamp_s'] -= 1.
+        with patch.object(self.nav, 'snapshot', return_value=stale):
+            self.session.tick()
+        self.nav.finish_follow.assert_not_called()
+        self.session.tick()
+        self.nav.finish_follow.assert_called_once()
+        self.assertEqual(self.session.skill.record['status'], 'holding')
+        self.nav.state.update(status='stopped', stopped=True, stop_observation=True)
+        self.session.tick()
+        self.assertEqual(self.session.skill.record['status'], 'held')
+        self.assertEqual(self.session.task_goals.goals[0]['status'], 'pending')
+        facts = self.session.prompt()['current_state']['completion_evidence']
+        self.assertEqual(facts['missing'], [])
+        context = self.session.context()
+        self.nav.state['origin_pose'] = [4., 4., 0.]
+        result = self.session.call('complete_subtask', _context=context, goal_id='person', evidence='入区')
+        self.assertIn('completion_region_outside', result['missing'])
+        self.nav.state['origin_pose'] = [7., 4., 0.]
+        self.session.prompt()
+        self.session.call('complete_subtask', _context=self.session.context(), goal_id='person', evidence='入区且停稳')
+        self.assertEqual(self.session.state['status'], 'succeeded')
+        self.nav.finish_follow.assert_called_once()
+
+    def test_measured_person_stop_requires_region_and_survives_loss_of_visual_contact(self):
+        self.session.catalog.value['frame_id']='map'
+        first=candidate_observation(10.,mapped=True)
+        self.nav.state.update(origin_frame_id='map',map_binding=first.record['map_binding'],origin_pose=[4.,4.,0.])
+        self.session.skill.context=spatial_context(self.nav.state)
+        self.session.call('record_task',goals=[dict(goal_id='person',stage='follow',description='入区后等人停下',
+            conditions=dict(robot_inside_region_id='lobby_area',target_stopped=True))])
+        self.nav.observe=lambda:first
+        self.session.call('observe_scene')
+        selected=self.session.call('select_follow_target',_context=self.session.context(),goal_id='person',
+            observation_id=first.record['observation_id'],candidate_id=0,target_description='红衣')
+        self.session.start_local_task('person','follow','红衣',reference_id=selected['reference_id'])
+        self.session.tick()
+        self.session.observation=None
+        follow=self.nav.state['follow_status']
+        follow['phase']='tracking_3d'
+        self.nav.finish_follow=Mock(wraps=self.nav.finish_follow)
+        def check(**changes):
+            motion=dict(target_identity=follow['target_identity'],target_generation=7,
+                        stamp_s=self.nav.state['stamp_s'],stopped=True,stationary_s=1.7,follow_goal_distance_m=.5,
+                        person_distance_m=1.8,follow_distance_m=1.5)
+            follow['target_motion']=dict(motion,**changes)
+            self.session.tick()
+        check()
+        self.nav.state['origin_pose']=[7.,4.,0.]
+        check(follow_goal_distance_m=4.78)
+        check(follow_goal_distance_m=.7,adjusted_goal_distance_m=.1,goal_adjustment_m=.7,person_distance_m=2.3)
+        check(goal_adjustment_m=.7)
+        check(adjusted_goal_distance_m=.6)
+        check(follow_goal_distance_m=None)
+        check(stopped=False)
+        check(target_generation=8)
+        check(stamp_s=0.)
+        follow['phase']='approaching_last_goal'
+        check()
+        self.nav.finish_follow.assert_not_called()
+        follow['phase']='tracking_3d'
+        check(follow_goal_distance_m=.7,adjusted_goal_distance_m=.1,goal_adjustment_m=.7,person_distance_m=2.1)
+        self.nav.finish_follow.assert_called_once()
+        self.assertEqual(self.session.skill.record['status'],'holding')
+        self.nav.state.update(status='stopped',stopped=True,stop_observation=True)
+        self.session.tick()
+        facts=self.session.prompt()['current_state']['completion_evidence']
+        self.assertEqual(facts['missing'],[])
+        self.assertEqual(facts['target_motion']['stationary_s'],1.7)
+        self.assertIsNone(facts['observed_follow_target'])
+        self.session.call('complete_subtask',_context=self.session.context(),goal_id='person',evidence='入区且双方已停')
+        self.assertEqual(self.session.state['status'],'succeeded')
 
     def test_follow_region_review_waits_for_new_observation_and_rechecks_completion(self):
         self.session.catalog.value['frame_id']='map'

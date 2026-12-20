@@ -26,6 +26,19 @@ def feedback_valid(feedback,scene,now,clock,max_age):
     except (ValueError,TypeError):return False
 
 
+def fixed_follow_stop(request):
+    # Mapped passage waiting points also disable adjustment. Keep their precise stop.
+    return ((request.get('mode') == 'local' or request.get('manual_follow_search') is True)
+            and request.get('completion_policy') == 'continuous'
+            and request.get('allow_follow_goal_adjustment') is False and request.get('goal_behavior') == 'stop')
+
+
+def goal_tolerances(request, settings):
+    if fixed_follow_stop(request):
+        return settings['lost_follow_position_tolerance_m'], settings['lost_follow_yaw_tolerance_rad']
+    return settings['goal_position_tolerance_m'], settings['goal_yaw_tolerance_rad']
+
+
 def goal_feedback(request,scene,feedback,settings,*,now,clock_domain,active,geometry=None,asset=None,planning=None):
     result=dict(status='unavailable',task_id=request['task_id'],goal_revision=request['goal_revision'],
         request_binding=fingerprint(request),task_completed=False,source=(feedback or {}).get('source'),executable=False)
@@ -39,8 +52,9 @@ def goal_feedback(request,scene,feedback,settings,*,now,clock_domain,active,geom
     pose=np.asarray(feedback['pose']);velocity=feedback['velocity']
     position_error=float(np.linalg.norm(goal[:2]-pose[:2]))
     yaw_error=None if len(goal)==2 else float(abs(wrap(goal[2]-pose[2])))
-    reached=position_error<=settings['goal_position_tolerance_m']
-    aligned=yaw_error is None or yaw_error<=settings['goal_yaw_tolerance_rad']
+    position_limit, yaw_limit = goal_tolerances(request, settings)
+    reached=position_error<=position_limit
+    aligned=yaw_error is None or yaw_error<=yaw_limit
     stopped=abs(velocity[0])<=settings['stopped_linear_mps'] and abs(velocity[1])<=settings['stopped_angular_rps']
     complete=bool(reached and aligned and (stopped or request.get('goal_behavior','pass_through')!='stop'))
     if complete:

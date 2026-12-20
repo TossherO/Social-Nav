@@ -2,13 +2,13 @@
 from collections import deque
 import copy
 import json
+import math
 import threading
 import time
 
 
 def agent_mapped_pose(scene, row, geometry, now, max_association_age_s, clock_domain):
     """Bind a fresh localization measurement to the current scene's map association."""
-    import math
     import numpy as np
     from perception.mapping_localization.context import pose_matrix
 
@@ -156,7 +156,6 @@ def manual_preview_path(reference, request):
     path=result.get('path')
     if not isinstance(path,list) or not 2<=len(path)<=1024:return None
     try:
-        import math
         points=[[float(p[0]),float(p[1])] for p in path]
         if not all(math.isfinite(x) and math.isfinite(y) for x,y in points):return None
         return points
@@ -187,6 +186,7 @@ class ControlLoop:
         self.cancelled_request=None
         self.follow_pending=None;self.follow=None
         self.follow_target=None
+        self.last_follow_pair=None
         self.manual_follow=False
         self.follow_decision=follow_decision
         self.follow_passage=None
@@ -431,6 +431,11 @@ class ControlLoop:
                                     reference=value['intent']['reference'],crop=value['reference_crop'],
                                     reid_activation=activation)
                             self.commands.agent_state.publish_follow(dict(status='starting',handle=value['handle'],reason=None))
+                        elif kind=='follow_search_pose':
+                            handle=self.follow.handle
+                            if handle and handle['call_id']==value['call_id'] and self.commands.follow_owner_valid(handle):
+                                self.follow.set_search_pose(value['pose'])
+                                self.record('reference',dict(event=kind,**value))
                         elif kind=='follow_takeover':
                             self._begin_follow_passage(value)
                         elif kind=='follow_resume':
@@ -642,6 +647,15 @@ class ControlLoop:
                         ready_mono=time.monotonic()
                         reference_request=None if available_reference is None else available_reference['result']['request']
                     direct_goal=self.direct_goal_evidence is not None and self.commands.owns_direct_goal(control_request)
+                    if follow_key is not None and control_request is not None and self.last_follow_pair:
+                        from navigation.planning.continuity import follow_lease_extended
+                        key, previous = self.last_follow_pair
+                        # Send verified support before DWA only when the previous lease
+                        # may run out within the next control cycle. Never refresh a packet.
+                        if (key == follow_key and not (environment_fault or route_fault) and
+                                follow_lease_extended(previous, control_request) and
+                                now < previous['valid_until_s'] <= now + period):
+                            self.commands.follow_goal(self.follow.handle, control_request)
                     if tracing:control_cpu=time.thread_time();control_begin=time.monotonic()
                     with self.metrics.span('dwa_control'):
                         packet=self.controller.step(control_request,self.scene,list(self.rows),control_reference,
@@ -661,6 +675,7 @@ class ControlLoop:
                             control_reference=None
                             packet=self.controller.step(None,self.scene,list(self.rows),None,now=now,
                                 clock_domain=self.clock_domain,dt=dt,reason='follow_owner_lost_before_handover')
+                    self.last_follow_pair=(follow_key,control_request) if paired and not packet['reason'] else None
                     route_evidence=None
                     if route_progress is not None and route_fault is None:
                         diagnostic=packet.get('recorded_goal_diagnostic') or {}
@@ -1042,6 +1057,8 @@ class ControlLoop:
                     return
                 raise ValueError('follow_owner_arming_or_agent_heartbeat_lost')
             if worker is None:raise ValueError('follow_t2_worker_unavailable')
+            if self.follow.search_started and self.follow.reid_motion_paused:
+                self._hold_follow_motion(handle)
             mapped=None
             if passage is not None and passage.phase!='completed':
                 mapped=self._follow_passage_mapped(now)
@@ -1114,7 +1131,7 @@ class ControlLoop:
                           previous_conflict is None and self.follow.reid_track_conflict is not None):
                 worker.interrupt_reid()
             if (passage is not None and passage.guard_active and action is not None and
-                    action.get('phase')=='approaching_last_goal'):
+                    action.get('phase') in ('approaching_last_goal','manual_search')):
                 action=dict(operation='wait',reason='follow_passage_waiting')
             if action is not None and action['operation']=='plan':
                 self.follow_pending=None
@@ -1144,6 +1161,7 @@ class ControlLoop:
                             target_generation=action.get('target_generation'),reason=action.get('reason'))
                 if local:
                     status['visual_stamp_ns']=self.follow.reid_last_evidence['rgb_stamp_ns']
+                    status['search_pose']=self.follow.search_status()
                 else:
                     reference=self.follow.reference
                     status['vlm_confirmation']=dict(call_id=handle['call_id'],
@@ -1152,6 +1170,14 @@ class ControlLoop:
                         **{key:reference[key] for key in ('scene_binding','rgb_stamp_ns',
                                                         'rgb_pixel_sha256','t2_request_binding')})
                 status['phase']=action.get('phase')
+                if action.get('target_motion') is not None:
+                    motion=status['target_motion']=action['target_motion']
+                    if motion['stopped'] and passage is None and getattr(self.reference,'current',None) is not None:
+                        endpoint=self.reference.adjusted_follow_endpoint(request,target,self.scene,self.asset,now)
+                        if endpoint is not None:
+                            pose=self.follow.geometry.pose(self.scene.record['localization']['world_from_lidar'])
+                            motion['adjusted_goal_distance_m']=math.dist(pose[:2],endpoint)
+                            motion['goal_adjustment_m']=math.dist(request['goal'][:2],endpoint)
                 if passage is not None:status['passage']=passage.status(now)
                 self.commands.agent_state.publish_follow(status)
                 if not local and outcome is not None:
@@ -1162,6 +1188,10 @@ class ControlLoop:
                 self._hold_follow_motion(handle)
             status='starting' if pending is not None else 'searching'
             report=dict(status=status,handle=handle,reason=search_reason,last_evidence=self.follow_context()['last'])
+            if local and self.follow.request is not None:
+                report['search_pose']=self.follow.search_status()
+                if report['search_pose']['state']=='active':
+                    report['search_pose']['state']='paused'
             if passage is not None:report['passage']=passage.status(now)
             self.commands.agent_state.publish_follow(report)
         except (ValueError,KeyError,TypeError) as error:
@@ -1186,7 +1216,6 @@ class ControlLoop:
 
     def _publish_follow_preview(self,handle,request):
         import numpy as np
-        import math
         inputs=self._follow_inputs(self.scene)
         scene=self.scene.record
         target=request['goal']

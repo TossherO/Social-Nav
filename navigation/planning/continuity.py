@@ -43,6 +43,17 @@ def _work_grid_transform(request,scene,geometry,asset,goal,config):
     return transform
 
 
+def follow_lease_extended(previous, current):
+    """Only a later deadline on the exact same continuous follow request."""
+    if not previous or not current or previous.get('completion_policy') != 'continuous':
+        return False
+    old, new = previous.get('valid_until_s'), current.get('valid_until_s')
+    return (previous['task_id'].startswith('follow:') and
+            type(old) in (int, float) and type(new) in (int, float) and
+            np.isfinite(old) and np.isfinite(new) and new > old and
+            fingerprint(dict(previous, valid_until_s=new)) == fingerprint(current))
+
+
 def goal_binding(request):
     value={k:request.get(k) for k in ('task_id','goal_revision','goal','mode','frame_id',
         'map_snapshot_id','target_reference','motion_intent','algorithm')}
@@ -55,6 +66,8 @@ def goal_binding(request):
         if field in request:value[field]=request[field]
     if 'allow_follow_goal_adjustment' in request:
         value['allow_follow_goal_adjustment']=request['allow_follow_goal_adjustment']
+    if 'manual_follow_search' in request:
+        value['manual_follow_search']=request['manual_follow_search']
     if 'follow_last_evidence_binding' in request:
         value['follow_last_evidence_binding']=request['follow_last_evidence_binding']
     for field in ('route_waypoints','route_checkpoint_indices','route_context','route_after_stamp_s'):

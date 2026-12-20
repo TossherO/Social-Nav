@@ -9,7 +9,7 @@ import numpy as np
 
 from decision.agent.core.assisted_passage import operator_status
 from decision.agent.core.model import Model
-from decision.agent.core.session import AgentSession
+from decision.agent.core.session import AgentSession, can_plan_follow_passage
 from decision.agent.core.store import Budget
 from decision.agent.core.tasks import TaskGoals
 from decision.agent.passage_site import NORTH_DOOR_ID, NORTH_DOOR_LOCALIZATION_MAP_ID, RIDGE_ID
@@ -47,6 +47,16 @@ class IndoorGoalTests(AgentCase):
         self.assertEqual(selected['pose'],[5,4,.71])
         self.assertEqual(selected['orientation_source'],'autonomous')
         self.assertNotIn('required_yaw',selected['requirement'])
+
+    def test_plan_future_floor_follow_without_enabling_current_floor_passage(self):
+        source = Catalog(dict(self.catalog.value, floor_id='floor2'))
+        catalogs = {'floor2':source, 'floor1':stitched_catalog(self.catalog)}
+        self.nav.scope = 'live'
+        self.nav.value = dict(local_skills=dict(follow_passage_capable=True))
+        self.assertFalse(can_plan_follow_passage(self.nav, {'floor2':source}))
+        self.assertTrue(can_plan_follow_passage(self.nav, catalogs))
+        self.nav.value['local_skills']['follow_passage_capable'] = False
+        self.assertFalse(can_plan_follow_passage(self.nav, catalogs))
 
     def test_follow_passage_requires_supported_map_mode_and_explicit_continuation(self):
         catalog = stitched_catalog(self.catalog)

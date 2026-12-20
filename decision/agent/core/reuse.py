@@ -180,6 +180,10 @@ def import_registered_task(session, plan, assets, source_path):
     session.state['clarifications']=copy.deepcopy(plan['clarifications'])
     progress=plan.get('progress')
     if progress:
+        count = len(progress['completed'])
+        past = {req['goal_id'] for req in plan['goals'][:count]}
+        if any(req.get('person_source_goal_id') in past for req in plan['goals'][count:]):
+            raise ValueError('历史进度不能恢复人物外观，请从保存人物的观察阶段重新安排任务')
         session.state['initial_floor']=plan['initial_floor']
         session.task_goals.catalog=session.task_goals.floor_catalogs[plan['initial_floor']]
     result=session.record_task(copy.deepcopy(plan['goals']), enter=not progress)

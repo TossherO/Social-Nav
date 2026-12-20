@@ -114,10 +114,10 @@ def normalize_registration(goal):
     if not navigation:result['stage_type']=stage
     for key in ('position','checkpoints'):
         if key in target:result[key]=copy.deepcopy(target[key])
-    for key in ('floor_id','to_floor','exit_side','follow_passage','follow_until_door','table_id','monitor','execution_notes'):
+    for key in ('floor_id','to_floor','exit_side','follow_passage','follow_until_door','person_source_goal_id','table_id','monitor','execution_notes'):
         if key in goal:result[key]=copy.deepcopy(goal[key])
     conditions=goal.get('conditions',{})
-    for key in ('initial_yaw','required_yaw','facing','max_distance_m','nearby_stop','robot_inside_region_id','wait_after'):
+    for key in ('initial_yaw','required_yaw','facing','max_distance_m','nearby_stop','robot_inside_region_id','target_stopped','wait_after'):
         if key in conditions:result[key]=copy.deepcopy(conditions[key])
     for item in conditions.get('visual',[]):
         key='semantic_conditions' if item['priority']=='required' else 'visual_preferences'
@@ -159,8 +159,10 @@ class TaskGoals:
                 tools=['record_elevator_observation','restart_map_localization']
             elif stage=='observation':
                 tools=['observe_scene']
+                if any(g['requirement'].get('person_source_goal_id') == req['goal_id'] for g in self.goals):
+                    tools.append('select_follow_target')
             elif stage=='follow':
-                tools=['select_follow_target','start_local_task']
+                tools=['start_local_task'] if req.get('person_source_goal_id') else ['select_follow_target','start_local_task']
             elif stage=='assisted_passage':
                 tools=[]
             else:
@@ -208,6 +210,10 @@ class TaskGoals:
         for index,goal in enumerate(normalized):
             try:
                 active_floor=self._validate_requirement(goal,active_floor,ids)
+                if 'person_source_goal_id' in goal and (goal.get('stage_type') != 'follow' or not any(
+                        g['goal_id'] == goal['person_source_goal_id'] and g.get('stage_type') == 'observation'
+                        for g in normalized[:index])):
+                    raise ValueError('person_source_goal_id 必须引用此前保存人物的 observation 阶段')
                 if 'wait_after' in goal and not user_quoted(goal['wait_after'],user_messages):
                     raise ValueError('wait_after must quote an explicit wait instruction from the user')
                 if 'nearby_stop' in goal and not user_quoted(goal['nearby_stop']['instruction_quote'],user_messages):
@@ -276,7 +282,7 @@ class TaskGoals:
             if (req.get('stage_type') != 'follow' or not user_quoted(quote, user_messages)
                     or not re.search(r'跟[^。；]*北门|follow.*north (?:door|gate)', quote, re.I)
                     or any(key in req for key in ('follow_passage','wait_after','semantic_conditions',
-                                                  'robot_inside_region_id','visual_preferences','monitor'))
+                                                  'robot_inside_region_id','target_stopped','visual_preferences','monitor'))
                     or index+1 >= len(registered) or not registered[index+1].get('assisted_passage_for')
                     or registered[index+1]['requirement']['target_id'] != NORTH_DOOR_ID):
                 raise ValueError('follow_until_door 仅限跟随到北门即结束，下一项须为北门人工通行，不能附加其他结束条件')
@@ -411,6 +417,8 @@ class TaskGoals:
         if goal['kind']!='skill' and 'to_floor' in goal:
             raise ValueError('Only an elevator stage may name a destination floor')
         completion_floor = goal.get('to_floor', floor)
+        if 'target_stopped' in goal and goal.get('stage_type')!='follow':
+            raise ValueError('target_stopped requires a follow stage')
         region_id = goal.get('robot_inside_region_id')
         if region_id is not None and region_id not in self.floor_catalogs[completion_floor].regions:
             raise ValueError(f'Completion region {region_id!r} does not exist on floor {completion_floor!r}')

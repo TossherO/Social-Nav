@@ -16,7 +16,10 @@
 • 如果指令要求“经过 A 或 B 到 C”，登记为一个 sequence，checkpoints 为 [{"any_of":["A 的正式 ID","B 的正式 ID"]},"C 的正式 ID"]。这表示中间任选其一，执行时才决定走哪里。只有用户明确允许选择时才登记选项。
 • follow 跟随指定人物，seating 停靠桌边，observation 在当前位置停稳后观察。要先到某处并观察时，登记导航及相应视觉要求。跟随描述写清最初如何认人、何时结束。“此时背对相机”等初始特征只用于选人。
 • 用户明确要求经过路口1护线槽并继续跟随同一人时，查看 runtime_current_state 的 follow_passage_available。为 true 时登记一个 follow，另填 follow_passage={"target_id":"a-06","instruction_quote":"用户原话中包括通行及继续跟随的条款"}。明确指定护线槽对侧时，在 follow_passage 内另填 exit_side。该阶段依次执行跟随、手柄通行和自动续跟。若当前功能不可用，说明无法自动续跟，请用户确认如何继续。
-• 用户要求先记住人物，完成其他阶段后再跟随时，按原顺序登记 observation、其他阶段和 follow。保存人物的 observation 要写清人物外观与保存要求。后续 follow 写清要用此前保存的哪位人物。
+• “跟随到中转等候区，轮椅进入后结束”只填 conditions.robot_inside_region_id。若要求“进入中转等候区后，被跟随者停下时结束”，同一个 follow 必须同时填 conditions.robot_inside_region_id 和 conditions.target_stopped=true。停下由三维轨迹判断，不要写入 visual，不需要周期看图或设置 continuous_region_id。轮椅停稳和行人停下是两个不同条件。仅要求行人入区时，不能用轮椅入区代替。
+• 若还要求看见目标举手等动作，只把这些视觉动作登记到 conditions.visual，并按下文配置入区后持续观察。仅要求行人停下时不要附加举手或朝向要求。
+• 用户要求先记住人物，完成其他阶段后再跟随时，单独登记 observation，描述何时选人、保存外观，不能提前跟随。每个复用该人物的 follow 都填 person_source_goal_id，引用同一个 observation 的 goal_id，乘梯后也一样。跟随到北门的阶段可同时填 follow_until_door。下坡后再跟随时，先把坡道和坡底平地的等候点或区域登记为一个 sequence，再登记 follow。需要手动过路口1后续跟到指定区域时，在同一个 follow 中填写 follow_passage 和 conditions.robot_inside_region_id。各楼层的标注 ID 可能重复，按该阶段所在楼层查找。缺少指定地点时先澄清。
+• 标注点 pose 的第三个值是可选参考朝向，默认不约束到达。用户要求按标注方向停靠时，读取对应楼层的目标点或 sequence 终点的 pose[2]，填入 conditions.required_yaw。没有标注朝向时先澄清。途经点不要求停车对准。
 • 桌边停靠登记为 seating，保留用户对目标桌、停靠方向和避让的要求。目标桌有正式 place_id 时可填写 table_id。未标注的桌只用描述指定。省略 target，面向桌子等要求可写入视觉条件。用户另有明确的前往要求时，按原顺序登记相应的导航阶段。
 • 跨楼层任务按顺序登记用户提出的乘梯前要求、elevator 和目标楼层后续任务。各段写 floor_id，乘梯另写 to_floor。live 按 cross_floor.supported_elevator_transitions 核对方向，系统会安排到来源楼层等候区的必要导航。用户明确要求先到等候区或在区内指定位置停靠时，保留该要求。manual 仍登记到来源楼层等候区，再登记乘梯。
 

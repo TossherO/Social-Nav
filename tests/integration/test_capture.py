@@ -19,6 +19,14 @@ spec.loader.exec_module(capture)
 
 
 class CaptureShortcutsTests(unittest.TestCase):
+    def test_record_rgb_sampling_uses_message_time_without_catching_up_after_gap(self):
+        sampler = capture.RgbSampler(10)
+        frames = [round(i * 1e9 / 30) + (i % 2) * 100_000 for i in range(300)]
+        self.assertEqual(sum(sampler.accept(stamp) for stamp in frames), 100)
+        self.assertTrue(sampler.accept(15_000_000_000))
+        self.assertFalse(sampler.accept(15_020_000_000))
+        self.assertTrue(sampler.accept(1))
+
     def test_parent_loss_requests_orderly_stop(self):
         capture.STOP.clear()
         try:

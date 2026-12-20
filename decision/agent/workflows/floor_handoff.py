@@ -177,7 +177,7 @@ def load_standard_start(target,floor):
     if map_id in [standard['map_id'], *standard.get('same_frame_map_ids', [])]:
         pose=standard.get('pose_rpy_xyz')
         reference_digest=None
-    elif transferred and map_id==transferred.get('map_id'):
+    elif transferred and map_id in [transferred['map_id'], *transferred.get('same_frame_map_ids', [])]:
         pose=transferred.get('pose_rpy_xyz')
         reference_digest=transferred.get('reference_observation_sha256')
         if not isinstance(reference_digest,str) or len(reference_digest)!=64:
@@ -557,12 +557,20 @@ class FloorHandoff:
             enabled=self.session.navigation.value.get('local_skills') or {}
             if enabled.get('follow') is True:args.extend(['--agent-follow-candidates',*self.follow_options])
             if enabled.get('seating') is True:args.append('--agent-seating')
+            env = os.environ.copy()
+            env.pop('SOCIAL_NAV_FOLLOW_HANDOFF', None)
+            reference_ids = list(self.session.saved_follow_references) if self.execute else []
+            if reference_ids:
+                env['SOCIAL_NAV_FOLLOW_HANDOFF'] = json.dumps(dict(
+                    token=self.run_dir.name, path=str(self.session.store.path),
+                    task_id=self.session.state['task_id'], revision=self.session.state['revision'],
+                    reference_ids=reference_ids))
             try:
                 self.log=self.log_path.open('x')
                 self.process=subprocess.Popen(['bash','-c',
                     'source perception/scripts/ros1_env.sh && source navigation/commissioning/performance.env && exec taskset -c "$SOCIAL_NAV_COMMISSIONING_CPU_LIST" "$@" --environment-window-m "$SOCIAL_NAV_COMMISSIONING_WINDOW_M" --roll-gravity-deg "$SOCIAL_NAV_COMMISSIONING_ROLL_GRAVITY_DEG"',
                     'floor-observer','env','ROS_MASTER_URI='+self.ros_master_uri,*args],
-                    cwd=ROOT,stdout=self.log,stderr=subprocess.STDOUT,start_new_session=True)
+                    cwd=ROOT,stdout=self.log,stderr=subprocess.STDOUT,start_new_session=True,env=env)
             except OSError as error:
                 self.status='failed';self.error='destination_start_failed: '+type(error).__name__
                 return self.snapshot()

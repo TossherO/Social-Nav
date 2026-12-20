@@ -8,7 +8,7 @@ from perception.environment.context import fingerprint
 from perception.environment.scene import SceneInputs,assemble_scene
 from navigation.control.shadow import ClockWatch,load_config,observed_feedback
 from navigation.planning.inputs import goal_request
-from navigation.planning.continuity import goal_binding,context_binding
+from navigation.planning.continuity import goal_binding,context_binding,follow_lease_extended
 from .config import MAX_CHASSIS_AUTHORIZATION_S
 from .guard import LocalSafety
 
@@ -419,36 +419,39 @@ class ShadowSafety:
                     if self.commissioning_window is not None:self.commissioning_window.stop()
                 if reason:raise ValueError(reason)
             self._observe_pending_people(guard,now)
-            with self.lock:
-                if self.barrier:
-                    reason=self.barrier;self.barrier=None;raise ValueError(reason)
-                if self.emergency:raise ValueError('emergency_stop')
-                if self.manual:raise ValueError('manual_override')
-                if self.scene_fault:raise ValueError(self.scene_fault)
-                if self.active_goal is None:raise ValueError('no_active_goal')
-                if self.packet is None or mono-self.packet_received>self.settings['packet_timeout_s']:raise ValueError('proposal_timeout')
-                packet=self.packet
-                if packet['clock_domain']!=self.clock_domain or not 0<=now-packet['stamp_s']<=self.settings['packet_timeout_s']:
-                    raise ValueError('proposal_clock_or_age_invalid')
-                if packet['reason']:raise ValueError('controller_'+packet['reason'])
-                if fingerprint(packet['request'])!=fingerprint(self.active_goal):raise ValueError('active_goal_mismatch')
-                if self.grid_received is None or mono-self.grid_received>self.settings['grid_timeout_s']:raise ValueError('grid_wall_timeout')
-                original=packet['proposal']
-                if original is not None and original.get('control_mode')=='dwa':
-                    out['control_diagnostics']={k:original.get(k) for k in ('control_mode','candidate_count','ranked_candidates','valid_candidates','certification_attempts','unattempted_candidates','selection_stopped_early','rejections','compute_ms')}
-                out.update(controller_reason=None if original is None else original.get('reason'),controller_ms=packet['compute_ms'],
-                    proposed_velocity=None if original is None else original.get('velocity'),
-                    proposal_receive_delay_ms=(now-packet['stamp_s'])*1000)
-                # No moving proposal means a zero recommendation regardless of
-                # geometry. Avoid hashing/assembling full maps just to reject it.
-                if original is None or original.get('status')!='candidate':raise ValueError('planner_unavailable')
-                request=copy.deepcopy(self.active_goal)
-            source_scene=self._source_scene(packet['scene_binding'])
             pending=guard.last_target if self.execution else None
             for attempt in range(2):
+                with self.lock:
+                    check_now=now if clock_now is None else clock_now()
+                    if check_now<now:raise ValueError('clock_reversed')
+                    check_mono=mono+(time.perf_counter()-began)
+                    if self.barrier:
+                        reason=self.barrier;self.barrier=None;raise ValueError(reason)
+                    if self.emergency:raise ValueError('emergency_stop')
+                    if self.manual:raise ValueError('manual_override')
+                    if self.scene_fault:raise ValueError(self.scene_fault)
+                    if self.active_goal is None:raise ValueError('no_active_goal')
+                    if self.packet is None or check_mono-self.packet_received>self.settings['packet_timeout_s']:raise ValueError('proposal_timeout')
+                    packet=self.packet
+                    if packet['clock_domain']!=self.clock_domain or not 0<=check_now-packet['stamp_s']<=self.settings['packet_timeout_s']:
+                        raise ValueError('proposal_clock_or_age_invalid')
+                    if packet['reason']:raise ValueError('controller_'+packet['reason'])
+                    request=packet['request']
+                    if (fingerprint(request)!=fingerprint(self.active_goal) and
+                            not follow_lease_extended(request,self.active_goal)):
+                        raise ValueError('active_goal_mismatch')
+                    if self.grid_received is None or check_mono-self.grid_received>self.settings['grid_timeout_s']:raise ValueError('grid_wall_timeout')
+                    original=packet['proposal']
+                    if original is not None and original.get('control_mode')=='dwa':
+                        out['control_diagnostics']={k:original.get(k) for k in ('control_mode','candidate_count','ranked_candidates','valid_candidates','certification_attempts','unattempted_candidates','selection_stopped_early','rejections','compute_ms')}
+                    out.update(controller_reason=None if original is None else original.get('reason'),controller_ms=packet['compute_ms'],
+                        proposed_velocity=None if original is None else original.get('velocity'),
+                        proposal_receive_delay_ms=(check_now-packet['stamp_s'])*1000)
+                    # No moving proposal means a zero recommendation regardless of
+                    # geometry. Avoid hashing/assembling full maps just to reject it.
+                    if original is None or original.get('status')!='candidate':raise ValueError('planner_unavailable')
+                source_scene=self._source_scene(packet['scene_binding'])
                 scene,selection,rows,grid_received,state_received=self._current_scene()
-                check_now=now if clock_now is None else clock_now()
-                if check_now<now:raise ValueError('clock_reversed')
                 if trace_scenes:
                     # A retry can select a newer grid within the same gate cycle.
                     out.setdefault('grid_uses',[]).append(dict(
@@ -508,7 +511,28 @@ class ShadowSafety:
                     if out['scene_epoch']!=self.scene_epoch:raise ValueError('scene_invalidated_during_gate')
                     if self.emergency:raise ValueError('emergency_stop')
                     if self.manual:raise ValueError('manual_override')
-                    if self.active_goal is None or fingerprint(self.active_goal)!=fingerprint(request):raise ValueError('goal_changed_during_gate')
+                    active=self.active_goal
+                    if active is None:raise ValueError('goal_changed_during_gate')
+                    if active is not request and fingerprint(active)!=fingerprint(request):
+                        if follow_lease_extended(request,active) and self.packet is packet:
+                            # The gate checked the original, still-live proposal. Only
+                            # the request deadline changes, never its sensor/packet ages.
+                            out['source_request_binding']=out['request_binding']
+                            request=active
+                            out.update(request=request,request_binding=fingerprint(request))
+                        elif (not attempt and window is None and gate['state']=='allowed' and
+                              request.get('completion_policy')==active.get('completion_policy')=='continuous' and
+                              request['task_id'].startswith('follow:') and
+                              all(request.get(k)==active.get(k) for k in
+                                  ('task_id','request_id','local_identity','clock_domain')) and
+                              (active['goal_revision']>request['goal_revision'] or
+                               active.get('decision_source')==request.get('decision_source')) and
+                              self.packet is not packet and self.packet['request']==active and
+                              time.perf_counter()-began<self.settings['period_s']):
+                            # A new observation changes decision_source. Recheck the
+                            # entire new pair, never transfer the old authorization.
+                            continue
+                        else:raise ValueError('goal_changed_during_gate')
                     latest=self.rows[-1] if self.rows else None
                     if (latest is None or latest['health']!=0 or
                             [latest[k] for k in ('session_id','generation','frame_id')]!=feedback['local_identity']):

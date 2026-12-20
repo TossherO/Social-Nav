@@ -71,6 +71,84 @@ class RollingReferenceTests(unittest.TestCase):
         self.reference.worker.reply(replacement)
         return replacement
 
+    def test_short_docking_arc_avoids_gear_change_and_keeps_original_goal(self):
+        self.route=request('mapped',goal=[1.879,2.924,.128],goal_behavior='stop')
+        self.update()
+        envelope,_=self.solve()
+        result=envelope['result']
+        self.assertTrue(result.get('terminal_arc'),result.get('reason'))
+        self.assertEqual(result['request']['goal'],self.route['goal'])
+        path=np.asarray(result['path'])
+        self.assertTrue(np.all(np.diff(path[:,0])<0))
+        self.assertLess(np.linalg.norm(path[-1,:2]-self.route['goal'][:2]),.08)
+        self.assertLess(abs(path[-1,2]-self.route['goal'][2]),.12)
+
+    def test_same_follow_point_keeps_approach_during_heading_change(self):
+        def observe(goal,revision,key='person'):
+            self.route=request('local',task_id='follow:r',goal=goal,goal_revision=revision,
+                               goal_behavior='stop',completion_policy='continuous',valid_until_s=11.)
+            fixed=len(goal)==3
+            if fixed:self.route['allow_follow_goal_adjustment']=False
+            scene=observation((2.,3.,0.),self.stamp,self.cells)
+            self.assertTrue(self.reference.update(self.route,scene,None,self.asset,now=self.stamp,
+                follow_key=key,locked_follow_goal=fixed))
+        observe([4.,3.],1)
+        envelope,_=self.solve()
+        self.assertEqual(self.tick()['status'],'reference_ready',envelope['result']['reason'])
+        self.stamp+=.1
+        observe([4.,3.,.3],2)
+        self.assertEqual(self.tick()['result'],envelope)
+        self.stamp+=.1
+        observe([4.,3.,.3],3,'other')
+        self.assertIsNone(self.tick()['result'])
+
+    def test_adjusted_follow_endpoint_requires_same_goal_and_person(self):
+        self.route=request('local',task_id='follow:r',goal=[4.,3.],goal_behavior='stop',
+                           completion_policy='continuous',valid_until_s=11.)
+        self.cells[30,40]=100
+        scene=observation((2.,3.,0.),10.,self.cells)
+        self.assertTrue(self.reference.update(self.route,scene,None,self.asset,now=10.,follow_key='person'))
+        envelope,_=self.solve()
+        self.assertEqual(self.tick()['status'],'reference_ready',envelope['result']['reason'])
+        def selected(req,key):
+            return self.reference.adjusted_follow_endpoint(req,key,scene,self.asset,10.)
+        self.assertEqual(selected(self.route,'person'),envelope['result']['follow_goal_adjustment']['selected_goal'])
+        self.assertIsNone(selected(self.route,'other'))
+        self.assertIsNone(selected(dict(self.route,goal_revision=2),'person'))
+
+    def test_fixed_follow_retries_on_clear_footprint_before_failure_backoff(self):
+        self.route=request('mapped',goal=[4.,3.,0.],goal_behavior='stop',completion_policy='continuous',
+                           allow_follow_goal_adjustment=False,valid_until_s=11.)
+        def observe(stamp,occupied):
+            self.stamp=stamp
+            cells=self.cells.copy()
+            if occupied:cells[30,41]=100
+            scene=observation((2.,3.,0.),stamp,cells)
+            self.assertTrue(self.reference.update(self.route,scene,None,self.asset,now=stamp,
+                follow_key='person',locked_follow_goal=True))
+        observe(10.,True)
+        envelope,_=self.solve()
+        self.assertEqual(envelope['result']['reason'],'goal_footprint_occupied')
+        self.tick()
+        self.reference.last_sent-=.3
+        observe(10.3,True)
+        self.tick()
+        self.assertIsNone(self.reference.worker.job)
+        observe(10.4,False)
+        self.tick()
+        self.assertEqual(self.reference.worker.job['request']['goal'],self.route['goal'])
+        # A merged-map rejection with an already clear local footprint
+        # must not be retried on every subsequent clear scan.
+        job=self.reference.worker.job
+        self.scene=job['scene']
+        reply=self.query.query(job,self.scene,self.asset)
+        self.replace_worker_result(reply,status='no_path',reason='goal_footprint_occupied',path=[])
+        self.tick()
+        self.reference.last_sent-=.3
+        observe(10.7,False)
+        self.tick()
+        self.assertIsNone(self.reference.worker.job)
+
     def test_long_goal_prepares_two_overlapping_uncut_paths(self):
         self.update()
         near,_=self.solve()

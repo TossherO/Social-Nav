@@ -43,6 +43,7 @@ GOAL = parameters({
     'exit_side': dict(TEXT,description='仅人工通行阶段使用，取值以地图目录的 exit_sides 为准。未指定方向时省略。'),
     'follow_passage': dict(FOLLOW_PASSAGE, description='仅在支持该功能的现场 OSNet 跟随阶段登记。人工通过路口1护线槽后自动继续跟随同一人。'),
     'follow_until_door': dict(TEXT,description='仅跟随到北门即结束且下一项人工过门时，逐字引用跟随至北门的原话。有其他结束条件时省略。'),
+    'person_source_goal_id': dict(TEXT,description='跟随此前观察阶段保存的同一人时，填写该 observation 的 goal_id。多次跟随同一人复用同一来源。'),
     'table_id': dict(TEXT,description='目标桌在本楼层地图上有正式 place_id 时填写。'),
     'initial_yaw': dict(type='number',description='仅点目标使用。用户明确指定的首次停靠地图 yaw，单位为弧度。'),
     'required_yaw': dict(type='number',description='用户硬性指定的完成朝向，使用地图 yaw 弧度。视觉调整仍须遵守。'),
@@ -55,6 +56,7 @@ GOAL = parameters({
     'visual_preferences': dict(type='array',items=TEXT,maxItems=8,
         description='用户提出的尽量满足的视觉偏好；不要把同一要求重复放入semantic_conditions，也不要推断用户要求固定面向或距离。'),
     'robot_inside_region_id': dict(TEXT,description='仅用户明确要求完成时轮椅位于某标注区域内时填写。乘梯使用目标楼层 to_floor 的区域 ID，其他阶段使用本层区域 ID。'),
+    'target_stopped': dict(type='boolean',const=True,description='仅 follow 要求被跟随者停下时填 true。根据同一人的三维实测轨迹判定，停下本身不再填 visual。'),
 }, ['goal_id', 'kind', 'target_id', 'description'])
 MONITOR_FIELDS = {
     'focus':dict(type='string',minLength=1,maxLength=512,description='结合原任务简述需要关注的语义条件或进展。'),
@@ -117,6 +119,7 @@ REGISTRATION_CONDITIONS = parameters({
     'max_distance_m': GOAL['properties']['max_distance_m'],
     'nearby_stop': GOAL['properties']['nearby_stop'],
     'robot_inside_region_id': GOAL['properties']['robot_inside_region_id'],
+    'target_stopped': GOAL['properties']['target_stopped'],
     'visual': dict(type='array', items=VISUAL_CONDITION, maxItems=16,
                    description='必须满足和尽量满足的视觉要求；按用户原意区分。'),
 })
@@ -134,6 +137,7 @@ REGISTRATION_GOAL = parameters({
     'exit_side': GOAL['properties']['exit_side'],
     'follow_passage': GOAL['properties']['follow_passage'],
     'follow_until_door': GOAL['properties']['follow_until_door'],
+    'person_source_goal_id': GOAL['properties']['person_source_goal_id'],
     'monitor': GOAL['properties']['monitor'],
     'execution_notes': GOAL['properties']['execution_notes'],
 }, ['goal_id','stage','description'])
@@ -146,8 +150,8 @@ TOOL_SPECS = {
     'restart_map_localization': ('目标楼层无标准起点且已进入 awaiting_destination_localization 时，比较本轮雷达扫描和目标等候区地图裁剪，提交车体初值。配准失败可用新扫描重选。',
         parameters({'pose':dict(POSE,description='目标地图中的车体中心 [x米,y米,yaw弧度]'),
                     'evidence':dict(TEXT,description='本次扫描与目标地图中的对应结构')},['pose','evidence'])),
-    'record_elevator_observation': ('结合任务、当前RGB、雷达及可选历史观察，判断是否完成乘梯；提供标准起点时判断是否已到标准起点并调整至参考朝向。不能确认时继续观察。判断不是目标地图定位结果。',
-        parameters({'judgment':dict(type='string',enum=['completed','not_completed','unknown'],description='已完成、尚未完成或证据不足；若有标准起点，完成表示已到该点并调整至参考朝向。'),
+    'record_elevator_observation': ('结合任务、当前 RGB、雷达及可选历史观察判断乘梯进展。有标准起点时按固定结构的相对布局判断，允许画面偏移。定位结果由地图配准确认。',
+        parameters({'judgment':dict(type='string',enum=['completed','not_completed','unknown'],description='已完成、尚未完成或证据不足。有标准起点时，已出梯且在起点附近、朝向大致一致即可提交 completed 尝试定位。'),
                     'evidence':dict(type='string',minLength=1,maxLength=512,description='简述画面中直接可见的依据。'),
                     'retain_observation':dict(type='boolean',description='当前观察是否值得保留供本次乘梯后续判断参考；乘梯结束后自动清除。')},
                    ['judgment','evidence','retain_observation'])),

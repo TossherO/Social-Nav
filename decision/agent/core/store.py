@@ -40,6 +40,7 @@ def restore_request_images(db, event):
 class Store:
     def __init__(self, path):
         path = Path(path)
+        self.path = path.resolve()
         path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(path, timeout=10)
         self.db.execute('CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL)')
@@ -96,16 +97,20 @@ class Store:
                 (record['reference_id'],record['task_id'],record['task_revision'],record['goal_id'],encode(record),image,crop))
 
     def read_follow_reference(self, task_id, revision, goal_id, reference_id=None):
+        return self._read_reference(self.db, task_id, revision, goal_id, reference_id)
+
+    @staticmethod
+    def _read_reference(db, task_id, revision, goal_id, reference_id):
         import hashlib
         from perception.environment.context import fingerprint
         if reference_id is None:
-            row=self.db.execute('SELECT metadata,image,crop FROM follow_reference_versions WHERE task_id=? AND revision=? AND goal_id=? ORDER BY rowid DESC LIMIT 1',
+            row=db.execute('SELECT metadata,image,crop FROM follow_reference_versions WHERE task_id=? AND revision=? AND goal_id=? ORDER BY rowid DESC LIMIT 1',
                                 (task_id,revision,goal_id)).fetchone()
         else:
-            row=self.db.execute('SELECT metadata,image,crop FROM follow_reference_versions WHERE task_id=? AND revision=? AND goal_id=? AND reference_id=?',
+            row=db.execute('SELECT metadata,image,crop FROM follow_reference_versions WHERE task_id=? AND revision=? AND goal_id=? AND reference_id=?',
                                 (task_id,revision,goal_id,reference_id)).fetchone()
         if row is None:
-            row = self.db.execute('SELECT metadata,image,crop FROM follow_references WHERE task_id=? AND revision=? AND goal_id=?',
+            row = db.execute('SELECT metadata,image,crop FROM follow_references WHERE task_id=? AND revision=? AND goal_id=?',
                                   (task_id,revision,goal_id)).fetchone()
         if row is None:
             return None
@@ -116,6 +121,29 @@ class Store:
                 record['crop_sha256'] != hashlib.sha256(crop).hexdigest()):
             raise ValueError('Follow visual reference changed')
         return record,image,crop
+
+    @classmethod
+    def floor_references(cls, path, task_id, revision, reference_ids):
+        """Read only the active task's confirmed appearance crops across a floor restart."""
+        db = sqlite3.connect(Path(path).resolve().as_uri()+'?mode=ro', uri=True)
+        try:
+            db.execute('BEGIN')
+            state = json.loads(db.execute('SELECT value FROM state WHERE id=1').fetchone()[0])
+            refs = state.get('saved_follow_references', [])
+            if (state['task_id'] != task_id or state['revision'] != revision or not 0 < len(refs) <= 8
+                    or [ref['reference_id'] for ref in refs] != reference_ids):
+                raise ValueError('Floor handoff follow references changed')
+            result = {}
+            for ref in refs:
+                saved = cls._read_reference(db, task_id, revision, ref['goal_id'], ref['reference_id'])
+                if (not saved or saved[0] != ref or ref['task_id'] != task_id or ref['task_revision'] != revision
+                        or ref['historical_only'] is not True or ref['executable'] is not False
+                        or not 0 < len(saved[2]) <= 1_500_000):
+                    raise ValueError('Invalid floor handoff follow reference')
+                result[ref['reference_id']] = (ref, saved[2])
+            return result
+        finally:
+            db.close()
 
     def close(self):
         self.db.close()

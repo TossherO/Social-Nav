@@ -9,6 +9,8 @@ from ..core.completion import stage_evidence
 
 def _check_observation_stage(session, goal_id, goal, state, observation_id, semantic_result, evidence):
     import numpy as np
+    if session.needs_person_reference(goal_id):
+        return dict(status='unproven', reason='saved_follow_reference_required')
     stopped = session.observation_stop(state)
     if not stopped:
         return dict(status='unproven', reason='observation_requires_confirmed_stop')

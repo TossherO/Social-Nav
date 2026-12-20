@@ -76,6 +76,7 @@ class TaskBagTests(unittest.TestCase):
                                  include_rgb=False,popen=self.popen)
         recorder.start()
         self.assertIn('--without-rgb',self.popen.call_args[0][0])
+        self.assertNotIn('--rgb-hz',self.popen.call_args[0][0])
         recorder.stop()
 
     def test_failure_before_start_stops_task_without_retry(self):
@@ -83,6 +84,7 @@ class TaskBagTests(unittest.TestCase):
         self.assertFalse(self.recorder.before_request(None))
         self.status('failed',error='missing sensor')
         self.assertNotIn('--without-rgb',self.popen.call_args[0][0])
+        self.assertEqual(self.popen.call_args[0][0][-2:], ['--rgb-hz','10'])
         self.proc.code=1
         self.assertFalse(self.recorder.before_request(None))
         self.session.stop.assert_called_with('needs_clarification','agent_bag_recording_unavailable')

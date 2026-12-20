@@ -57,7 +57,14 @@ def reset_stage(session, reason):
     if count:
         stage.update(resume_checkpoint_count=count, verified_checkpoint_count=count)
     session._reset_stage_context()
-    session.saved_follow_references.clear()
+    # Keep only the completed observation explicitly required by a remaining
+    # follow stage in this same task. A resumed historical plan has no crops.
+    sources = {g['requirement'].get('person_source_goal_id') for g in session.task_goals.goals
+               if g['status'] == 'pending'}
+    sources.intersection_update(g['requirement']['goal_id'] for g in session.task_goals.goals
+                                if g['status'] == 'completed')
+    session.saved_follow_references = {key: ref for key, ref in session.saved_follow_references.items()
+                                       if ref.get('goal_id') in sources}
     session.seating_active = session.seating_pending = None
     if session.memory is not None:
         session.memory.invalidate(**spatial_context(session.navigation.snapshot()))

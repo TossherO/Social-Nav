@@ -256,13 +256,13 @@ class ManualWindow(QtWidgets.QMainWindow):
         self.socket=QtWidgets.QLineEdit(socket);self.catalog=QtWidgets.QLineEdit(catalog)
         self.floor=QtWidgets.QComboBox()
         self.floor.addItem('手动选择语义标注','')
-        self.floor.addItem('一楼新地图','floor1');self.floor.addItem('二楼新地图','floor2')
+        self.floor.addItem('一楼（室内外）','floor1');self.floor.addItem('二楼','floor2')
         self.floor.currentIndexChanged.connect(self.select_floor)
-        self.cross_floor=QtWidgets.QCheckBox('跨楼层任务（人工驾驶与操作电梯）')
+        self.cross_floor=QtWidgets.QCheckBox('跨楼层任务')
         if self.replay:self.cross_floor.setVisible(False)
         self.record_bag=QtWidgets.QCheckBox('任务执行时自动录制传感器 bag')
         self.record_bag.setToolTip('任务登记后开始录制导航原始话题；任务结束后自动关闭并检查 bag。')
-        self.bag_rgb=QtWidgets.QCheckBox('包含 RGB')
+        self.bag_rgb=QtWidgets.QCheckBox('包含 RGB (10 Hz)')
         self.bag_rgb.setChecked(True)
         self.bag_rgb.setEnabled(False)
         self.bag_rgb.setToolTip('仅控制 bag 内是否保存前视图像，不改变实时相机和模型输入。')
@@ -300,7 +300,7 @@ class ManualWindow(QtWidgets.QMainWindow):
         form.addWidget(QtWidgets.QLabel('任务'),2,0);form.addWidget(self.instruction,2,1)
         form.addWidget(self.duration,2,2);form.addWidget(self.start_button,0,3);form.addWidget(self.history_button,1,3)
         form.addWidget(QtWidgets.QLabel('楼层预设'),3,0);form.addWidget(self.floor,3,1)
-        form.addWidget(self.cross_floor,3,2,1,2)
+        form.addWidget(self.cross_floor,3,2)
         model_settings = QtWidgets.QHBoxLayout()
         model_settings.addWidget(self.model)
         for label, combo in (('登记', self.planning_thinking), ('执行', self.execution_thinking),
@@ -580,7 +580,8 @@ class ManualWindow(QtWidgets.QMainWindow):
         if self.reuse_plan is not None:
             flag='--resume-session' if 'progress' in self.reuse_plan else '--reuse-session'
             args.extend([flag,self.reuse_path,'--reuse-digest',self.reuse_plan['digest']])
-        if self.cross_floor.isChecked():args.append('--cross-floor')
+        if self.cross_floor.isChecked():
+            args.append('--cross-floor')
         if not self.replay and self.record_bag.isChecked():
             args.append('--record-bag')
             if not self.bag_rgb.isChecked():args.append('--bag-without-rgb')

@@ -59,7 +59,7 @@ while [[ $# -gt 0 ]]; do
     --agent-execution) SOCIAL_NAV_AGENT_EXECUTION=1 ;;
     --trace-timing) SOCIAL_NAV_TRACE_TIMING=1 ;;
     --floor)
-      if [[ $# -lt 2 || -n "$SOCIAL_NAV_AGENT_FLOOR" || ( "$2" != floor1 && "$2" != floor2 && "$2" != floor1_outdoors ) ]]; then echo '--floor 仅接受 floor1、floor2 或 floor1_outdoors，且只能指定一次。' >&2; exit 2; fi
+      if [[ $# -lt 2 || -n "$SOCIAL_NAV_AGENT_FLOOR" || ( "$2" != floor1 && "$2" != floor2 ) ]]; then echo '--floor 仅接受 floor1 或 floor2，且只能指定一次。' >&2; exit 2; fi
       SOCIAL_NAV_AGENT_FLOOR="$2"; shift ;;
     --initial-z)
       if [[ $# -lt 2 || "$SOCIAL_NAV_INITIAL_Z_SET" == 1 || -z "$2" ]]; then echo '--initial-z 需要一个高度值且只能指定一次。' >&2; exit 2; fi
@@ -81,7 +81,7 @@ if [[ "$SOCIAL_NAV_MODE_ARG" == --help ]]; then
   else
     printf '%s\n' 'bash scripts/interactive.sh observe [--dry-run]' '先启动传感器。观察会话只规划，不连接底盘。'
   fi
-  printf '%s\n' '默认在 RViz 选点。可加 --floor floor1|floor2|floor1_outdoors、--initial-z 米、--trace-timing。' \
+  printf '%s\n' '默认在 RViz 选点。可加 --floor floor1|floor2、--initial-z 米、--trace-timing。' \
     '使用 --agent-observations 提供长程任务观察。以下选项会自动准备所需观察，可组合使用。' \
     '  T2  --t2-backend reid|dspark|hosted 或 --agent-follow-candidates 使用本机配置' \
     '      reid 可用 --t2-reid-weights 指定本机 .onnx 或 .engine 权重' \
@@ -110,8 +110,6 @@ esac
 
 if [[ "$SOCIAL_NAV_AGENT_FLOOR" == floor1 ]]; then
   SOCIAL_NAV_LAUNCH_CONFIG=navigation/commissioning/interactive_floor1.yaml
-elif [[ "$SOCIAL_NAV_AGENT_FLOOR" == floor1_outdoors ]]; then
-  SOCIAL_NAV_LAUNCH_CONFIG=outputs/perception/floor1_outdoors/official/scene.yaml
 fi
 
 # Keep the wheelchair's existing local activation when present. An explicitly
@@ -192,11 +190,11 @@ from navigation.planning.motion import load_motion_config
 try:
     scene = yaml.safe_load(Path(sys.argv[1]).read_text())
     asset = None
-    if sys.argv[2] == 'floor1_outdoors' or 'no_long_obstacle_regions' in scene or 'ground_adjustment_regions' in scene:
+    if sys.argv[2] == 'floor1' or 'no_long_obstacle_regions' in scene or 'ground_adjustment_regions' in scene:
         scene, asset, _ = session_inputs(sys.argv[1])
         if asset.ground_adjustment_polygons:
             print(f'地面高度补偿已登记 {len(asset.ground_adjustment_polygons)} 处，覆盖 {(asset.ground_adjustment_labels > 0).sum()} 个实测空闲格。')
-    if sys.argv[2] == 'floor1_outdoors':
+    if sys.argv[2] == 'floor1':
         from decision.agent.passage_site import PASSAGE_IDS
         if not asset.ramp_polygons:
             raise ValueError('室内外场景缺少坡道区域登记 ramp_regions')

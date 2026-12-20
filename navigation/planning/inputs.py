@@ -197,9 +197,18 @@ def same_association_lineage(previous, current):
             and current['association_generation'] >= previous['association_generation'])
 
 
+def _invalid_search(request):
+    return 'manual_follow_search' in request and not (
+        request['manual_follow_search'] is True and request.get('mode')=='mapped'
+        and request.get('completion_policy')=='continuous' and request.get('goal_behavior')=='stop'
+        and request.get('allow_follow_goal_adjustment') is False and len(request.get('goal',()))==3
+        and request.get('task_id','').startswith('follow:'))
+
+
 def request_status(request,scene,now,clock):
     """Optional task-policy lifecycle and expiry; manual goals remain explicit."""
     r=scene.record
+    if _invalid_search(request):return 'invalid_manual_follow_search'
     if request.get('completion_policy','goal') not in ('goal','continuous'):return 'invalid_completion_policy'
     if 'allow_follow_goal_adjustment' in request and (type(request['allow_follow_goal_adjustment']) is not bool or
             request.get('completion_policy')!='continuous'):
@@ -261,6 +270,7 @@ def goal_request(value, *, allow_local_approach=False):
         raise ValueError('Online goals require mapped/local mode and base_link reference')
     point=np.asarray(value.get('goal'),float)
     if point.shape not in ((2,),(3,)) or not np.isfinite(point).all():raise ValueError('Invalid goal')
+    if _invalid_search(value):raise ValueError('Invalid manual follow search')
     if value['mode']=='mapped' and not value.get('map_snapshot_id'):raise ValueError('Missing map_snapshot_id')
     return copy.deepcopy(value)
 

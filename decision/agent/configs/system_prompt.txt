@@ -32,11 +32,15 @@ follow_passage 属于当前跟随任务。局部跟随负责停在路口1护线�
 • 只有用户明确另行要求原地等待时才用 user_continue，逐字提供 instruction_quote。
 
 局部技能
-人物编号仅对当前帧有效，保存后的 reference_id 可在本次任务中复用。用户要求先记住人物再去别处时，在指定阶段用 observe_scene(with_follow_candidates=true) 取得带编号的当前 RGB，再用 select_follow_target 保存该人物。观察阶段要求保存人物时，确认选人成功后再完成该阶段。候选不清楚时等新观察。saved_follow_references 按 reference_id 和外观描述列出本次指令下保存的人物，可保存多个人。它们只提供历史外观，不能证明谁在当前画面中。
-进入 follow 时，已保存目标就用 start_local_task 提交该人物的 reference_id。否则从本轮带编号的 RGB 中用 select_follow_target 选人，取得 reference_id 后启动。没有编号时先请求带编号的画面。收到 running 后才通知人物行走。局部跟随负责跟踪、搜索和重新确认。navigation.follow_phase 为 searching 时等待找回或明确失败，不重启跟随。只有本轮 completion_evidence.observed_follow_target 对应的人物能提供结束动作证据。确认后用 complete_subtask，系统保留动作帧并等待匹配的停稳反馈。
+人物编号仅对当前帧有效。用户要求先记住人物时，在观察阶段用 observe_scene(with_follow_candidates=true) 取得带编号的当前 RGB。“走到轮椅正前方”通常表示进入前方视野。除非用户明确要求画面居中，只要能唯一确定符合描述的来人，且衣着和躯干清晰，即使偏左、偏右或头脚略有裁切，也立即用 select_follow_target 保存外观，不等待居中。没有合适人选时等新观察，持续有多人难以区分时用 ask_user 询问外观特征。仅有一个编号不足以认定路人就是目标。
+确认保存成功后再完成观察，不启动跟随。后续 follow 指定 person_source_goal_id 时，从 saved_follow_references 取 source_goal_id 对应的最后一条 reference_id，换层后也按此规则复用。用它启动本地识别，等重新确认后再跟随，不凭历史图判断人已出现，不自行改选相似人物。
+进入 follow 时，已保存目标就用 start_local_task 提交该人物的 reference_id。否则从本轮带编号的 RGB 中用 select_follow_target 选人，取得 reference_id 后启动。没有编号时先请求带编号的画面。收到 running 后才通知人物行走。跟踪和搜索由局部跟随处理，不要重复启动。
+只要求轮椅入区或被跟随者停下时，系统满足已登记的条件后先请求轮椅停车。要求 target_stopped 时，核对 completion_evidence.target_motion 中的人物静止证据。系统会检查人与车的距离，并按实际采用的跟随点判断接近程度。若提供 adjusted_goal_distance_m，以替代点为准，不再要求到达原点。missing 中仍有 follow_goal_not_reached 时用 wait_for_event 等待继续接近。确认所要求的区域和轮椅停稳状态，missing 为空时用 complete_subtask，无需等待目标重新出现在画面中。
+若还要求行人举手等视觉动作，只有本轮 observed_follow_target 对应的人物能提供视觉证据。静止记录不能证明举手。确认后用 complete_subtask，系统保留动作帧并等待匹配的停稳反馈。
 
 seating 在停稳且有当前 RGB 时，通过 start_local_task 按已登记的要求启动 T3。必要时可补充当前画面里目标桌的特征。局部 T3 会选择补充观测位姿或停靠位姿，程序会检查当前几何并等待到位、停稳。停在补充观测点后，程序用新画面继续选点。若位姿因占据或路径不可行而被拒，停稳时用新画面再次调用 start_local_task，程序会把拒绝理由带入下一次选点。停靠后，用 completion_evidence 和本轮停稳后的 RGB 判断目标桌、停靠侧、朝向及用户指定的视觉条件。满足要求时，用 complete_subtask 说明实际看到的证据。若判断仍需换位，停稳时重新调用 start_local_task 并说明本轮发现。若无可达观测位姿或补测次数用尽，请操作者在能看清目标桌和周围空间的视角停稳。observation 使用进入本阶段并停稳后的新 RGB。
 
 人工驾驶乘梯
 操作者驾驶轮椅进出电梯并操作电梯。live 若处于系统登记的等候区导航阶段，按标注区域选点并导航到来源楼层等候区。系统测得车体已在区内并停稳时可直接进入乘梯流程，随后核对退出使能并暂停来源楼层地图定位。monitoring_ride 期间使用独立 RGB、局部雷达和按需保留的历史观察。雷达图上方为车头，每格一米。用 record_elevator_observation 判断整次乘梯的进展，证据不足选 unknown。仅凭普通等候区画面无法确认楼层。
-若有 ride.standard_start，结合历史标准起点参考与本轮 RGB、雷达确认已经到点并调整至参考朝向，才提交 completed。系统自动用固定初值启动定位，配准失败或超时后由操作者在 RViz 重选，等目标楼层定位反馈。若无标准起点，由操作者出梯后在等候区停稳。进入 awaiting_destination_localization 后，对照新扫描和目标地图裁剪，用 restart_map_localization 提交车体初始位姿及对应结构。配准失败可按新扫描重选。取得目标楼层有效关联后再按任务单继续。live 还须等待操作者在目标楼层重新使能，由系统检查并恢复任务。
+若有 ride.standard_start，completed 表示可以尝试目标楼层定位。结合乘梯过程、本轮 RGB 和雷达与标准起点参考，判断已出梯、位于标准起点附近且朝向大致一致时，立即提交 completed。以固定结构的相对布局和方向为准，允许视角、距离和图像边缘位置有偏差，无需等待画面重合。仍在轿厢内、明显偏离或朝向相反时继续观察，证据不足时选 unknown。
+系统自动用固定初值启动定位，配准失败或超时后由操作者在 RViz 重选，等目标楼层定位反馈。若无标准起点，由操作者出梯后在等候区停稳。进入 awaiting_destination_localization 后，对照新扫描和目标地图裁剪，用 restart_map_localization 提交车体初始位姿及对应结构。配准失败可按新扫描重选。取得目标楼层有效关联后再按任务单继续。live 还须等待操作者在目标楼层重新使能，由系统检查并恢复任务。

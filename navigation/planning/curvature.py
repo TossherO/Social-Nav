@@ -35,6 +35,28 @@ def _sample_connection(start,goal,heading,segments,step,offset):
     return poses
 
 
+def terminal_arc(start, goal, position_tol, yaw_tol):
+    """Project the goal onto a single signed chord, reserving tracking tolerance."""
+    start=np.asarray(start,float)
+    delta=np.asarray(goal[:2])-start[:2]
+    turn=wrap(goal[2]-start[2])
+    if np.linalg.norm(delta)<=position_tol or abs(turn)>np.pi/2:return None
+    # A constant-curvature chord bisects the endpoint headings. Pick the
+    # nearest such heading, in either gear, inside half the allowed yaw error.
+    correction=wrap(2*(np.arctan2(delta[1],delta[0])-start[2])-turn)
+    turn+=np.clip(correction,-yaw_tol/2,yaw_tol/2)
+    middle=start[2]+turn/2
+    axis=np.array([np.cos(middle),np.sin(middle)])
+    chord=delta@axis
+    if abs(chord)<1e-6 or np.linalg.norm(delta-chord*axis)>.9*position_tol:return None
+    travel=chord/np.sinc(turn/(2*np.pi))
+    fraction=np.linspace(0.,1.,1+max(1,int(np.ceil(max(abs(travel)/.1,abs(turn)/.1)))))
+    angle=fraction*turn
+    length=travel*fraction*np.sinc(angle/(2*np.pi))
+    yaw=start[2]+angle/2
+    return start+np.c_[length*np.cos(yaw),length*np.sin(yaw),angle]
+
+
 def connections(start,goal,radius,step=.15,*,reverse=False):
     """Yield exact-endpoint arc paths in increasing length, without pose snapping."""
     start=np.asarray(start,float);goal=np.asarray(goal,float)

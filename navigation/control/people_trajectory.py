@@ -40,6 +40,7 @@ class PeopleTrajectories:
         self.detour_span = 0.
         self.detour_bounds = None
         self.crossing = False
+        self.follow_approach = False
         self.meeting = None
         _, forward_brake, _, reverse_brake, _, _ = motion_rates(motion)
         self.brake = forward_brake if gear > 0 else reverse_brake
@@ -402,6 +403,12 @@ class PeopleTrajectories:
         travel = np.cumsum(np.linalg.norm(np.diff(poses[:, :, :2], axis=1), axis=-1), axis=1)
         reach = np.where(continuation_clear, travel[:, -1], travel[:, self.near_steps - 1])
         gained = np.clip(end - self.progress, -reach, reach)
+        if self.follow_approach and self.stop:
+            # Fast and slow courses can end at exactly the same stand-off.
+            # Credit earlier progress only up to the acceptable stopping region.
+            remaining = max(0., self.arc[-1] - self.progress - self.goal_tolerance)
+            early = np.clip(projected[:, self.near_steps] - self.progress, 0., remaining)
+            gained += np.where(continuation_clear, np.minimum(early, travel[:, self.near_steps - 1]), 0.)
         baseline = (
             -settings['progress_weight'] * gained
             + settings['path_weight'] * (.15 * offset.mean(axis=1) + .025 * offset[:, -1])

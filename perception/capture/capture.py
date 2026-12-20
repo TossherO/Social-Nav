@@ -21,10 +21,11 @@ TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parents[1]
 RECORDER = '/opt/ros/noetic/lib/rosbag/record'
 MIN_FREE = 5*1024**3
+RGB_TOPIC = '/camera/color/image_raw'
 TOPICS = {
     '/rslidar_points': 'sensor_msgs/PointCloud2',
     '/camera/imu': 'sensor_msgs/Imu',
-    '/camera/color/image_raw': 'sensor_msgs/Image',
+    RGB_TOPIC: 'sensor_msgs/Image',
     '/camera/color/camera_info': 'sensor_msgs/CameraInfo',
     '/tf_static': 'tf2_msgs/TFMessage',
 }
@@ -161,18 +162,45 @@ def sensors(args):
             stop_process(owned_master, grace=10.)
 
 
-def topic_preflight(timeout, topics):
+class RgbSampler:
+    """Sample on the camera clock without accumulating frame jitter."""
+    def __init__(self, hz):
+        self.period = round(1e9 / hz)
+        self.last = self.due = None
+
+    def accept(self, stamp):
+        if self.last is None or stamp < self.last:
+            self.due = stamp
+        self.last = stamp
+        if stamp < self.due:
+            return False
+        self.due += (1 + (stamp - self.due) // self.period) * self.period
+        return True
+
+
+def topic_preflight(timeout, topics, rgb_relay=None, rgb_hz=None):
     import rospy
     rospy.init_node('social_nav_capture_check', anonymous=True, disable_signals=True)
     received = {}
     lock = threading.Lock()
+    if rgb_relay:
+        from sensor_msgs.msg import Image
+        sampler = RgbSampler(rgb_hz)
+        publisher = rospy.Publisher(rgb_relay, Image, queue_size=2)
 
     def callback(message, topic):
+        if rgb_relay and topic == RGB_TOPIC:
+            if not sampler.accept(message.header.stamp.to_nsec()):
+                return
+            publisher.publish(message)
         # Host receipt freshness only, never a sensor measurement timestamp.
         with lock:
             received[topic] = time.monotonic()
-    listeners = [rospy.Subscriber(topic, rospy.AnyMsg, callback, callback_args=topic,
-                                 queue_size=1) for topic in topics]
+    listeners = [rospy.Subscriber(topic, Image if rgb_relay and topic == RGB_TOPIC else rospy.AnyMsg,
+                                 callback, callback_args=topic, queue_size=1, buff_size=2**22)
+                 for topic in topics]
+    if rgb_relay:
+        listeners.append(publisher)
     deadline = time.monotonic()+timeout
     try:
         while not STOP.is_set():
@@ -274,12 +302,18 @@ def record(args):
     if include_rgb is None:
         include_rgb = args.kind == 'navigation' and segment_directory is None
     topics = TOPICS if include_rgb else TOPICS_WITHOUT_IMAGES
+    if args.rgb_hz and not include_rgb:
+        raise ValueError('--rgb-hz 仅适用于包含 RGB 的录制')
+    rgb_relay = '/social_nav_capture/rgb_'+uuid4().hex if args.rgb_hz else None
     command = [RECORDER, '--lz4', '--buffsize', '512', '--min-space', '1G', '-O', str(bag)]
     if args.duration is not None:
         command += ['--duration', str(args.duration)]
     command += list(topics)
+    if rgb_relay:
+        # ROS remaps only this recorder's subscription. The bag keeps the original name.
+        command.append(RGB_TOPIC+':='+rgb_relay)
     if args.dry_run:
-        print(json.dumps(dict(command=command, output=str(output), topics=topics,
+        print(json.dumps(dict(command=command, output=str(output), topics=topics, rgb_hz=args.rgb_hz,
                               free_space_reserve_bytes=MIN_FREE, opens_chassis=False), ensure_ascii=False, indent=2))
         return 0
     if not Path(RECORDER).is_file():
@@ -293,7 +327,7 @@ def record(args):
         if wrong:
             raise RuntimeError('话题类型与采集要求不符：'+', '.join(wrong))
         print('检查录制话题是否有数据：'+', '.join(topics), flush=True)
-        listeners = topic_preflight(args.topic_timeout, topics)
+        listeners = topic_preflight(args.topic_timeout, topics, rgb_relay, args.rgb_hz)
         try:
             if STOP.is_set():
                 raise RuntimeError('已取消录制，尚未创建 bag。')
@@ -309,7 +343,7 @@ def record(args):
                     if candidate.exists() or candidate.is_symlink():
                         raise FileExistsError('分段录制文件已存在：'+str(candidate))
             report = dict(kind=args.kind, bag=str(bag), started_at=now(), note=args.note,
-                          topics=topics, clock_group=args.clock_group, command=command,
+                          topics=topics, clock_group=args.clock_group, command=command, rgb_hz=args.rgb_hz,
                           complete=False, status='recording', autonomous_navigation=False)
             if segment_directory is not None:
                 del report['autonomous_navigation']
@@ -406,6 +440,7 @@ def main(argv=None):
     rgb.add_argument('--with-rgb', action='store_true', help='录制前视 RGB 图像')
     rgb.add_argument('--without-rgb', dest='with_rgb', action='store_false', help='不录制前视 RGB 图像，保留相机内参')
     capture.set_defaults(with_rgb=None)
+    capture.add_argument('--rgb-hz', type=int, choices=(10,), help='仅对录包的前视图像按采集时间降采样至 10 Hz')
     destination = capture.add_mutually_exclusive_group()
     destination.add_argument('--output-root', default='/home/tl/rosbag', help='新采集目录的父目录')
     destination.add_argument('--output-bag', help='指定 bag 文件路径，其直接父目录由录制程序新建')

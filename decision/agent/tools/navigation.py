@@ -342,8 +342,11 @@ class NavigationSkill:
 
     def finish_follow(self, semantic):
         r=self.record;handle=r['handle'];state=self.navigation.snapshot()
+        follow = state.get('follow_status') or {}
+        stopping_on_entry = semantic.get('source') == 'follow_region_entry' and r['follow_ready']
         if (r['stage_type']!='follow' or handle is None or r['status'] not in ('running','blocked','shadow_proposed') or
-                (state.get('follow_status') or {}).get('status')!='running' or state.get('input_stale') or
+                follow.get('handle') != handle or state.get('input_stale') or
+                not (follow.get('status') == 'running' or stopping_on_entry and follow.get('status') == 'searching') or
                 state.get('status') not in ('running','proposed')):
             return dict(status='refused',reason='follow_not_running')
         proof=dict(goal_id=r['goal_id'],place_id=None,handle=copy.deepcopy(handle),stamp_s=state['stamp_s'],

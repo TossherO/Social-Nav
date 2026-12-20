@@ -20,7 +20,7 @@ from .metrics import trace_slow
 
 
 ACTIVE_FOLLOW_STATES = ('starting', 'running', 'searching', 'observing_passage')
-SESSION_COMMANDS = ('session_status', 'playback', 'arm', 'shadow_navigation', 'save_anomaly_review',
+SESSION_COMMANDS = ('session_status', 'follow_search_pose', 'playback', 'arm', 'shadow_navigation', 'save_anomaly_review',
                     'commissioning_prepare', 'record_goal_evidence', 'operator_cancel', 'release_handoff_arm_inhibit')
 
 
@@ -40,6 +40,8 @@ class AgentState:
         self.seating=None
         self.follow_enabled=False
         self.follow_passage_enabled=False
+        self.follow_passage_capable=False
+        self.restored_follow_ids=[]
         self.environment_epoch=0
         self.environment_fault=None
         self.environment_cutoff=None
@@ -242,7 +244,9 @@ class AgentState:
             seating=None if self.seating is None else self.seating.snapshot(),
             seating_stop_since_s=None if self.seating is None else self.seating.stop_since(),
             local_skills=dict(follow=self.follow_enabled,seating=self.seating is not None,
-                              follow_passage=self.follow_passage_enabled),
+                              follow_passage=self.follow_passage_enabled,
+                              follow_passage_capable=self.follow_passage_capable,
+                              restored_follow_ids=self.restored_follow_ids),
             received_age_s=None if self.updated_mono is None else max(0., time.monotonic()-self.updated_mono),
             scope='shadow_recommendation_not_execution', executable=False, execution_feedback=False)
 
@@ -385,9 +389,10 @@ class CommandInbox:
         self.prewarm_follow=None
         self.agent_state.follow_enabled=follow_enabled
         self.follow_passage_site=getattr(asset,'follow_passage_site',None)
-        self.agent_state.follow_passage_enabled=bool(
-            agent_execution and follow_enabled and follow_backend=='reid' and self.follow_passage_site is not None and
+        self.agent_state.follow_passage_capable=bool(
+            agent_execution and follow_enabled and follow_backend=='reid' and
             geometry is not None and not geometry.assumed)
+        self.agent_state.follow_passage_enabled = self.agent_state.follow_passage_capable and self.follow_passage_site is not None
         self.agent_owner=None
         self.follow_observer=None
         self.manual_preview_owner=None
@@ -525,6 +530,38 @@ class CommandInbox:
             raise ValueError('map_keepout_segment_map_mismatch')
         segments = map_segments(request, asset)
         return dict(request, map_keepout_segments=[segment.tolist() for segment in segments])
+
+    def _search_status_locked(self):
+        owner=self.agent_owner or {}
+        if (not self.agent_execution or self.follow_backend!='reid' or self.asset is None or
+                owner.get('kind')!='follow' or not owner.get('live') or owner.get('held') or
+                self.follow_observer is not None):
+            return None
+        with self.agent_state.lock:
+            follow=self.agent_state.follow or {}
+            if (follow.get('handle',{}).get('call_id')!=owner['request_id'] or
+                    follow.get('status') not in ('running','searching') or 'search_pose' not in follow):
+                return None
+            return dict(follow['search_pose'],call_id=owner['request_id'])
+
+    def follow_search_pose(self, value):
+        from navigation.planning.regions import ramp_stop_conflict
+        with self.lock:
+            status=self._search_status_locked()
+            if not status or value.get('call_id')!=status['call_id'] or 'pose' not in value:
+                raise ValueError('当前没有可选搜索点的 OSNet 跟随任务。')
+            pose=value['pose']
+            if pose is not None:
+                pose=validate('goal',pose)
+                if (pose['mode']!='mapped' or len(pose['goal'])!=3 or
+                        pose['frame_id']!=self.asset.manifest['frame_id'] or
+                        pose['map_snapshot_id']!=self.asset.manifest['snapshot_id'] or
+                        ramp_stop_conflict(pose['goal'],self.asset.ramp_polygons,self.geometry)):
+                    raise ValueError('搜索点必须位于当前地图的非坡道区域。')
+                pose=self._bind_passage_keepouts({k:pose[k] for k in ('goal','frame_id','map_snapshot_id','mode')})
+            if len(self.pending)>=64:raise RuntimeError('Command inbox is full')
+            self.pending.append(('follow_search_pose',dict(call_id=status['call_id'],pose=pose)))
+            return dict(accepted=True,execution_feedback=False)
 
     def operator_cancel(self, value):
         if (value != {} or self.session is None or not self.session.live or not self.session.execute or
@@ -1290,7 +1327,9 @@ class CommandInbox:
                 if set(request)!={'kind','value'}:raise ValueError('Use kind and value')
                 if request['kind'] in SESSION_COMMANDS:
                     if self.session is None:raise ValueError('Interactive session is not enabled')
-                    if request['kind']=='operator_cancel':
+                    if request['kind']=='follow_search_pose':
+                        reply=self.follow_search_pose(request['value'])
+                    elif request['kind']=='operator_cancel':
                         reply=self.operator_cancel(request['value'])
                     elif request['kind']=='arm':
                         with self.lock:
@@ -1318,6 +1357,9 @@ class CommandInbox:
                         reply=dict(accepted=True, execution_feedback=False)
                     else:
                         reply=self.session.handle(request['kind'],request['value'])
+                        if request['kind']=='session_status' and self.agent_execution:
+                            with self.lock:
+                                reply=dict(reply,follow_search=self._search_status_locked())
                     connection.send(reply);continue
                 if request['kind'] in ('agent_state','agent_live_state'):
                     live = request['kind']=='agent_live_state'

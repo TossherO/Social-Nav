@@ -625,9 +625,12 @@ def main(argv=None):
         return result
 
     last_panel_state = None
+    search_call = None
+    search_error = None
+    search_after = 0.
 
     def publish_panel_state(status=None):
-        nonlocal last_panel_state
+        nonlocal last_panel_state, search_call, search_error, search_after
         with lock:
             preview_selected = args.live and not selection and initial_preview.pose is not None
             preview_ready = preview_selected and initial_preview.ready(time.monotonic())
@@ -648,6 +651,19 @@ def main(argv=None):
         message = dict(controls=controls, playback_state=playback_state, hardware_enabled=args.execute,
                        chassis={key:chassis.get(key) for key in ('state','status_fresh') if key in chassis},
                        shadow_navigation={key:shadow[key] for key in shadow_fields if key in shadow})
+        search=status.get('follow_search') or {}
+        if search_call!=search.get('call_id'):
+            search_after=rospy.Time.now().to_sec()
+            search_call=search.get('call_id')
+            search_error=None
+        if search_call:
+            controls['cancel_search']='goal' in search
+            label={'empty':'T2 可选搜索点','standby':'备用搜索点','active':'搜索点已启用','paused':'搜索点暂停',
+                   'cancelled':'搜索已取消，等待重新识别'}[search['state']]
+            if 'goal' in search:
+                x,y,yaw=search['goal']
+                label+=f' ({x:.1f}, {y:.1f}) {math.degrees(yaw):.0f}°'
+            message['follow_search']=label+(' · '+search_error if search_error else '')
         message['goal_bag'] = (goal_recording.panel() if goal_recording is not None else
                                dict(available=False, enabled=False, status='unavailable', message='', items=[]))
         if message != last_panel_state:
@@ -764,6 +780,26 @@ def main(argv=None):
         if args.execute and operator_cancel_stamp_s is not None and 0<stamp<=operator_cancel_stamp_s:
             raise ValueError('该选点早于最近一次取消。')
         return prepare(**values)
+
+    def search_pose(message=None):
+        nonlocal search_error, search_after
+        call_id=search_call
+        def submit():
+            if not call_id:
+                raise ValueError('请先等待 OSNet 跟随建立。')
+            request=None
+            if message is not None:
+                if message.header.stamp.to_sec()<=search_after:
+                    raise ValueError('搜索点已过期，请重新选择。')
+                p,q=message.pose.position,message.pose.orientation
+                request=bridge.prepare_goal(frame=message.header.frame_id,position=[p.x,p.y,p.z],
+                    quaternion=[q.x,q.y,q.z,q.w],stamp_s=message.header.stamp.to_sec())
+            return send('follow_search_pose',dict(call_id=call_id,pose=request))
+        if message is None:
+            search_after=rospy.Time.now().to_sec()
+        result=report(submit)
+        search_error=result.get('error')
+        return result
 
     def goal(message):
         pose = message.pose
@@ -922,6 +958,9 @@ def main(argv=None):
                 response['message'] = result['message']
             panel_reply_pub.publish(String(data=json.dumps(response, ensure_ascii=False)))
 
+        if command=='cancel_search':
+            reply(search_pose())
+            return
         if command in ('bag_rename', 'bag_delete'):
             def managed(future):
                 try:
@@ -942,21 +981,24 @@ def main(argv=None):
         reply(run_operator_command(command))
 
     last_goal = object()
-    def show_goal(request):
+    def show_goal(request, search=None):
         nonlocal last_goal
-        key=None if request is None else request['request_id']
+        key=(None if request is None else (request['request_id'],request.get('goal_revision')),search)
         if key==last_goal:return
         last_goal=key
         clear=Marker();clear.header.frame_id=asset.manifest['frame_id'];clear.action=Marker.DELETEALL
         markers=[clear]
         from perception.visualization.interactive import goal_geometry
-        geometry=goal_geometry(request,grid)
-        if geometry is not None:
-            marker=Marker();marker.header.frame_id=request['frame_id']
-            marker.header.stamp=rospy.Time.from_sec(request.get('source_intent_stamp_s',0.))
-            marker.ns='accepted_goal';marker.id=0;marker.action=Marker.ADD
+        hint=dict(frame_id=asset.manifest['frame_id'],goal=search['goal']) if search and 'goal' in search else None
+        for item,namespace,color in ((request,'accepted_goal',(1.,.3,1.)),(hint,'follow_search',(0.,.9,1.))):
+            geometry=goal_geometry(item,grid)
+            if geometry is None:continue
+            marker=Marker();marker.header.frame_id=item['frame_id']
+            marker.header.stamp=rospy.Time.from_sec(item.get('source_intent_stamp_s',0.))
+            marker.ns=namespace;marker.id=0;marker.action=Marker.ADD
             marker.pose.position=Point(*geometry['position']);marker.pose.orientation.w=1.
-            marker.color.r,marker.color.g,marker.color.b,marker.color.a=1.,.3,1.,1.
+            marker.color.r,marker.color.g,marker.color.b=color
+            marker.color.a=1.
             if geometry['yaw'] is None:
                 marker.type=Marker.SPHERE;marker.scale.x=marker.scale.y=marker.scale.z=.18
             else:
@@ -981,6 +1023,9 @@ def main(argv=None):
                    rospy.Subscriber('/social_nav_interactive/initial_pose_candidate', PoseWithCovarianceStamped, initial, queue_size=1),
                    rospy.Subscriber('/social_nav_interactive/panel_command', String, panel_command, queue_size=10),
                    rospy.Subscriber('/social_nav_interactive/confirm_initial_pose', Empty, confirm_initial_topic, queue_size=1)]
+    search_enabled=args.agent_execution and args.agent_follow_candidates and args.t2_backend=='reid'
+    if search_enabled:
+        subscribers.append(rospy.Subscriber('/social_nav_interactive/follow_search_pose',PoseStamped,search_pose,queue_size=1))
     if not commissioning:
         subscribers.extend([rospy.Subscriber('/move_base_simple/goal', PoseStamped, goal, queue_size=1),
                             rospy.Subscriber('/clicked_point', PointStamped, point, queue_size=1)])
@@ -1025,6 +1070,8 @@ def main(argv=None):
                 manager['Tools'] = [tool for tool in manager['Tools']
                                     if tool['Class'] not in ('social_nav_rviz/GroundGoal', 'rviz/PublishPoint')]
             static_resolution=float(grid.metadata['resolution'])
+            if search_enabled:
+                manager['Tools'].append({'Class':'social_nav_rviz/FollowSearch','Cell size':static_resolution})
             local_resolution=float(ground_config['resolution'])
             cell_sizes={
                 '/social_nav_interactive/static_basemap':static_resolution,
@@ -1097,7 +1144,7 @@ def main(argv=None):
                         if status.get('accepted') is False:
                             raise OSError(status.get('error', 'Cannot read interactive session status'))
                         show_notice(status)
-                        show_goal(status.get('goal_intent'))
+                        show_goal(status.get('goal_intent'),status.get('follow_search'))
                         state_pub.publish(String(data=json.dumps(status, ensure_ascii=False, allow_nan=False)))
                         preview = status.get('preview')
                         key = None if preview is None else (preview.get('scene_binding'), (preview.get('request') or {}).get('request_id'))

@@ -1,29 +1,75 @@
 """Control-thread follow orchestration; it never commands a chassis directly."""
 import copy
+import math
 from collections import deque
 
 from navigation.tasks import FollowTrackHistory, TaskPolicy
+
+
+def target_motion(rows, identity, generation, visual_stamp_s, now, max_gap_s):
+    """Count measured intervals only, allowing short same-track prediction gaps."""
+    if not rows or visual_stamp_s is None or not 0 <= now-visual_stamp_s <= 3.:
+        return None
+    key=tuple(identity)
+    latest=rows[-1]
+    end=latest['people_stamp_s']
+    if end is None or not 0 <= now-end < max_gap_s:
+        return None
+    samples=[]
+    interrupted=False
+    for row in reversed(rows):
+        stamp=row['people_stamp_s']
+        track=row['tracks'].get(key)
+        if (stamp is None or end-stamp>2. or row['map_identity']!=latest['map_identity'] or
+                not track or track[0]!=generation):
+            break
+        if track[1]=='predicted' and samples:
+            interrupted=True
+            continue
+        if track[1]!='observed' or key not in row['observations']:break
+        if samples:
+            gap=samples[-1][0]-stamp
+            if gap<0 or gap>max_gap_s:break
+            if gap==0:continue
+        xy,velocity=row['observations'][key]
+        if velocity is None or not all(math.isfinite(x) for x in (*xy,*velocity)):break
+        samples.append((stamp,xy,math.hypot(*velocity),interrupted))
+        interrupted=False
+    if len(samples)<2:return None
+    _,current,speed,_=samples[0]
+    still=0.
+    previous=end
+    for stamp,xy,v,interrupted in samples:
+        if v>.20 or math.dist(xy,current)>.18:break
+        if not interrupted:still+=previous-stamp
+        previous=stamp
+    return dict(target_identity=list(key),target_generation=generation,stamp_s=end,
+                visual_stamp_s=visual_stamp_s,window_s=end-samples[-1][0],speed_mps=speed,
+                displacement_m=math.dist(current,samples[-1][1]),stationary_s=still,stopped=still>=1.5-1e-9)
 
 
 class FollowRunner:
     def __init__(self, planning, geometry):
         self.planning,self.geometry=planning,geometry
         self.history=FollowTrackHistory(planning)
-        self.policy=self.handle=self.reference=self.request=None
-        self.occluded_since=None
-        self.last_evidence=None
-        self.t2_active=False
-        self.reid_reference_id=self.reid_stamp_ns=None
-        self.reid_activation=None
-        self.reid_last_evidence=None
-        self.reid_stable_stamp_ns=None
-        self.reid_camera_stamp_ns=self.reid_camera_state=self.reid_camera_box=None
-        self.reid_motion_paused=self.reid_track_lost=False
-        self.reid_motion_fixed=False
-        self.reid_track_conflict=self.reid_pending_visual=None
-        self.reid_map_identity=None
-        self.revision_floor=0
         self.trace=deque(maxlen=30)
+        self.policy=None
+        self.clear()
+
+    @property
+    def search_started(self):
+        return self.reid_intent=='manual_search'
+
+    def set_search_pose(self, pose):
+        """A single operator hint lives only for this follow and one loss episode."""
+        if self.search_started:
+            self.reid_motion_paused=True
+        self.search_pose=pose
+
+    def search_status(self):
+        if self.search_pose is None:
+            return dict(state='cancelled' if self.search_started else 'empty')
+        return dict(state='active' if self.search_started else 'standby',goal=self.search_pose['goal'])
 
     def observe(self, scene):
         if scene is None:
@@ -410,8 +456,21 @@ class FollowRunner:
         if support_stamp is not None:
             action=self._translate(policy.update(scene,now=now,history=self.history),scene)
             if action['operation']=='plan':
+                if self.search_started:
+                    self.search_pose=None
                 action['request']['valid_until_s']=min(action['request']['valid_until_s'],
                     support_stamp+self.planning['people']['max_observation_age_s'])
+                if (self.reid_camera_state!='conflict' and self.reid_track_conflict is None and
+                        tuple(last['identity'])==policy.target and last['lifecycle_generation']==policy.tracked_generation):
+                    action['target_motion']=target_motion(self.history.rows,policy.target,policy.tracked_generation,
+                        last['rgb_stamp_s'],now,self.planning['people']['max_observation_age_s'])
+                    if action['target_motion'] is not None:
+                        pose=self.geometry.pose(record['localization']['world_from_lidar'])
+                        person=latest['observations'][policy.target][0]
+                        action['target_motion'].update(
+                            follow_goal_distance_m=math.dist(pose[:2],action['request']['goal'][:2]),
+                            person_distance_m=math.dist(pose[:2],person),
+                            follow_distance_m=policy.distance)
                 return self._reid_motion(action,'tracking_3d')
             return action
         if self.reid_track_conflict is None and self.reid_camera_state=='conflict':
@@ -422,22 +481,44 @@ class FollowRunner:
             return dict(operation='wait',reason='follow_reid_no_previous_goal')
         visual=self.reid_camera_state in ('visual','visual_only','visual_recheck') and (
             self.reid_camera_stamp_ns is not None and 0<=now-self.reid_camera_stamp_ns/1e9<VISUAL_HOLD_S)
+        if self.search_started and (self.search_pose is None or visual):
+            return dict(operation='wait',reason='follow_search_cancelled' if self.search_pose is None
+                        else 'follow_search_waiting_for_track')
         # The fixed request uses a fresh navigation lease, without refreshing person evidence.
         request=dict(self.request,valid_until_s=record['as_of']+self.planning['max_geometry_age_s'],
                      allow_follow_goal_adjustment=False)
+        if self.reid_intent=='tracking_3d':
+            # The measured 3D track can outlive the last visual confirmation.
+            measured = self.last_evidence
+            if (measured is None or measured['identity'] != last['identity'] or
+                    measured['lifecycle_generation'] != last['lifecycle_generation'] or
+                    measured['stamp_s'] < last['stamp_s']):
+                measured = last
+            x, y = request['goal'][:2]
+            px, py = measured['position_xy_m']
+            if math.hypot(px - x, py - y) > 1e-6:
+                request['goal'] = [x, y, math.atan2(py - y, px - x)]
         action=dict(operation='plan',request=request,target_identity=last['identity'],
                     target_generation=last['lifecycle_generation'])
+        if not visual and self.search_pose is not None:
+            # Keep the last measured stand-off request separate from the operator's pose.
+            action=self._reid_motion(action,'manual_search')
+            action['request'].update(self.search_pose)
+            action['request']['manual_follow_search']=True
+            return action
         return self._reid_motion(action,'holding_visual_goal' if visual else 'approaching_last_goal')
 
     def _reid_motion(self, action, phase):
         request=action['request']
-        fixed=request.get('allow_follow_goal_adjustment') is False
-        if self.reid_motion_paused or fixed!=self.reid_motion_fixed:
+        # Visual-only and total loss share one fixed endpoint. A pause
+        # preserves the last intent so cancelling a search never backtracks.
+        intent=phase if phase in ('tracking_3d','manual_search') else 'fixed'
+        if self.reid_motion_paused or (self.reid_intent is not None and intent!=self.reid_intent):
             revision=max(self.revision_floor,self.policy.revision)+1
             self.policy.revision=self.revision_floor=request['goal_revision']=revision
             if self.policy.request is not None:self.policy.request['goal_revision']=revision
             self.reid_motion_paused=False
-        self.reid_motion_fixed=fixed
+        self.reid_intent=intent
         self.request=copy.deepcopy(request)
         return dict(action,reason='follow_reid_'+phase,phase=phase)
 
@@ -480,8 +561,9 @@ class FollowRunner:
         self.reid_stable_stamp_ns=None
         self.reid_camera_stamp_ns=self.reid_camera_state=self.reid_camera_box=None
         self.reid_motion_paused=self.reid_track_lost=False
-        self.reid_motion_fixed=False
+        self.reid_intent=None
         self.reid_track_conflict=self.reid_pending_visual=None
         self.reid_map_identity=None
         self.revision_floor=0
+        self.search_pose=None
         self.trace.clear()

@@ -381,6 +381,16 @@ def _run(args, resources, handles):
                           follow_enabled=args.agent_follow_candidates,follow_backend=args.t2_backend,asset=asset,
                           geometry=geometry,metrics=metrics)
     commands.agent_state.configure_vehicle(geometry,motion)
+    transfer = os.environ.pop('SOCIAL_NAV_FOLLOW_HANDOFF', None)
+    if transfer:
+        from decision.agent.core.store import Store
+        ticket = json.loads(transfer)
+        if (not args.handoff_arm_token or ticket.pop('token') != args.handoff_arm_token
+                or not args.agent_execution or not args.agent_follow_candidates or args.t2_backend != 'reid'):
+            raise ValueError('Invalid follow reference handoff context')
+        restored = Store.floor_references(**ticket)
+        commands.agent_state.follow_references.update(restored)
+        commands.agent_state.restored_follow_ids = list(restored)
     agent_observer=None
     follow_decision=None
     if args.agent_observations:

@@ -100,6 +100,69 @@ class DwaTests(unittest.TestCase):
         self.reference = fixture.reference
         self.controller = fixture.controller
 
+    def test_lost_follow_stops_or_pivots_without_precise_xy_correction(self):
+        from navigation.control.tracking import goal_feedback
+
+        for yaw in (.21, .6):
+            req = dict(self.req, goal=[2.13, 2., yaw], completion_policy='continuous',
+                       allow_follow_goal_adjustment=False)
+            result = Planner(self.cfg, self.geometry).query(req, scene=self.scene, now=10., clock_domain='synthetic')
+            ref = reference_envelope(result, req, self.scene, None)
+            controller = DwaController(self.cfg, self.motion, self.geometry)
+            command = controller.command(req, self.scene, self.feedback, ref, now=10., clock_domain='synthetic')
+            self.assertEqual(command['status'], 'candidate', command)
+            self.assertEqual(command['velocity'][0], 0.)
+            self.assertEqual(command['velocity'][1] > 0., yaw > .3)
+            for target, reached in ((req, True), (dict(self.req, goal=req['goal']), False)):
+                feedback = goal_feedback(target, self.scene, self.feedback, controller.goal_settings,
+                                         now=10., clock_domain='synthetic', active=True)
+                self.assertEqual(feedback['reached_xy'], reached)
+                self.assertEqual(feedback['criteria_met'], reached and yaw < .3)
+
+    def test_fixed_follow_crawls_through_last_cycle_before_stop_radius(self):
+        motion=dict(self.motion,minimum_command_speeds=dict(forward_mps=.1,reverse_mps=.1,angular_rps=.2))
+        req=dict(self.req,goal=[2.264,2.,0.],completion_policy='continuous',allow_follow_goal_adjustment=False)
+        result=Planner(self.cfg,self.geometry).query(req,scene=self.scene,now=10.,clock_domain='synthetic')
+        ref=reference_envelope(result,req,self.scene,None)
+        proposal=DwaController(self.cfg,motion,self.geometry).command(
+            req,self.scene,dict(self.feedback,velocity=[.1,0.]),ref,now=10.,clock_domain='synthetic',dt=.1)
+        self.assertFalse(proposal['approach_brake'])
+        self.assertEqual(proposal['velocity'],[.1,0.])
+
+    def test_mapped_search_uses_local_pose_and_preserves_passage_tolerance(self):
+        from navigation.control.tracking import goal_tolerances
+        from navigation.planning.inputs import goal_request
+        prior=asset()
+        req=request('mapped',task_id='follow:person',goal=[2.2,2.,.2],goal_behavior='stop',
+                    completion_policy='continuous',allow_follow_goal_adjustment=False)
+        settings=self.controller.goal_settings
+        self.assertEqual(goal_tolerances(req,settings)[0],.08)
+        search=goal_request(dict(req,manual_follow_search=True))
+        self.assertEqual(goal_tolerances(search,settings)[0],.25)
+        result=Planner(self.cfg,self.geometry).query(search,scene=self.scene,asset=prior,now=10.,clock_domain='synthetic')
+        ref=reference_envelope(result,search,self.scene,prior)
+        command=DwaController(self.cfg,self.motion,self.geometry,asset=prior).command(
+            search,self.scene,self.feedback,ref,now=10.,clock_domain='synthetic')
+        self.assertEqual(command['status'],'candidate',command)
+        self.assertEqual(command['velocity'],[0.,0.])
+
+    def test_fixed_follow_approach_makes_progress_but_yields_to_person_at_goal(self):
+        req = dict(self.req, goal=[3., 2., 0.], completion_policy='continuous',
+                   allow_follow_goal_adjustment=False)
+        motion = dict(self.motion, minimum_command_speeds=dict(forward_mps=.1, reverse_mps=.1, angular_rps=.2))
+        for x in (4.2, 3.):
+            scene = tracked_scene([track(x, 2.)])
+            result = Planner(self.cfg, self.geometry).query(req, scene=scene, now=10., clock_domain='synthetic')
+            ref = reference_envelope(result, req, scene, None)
+            controller = DwaController(self.cfg, motion, self.geometry)
+            command = controller.command(req, scene, dict(self.feedback, velocity=[.1, 0.]), ref,
+                                         now=10., clock_domain='synthetic')
+            self.assertEqual(command['status'], 'candidate', command)
+            if x > 3.:
+                self.assertGreater(command['velocity'][0], .1)
+            else:
+                self.assertEqual(command['velocity'], [0., 0.])
+
     def test_local_command_checks_all_map_passage_keepouts(self):
         mapped = asset()
         controller = DwaController(self.cfg, self.motion, self.geometry, asset=mapped)

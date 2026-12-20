@@ -222,6 +222,69 @@ class ShadowTests(unittest.TestCase):
             self.safety.push_packet(later,goal=req,mono=.02)
         self.assertIsNone(self.safety.active_goal)
 
+    def test_follow_update_during_gate_uses_fresh_pair_or_stops(self):
+        def issue(revision, expiry):
+            req=dict(self.req,task_id='follow:sample',request_id='sample',
+                     completion_policy='continuous',goal_revision=revision,valid_until_s=expiry,
+                     decision_source=fingerprint(dict(observation=revision)))
+            req['goal']=list(req['goal'])
+            req['goal'][0]+=.1*(revision-1)
+            packet=copy.deepcopy(self.packet)
+            packet.update(sequence_id=packet['sequence_id']+revision,request=req)
+            packet['proposal']['request_binding']=fingerprint(req)
+            packet['packet_binding']=fingerprint({k:v for k,v in packet.items() if k!='packet_binding'})
+            self.safety.push_packet(packet,goal=req,mono=0.)
+            return req
+
+        first=issue(1,10.08)
+        renewed=dict(first,valid_until_s=10.3)
+        gate=self.safety.guard.gate
+        def refresh(*args,**kwargs):
+            result=gate(*args,**kwargs)
+            self.safety.command('goal',renewed)
+            return result
+        with patch.object(self.safety.guard,'gate',side_effect=refresh) as calls:
+            result=self.safety.tick(10.,mono=0.,clock_now=lambda:10.)
+        self.assertEqual(result['state'],'allowed',result)
+        self.assertEqual(calls.call_count,1)
+        self.assertEqual(result['request'],renewed)
+        self.assertEqual(self.safety.packet['request'],first)
+        self.assertAlmostEqual(result['remaining_request_validity_s'],.3)
+        self.assertEqual(result['source_request_binding'],fingerprint(first))
+        self.assertEqual(result['request_binding'],fingerprint(renewed))
+        self.assertEqual(self.safety.packet_received,0.)
+        def replace(*args,**kwargs):
+            result=gate(*args,**kwargs)
+            if args[1]['goal_revision']==1:issue(2,10.4)
+            return result
+        with patch.object(self.safety.guard,'gate',side_effect=replace) as calls:
+            result=self.safety.tick(10.,mono=0.,clock_now=lambda:10.)
+        self.assertEqual(calls.call_count,2)
+        self.assertEqual(result['state'],'allowed',result)
+        self.assertEqual(result['request']['goal_revision'],2)
+        self.safety.command('goal',dict(result['request'],valid_until_s=10.6))
+        def cancel(*args,**kwargs):
+            result=gate(*args,**kwargs)
+            self.safety.command('cancel',dict(task_id=first['task_id'],goal_revision=2))
+            return result
+        with patch.object(self.safety.guard,'gate',side_effect=cancel):
+            result=self.safety.tick(10.,mono=0.)
+        self.assertEqual(result['reason'],'goal_changed_during_gate')
+        self.assertEqual(result['velocity'],[0.,0.])
+
+    def test_follow_renewal_does_not_revive_expired_proposal(self):
+        req=dict(self.req,task_id='follow:sample',request_id='sample',
+                 completion_policy='continuous',valid_until_s=10.05)
+        packet=copy.deepcopy(self.packet)
+        packet.update(sequence_id=packet['sequence_id']+1,request=req)
+        packet['proposal']['request_binding']=fingerprint(req)
+        packet['packet_binding']=fingerprint({k:v for k,v in packet.items() if k!='packet_binding'})
+        self.safety.push_packet(packet,goal=req,mono=0.)
+        self.safety.command('goal',dict(req,valid_until_s=10.3))
+        expired=self.safety.tick(10.09,mono=.09,clock_now=lambda:10.09)
+        self.assertEqual(expired['reason'],'request_expired')
+        self.assertEqual(expired['velocity'],[0.,0.])
+
     def test_independent_gate_derives_its_own_motion_not_packet_feedback(self):
         packet=copy.deepcopy(self.packet);packet['sequence_id']+=1;packet['feedback']['velocity']=[100.,10.]
         packet['packet_binding']=fingerprint({k:v for k,v in packet.items() if k!='packet_binding'})

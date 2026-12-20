@@ -7,7 +7,7 @@ import time
 from ..adapters.runtime import LiveRuntimeClient
 from ..adapters.shadow import RuntimeLiveNavigation
 from ..core.assisted_passage import operator_status
-from ..core.session import AgentSession
+from ..core.session import AgentSession, can_plan_follow_passage
 from ..core.store import Store, shared_budget
 from ..core.tasks import next_unfinished_goal
 from ..core.reuse import catalog_assets, load_registered_task, verify_registered_task, import_registered_task
@@ -80,7 +80,7 @@ def run(args):
         raise ValueError('历史任务要求定位有效、已使能、无活动目标且已停稳')
     if plan:
         assets = verify_registered_task(plan, catalogs or {floor: catalog}, plan['initial_floor'],
-                                        follow_passage_enabled=navigation.follow_passage_enabled)
+                                        follow_passage_enabled=can_plan_follow_passage(navigation, catalogs))
     output = Path(args.output)
     output.mkdir(parents=True, exist_ok=False)
     store = Store(output/'session.sqlite')

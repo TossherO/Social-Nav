@@ -74,7 +74,8 @@ class TaskBagRecorder:
         command=['bash',str(ROOT/'perception/capture/record_navigation.sh'),
                  '--output-root',self.output_root,'--status-file',str(self.status_file),
                  '--parent-pid',str(os.getpid()),'--note','Agent session: '+str(self.output)]
-        if not self.include_rgb:command.append('--without-rgb')
+        if self.include_rgb:command.extend(['--rgb-hz','10'])
+        else:command.append('--without-rgb')
         with self.log_file.open('x',encoding='utf-8') as log:
             self.process=self.popen(command,cwd=str(ROOT),stdout=log,stderr=subprocess.STDOUT,
                                     start_new_session=True,

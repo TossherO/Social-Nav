@@ -51,9 +51,10 @@
 namespace social_nav_rviz {
 class GroundPoseTool : public rviz::Tool {
  public:
-  explicit GroundPoseTool(bool initial) : initial_(initial) {
-    shortcut_key_=initial ? 'p' : 'g';
-    topic_=new rviz::StringProperty("Topic",initial ? "/social_nav_interactive/initial_pose_candidate" : "/move_base_simple/goal",
+  explicit GroundPoseTool(bool initial, bool search=false) : initial_(initial),search_(search) {
+    shortcut_key_=search ? 0 : initial ? 'p' : 'g';
+    topic_=new rviz::StringProperty("Topic",search ? "/social_nav_interactive/follow_search_pose" :
+        initial ? "/social_nav_interactive/initial_pose_candidate" : "/move_base_simple/goal",
         "Pose intent output; this tool never commands the chassis.",getPropertyContainer());
     ground_topic_=new rviz::StringProperty("Ground topic","/social_nav_interactive/ground_map",
         "Supported static terrain cells in the RViz fixed frame.",getPropertyContainer());
@@ -62,7 +63,7 @@ class GroundPoseTool : public rviz::Tool {
   }
   ~GroundPoseTool() override { subscriber_.shutdown(); }
   void onInitialize() override {
-    setName(initial_ ? "Ground Pose Estimate" : "Ground Nav Goal");
+    setName(search_ ? "T2 Search Pose" : initial_ ? "Ground Pose Estimate" : "Ground Nav Goal");
     arrow_.reset(new rviz::Arrow(scene_manager_,nullptr,.6,.06,.2,.12));
     arrow_->setColor(initial_ ? .2 : 1.,initial_ ? 1. : .3,initial_ ? .2 : 1.,1.);
     arrow_->getSceneNode()->setVisible(false);
@@ -123,7 +124,8 @@ class GroundPoseTool : public rviz::Tool {
             message.pose.covariance[0]=message.pose.covariance[7]=.25;
             message.pose.covariance[35]=std::pow(Ogre::Math::PI/12.,2);publisher_.publish(message);
           } else publisher_.publish(pose);
-          deactivate();setStatus("Pose published. Check the session's accepted intent marker and planning result.");
+          deactivate();setStatus(search_ ? "T2 search pose sent. Check the session panel." :
+              "Pose published. Check the session's accepted intent marker and planning result.");
           return Render|Finished;
         }
       }
@@ -170,7 +172,7 @@ class GroundPoseTool : public rviz::Tool {
       std::lock_guard<std::mutex> lock(mutex_);terrain_=terrain;
     });
   }
-  bool initial_,dragging_=false;
+  bool initial_,search_,dragging_=false;
   Point start_{};
   std::string frame_,subscribed_,published_;
   ros::NodeHandle node_;
@@ -183,6 +185,7 @@ class GroundPoseTool : public rviz::Tool {
   std::shared_ptr<const Terrain> terrain_;
 };
 class GroundGoalTool : public GroundPoseTool { public:GroundGoalTool():GroundPoseTool(false){} };
+class FollowSearchTool : public GroundPoseTool { public:FollowSearchTool():GroundPoseTool(false,true){} };
 class GroundInitialPoseTool : public GroundPoseTool { public:GroundInitialPoseTool():GroundPoseTool(true){} };
 class ConfirmInitialPoseTool : public rviz::Tool {
  public:
@@ -222,6 +225,11 @@ class SessionPanel : public rviz::Panel {
     add(grid,"标记异常区域","review","review",3,2);
     add(grid,"轮椅使能","arm","arm",4,0);add(grid,"取消目标 / 解除使能","cancel","cancel",4,1);
     add(grid,"退出会话","exit","exit",4,2);
+    search_=new QLabel();
+    search_->setWordWrap(true);
+    grid->addWidget(search_,5,0,1,2);
+    cancel_search_=add(grid,"取消搜索点","cancel_search","cancel_search",5,2);
+    search_->hide();cancel_search_->hide();
 
     auto* maps=new QGridLayout();layout->addLayout(maps);
     static_button_=new QPushButton(QString::fromUtf8("静态地图"));
@@ -383,6 +391,10 @@ class SessionPanel : public rviz::Panel {
   void updateSession(const QJsonObject& object) {
     if (!object.value("controls").isObject()) return;
     controls_=object.value("controls").toObject();
+    const auto search=object.value("follow_search").toString();
+    search_->setText(search);
+    search_->setVisible(!search.isEmpty());
+    cancel_search_->setVisible(!search.isEmpty());
     const auto playback=object.value("playback_state").toString();
     if (playback=="ended") playback_->setText(QString::fromUtf8("回放已结束，当前画面可用于检查"));
     else if (playback=="paused") playback_->setText(QString::fromUtf8("回放已暂停"));
@@ -682,7 +694,8 @@ class SessionPanel : public rviz::Panel {
   QList<QShortcut*> adjustment_shortcuts_;
   QButtonGroup* map_buttons_;
   QPushButton *static_button_,*local_button_,*navigation_button_;
-  QLabel *status_,*playback_,*shadow_,*chassis_,*map_source_,*map_legend_;
+  QLabel *status_,*playback_,*shadow_,*chassis_,*map_source_,*map_legend_,*search_;
+  QPushButton* cancel_search_;
   QCheckBox *bag_enable_, *bag_rgb_;
   QComboBox* bag_segments_;
   QLineEdit* bag_name_;
@@ -697,9 +710,10 @@ class SessionPanel : public rviz::Panel {
 } // namespace social_nav_rviz
 
 PLUGINLIB_EXPORT_CLASS(social_nav_rviz::GroundGoalTool,rviz::Tool)
+PLUGINLIB_EXPORT_CLASS(social_nav_rviz::FollowSearchTool,rviz::Tool)
 PLUGINLIB_EXPORT_CLASS(social_nav_rviz::GroundInitialPoseTool,rviz::Tool)
 PLUGINLIB_EXPORT_CLASS(social_nav_rviz::ConfirmInitialPoseTool,rviz::Tool)
 PLUGINLIB_EXPORT_CLASS(social_nav_rviz::SessionPanel,rviz::Panel)
 
 // Startup checks use this symbol to detect stale RViz plugins.
-extern "C" int social_nav_rviz_session_panel_abi() { return 8; }
+extern "C" int social_nav_rviz_session_panel_abi() { return 9; }

@@ -219,6 +219,9 @@ class ModelProjection:
         if stage in ('follow', 'seating'):
             self.local_task = stage
         if stage == 'follow':
+            if requirement.get('person_source_goal_id'):
+                self.hidden_tools['select_follow_target'] = 'use_saved_person_from_observation'
+                self.numbered_people_preview = False
             if not numbered:
                 self.hidden_tools['select_follow_target'] = 'numbered_people_preview_unavailable'
             if not (state.get('follow_reference') or state.get('saved_follow_references')):

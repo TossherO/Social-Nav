@@ -69,7 +69,7 @@ def candidate_observation(stamp,track_id='a',*,associated=True,mapped=False):
 def frame(stamp, *, ambiguous=False, corrupt=False, lost=False, associated=False,
           box=None, position=None, vehicle=None, occupied=None, predicted=False, generation=0,
           missing=False, proposal=None, track_generation=None, competitor=None, competitor_matched=False, wrong_appearance=False,
-          rgb_stamp_ns=None, map_id='map-a'):
+          rgb_stamp_ns=None, map_id='map-a', velocity=None):
     people, arrays, association, scene = observation(stamp,generation=generation)
     pixels = arrays['rgb']
     pixels[:] = (245, 10, 10)
@@ -92,7 +92,7 @@ def frame(stamp, *, ambiguous=False, corrupt=False, lost=False, associated=False
         association['result']['tracks']['a/g7'] = dict(status='unmatched')
     if proposal is not None:
         association['result']['tracks']['a/g7'].update(proposal)
-    if associated or position is not None or predicted or missing or track_generation is not None or competitor is not None:
+    if associated or position is not None or velocity is not None or predicted or missing or track_generation is not None or competitor is not None:
         grid = scene.geometry
         if vehicle is not None:
             pose = np.eye(4)
@@ -109,6 +109,8 @@ def frame(stamp, *, ambiguous=False, corrupt=False, lost=False, associated=False
                 map_from_local=np.eye(4).tolist(), association_session='association', association_generation=0)
         if position is not None:
             people['tracks'][0]['box'][:2] = position
+        if velocity is not None:
+            people['tracks'][0]['velocity_xyz_mps']=list(velocity)
         if predicted:
             people['tracks'][0].update(state='predicted',last_observed_stamp_s=stamp-.1)
         if track_generation is not None:

@@ -108,6 +108,64 @@ def same_pose(first, second, settings):
             angle_error(first[2],second[2]) <= settings['goal_yaw_tolerance_rad'])
 
 
+def stop_before_follow_review(req):
+    """Latch measured conditions before requesting the Agent's completion decision."""
+    return (req.get('stage_type') == 'follow' and (req.get('robot_inside_region_id') or req.get('target_stopped'))
+            and not req.get('semantic_conditions') and not req.get('visual_preferences')
+            and (req.get('target_stopped') or not (req.get('monitor') or {}).get('continuous_region_id')))
+
+
+def follow_motion(state, handle):
+    follow=state.get('follow_status') or {}
+    motion=follow.get('target_motion')
+    if (not motion or not handle or follow.get('handle')!=handle or follow.get('status')!='running'
+            or follow.get('phase')!='tracking_3d' or state.get('input_stale') or state.get('environment_fault')
+            or state.get('localization_status','valid')!='valid'
+            or motion['target_identity']!=follow.get('target_identity')
+            or motion['target_generation']!=follow.get('target_generation')
+            or not 0<=state['stamp_s']-motion['stamp_s']<.5):
+        return None
+    return motion
+
+
+def follow_stop_ready(motion):
+    """Do not end the approach just because the person stopped far ahead."""
+    if not motion or motion.get('stopped') is not True:
+        return False
+    distance = motion.get('follow_goal_distance_m')
+    person = motion.get('person_distance_m')
+    desired = motion.get('follow_distance_m')
+    adjusted = motion.get('adjusted_goal_distance_m')
+    offset = motion.get('goal_adjustment_m')
+    has_adjustment = adjusted is not None or offset is not None
+    values = (distance, person, desired) + ((adjusted, offset) if has_adjustment else ())
+    if not all(type(v) in (int, float) and math.isfinite(v) and v >= 0 for v in values):
+        return False
+    if has_adjustment:
+        return adjusted <= .25 and person <= desired + max(.5, offset)
+    return distance <= .5 and person <= desired + .5
+
+
+def completion_region(session, req, state, catalog):
+    region_id = req['robot_inside_region_id']
+    region = catalog.regions.get(region_id) if catalog is not None else None
+    simulated = session.navigation.scope == 'simulation'
+    pose = state.get('pose' if simulated else 'origin_pose')
+    stamp = state.get('stamp_s' if simulated else 'origin_stamp_s')
+    frame = state.get('frame_id' if simulated else 'origin_frame_id')
+    binding = state.get('map_binding') or {}
+    valid = (region is not None and frame == session.catalog.value['frame_id']
+             and (simulated or binding.get('valid') is True and binding.get('map_frame') == frame)
+             and not state.get('input_stale') and state.get('localization_status', 'valid') == 'valid'
+             and isinstance(pose, (tuple, list)) and len(pose) == 3
+             and all(type(v) in (int, float) and math.isfinite(v) for v in pose)
+             and type(stamp) in (int, float) and type(state.get('stamp_s')) in (int, float)
+             and 0 <= state['stamp_s'] - stamp <= .5)
+    status = 'unknown' if not valid else 'inside' if inside(pose[:2], region['polygon']) else 'outside'
+    return dict(floor_id=req.get('to_floor', session.catalog.value.get('floor_id')),
+                region_id=region_id, status=status, stamp_s=stamp if valid else None)
+
+
 def stage_evidence(session, goal, *, state=None, presented_seating_rgb=False):
     # A delayed review can use the frame already shown during the same verified stationary interval.
     req = goal['requirement']
@@ -187,8 +245,21 @@ def stage_evidence(session, goal, *, state=None, presented_seating_rgb=False):
         facts['observed_follow_target'] = target
         if req.get('follow_passage') and not goal.get('follow_passage_proof'):
             missing.append('awaiting_local_follow_passage_handoff')
-        if not target or follow.get('status')!='running' or follow.get('handle')!=selected.get('handle'):
+        motion=follow_motion(state,selected.get('handle'))
+        if stop_before_follow_review(req):
+            proof = proofs[-1] if proofs else {}
+            source='follow_target_stop' if req.get('target_stopped') else 'follow_region_entry'
+            if (not proof.get('stopped') or proof.get('handle') != selected.get('handle')
+                    or proof.get('semantic', {}).get('source') != source
+                    or not session._follow_stop_confirmed(proof)):
+                missing.append('confirmed_follow_stop')
+            else:
+                motion=proof['semantic'].get('target_motion')
+        elif not target or follow.get('status')!='running' or follow.get('handle')!=selected.get('handle'):
             missing.append('current_follow_target')
+        if motion:facts['target_motion']=motion
+        if req.get('target_stopped') and not follow_stop_ready(motion):
+            missing.append('follow_goal_not_reached' if motion and motion.get('stopped') else 'target_stopped')
     elif stage=='elevator':
         proof = goal.get('destination_localization') or {}
         association = proof.get('association') or {}
@@ -205,33 +276,23 @@ def stage_evidence(session, goal, *, state=None, presented_seating_rgb=False):
     elif stage=='assisted_passage':
         missing.append('awaiting_local_passage_handoff')
     elif stage=='observation':
+        if session.needs_person_reference(req['goal_id']):
+            missing.append('saved_follow_reference')
         if not session.observation_stop(state):
             missing.append('confirmed_stop')
         proof = dict(scope=session.navigation.scope,stamp_s=state['stamp_s'],clock_domain=state['clock_domain'],
                      stopped=state.get('stopped'),physical_acceptance=False)
     else:
         missing.append('stage_skill_not_available')
-    region_id = req.get('robot_inside_region_id')
-    if region_id:
-        region = completion_catalog.regions.get(region_id) if completion_catalog is not None else None
-        stamp=facts['measurement_stamp_s']
-        frame=state.get('frame_id') if session.navigation.scope=='simulation' else state.get('origin_frame_id')
-        valid=(region is not None and frame==facts['frame_id'] and
-               not state.get('input_stale') and state.get('localization_status','valid')=='valid' and
-               isinstance(pose,(tuple,list)) and len(pose)==3 and
-               all(type(v) in (int,float) and math.isfinite(v) for v in pose) and
-               type(stamp) in (int,float) and type(state.get('stamp_s')) in (int,float) and
-               0<=state['stamp_s']-stamp<=.5)
-        if session.navigation.scope!='simulation':
-            binding=state.get('map_binding') or {}
-            valid=valid and binding.get('valid') is True and binding.get('map_frame')==facts['frame_id']
-        region_state='unknown' if not valid else 'inside' if inside(pose[:2],region['polygon']) else 'outside'
-        facts['completion_region']=dict(floor_id=req.get('to_floor',session.catalog.value.get('floor_id')),
-                                        region_id=region_id,status=region_state,stamp_s=stamp if valid else None)
-        if region_state!='inside':missing.append('completion_region_'+region_state)
+    if req.get('robot_inside_region_id'):
+        region = completion_region(session, req, state, completion_catalog)
+        facts['completion_region'] = region
+        if region['status'] != 'inside':
+            missing.append('completion_region_' + region['status'])
     adjustments = goal.get('visual_adjustments',[])
     adjustment = adjustments[-1] if adjustments else None
-    needs_rgb = stage in ('observation','follow','seating') or bool(req.get('semantic_conditions') or adjustment)
+    needs_rgb = (stage in ('observation','seating') or stage=='follow' and not stop_before_follow_review(req)
+                 or bool(req.get('semantic_conditions') or adjustment))
     rgb_stamp = (rgb.get('rgb') or {}).get('stamp_s')
     rgb_source_matches = (rgb.get('local_identity')==spatial_context(state)['local_identity'] and
                           (state.get('map_binding') is None or rgb.get('map_binding')==state['map_binding']))

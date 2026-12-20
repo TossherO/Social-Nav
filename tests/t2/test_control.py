@@ -469,6 +469,24 @@ class FollowOwnershipTests(unittest.TestCase):
     def start(self):
         return self.inbox.agent_follow('start',dict(handle=self.handle,intent=dict(target_description='red jacket',reference=self.ref)),live=True)
 
+    def test_search_pose_scoped_to_active_owner_and_map(self):
+        self.start()
+        inbox=self.inbox
+        inbox.follow_backend='reid'
+        inbox.asset=SimpleNamespace(manifest=dict(snapshot_id='floor',frame_id='map'),ramp_polygons=[])
+        inbox.geometry=None
+        inbox.agent_state.lock=threading.Lock()
+        inbox.agent_state.follow=dict(handle=self.handle,status='running',search_pose=dict(state='empty'))
+        pose=dict(self.req,mode='mapped',frame_id='map',map_snapshot_id='floor',goal=[1.,2.,.5])
+        for bad in (dict(call_id='other',pose=pose),dict(call_id='call',pose=dict(pose,map_snapshot_id='other'))):
+            with self.assertRaises(ValueError):inbox.follow_search_pose(bad)
+        for choice in (pose,None):
+            self.assertTrue(inbox.follow_search_pose(dict(call_id='call',pose=choice))['accepted'])
+        self.assertEqual(inbox.pending[-2][1]['pose']['goal'],pose['goal'])
+        self.assertIsNone(inbox.pending[-1][1]['pose'])
+        self.assertEqual(inbox.agent_owner['request_id'],'call')
+        self.assertFalse(self.events)
+
     def test_operator_cancel_removes_follow_owner_and_its_queued_goal(self):
         self.assertTrue(self.start()['accepted'])
         self.assertTrue(self.inbox.follow_goal(self.handle,self.req))
