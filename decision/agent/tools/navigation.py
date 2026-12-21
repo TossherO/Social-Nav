@@ -343,11 +343,13 @@ class NavigationSkill:
     def finish_follow(self, semantic):
         r=self.record;handle=r['handle'];state=self.navigation.snapshot()
         follow = state.get('follow_status') or {}
-        stopping_on_entry = semantic.get('source') == 'follow_region_entry' and r['follow_ready']
+        can_stop_search = r['follow_ready'] and semantic.get('source') in ('follow_region_entry','visual_table_handoff','agent_follow_stop_review')
+        waiting_without_goal = (state.get('status')=='pending' and state.get('follow_owned') and
+                                (can_stop_search or state.get('follow_motion_paused')))
         if (r['stage_type']!='follow' or handle is None or r['status'] not in ('running','blocked','shadow_proposed') or
                 follow.get('handle') != handle or state.get('input_stale') or
-                not (follow.get('status') == 'running' or stopping_on_entry and follow.get('status') == 'searching') or
-                state.get('status') not in ('running','proposed')):
+                not (follow.get('status') == 'running' or can_stop_search and follow.get('status') == 'searching') or
+                not (state.get('status') in ('running','proposed') or waiting_without_goal)):
             return dict(status='refused',reason='follow_not_running')
         proof=dict(goal_id=r['goal_id'],place_id=None,handle=copy.deepcopy(handle),stamp_s=state['stamp_s'],
             scope=self.navigation.scope,source=state['source'],context=spatial_context(state),stopped=False,

@@ -68,6 +68,8 @@ def goal_binding(request):
         value['allow_follow_goal_adjustment']=request['allow_follow_goal_adjustment']
     if 'manual_follow_search' in request:
         value['manual_follow_search']=request['manual_follow_search']
+    if 'follow_face_distance_m' in request:
+        value['follow_face_distance_m']=request['follow_face_distance_m']
     if 'follow_last_evidence_binding' in request:
         value['follow_last_evidence_binding']=request['follow_last_evidence_binding']
     for field in ('route_waypoints','route_checkpoint_indices','route_context','route_after_stamp_s'):

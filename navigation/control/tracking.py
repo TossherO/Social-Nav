@@ -30,7 +30,8 @@ def fixed_follow_stop(request):
     # Mapped passage waiting points also disable adjustment. Keep their precise stop.
     return ((request.get('mode') == 'local' or request.get('manual_follow_search') is True)
             and request.get('completion_policy') == 'continuous'
-            and request.get('allow_follow_goal_adjustment') is False and request.get('goal_behavior') == 'stop')
+            and (request.get('allow_follow_goal_adjustment') is False or 'follow_face_distance_m' in request)
+            and request.get('goal_behavior') == 'stop')
 
 
 def goal_tolerances(request, settings):

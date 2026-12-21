@@ -29,6 +29,7 @@ class FollowPassage:
         self.continuous=False
         self.confirmed=None
         self.exit_stop_stamp_s=None
+        self.exit_stop_revision=None
         self.resume_goal_issued=False
         self.nearby=False
         self.local_goal_binding=None
@@ -52,7 +53,8 @@ class FollowPassage:
     def status(self, stamp):
         return dict(phase=self.phase,target_id=self.site.target_id,exit_side=self.exit_side,
             reference_id=self.intent['reference']['reference_id'],stamp_s=stamp,
-            identity_continuous=self.continuous,exit_stop_stamp_s=self.exit_stop_stamp_s)
+            identity_continuous=self.continuous,exit_stop_stamp_s=self.exit_stop_stamp_s,
+            exit_stop_revision=self.exit_stop_revision)
 
     def guard(self, request, scene, asset, geometry, mapped, grid):
         import numpy as np
@@ -97,17 +99,25 @@ class FollowPassage:
             if self.waiting_goal is not None:
                 goal=self.waiting_goal
                 area=passage_waiting_area(self.site,pose,self.exit_side)
-                if (math.dist(pose[:2],goal[:2])<=.25 and
-                        passage_waiting_pose(self.site,area,pose,geometry,minimum_clearance_m=.20)):
+                # Once the person leads to the strip, any valid approach
+                # pose suffices. The control loop must still prove a stop.
+                if (area.get('current_side')==side and
+                        passage_waiting_pose(self.site,area,pose,geometry)):
                     self.phase='stopping'
                     return None
         segment=passage_follow_keepout(self.site,side,grid.metadata,padding_m=geometry.radius)
+        if self.waiting_goal is not None:
+            # The projected waiting pose no longer encodes the person's position.
+            request=dict(request)
+            request.pop('follow_face_distance_m',None)
         return dict(request,mode='mapped',goal=goal,frame_id=grid.metadata['frame_id'],
                     map_snapshot_id=asset.manifest['snapshot_id'],map_keepout_segments=[segment],
-                    allow_follow_goal_adjustment=False)
+                    allow_follow_goal_adjustment=self.waiting_goal is not None or
+                        request.get('allow_follow_goal_adjustment',True))
 
     def bind_motion(self, request, revision_floor):
-        content=goal_binding(request)
+        # A moving person's revisions do not move the latched waiting point.
+        content=goal_binding(dict(request,goal_revision=0) if self.waiting_goal is not None else request)
         if content!=self.motion_binding:
             self.motion_revision=max(self.motion_revision+1,revision_floor,request['goal_revision'])
             self.motion_binding=content
@@ -144,7 +154,7 @@ class FollowPassage:
             limits=ReidPolicy()
             segment=runner.history.check_measured(self.measured_scene_binding,tuple(self.person['identity']),
                 self.person['lifecycle_generation'],scene,position_slack_m=limits.position_slack_m,
-                max_speed_mps=limits.max_person_speed_mps)
+                max_speed_mps=limits.max_person_speed_mps,passage=True)
             mapping=segment[0]['map_identity']
             if (mapping is None or any(row['map_identity']!=mapping for row in segment) or
                     not 0<=now-segment[-1]['people_stamp_s']<runner.planning['people']['max_observation_age_s']):

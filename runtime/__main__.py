@@ -31,7 +31,7 @@ def parser():
     p.add_argument('--mode',choices=['mapping','localization','odometry'])
     p.add_argument('--lio-backend',choices=['cpu','cuda'],help='Override module CUDA default for FAST-LIO matching')
     p.add_argument('--roll-backend',choices=['cpu','cuda'],help='Override module CUDA default for ROLL; unused by pure odometry')
-    p.add_argument('--roll-gravity-deg',type=float,help='Fixed-map gravity correction limit in degrees (bag default: 8)')
+    p.add_argument('--roll-gravity-deg',type=float,help='Fixed-map gravity correction limit in degrees (bag default: 12)')
     p.add_argument('--deskew-backend',choices=['cpu','cuda'],help='Override module CUDA default for deskew')
     p.add_argument('--linearization-backend',choices=['cpu','cuda'],help='Experimental CUDA observation reduction; CPU by default')
     p.add_argument('--map',dest='map_directory');p.add_argument('--pose',nargs=6,type=float);p.add_argument('--pose-file')
@@ -138,7 +138,7 @@ def _runtime_inputs(args):
         roll_backend=args.roll_backend,deskew_backend=args.deskew_backend,linearization_backend=args.linearization_backend)
     gravity_deg=args.roll_gravity_deg
     if gravity_deg is None and mode=='localization' and bag is not None and source is None:
-        gravity_deg=8.
+        gravity_deg=12.
     if gravity_deg is not None:
         if mode!='localization' or not np.isfinite(gravity_deg) or not 0<gravity_deg<=15:
             raise ValueError('--roll-gravity-deg requires fixed-map localization and a finite value in (0,15] degrees')
@@ -489,9 +489,13 @@ def _run(args, resources, handles):
             packet, arrays = job['agent_inputs']
             if current.record['stamp_ns'] != packet['state']['stamp_ns']:
                 raise ValueError('Agent scene does not match the leased scan')
+            for previous in job.get('prior_people',()):
+                follow_decision.submit(previous,{},scene=None,image_metadata=None)
             offer_agent_observation(packet, arrays, job['people'], current, current)
     archiving=any(source is not None for source in (journal,exporter,decision_recorder))
     agent_pipeline=_live_agent_scan_queue(args,archiving=archiving)
+    on_replace=(follow_decision.carry_pose_history if agent_pipeline and follow_decision is not None
+                and follow_decision.backend=='reid' else None)
     previous_interrupt=None;stop_requested=False
     try:
         with tempfile.TemporaryDirectory(prefix='social-nav-runtime-') as tmp:
@@ -672,12 +676,7 @@ def _run(args, resources, handles):
                     people['stamp_ns']=row['stamp_ns']
                     people['localization_binding']=dict(session_id=row['session_id'],generation=row['generation'],frame_id=row['frame_id'],source=row['source'])
                     record('people',people)
-                    if agent_pipeline:
-                        # Detection N overlaps map N-1. Drain before committing N
-                        # so T2 pose-only scans cannot overtake a mapped observation.
-                        with metrics.span('agent_previous_map_wait'):
-                            map_worker.flush()
-                        if not scan_inbox.current(packet):continue
+                    if agent_pipeline and not scan_inbox.current(packet):continue
                     if pose is None:
                         # The inbox has already invalidated pending work on localization failure.
                         if scan_inbox is None:reset_map();control_loop.offer(None,None)
@@ -716,12 +715,22 @@ def _run(args, resources, handles):
                         # Agent needs the remaining sensor views for same-scan delivery.
                         if agent_pipeline:
                             job['agent_inputs'] = packet, arrays.copy()
+                            # Multi-frame VLM windows retain every selected map.
+                            # Single-frame ReID only needs intervening pose history.
+                            if follow_decision is not None and on_replace is None:
+                                with metrics.span('agent_previous_map_wait'):
+                                    map_worker.flush(pending_only=True)
                         metrics.add('scan_to_map_submit',time.monotonic()-job['source_mono'])
                         metrics.trace('map_submit',measurement_stamp_s=stamp)
                         leased_to_map = scan_inbox.submit_if_current(packet, lambda: map_worker.submit(
                             job, identity=(*job['identity'],row['frame_id']),
+                            on_replace=on_replace,
                             release=lambda packet=packet:scan_inbox.release(packet)))
                     elif agent_pipeline and follow_decision is not None and pose is not None:
+                        # Only a pose-only update bypasses the ordered map worker.
+                        # It must never overtake a pending same-scan RGB observation.
+                        with metrics.span('agent_previous_map_wait'):
+                            map_worker.flush()
                         scan_inbox.submit_if_current(packet,lambda:follow_decision.submit(
                             people,arrays,scene=None,image_metadata=None))
                     now=packet['source_clock_s']+(time.monotonic()-packet['source_mono'])*args.rate

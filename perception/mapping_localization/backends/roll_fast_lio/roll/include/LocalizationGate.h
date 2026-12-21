@@ -88,7 +88,7 @@ public:
         }
         tracking = true; outside = false; pending = 0; return true;
     }
-    bool isTracking() const { return tracking; }
+    bool canRetryResidual() const { return anchorConfirmed && !outside; }
     void missing() { if (enabled) { tracking = false; pending = 0; reason = "coverage_match_unavailable"; } }
 private:
     bool tracking = false, outside = false, anchorReady = false, anchorConfirmed = false;

@@ -241,7 +241,7 @@ class ShadowTests(unittest.TestCase):
         gate=self.safety.guard.gate
         def refresh(*args,**kwargs):
             result=gate(*args,**kwargs)
-            self.safety.command('goal',renewed)
+            self.safety.command('goal',renewed,now=10.)
             return result
         with patch.object(self.safety.guard,'gate',side_effect=refresh) as calls:
             result=self.safety.tick(10.,mono=0.,clock_now=lambda:10.)
@@ -262,7 +262,7 @@ class ShadowTests(unittest.TestCase):
         self.assertEqual(calls.call_count,2)
         self.assertEqual(result['state'],'allowed',result)
         self.assertEqual(result['request']['goal_revision'],2)
-        self.safety.command('goal',dict(result['request'],valid_until_s=10.6))
+        self.safety.command('goal',dict(result['request'],valid_until_s=10.6),now=10.)
         def cancel(*args,**kwargs):
             result=gate(*args,**kwargs)
             self.safety.command('cancel',dict(task_id=first['task_id'],goal_revision=2))
@@ -272,15 +272,39 @@ class ShadowTests(unittest.TestCase):
         self.assertEqual(result['reason'],'goal_changed_during_gate')
         self.assertEqual(result['velocity'],[0.,0.])
 
-    def test_follow_renewal_does_not_revive_expired_proposal(self):
+    def _follow_packet(self,*,wrong_binding=False):
         req=dict(self.req,task_id='follow:sample',request_id='sample',
                  completion_policy='continuous',valid_until_s=10.05)
         packet=copy.deepcopy(self.packet)
         packet.update(sequence_id=packet['sequence_id']+1,request=req)
-        packet['proposal']['request_binding']=fingerprint(req)
+        packet['proposal']['request_binding']=fingerprint(self.req if wrong_binding else req)
         packet['packet_binding']=fingerprint({k:v for k,v in packet.items() if k!='packet_binding'})
         self.safety.push_packet(packet,goal=req,mono=0.)
-        self.safety.command('goal',dict(req,valid_until_s=10.3))
+        return req
+
+    def test_timely_follow_renewal_survives_original_deadline(self):
+        req=self._follow_packet()
+        renewed=dict(req,valid_until_s=10.3)
+        self.safety.command('goal',renewed,now=10.02)
+        first=self.safety.tick(10.03,mono=.03,clock_now=lambda:10.03)
+        self.assertEqual(first['state'],'allowed',first['reason'])
+        result=self.safety.tick(10.09,mono=.09,clock_now=lambda:10.09)
+        self.assertEqual(result['state'],'allowed',result['reason'])
+        self.assertEqual(result['request'],renewed)
+        self.assertEqual(result['source_request_binding'],fingerprint(req))
+        self.assertEqual(self.safety.packet['request'],req)
+        self.assertEqual(self.safety.packet_received,0.)
+
+    def test_follow_renewal_checks_original_proposal_binding(self):
+        req=self._follow_packet(wrong_binding=True)
+        self.safety.command('goal',dict(req,valid_until_s=10.3),now=10.02)
+        result=self.safety.tick(10.09,mono=.09,clock_now=lambda:10.09)
+        self.assertEqual(result['reason'],'proposal_binding_or_age_invalid')
+        self.assertEqual(result['velocity'],[0.,0.])
+
+    def test_follow_renewal_does_not_revive_expired_proposal(self):
+        req=self._follow_packet()
+        self.safety.command('goal',dict(req,valid_until_s=10.3),now=10.06)
         expired=self.safety.tick(10.09,mono=.09,clock_now=lambda:10.09)
         self.assertEqual(expired['reason'],'request_expired')
         self.assertEqual(expired['velocity'],[0.,0.])

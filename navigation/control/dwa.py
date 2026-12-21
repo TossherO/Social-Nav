@@ -854,7 +854,8 @@ class _ControlStep:
             self.path = transform_poses(self.path, map_transform)
         self.final_section = self.reference['result'].get('rolling_final', True)
         self.adjusted = (self.reference['result'].get('follow_goal_adjustment') or {}).get('selected_goal') is not None
-        self.terminal = self.path[-1, :2].copy() if self.adjusted or not self.final_section else None
+        terminal_axes = 3 if self.final_section and 'follow_face_distance_m' in self.request else 2
+        self.terminal = self.path[-1, :terminal_axes].copy() if self.adjusted or not self.final_section else None
         self.goal = (self.terminal if self.terminal is not None else
                      local_goal(self.request, self.scene, self.geometry, self.controller.asset, self.planning))
         self.section, self.section_progress, self.section_prefix = (
@@ -1068,7 +1069,7 @@ class _ControlStep:
 
         # Inside the lost-person stop radius, don't trace a final gear change
         # just to reach the exact XY. Certify the pivot at the measured pose.
-        follow_stop = self.final_section and not self.adjusted and fixed_follow_stop(self.request)
+        follow_stop = self.final_section and fixed_follow_stop(self.request)
         inside_stop = False
         if follow_stop:
             limits = goal_tolerances(self.request, self.goal_settings)

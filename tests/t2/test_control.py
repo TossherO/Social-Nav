@@ -80,7 +80,7 @@ class FollowT2ApplicationTests(unittest.TestCase):
         outcome=self.runner.apply_t2(self.handle,pending,response(pending,person),source,current,now=11.2)
         self.assertEqual(outcome['target_identity'],['tracker_session',7,'a'])
         for start, now, expected in ((10.2,11.3,'a'),(10.3,11.4,'b')):
-            current,source,images=two_person_window(start,include_predicted=True,predict_last=True,second_y=3.5)
+            current,source,images=two_person_window(start,include_predicted=True,missing_last=True,second_y=3.5)
             self.runner.observe(current)
             pending=request(source,images,self.handle)
             person=next(k for k,v in pending['choices'].items() if v.get('identity')==['tracker_session',7,'b'])
@@ -89,7 +89,7 @@ class FollowT2ApplicationTests(unittest.TestCase):
 
     def test_pedestrian_occlusion_waits_for_visual_confirmation(self):
         self.runner.apply_t2(self.handle,self.prepared,response(self.prepared,'P0'),self.window,self.scene,now=11.1)
-        old,source,images=two_person_window(10.1,include_predicted=True,predict_last=True,second_y=3.5);self.runner.observe(old)
+        old,source,images=two_person_window(10.1,include_predicted=True,missing_last=True,second_y=3.5);self.runner.observe(old)
         latest,_,_=two_person_window(10.2,include_predicted=True,second_y=3.5);self.runner.observe(latest)
         pending=request(source,images,self.handle)
         wait=next(k for k,v in pending['choices'].items() if v['kind']=='observation')
@@ -140,6 +140,7 @@ class ControlT2Tests(unittest.TestCase):
             self.pauses.append(copy.deepcopy(handle))
             return dict(task_id='follow:call',goal_revision=self.goals[-1]['goal_revision'] if self.goals else 0)
         control.commands=SimpleNamespace(follow_goal=follow_goal,pause_follow=pause,follow_owner_valid=lambda _:True,
+            follow_motion_paused=lambda _:False,
             follow_failed=lambda *_args,**_kw:dict(target=dict(task_id='follow:call',goal_revision=0),retained=False),
             agent_state=SimpleNamespace(publish_follow=lambda value:self.follow_states.append(copy.deepcopy(value))))
 

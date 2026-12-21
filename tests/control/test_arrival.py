@@ -13,7 +13,7 @@ import time
 import tty
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from navigation.control.chassis import ChassisProcess
 from navigation.control.shadow import DwaShadowController
@@ -169,6 +169,11 @@ class DirectGoalCompletionTest(unittest.TestCase):
         self.loop.reference = ReferenceRuntime(f.config, f.motion, f.geometry, worker_factory=FakeWorker)
         self.addCleanup(self.loop.reference.close)
 
+    def arm_from_idle(self):
+        status = dict(state='disarmed', arm_revision=self.arm['revision'], status_fresh=True)
+        with patch.object(self.session, '_chassis_status', return_value=status):
+            self.session.handle('arm', {'enabled': True})
+
     def send(self, kind, value):
         reply = send_request(self.inbox.path, kind, value)
         self.assertTrue(reply['accepted'], reply)
@@ -278,7 +283,7 @@ class DirectGoalCompletionTest(unittest.TestCase):
                 queued = reference.worker.job
                 self.assertIsNotNone(queued)
                 old_result = self.reference(goal)
-                self.session.handle('arm', {'enabled': True})
+                self.arm_from_idle()
                 armed = dict(self.arm)
                 packet, evidence = self.stopped_evidence(goal)
                 self.assertTrue(self.loop._retire_direct_goal(packet, evidence, stamp_mono=time.monotonic()))
@@ -304,7 +309,7 @@ class DirectGoalCompletionTest(unittest.TestCase):
         packet, evidence = self.stopped_evidence(goal)
         replacement = self.bridge.point(frame='odom', position=[4.5, 2., 0.], stamp_s=11.5)['request']
         self.assertFalse(self.loop._retire_direct_goal(packet, evidence, stamp_mono=time.monotonic()))
-        self.session.handle('arm', {'enabled': True})
+        self.arm_from_idle()
         armed = dict(self.arm)
         self.send('cancel', {k: goal[k] for k in ('task_id', 'goal_revision')})
         self.assertEqual(self.safety.active_goal, replacement)
@@ -330,7 +335,7 @@ class DirectGoalCompletionTest(unittest.TestCase):
 
     def test_near_goal_stops_on_wire_before_dwell_and_retirement_rejects_old_motion(self):
         goal = self.goal(pose=True)
-        self.session.handle('arm', {'enabled': True})
+        self.arm_from_idle()
         cycle, writes = self.wire()
         deadline = time.monotonic()+4.
         while time.monotonic() < deadline and (self.session._chassis_status() or {}).get('state') != 'armed':

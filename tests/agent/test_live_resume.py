@@ -51,18 +51,100 @@ class LiveRecoveryTests(unittest.TestCase):
         self.nav.state.update(goal_idle=True,stopped=True,handle=None)
         s.tick()
         self.assertEqual(s.state['status'],'stopping')
-        self.nav.state.update(stop_measurement_stamp_s=10.25)
+        self.nav.state.update(stop_measurement_stamp_s=10.25,origin_stamp_s=10.25,
+                              chassis_reason='operator_disarmed',chassis_arm_revision=2)
         s.tick()
         self.assertEqual(s.state['status'],'paused')
-        self.nav.state.update(chassis_state='armed')
+        self.nav.state.update(chassis_state='checking_stationary',chassis_arm_revision=3)
         s.tick()
         self.assertEqual(s.state['status'],'paused')
-        self.nav.state.update(chassis_arm_revision=2)
+        self.nav.state.update(chassis_state='arming',chassis_reason=None)
+        s.tick()
+        self.nav.state.update(chassis_state='armed',origin_stamp_s=10.6,stop_measurement_stamp_s=10.6)
         s.tick()
         self.assertEqual(s.state['status'],'ready')
         self.assertIsNone(s.skill.record['handle'])
         self.assertIsNone(s.task_goals.goals[0]['selected'])
         self.assertEqual(s.skill.record['goal_revision'],1)
+
+    def test_rviz_cancel_after_takeover_blocks_automatic_resume(self):
+        s=self.session
+        navigate(s,'elevator')
+        self.nav.state.update(chassis_state='disarmed',chassis_reason='joystick_takeover')
+        s.tick()
+        self.nav.state.update(goal_idle=True,stopped=True,handle=None,operator_cancel_arm_revision=1,
+                              chassis_reason='operator_disarmed',chassis_arm_revision=2,
+                              origin_stamp_s=10.2,stop_measurement_stamp_s=10.2)
+        s.tick()
+        self.nav.state.update(chassis_state='armed',chassis_arm_revision=3)
+        s.tick()
+        self.assertFalse(s.state['recovery']['auto'])
+        self.assertEqual(s.state['status'],'paused')
+
+    def test_follow_takeover_report_survives_owner_release(self):
+        s=self.session
+        navigate(s,'elevator')
+        s.skill.record.update(stage_type='follow')
+        report=dict(status='failed',handle=s.skill.record['handle'],joystick_stamp_s=10.,
+                    reason='follow_owner_arming_or_agent_heartbeat_lost')
+        self.nav.state.update(chassis_state='disarmed',chassis_reason='operator_disarmed',
+                              chassis_arm_revision=2,follow_status=report)
+        s.tick()
+        self.assertTrue(s.state['recovery']['auto'])
+        self.nav.state.update(goal_idle=True,handle=None,stopped=True,origin_stamp_s=10.2,
+                              stop_measurement_stamp_s=10.2,follow_status=None)
+        s.tick()
+        self.nav.state.update(chassis_state='armed',chassis_arm_revision=3)
+        s.tick()
+        self.assertEqual(s.state['status'],'ready')
+
+    def lose_map(self):
+        binding=dict(valid=True,map_id='lab',map_frame='sim_odom',map_revision=0,
+                     association_session='run',association_generation=1)
+        self.nav.state['map_binding']=binding
+        self.session.skill.context['map_binding']=binding
+        self.assertEqual(navigate(self.session,'elevator')['status'],'accepted')
+        self.nav.state.update(map_binding=None,origin_pose=None,goal_association='failed',goal_idle=False)
+        self.session.tick()
+        self.nav.state.update(chassis_state='disarmed',chassis_reason='operator_disarmed',chassis_arm_revision=2,
+                              goal_idle=True,stopped=True,handle=None,stop_measurement_stamp_s=10.2)
+        self.session.tick()
+        self.assertEqual(self.session.state['status'],'paused')
+        return dict(binding,association_generation=2)
+
+    def test_same_map_recovery_requires_stop_then_new_arm(self):
+        binding=self.lose_map()
+        self.nav.state.update(map_binding=binding,origin_pose=[4.,4.,0.],origin_stamp_s=10.3,
+                              stop_measurement_stamp_s=10.3)
+        self.session.tick()
+        self.assertEqual(self.session.state['status'],'paused')
+        self.nav.state.update(chassis_state='arming',chassis_arm_revision=3)
+        self.session.tick()
+        self.nav.state.update(chassis_state='armed',stop_measurement_stamp_s=10.5,origin_stamp_s=10.5)
+        self.session.tick()
+        self.assertEqual(self.session.state['status'],'ready')
+        self.assertIsNone(self.session.skill.record['handle'])
+        self.assertEqual(self.session.skill.context['map_binding'],binding)
+
+    def test_arm_before_map_return_does_not_resume_later(self):
+        binding=self.lose_map()
+        self.nav.state.update(chassis_state='armed',chassis_arm_revision=3)
+        self.session.tick()
+        self.nav.state.update(map_binding=binding,origin_pose=[4.,4.,0.],origin_stamp_s=10.4,
+                              stop_measurement_stamp_s=10.4)
+        self.session.tick()
+        self.assertEqual(self.session.state['status'],'paused')
+        self.assertFalse(self.session.state['recovery']['auto'])
+
+    def test_different_map_session_disables_automatic_resume(self):
+        binding=self.lose_map()
+        self.nav.state.update(map_binding=dict(binding,association_session='other'),origin_pose=[4.,4.,0.],
+                              origin_stamp_s=10.3,stop_measurement_stamp_s=10.3)
+        self.session.tick()
+        self.nav.state.update(map_binding=binding,chassis_state='armed',chassis_arm_revision=2)
+        self.session.tick()
+        self.assertEqual(self.session.state['status'],'paused')
+        self.assertFalse(self.session.state['recovery']['auto'])
 
     def test_manual_pause_and_fault_require_explicit_resume(self):
         s=self.session

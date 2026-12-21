@@ -6,19 +6,9 @@ import time
 import uuid
 
 from ..tools.navigation import spatial_context
-from decision.vlm.t3 import table_keepout_circle
+from decision.vlm.t3 import POSE_REJECTION_REASONS, table_keepout_circle
 from decision.vlm.t3.direct import T3_DECISION_TIMEOUT_S
 from perception.environment.context import fingerprint
-
-
-POSE_REJECTION_REASONS = frozenset((
-    'goal_occupied', 'goal_footprint_occupied', 'goal_footprint_outside',
-    'returned_path_occupied', 'no_curvature_route', 'disconnected_search_region',
-    'seating_local_footprint_occupied', 'seating_local_footprint_outside',
-    'seating_local_path_occupied', 'seating_local_path_outside',
-    'seating_view_current_path_occupied', 'seating_pose_too_close_to_table',
-    'seating_view_too_similar_to_current',
-))
 
 
 def round_table_for_catalog(catalog, table_id):
@@ -70,6 +60,28 @@ def current_frame_binding(navigation, feedback, *, after_s=0.):
     return None
 
 
+def task_binding(session, goal):
+    return fingerprint(dict(task_id=session.state['task_id'], revision=session.state['revision'], goal=goal['binding']))
+
+
+def sync_operator(session, stage):
+    """Only the active seating goal or the one immediately after a follow accepts early poses."""
+    mode = session.t3_selection
+    if mode == 'auto':
+        return
+    if stage and stage['requirement'].get('stage_type') == 'follow':
+        goals = session.task_goals.goals
+        stage = next((b for a,b in zip(goals,goals[1:]) if a is stage), None)
+    binding = task_binding(session,stage) if stage and stage['requirement'].get('stage_type')=='seating' else None
+    if binding == session.t3_operator_binding:
+        return
+    value = dict(task_binding=binding,mode=mode) if binding else None
+    ack = session.navigation.client.exchange('agent_seating_operator',value)
+    if not ack.get('accepted'):
+        raise ValueError(ack.get('error') or 'seating_operator_unavailable')
+    session.t3_operator_binding = binding
+
+
 def start_selection(session,goal,instruction,roi,*,table_id=None):
     nav=session.navigation
     context=session._applying_context
@@ -89,9 +101,11 @@ def start_selection(session,goal,instruction,roi,*,table_id=None):
     if roi is None:
         binding = current_frame_binding(nav,feedback) or binding
     selection = dict(selection_id=uuid.uuid4().hex, observation_binding=binding,
-                     task_binding=fingerprint(dict(task_id=session.state['task_id'],
-                                                   revision=session.state['revision'], goal=goal['binding'])),
+                     task_binding=task_binding(session,goal),
                      instruction=instruction, manual_observation=observation_history(goal, 0.))
+    if getattr(session,'t3_selection','auto') != 'auto':
+        sync_operator(session,goal)
+        selection['operator_mode'] = session.t3_selection
     if roi is not None:
         selection['roi'] = roi
     if table_id is not None:
@@ -156,7 +170,8 @@ def poll_selection(session):
     pending=session.seating_pending
     result=session.navigation.value.get('seating') or {}
     feedback = session.navigation.snapshot()
-    deadline = pending['started']+T3_DECISION_TIMEOUT_S
+    # Human selection uses the task deadline. The independent model request still has its own timeout.
+    deadline = float('inf') if pending.get('operator_mode') else pending['started']+T3_DECISION_TIMEOUT_S
     if not current_context(session,pending,feedback):
         result=dict(status='unavailable',reason='seating_proposal_expired_or_context_changed')
     elif time.monotonic()>=deadline:
@@ -179,13 +194,18 @@ def poll_selection(session):
         if not matching_proposal(session,pending,result,feedback):
             reason='seating_proposal_expired_or_context_changed'
         else:
-            checked_result = session.navigation.client.exchange('agent_seating_recheck', {
-                key: result[key] for key in ('selection_id','task_binding','request_binding','sequence')})
+            proposal_id = {key: result[key] for key in ('selection_id','task_binding','request_binding','sequence')}
+            checked_result = session.navigation.client.exchange('agent_seating_recheck', proposal_id)
             session.navigation.tick()
             session.prepare_current_images()
             feedback=session.navigation.snapshot()
             if time.monotonic()>=deadline:
                 reason='seating_selection_timeout'
+            elif (pending.get('operator_mode') and checked_result.get('accepted') and
+                  checked_result.get('status')=='selecting' and current_context(session,pending,feedback) and
+                  all(checked_result.get(k)==pending[k] for k in ('selection_id','task_binding'))):
+                session.state['status']='waiting_seating'
+                return
             elif not checked_result.get('accepted') or checked_result.get('status')=='unavailable':
                 reason=checked_result.get('reason') or checked_result.get('error') or 'seating_current_geometry_unavailable'
                 geometry_reason = checked_result.get('geometry_rejection',reason)
@@ -208,6 +228,12 @@ def poll_selection(session):
                 footprint_check = dict(status=checked.get('status'), reason=checked.get('reason'),
                     static=checked.get('static_footprint', {}).get('status'),
                     local=checked.get('local_footprint', {}).get('status'))
+                if pending.get('operator_mode') and footprint_check['status']=='available':
+                    retry=session.navigation.client.exchange('agent_seating_reselect',proposal_id)
+                    if (retry.get('accepted') and retry.get('status')=='selecting' and
+                            all(retry.get(k)==pending[k] for k in ('selection_id','task_binding'))):
+                        session.state['status']='waiting_seating'
+                        return
                 if footprint_check['status']=='available' and (
                         {footprint_check['static'],footprint_check['local']} & {'occupied','outside'}):
                     rejected_pose = result['pose'], (
@@ -317,7 +343,7 @@ def poll_observation_arrival(session, active):
         if time.monotonic()-active['wait_started']>=8.:
             session.stop('needs_clarification','seating_waiting_for_new_view')
         return
-    selection = {key: copy.deepcopy(active[key]) for key in ('instruction','task_binding','round_table') if key in active}
+    selection = {key: copy.deepcopy(active[key]) for key in ('instruction','task_binding','round_table','operator_mode') if key in active}
     selection['selection_id'] = uuid.uuid4().hex
     selection['observation_binding'] = binding
     goal = session.task_goals.current(active['goal_id'])

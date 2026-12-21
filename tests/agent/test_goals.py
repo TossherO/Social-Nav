@@ -40,6 +40,24 @@ class IndoorGoalTests(AgentCase):
         self.nav.arrive()
         self.session.tick()
 
+    def test_hidden_annotations_only_filter_agent_inputs(self):
+        source = stitched_catalog(self.catalog)
+        path = self.root/'catalog.json'
+        path.write_text(json.dumps(source.value))
+        config = self.root/'hidden_annotations.json'
+        with patch('decision.agent.tools.places.CONFIG_DIR', self.root):
+            config.write_text(json.dumps({'floor1': ['食堂门', '路口1']}))
+            visible = Catalog.for_agent(path)
+            self.assertFalse(visible.lookup('食堂门'))
+            self.assertNotIn('a-04-1', visible.regions)
+            self.assertEqual(visible.bind_start({}, 'task').navigation_annotations, source.annotations())
+            self.assertEqual(Catalog.load(path).annotations(), source.annotations())
+            config.write_text(json.dumps({'floor1': ['北门']}))
+            with self.assertRaisesRegex(ValueError, '不能屏蔽'):
+                Catalog.for_agent(path)
+            config.write_text(json.dumps({'floor1': ['旧名称']}))
+            self.assertEqual(Catalog.for_agent(path).fingerprint, source.fingerprint)
+
     def test_point_heading_is_chosen_by_model_without_implicit_annotation_yaw(self):
         result = self.select(point_goal('elevator'),[5,4,.71],'autonomous')
         self.assertEqual(result['status'],'accepted')
@@ -159,6 +177,25 @@ class IndoorGoalTests(AgentCase):
                       [dict(follow,monitor=dict(focus='等待举手')),door]):
             with self.assertRaisesRegex(ValueError,'follow_until_door'):
                 TaskGoals(stitched_catalog(self.catalog)).record(goals,user_messages=[quote])
+
+    def test_stopped_door_follow_releases_only_inside_waiting_area(self):
+        nav,session,old,_=self.start_stitched_follow(door=True)
+        nav.release_passage_execution=Mock()
+        nav.state.update(origin_pose=[8.,10.,1.57],origin_stamp_s=10.,stopped=True,
+                         follow_status=dict(status='running',handle=old,target_identity=[1,2]))
+        session.tick()
+        nav.release_passage_execution.assert_not_called()
+        nav.state.update(origin_pose=[8.,14.,1.57],origin_stamp_s=10.1,stop_measurement_stamp_s=10.1)
+        session.tick()
+        nav.release_passage_execution.assert_called_once()
+        self.assertEqual(session.state['assisted_passage']['phase'],'releasing')
+        self.assertNotEqual(session.task_goals.goals[0]['status'],'completed')
+        nav.state.update(chassis_state='disarmed',goal_idle=True)
+        session.tick()
+        self.assertEqual(session.state['assisted_passage']['phase'],'releasing')
+        nav.state.update(stop_measurement_stamp_s=10.25)
+        session.tick()
+        self.assertEqual(session.state['assisted_passage']['phase'],'waiting')
 
     def test_joystick_ends_door_follow_only_after_crossing(self):
         nav,session,old,_=self.start_stitched_follow(door=True)
@@ -332,6 +369,11 @@ class IndoorGoalTests(AgentCase):
         self.assertNotIn('suggested_xy',area)
         np.testing.assert_allclose(area['suggested_pose'], [*xy,np.pi/2])
         cells[24,:] = -1
+        from navigation.planning.footprint import footprint_status
+        fallback = suggestion()['suggested_pose']
+        self.assertLess(fallback[1], xy[1])
+        self.assertEqual(footprint_status(grid,geometry,fallback,0.), 'free')
+        cells[:,:] = -1
         self.assertNotIn('suggested_pose',suggestion())
 
     def test_ramp_is_transit_only_and_waiting_stop_is_reused(self):

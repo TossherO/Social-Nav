@@ -76,6 +76,85 @@ class SeatingUpdateTests(unittest.TestCase):
         self.assertFalse(self.worker.thread.is_alive())
         return self.worker.snapshot()
 
+    def test_manual_preselection_and_cancel_are_scoped_to_seating_stage(self):
+        self.worker.configure_operator(dict(task_binding='task-stage',mode='manual'))
+        def point(action,pose=None):
+            self.worker.set_point(dict(task_binding='task-stage',action=action,pose=pose))
+        point('observe',[2.,2.,0.])
+        point('clear')
+        point('park',[3.,2.,0.])
+        with patch('runtime.seating.request_direct') as infer:
+            selected=self.finish_selection(self.selection('manual',operator_mode='manual'))
+            infer.assert_not_called()
+        self.assertEqual(selected['status'],'selected',selected)
+        self.assertEqual(selected['pose_source'],'operator')
+        self.assertEqual(selected['path_status'],'path_found')
+        point('park',[3.,2.,0.])
+        self.worker.configure_operator(dict(task_binding='other-stage',mode='manual'))
+        self.assertFalse(self.worker.panel()['points'])
+        with self.assertRaises(ValueError):
+            point('park',[3.,2.,0.])
+
+    def test_manual_rejection_waits_and_rechecks_same_pose(self):
+        self.worker.configure_operator(dict(task_binding='task-stage',mode='manual'))
+        point=dict(task_binding='task-stage',action='park',pose=[3.,2.,0.])
+        self.worker.set_point(point)
+        selected=self.finish_selection(self.selection('retry',operator_mode='manual'))
+        occupied=np.zeros((60,60),np.int8)
+        occupied[20,30]=100
+        self.offer(bundle(occupied))
+        reply=self.worker.recheck({k:selected[k] for k in ('task_binding','selection_id','request_binding','sequence')})
+        self.assertEqual(reply['status'],'selecting')
+        self.assertTrue(self.worker.panel()['rejection']['conflicts'])
+        self.worker.set_point(point)
+        with self.worker.changed:
+            self.assertTrue(self.worker.changed.wait_for(lambda:self.worker.waiting and not self.worker.points,2.))
+        self.offer(self.scene)
+        self.worker.set_point(point)
+        self.worker.thread.join(3.)
+        self.assertEqual(self.worker.snapshot()['status'],'selected')
+        self.assertEqual(self.worker.snapshot()['sequence'],3)
+        self.assertIsNone(self.worker.panel()['rejection'])
+
+    def test_assisted_manual_view_does_not_wait_for_or_execute_late_advice(self):
+        started, release = threading.Event(), threading.Event()
+        def slow(prepared, **kwargs):
+            started.set()
+            release.wait(3.)
+            return self.respond(prepared)
+        self.worker.configure_operator(dict(task_binding='task-stage',mode='assisted'))
+        for phase,pose in [('park',[3.,2.,0.]),('observe',[2.6,2.,0.])]:
+            self.worker.set_point(dict(task_binding='task-stage',action=phase,pose=pose))
+        with patch('runtime.seating.request_direct',side_effect=slow):
+            try:
+                selected = self.finish_selection(self.selection('view',operator_mode='assisted'))
+                self.assertTrue(started.wait(1.))
+                self.assertEqual(selected['status'],'observation',selected)
+                self.assertEqual(self.worker.panel()['points'],dict(park=[3.,2.,0.]))
+            finally:
+                release.set()
+            path = self.output/selected['keyframe']['directory']/'advice.json'
+            for _ in range(100):
+                if path.is_file() and path.stat().st_size:break
+                time.sleep(.01)
+            self.assertFalse(json.loads(path.read_text())['current'])
+            self.assertEqual(self.worker.snapshot()['status'],'observation')
+            self.assertIsNone(self.worker.panel()['advice'])
+
+    def test_assisted_advice_needs_explicit_selection(self):
+        self.worker.configure_operator(dict(task_binding='task-stage',mode='assisted'))
+        with patch('runtime.seating.request_direct',side_effect=self.respond):
+            self.worker.select(self.selection('advice',operator_mode='assisted'))
+            for _ in range(100):
+                if self.worker.panel()['advice']:break
+                time.sleep(.01)
+            self.assertEqual(self.worker.snapshot()['status'],'selecting')
+            self.assertEqual(self.worker.panel()['advice']['phase'],'park')
+            self.worker.set_point(dict(task_binding='task-stage',action='adopt',selection_id='advice'))
+            self.worker.thread.join(3.)
+        self.assertEqual(self.worker.snapshot()['pose_source'],'adopted')
+        self.assertEqual(self.worker.snapshot()['status'],'selected')
+
     def test_model_pose_uses_real_route_check_and_archives_original_rgb(self):
         with patch('runtime.seating.request_direct', side_effect=self.respond) as infer:
             selected = self.finish_selection(self.selection('initial', roi=[.1, .1, .7, .6]))
@@ -464,6 +543,24 @@ class SeatingTests(unittest.TestCase):
         poll_navigation(self.session)
         self.assertEqual(self.session.seating_pending['manual_observation']['after_s'], 11.)
         self.assertEqual(self.session.seating_pending['observation_binding'], 'after_cancel_stop')
+
+    def test_manual_final_footprint_conflict_keeps_selection_open(self):
+        self.reset_selection()
+        self.session.seating_pending=dict(self.selection,operator_mode='manual')
+        self.session.observation_stop.return_value=True
+        self.session.spatial_view=None
+        self.session.check_candidate=lambda *_:dict(status='available',static_footprint=dict(status='occupied'),
+                                                    local_footprint=dict(status='free'))
+        proposal=dict(status='selected',selection_id='selection',task_binding='task',
+                      source_observation_binding='first',request_binding='bound',sequence=1,
+                      source_stamp_s=9.,pose=[4.,4.,0.],geometry_stamp_s=10.,**self.context)
+        self.nav.value['seating']=proposal
+        self.nav.client.exchange.side_effect=[dict(proposal,accepted=True),dict(proposal,accepted=True,status='selecting')]
+        poll_selection(self.session)
+        self.assertEqual(self.nav.client.exchange.call_args.args[0],'agent_seating_reselect')
+        self.assertEqual(self.session.state['status'],'waiting_seating')
+        self.assertIsNotNone(self.session.seating_pending)
+        self.skill.start.assert_not_called()
 
     def test_runtime_recheck_denial_and_context_change_prevent_navigation(self):
         for reject in ('geometry', 'context'):

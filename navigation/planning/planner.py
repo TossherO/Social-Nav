@@ -10,7 +10,7 @@ from perception.environment.navigation import navigation_geometry
 from .backend import GlobalPlanner
 from .footprint import footprint_status, footprint_details, goal_obstruction, path_poses, swept_check, wrap
 from .mapped_footprint import FootprintView
-from .map_keepout import SEGMENT_FIELDS, map_segments, segment_cells
+from .map_keepout import SEGMENT_FIELDS, map_segments, request_segments, segment_cells
 from perception.environment.footprint_evidence import prepare_footprint_evidence
 from .inputs import (association_status, scene_status, cell_of, validate_grid, request_status,
                      validate_map_keepout_circle, navigation_grid, navigation_binding, outside)
@@ -143,27 +143,41 @@ def goal_cell_issue(grid,geometry,goal,margin):
     return None if obstruction is None else 'goal_footprint_'+obstruction
 
 
-def follow_goal_alternatives(grid,geometry,start,goal,margin):
+def follow_goal_alternatives(grid,geometry,start,goal,margin,*,barriers=(),face_distance=None):
     """Nearby endpoints on the vehicle side of the desired following point."""
-    delta=goal-start[:2];distance=np.linalg.norm(delta)
-    if distance<=.25:return []
-    direction=delta/distance
+    delta=goal[:2]-start[:2];distance=np.linalg.norm(delta)
+    if distance<=.25 and face_distance is None:return []
+    facing=np.array([np.cos(goal[2]),np.sin(goal[2])]) if face_distance is not None else None
+    direction=delta/distance if distance>.25 else facing
     lateral=np.array([-direction[1],direction[0]])
     offsets=sorted(((back,side) for back in (0.,.2,.4,.6,.8) for side in (0.,.2,-.2,.4,-.4,.6,-.6,.8,-.8)
-                    if 0<np.hypot(back,side)<=.8 and distance-back>=.25),
+                    if 0<np.hypot(back,side)<=.8 and (face_distance is not None or distance-back>=.25)),
                    key=lambda offset:np.hypot(*offset))
+    # A projected waiting point already includes the body radius and
+    # stand-off. Only slide along the entry edge or retreat from it.
+    normals=[]
+    for a,b in barriers:
+        normal=np.array([a[1]-b[1],b[0]-a[0]])
+        if (goal[:2]-a)@normal<0:normal=-normal
+        if (start[:2]-a)@normal<=0:return []
+        normals.append(normal)
     choices=[]
     for back,side in offsets:
-        point=goal-back*direction+side*lateral
+        point=goal[:2]-back*direction+side*lateral
+        if any((point-goal[:2])@normal < -1e-9 for normal in normals):continue
         if goal_cell_issue(grid,geometry,point,margin):continue
         dx,dy=point-start[:2]
         yaw=np.arctan2(dy,dx)
+        if facing is not None:
+            relative=goal[:2]+face_distance*facing-point
+            if np.linalg.norm(relative)<face_distance-1e-6:continue
+            yaw=np.arctan2(relative[1],relative[0])
         if any(footprint_status(grid,geometry,[*point,yaw+offset],margin)=='free'
-               for offset in (0.,-.35,.35)):
+               for offset in ((0.,) if facing is not None else (0.,-.35,.35))):
             # Evaluate spatially distinct alternatives rather than adjacent
             # cells with essentially the same approach.
-            if all(np.linalg.norm(point-other)>=.24 for other in choices):
-                choices.append(point)
+            if all(np.linalg.norm(point-other[:2])>=.24 for other in choices):
+                choices.append(point if facing is None else np.array([*point,yaw]))
                 if len(choices)==3:break
     return choices
 
@@ -533,8 +547,9 @@ class Planner:
             goal=semantic_goal
             if outside(work_grid,goal[:2]):
                 out.update(status='no_path',reason='route_waypoint_outside');return
+        face_distance=r.get('follow_face_distance_m')
         endpoints=[('start',start)]
-        if len(goal)==3:endpoints.append(('goal',goal))
+        if len(goal)==3 and face_distance is None:endpoints.append(('goal',goal))
         for label, pose in endpoints:
             status = footprint_status(grid, self.geometry, pose, self.config['safety_margin_m'])
             if status != 'free':
@@ -543,14 +558,22 @@ class Planner:
         # A shorter search horizon must not conceal an occupied requested
         # waypoint. Report its evidence even if a prefix towards it is free.
         issue=goal_cell_issue(grid,self.geometry,goal,self.config['safety_margin_m'])
+        if face_distance is not None and not issue:
+            status=footprint_status(grid,self.geometry,goal,self.config['safety_margin_m'])
+            if status!='free':issue='goal_footprint_'+status
         alternatives=[]
         if issue:
             if issue.startswith('goal_footprint_'):
-                out['goal_evidence']=dict(method='orientation_invariant_inner_disk',status=issue[len('goal_footprint_'):])
-            if (algorithm=='hybrid_astar' and self.config['search_geometry']=='footprint' and len(goal)==2 and
+                method='oriented_footprint' if face_distance is not None else 'orientation_invariant_inner_disk'
+                out['goal_evidence']=dict(method=method,status=issue[len('goal_footprint_'):])
+            if (algorithm=='hybrid_astar' and self.config['search_geometry']=='footprint' and
                     r.get('completion_policy')=='continuous' and r.get('allow_follow_goal_adjustment', True) and
-                    issue in ('goal_occupied','goal_footprint_occupied')):
-                alternatives=follow_goal_alternatives(grid,self.geometry,start,goal,self.config['safety_margin_m'])
+                    ((len(goal)==2 and issue in ('goal_occupied','goal_footprint_occupied')) or
+                     (face_distance is not None and issue in ('goal_occupied','goal_footprint_occupied',
+                                                              'goal_unknown','goal_footprint_unknown')))):
+                barriers=request_segments(r) if r.get('allow_follow_goal_adjustment') is True and r['mode']!='local' else ()
+                alternatives=follow_goal_alternatives(grid,self.geometry,start,goal,self.config['safety_margin_m'],
+                                                     barriers=barriers,face_distance=face_distance)
                 out['follow_goal_adjustment']=dict(original_blockage=issue,candidate_count=len(alternatives))
             if not alternatives:
                 unknown=issue.endswith('unknown')
@@ -576,6 +599,22 @@ class Planner:
                 out.update(status='unavailable',reason='rolling_reselection_insufficient_gain',
                            rolling_stage='reselection',rolling_plan_index=plan_index,rolling_score_bound=bound)
                 return
+        # Continuous T2 requests usually change before a floor-wide distance
+        # field pays off. Keep the full overlay for sweeps and detour fallback.
+        full_grid=grid
+        if (mode=='mapped' and r.get('completion_policy')=='continuous' and r['task_id'].startswith('follow:')
+                and rolling is None and algorithm=='hybrid_astar' and
+                self.config['search_geometry']=='footprint' and self.config['pose_search']['enabled']
+                and not alternatives and not r.get('manual_follow_search') and people_detour is None
+                and grid.layers['occupancy'].size<=self.config['max_cells']
+                and 'rolling_crop_padding_m' in rolling_settings):
+            crop,window=cropped_occupancy(grid,np.asarray([start[:2],goal[:2]]),
+                rolling_settings['rolling_crop_padding_m']+self.geometry.radius)
+            if crop.layers['occupancy'].size*2<grid.layers['occupancy'].size:
+                if 'conditional_obstacle' in grid.layers:
+                    crop.layers['conditional_obstacle']=np.ascontiguousarray(grid.layers['conditional_obstacle'][window])
+                grid=crop
+                out['follow_search_shape']=list(grid.layers['occupancy'].shape)
         radius=self.geometry.radius if self.config['search_geometry']=='circle' else self.geometry.inscribed_radius
         cost_parameters=(radius,self.config['max_cells'],self.config['safety_margin_m'],
             self.config.get('clearance_cost_gain',1.),self.config['clearance_cost_scale_m'],
@@ -728,6 +767,8 @@ class Planner:
         out['proposal_radius_m']=self.geometry.radius if self.config['search_geometry']=='circle' else self.geometry.inscribed_radius
         out['searchable_cells'] = int(np.count_nonzero(costs < 253))
         s, g = cell_of(grid, start[:2]), cell_of(grid, goal[:2])
+        cropped_follow=grid is not full_grid
+        grid=full_grid
         poses=None;attempts=[]
         previous=self._previous_reference
         if rolling is None and scene is not None and previous is not None and self.config['local_replanning']['reuse_free_reference']:
@@ -810,7 +851,14 @@ class Planner:
             if preferred_yaw is not None:
                 score_inputs['preferred_yaw']=preferred_yaw
             for endpoint in alternatives or [goal]:
-                candidate,detail=self._pose_grid.search(start,endpoint,max_search_s=limit,**score_inputs)
+                candidate,detail=self._pose_grid.search(start,endpoint,
+                    max_search_s=min(.04,limit or self.config['pose_search']['max_search_s']) if cropped_follow else limit,
+                    **score_inputs)
+                if cropped_follow and candidate is None:
+                    attempts.append(dict(backend='follow_crop',**detail))
+                    wide=PoseGrid(grid,self.geometry,pose_settings,backend=self._footprint_backend())
+                    candidate,detail=wide.search(start,endpoint,max_search_s=limit,**score_inputs)
+                    reused=False
                 detail['geometry_cache_reused']=reused
                 attempts.append(dict(backend='bounded_curvature_hybrid_astar',**detail))
                 goal=endpoint
@@ -902,7 +950,7 @@ class Planner:
         out.update(status='path_found', reason=None, path=poses.tolist(), current_path_valid=True,
                    path_length_m=float(np.linalg.norm(np.diff(poses[:,:2],axis=0),axis=1).sum()))
         if alternatives:
-            endpoint=(transform_poses([[*goal,0.]],local_from_map)[0,:2] if mapped_local else goal)
+            endpoint=(transform_poses([[*goal[:2],0.]],local_from_map)[0,:2] if mapped_local else goal[:2])
             out['follow_goal_adjustment']['selected_goal']=endpoint.tolist()
         if mode=='static' and out['unobserved_free_assumed']:
             out.update(current_path_valid=False,global_reference_only=True,needs_observation=True)
@@ -1004,7 +1052,7 @@ class PlanningSession:
         previous = self.goal_revisions.get(request['task_id'], -1)
         if key[1] < previous: raise ValueError('Goal revision is older than the latest accepted request')
         goal = fingerprint(dict({k:request.get(k) for k in ('goal', 'frame_id', 'target_reference', 'mode',
-            'map_snapshot_id','motion_intent','allow_follow_goal_adjustment','manual_follow_search',*SEGMENT_FIELDS)},
+            'map_snapshot_id','motion_intent','allow_follow_goal_adjustment','manual_follow_search','follow_face_distance_m',*SEGMENT_FIELDS)},
             goal_behavior=request.get('goal_behavior','pass_through')))
         if key in self.goals and self.goals[key] != goal: raise ValueError('Changed goal requires a new goal revision')
         if scene is not None:

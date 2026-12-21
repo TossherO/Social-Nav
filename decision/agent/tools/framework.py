@@ -56,7 +56,8 @@ GOAL = parameters({
     'visual_preferences': dict(type='array',items=TEXT,maxItems=8,
         description='用户提出的尽量满足的视觉偏好；不要把同一要求重复放入semantic_conditions，也不要推断用户要求固定面向或距离。'),
     'robot_inside_region_id': dict(TEXT,description='仅用户明确要求完成时轮椅位于某标注区域内时填写。乘梯使用目标楼层 to_floor 的区域 ID，其他阶段使用本层区域 ID。'),
-    'target_stopped': dict(type='boolean',const=True,description='仅 follow 要求被跟随者停下时填 true。根据同一人的三维实测轨迹判定，停下本身不再填 visual。'),
+    'target_seated': dict(type='boolean',const=True,description='仅跟随到目标人物就座并紧接停靠同一桌时使用，依靠视觉判断。'),
+    'target_stopped': dict(type='boolean',const=True,description='仅 follow 要求被跟随者停下时填 true。由 Agent 结合画面、历史和运动信息判断，停下本身不再填 visual。'),
 }, ['goal_id', 'kind', 'target_id', 'description'])
 MONITOR_FIELDS = {
     'focus':dict(type='string',minLength=1,maxLength=512,description='结合原任务简述需要关注的语义条件或进展。'),
@@ -119,6 +120,7 @@ REGISTRATION_CONDITIONS = parameters({
     'max_distance_m': GOAL['properties']['max_distance_m'],
     'nearby_stop': GOAL['properties']['nearby_stop'],
     'robot_inside_region_id': GOAL['properties']['robot_inside_region_id'],
+    'target_seated': GOAL['properties']['target_seated'],
     'target_stopped': GOAL['properties']['target_stopped'],
     'visual': dict(type='array', items=VISUAL_CONDITION, maxItems=16,
                    description='必须满足和尽量满足的视觉要求；按用户原意区分。'),
@@ -247,6 +249,8 @@ TOOL_SPECS = {
                  parameters({'question':dict(TEXT,description='只问当前缺少的具体信息，不要求用户反复确认已知条件。')}, ['question'])),
     'complete_subtask': ('completion_evidence 齐全且本轮观察表明子任务已满足时，直接提交完成决定和依据。任务要求到达后观察时，说明本次停稳后 RGB 中哪些内容满足硬性视觉条件。跟随会先请求停车，末段停稳后自动结束整项任务。',
         parameters({'goal_id':dict(TEXT,description='当前 next_goal_id。'),
+                    'table_roi':dict(type='array',minItems=4,maxItems=4,items=dict(type='number',minimum=0,maximum=1),
+                        description='确认跟随目标已就座时必须框选其桌子，当前 RGB 归一化 [左,上,右,下]。'),
                     'evidence':dict(TEXT,description='用本轮测量和观察说明已满足的要求，包括视觉偏好实际满足的程度。')},
                    ['goal_id','evidence'])),
     'fail_task': ('任务无法继续时说明原因，并处理当前活动目标的停止。',parameters({'reason':dict(TEXT,description='无法继续执行的具体原因。')},['reason'])),

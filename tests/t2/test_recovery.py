@@ -403,8 +403,9 @@ class FollowReidTest(unittest.TestCase):
             self.step(offset, [a, hard_negative])
         self.assertEqual(len(self.reid.gallery), 0)
         for offset in range(5, 30):
-            self.step(offset, [a])
-        self.assertEqual(len(self.reid.gallery), self.reid.policy.gallery_size)
+            self.step(offset, [(4, 'a', 1, (0.,0.))])
+        self.assertEqual(len(self.reid.gallery), 1)
+        self.assertFalse(self.reid.gallery[0].flags.writeable)
         np.testing.assert_equal(self.reid.anchor, original)
         self.assertFalse(self.reid.anchor.flags.writeable)
         result = self.step(30, [(3, 'b', 1, (.5, 0.))])

@@ -80,19 +80,22 @@ class ReidPolicy:
     min_box_width_px: int = 16
     min_box_height_px: int = 32
     min_detection_score: float = .35
-    gallery_size: int = 3
-    gallery_min_reference_score: float = .82
-    gallery_min_margin: float = .15
+    gallery_size: int = 5
+    gallery_min_reference_score: float = .70
+    gallery_min_margin: float = .12
+    conflict_min_reference_score: float = .82
+    conflict_min_margin: float = .15
     gallery_min_detection_score: float = .65
     gallery_update_frames: int = 3
-    gallery_interval_s: float = .5
+    gallery_interval_s: float = 1.
     position_slack_m: float = .65
     max_person_speed_mps: float = 2.
 
     def __post_init__(self):
         probabilities = (self.min_score, self.min_margin, self.min_reference_score,
                          self.min_detection_score, self.gallery_min_reference_score,
-                         self.gallery_min_margin, self.gallery_min_detection_score)
+                         self.gallery_min_margin, self.gallery_min_detection_score,
+                         self.conflict_min_reference_score, self.conflict_min_margin)
         if (any(not 0 < value <= 1 for value in probabilities) or
                 not self.min_reference_score <= self.min_score <= self.gallery_min_reference_score or
                 not self.min_margin <= self.gallery_min_margin or
@@ -140,15 +143,14 @@ class FollowReid:
             self.scope, self.last_stamp = activation
         self.gallery = deque(maxlen=policy.gallery_size)
         self.gallery_stamp = self.last_stamp
-        self.gallery_run = 0
-        self.active = None
-        self.pending = None
+        self.interrupt()
         self.last_supported = None
 
     def interrupt(self):
         """Require fresh confirmation after missing input while keeping the trusted reference."""
         self.active = None
         self.pending = None
+        self.contradiction = None
         self.gallery_run = 0
 
     def _plausible(self, position, stamp, previous):
@@ -246,8 +248,23 @@ class FollowReid:
         lifecycle = track['lifecycle_generation']
         key = identity, lifecycle
         if locked_track is not None and key != locked_track:
+            previous = self.contradiction
             self.interrupt()
+            # Require both people to be associated, and a clear win against
+            # the immutable reference. A single alternative never changes ID.
+            if (reference_score >= policy.conflict_min_reference_score and
+                    selected['score'] >= policy.gallery_min_detection_score and
+                    any(usable[i] and item['id'] in track_positions and item.get('track') and
+                        (tuple(item['track']['identity']), item['track']['lifecycle_generation']) == locked_track
+                        and reference_score - anchor_scores[i] >= policy.conflict_min_margin
+                        for i, item in enumerate(candidates))):
+                pair = locked_track, key
+                count = previous[1]+1 if previous and previous[0] == pair else 1
+                self.contradiction = pair, count
+                if count >= 3:
+                    return dict(result, reason='persistent_identity_conflict')
             return dict(result, reason='other_track_while_locked')
+        self.contradiction = None
         if not self._plausible(position, stamp, self.last_supported):
             self.interrupt()
             return dict(result, reason='position_inconsistent')
@@ -280,8 +297,11 @@ class FollowReid:
                         selected['score'] >= policy.gallery_min_detection_score)
         self.gallery_run = self.gallery_run + 1 if high_quality else 0
         if (self.gallery_run >= policy.gallery_update_frames and
-                stamp - self.gallery_stamp >= policy.gallery_interval_s * 1e9):
-            self.gallery.append(features[index].copy())
+                stamp - self.gallery_stamp >= policy.gallery_interval_s * 1e9 and
+                reference_score < .97 and all(float(feature @ features[index]) < .97 for feature in self.gallery)):
+            feature=features[index].copy()
+            feature.setflags(write=False)
+            self.gallery.append(feature)
             self.gallery_stamp = stamp
         return dict(result, status=status, reason='confirmed', candidate_id=selected['id'],
                     stable_visual=self.gallery_run >= policy.gallery_update_frames,

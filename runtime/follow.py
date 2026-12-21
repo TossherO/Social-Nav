@@ -6,18 +6,19 @@ from collections import deque
 from navigation.tasks import FollowTrackHistory, TaskPolicy
 
 
-def target_motion(rows, identity, generation, visual_stamp_s, now, max_gap_s):
+def target_motion(rows, identity, generation, visual_stamp_s, now, max_gap_s, *, through=None):
     """Count measured intervals only, allowing short same-track prediction gaps."""
     if not rows or visual_stamp_s is None or not 0 <= now-visual_stamp_s <= 3.:
         return None
     key=tuple(identity)
-    latest=rows[-1]
+    latest=rows[-1] if through is None else through
     end=latest['people_stamp_s']
     if end is None or not 0 <= now-end < max_gap_s:
         return None
     samples=[]
     interrupted=False
     for row in reversed(rows):
+        if not samples and row is not latest:continue
         stamp=row['people_stamp_s']
         track=row['tracks'].get(key)
         if (stamp is None or end-stamp>2. or row['map_identity']!=latest['map_identity'] or
@@ -152,8 +153,8 @@ class FollowRunner:
                 previous_rgb is not None and rgb<=previous_rgb):
             raise ValueError('follow_visual_result_expired_or_out_of_order')
         key,generation=self.history.validate(reference,scene,now=now)
-        changed=(key,generation)!=(self.policy.target,self.policy.tracked_generation)
-        self.policy.apply_validated_follow_reference(reference,key,generation,scene,self.history)
+        changed=self.policy.apply_validated_follow_reference(
+            reference,key,generation,scene,self.history,reacquired=self.reid_track_lost)
         self.reference=copy.deepcopy(reference)
         self.occluded_since=None
         if changed:
@@ -220,9 +221,6 @@ class FollowRunner:
             if self.policy is None:
                 self.start(handle,ref,scene,now=now)
             else:
-                if self.reid_track_lost and (key,track['lifecycle_generation'])==(
-                        self.policy.target,self.policy.tracked_generation):
-                    self.policy.track_scene_binding=ref['scene_binding']
                 self.retarget(ref,scene,now=now,max_age_s=deadline_s)
             self.t2_active=True
             self.reid_track_lost=False
@@ -300,7 +298,7 @@ class FollowRunner:
                 map_identity,_=self._check_reid_track(source['scene_binding'],key,generation,scene,now=now)
             except ValueError as error:
                 if self.policy is None:raise
-                if str(error) in ('follow_reid_track_crossing','follow_reid_track_position_inconsistent'):
+                if str(error)=='follow_reid_track_position_inconsistent':
                     self.reid_track_conflict=str(error)
                 return self.update_reid(scene,now=now)
             row=next(row for row in self.history.rows if row['scene_binding']==source['scene_binding'])
@@ -308,8 +306,6 @@ class FollowRunner:
             if self.policy is None:
                 self.start(handle,reference,scene,now=now,visual_hold_s=VISUAL_HOLD_S)
             else:
-                if self.reid_track_lost:
-                    self.policy.track_scene_binding=source['scene_binding']
                 self.retarget(reference,scene,now=now,max_age_s=VISUAL_HOLD_S)
             self.t2_active=True
             self.reid_track_lost=False
@@ -330,6 +326,10 @@ class FollowRunner:
             if camera_state in ('out_of_view','visual_only','visual_recheck'):
                 self.reid_camera_stamp_ns=stamp_ns
             self.reid_camera_state=camera_state
+            if decision['reason']=='persistent_identity_conflict' and self.policy is not None and (
+                    evidence.get('camera_track')==[list(self.policy.target),self.policy.tracked_generation]):
+                self.reid_track_lost=True
+                self.reid_track_conflict='follow_reid_identity_conflict'
         else:
             raise ValueError('follow_reid_decision_invalid')
         self.reid_stamp_ns=stamp_ns
@@ -401,13 +401,14 @@ class FollowRunner:
                     reid_camera_stamp_ns=self.reid_camera_stamp_ns,reid_track_lost=self.reid_track_lost,
                     reid_last_position=None if self.last_evidence is None else self.last_evidence['position_xy_m'])
 
-    def _check_reid_track(self,binding,key,generation,scene,*,now):
+    def _check_reid_track(self,binding,key,generation,scene,*,now,continuing=False):
         from decision.osnet.reid import ReidPolicy
 
         limits=ReidPolicy()
         map_identity=self.reid_map_identity if self.policy is not None else None
         segment=self.history.check_measured(binding,key,generation,scene,
-            position_slack_m=limits.position_slack_m,max_speed_mps=limits.max_person_speed_mps)
+            position_slack_m=limits.position_slack_m,max_speed_mps=limits.max_person_speed_mps,
+            continuing=continuing)
         for row in segment:
             if row['map_identity'] is None:continue
             if map_identity is not None and row['map_identity']!=map_identity:
@@ -416,7 +417,25 @@ class FollowRunner:
         support_stamp=segment[-1]['people_stamp_s']
         if not 0<=now-support_stamp<self.planning['people']['max_observation_age_s']:
             raise ValueError('follow_reid_track_support_expired')
+        if key not in segment[-1]['observations']:
+            if not 0<=now-segment[0]['people_stamp_s']<self.planning['people']['max_track_age_s']:
+                raise ValueError('follow_reid_track_support_expired')
+            return map_identity,None
         return map_identity,support_stamp
+
+    def can_resume_track(self, scene, now):
+        """A map wait may interrupt motion without interrupting measured tracking."""
+        policy=self.policy
+        if (scene is None or not self.reid_map_identity or not self.last_evidence or
+                policy is None or not policy.target or self.reid_intent!='tracking_3d' or
+                self.reid_track_lost or self.reid_track_conflict or self.reid_camera_state=='conflict'):
+            return False
+        try:
+            _,stamp=self._check_reid_track(policy.track_scene_binding,policy.target,
+                policy.tracked_generation,scene,now=now,continuing=True)
+            return stamp is not None and stamp>self.last_evidence['stamp_s']
+        except (ValueError,KeyError,TypeError):
+            return False
 
     def _current_reid_support(self, scene, *, now):
         if self.reid_track_lost:
@@ -424,10 +443,10 @@ class FollowRunner:
         policy=self.policy
         try:
             self.reid_map_identity,support_stamp=self._check_reid_track(
-                policy.track_scene_binding,policy.target,policy.tracked_generation,scene,now=now)
+                policy.track_scene_binding,policy.target,policy.tracked_generation,scene,now=now,continuing=True)
         except ValueError as error:
             self.reid_track_lost=True
-            if str(error) in ('follow_reid_track_crossing','follow_reid_track_position_inconsistent'):
+            if str(error)=='follow_reid_track_position_inconsistent':
                 self.reid_track_conflict=str(error)
             return None
         return support_stamp
@@ -443,15 +462,26 @@ class FollowRunner:
         if scene is None or policy is None or last is None:
             return dict(operation='wait',reason='follow_reid_measured_support_unavailable')
         record=scene.record
-        if (identity(scene)!=last['local_identity'] or record['clock_domain']!=last['clock_domain'] or
-                scene_status(scene,now,record['clock_domain'],self.planning,check_navigation=False)):
+        if identity(scene)!=last['local_identity'] or record['clock_domain']!=last['clock_domain']:
             self.reid_track_lost=True
             return dict(operation='wait',reason='follow_reid_scene_unavailable')
-        latest=self.history.rows[-1] if self.history.rows else None
-        if (latest is None or latest['scene_binding']!=record['input_fingerprint'] or
+        issue=scene_status(scene,now,record['clock_domain'],self.planning,check_navigation=False)
+        if issue:
+            # Stop motion on a stale scene. The next fresh scene must still
+            # prove every intervening track sample from the last accepted one.
+            if issue!='geometry_future_or_stale' or now<record['as_of']:
+                self.reid_track_lost=True
+            return dict(operation='wait',reason='follow_reid_scene_unavailable')
+        # The producer can enqueue a later scene while control owns this one.
+        latest=next((row for row in reversed(self.history.rows)
+                     if row['scene_binding']==record['input_fingerprint']),None)
+        if (latest is None or
                 self.reid_map_identity is not None and latest['map_identity']!=self.reid_map_identity):
             self.reid_track_lost=True
             return dict(operation='wait',reason='follow_reid_map_or_history_changed')
+        if (policy.target in latest['tracks'] and not self.reid_track_lost and
+                now-latest['people_stamp_s']>=self.planning['people']['max_observation_age_s']):
+            return dict(operation='wait',reason='follow_reid_track_support_expired')
         support_stamp=self._current_reid_support(scene,now=now)
         if support_stamp is not None:
             action=self._translate(policy.update(scene,now=now,history=self.history),scene)
@@ -463,7 +493,7 @@ class FollowRunner:
                 if (self.reid_camera_state!='conflict' and self.reid_track_conflict is None and
                         tuple(last['identity'])==policy.target and last['lifecycle_generation']==policy.tracked_generation):
                     action['target_motion']=target_motion(self.history.rows,policy.target,policy.tracked_generation,
-                        last['rgb_stamp_s'],now,self.planning['people']['max_observation_age_s'])
+                        last['rgb_stamp_s'],now,self.planning['people']['max_observation_age_s'],through=latest)
                     if action['target_motion'] is not None:
                         pose=self.geometry.pose(record['localization']['world_from_lidar'])
                         person=latest['observations'][policy.target][0]
@@ -474,19 +504,27 @@ class FollowRunner:
                 return self._reid_motion(action,'tracking_3d')
             return action
         if self.reid_track_conflict is None and self.reid_camera_state=='conflict':
+            self.reid_track_lost=True
             self.reid_track_conflict='follow_reid_pedestrian_occlusion'
         if self.reid_track_conflict is not None:
             return dict(operation='wait',reason=self.reid_track_conflict)
         if self.request is None:
             return dict(operation='wait',reason='follow_reid_no_previous_goal')
+        if not self.reid_track_lost:
+            # Keep the measured anchor and revision. Never project a predicted
+            # position into a new goal or count it as evidence of a stopped person.
+            request=dict(self.request,valid_until_s=min(record['as_of']+self.planning['max_geometry_age_s'],
+                latest['tracks'][policy.target][2]+self.planning['people']['max_track_age_s']))
+            return dict(operation='plan',request=request,target_identity=list(policy.target),
+                        target_generation=policy.tracked_generation,phase='holding_prediction',
+                        reason='follow_reid_holding_prediction')
         visual=self.reid_camera_state in ('visual','visual_only','visual_recheck') and (
             self.reid_camera_stamp_ns is not None and 0<=now-self.reid_camera_stamp_ns/1e9<VISUAL_HOLD_S)
         if self.search_started and (self.search_pose is None or visual):
             return dict(operation='wait',reason='follow_search_cancelled' if self.search_pose is None
                         else 'follow_search_waiting_for_track')
         # The fixed request uses a fresh navigation lease, without refreshing person evidence.
-        request=dict(self.request,valid_until_s=record['as_of']+self.planning['max_geometry_age_s'],
-                     allow_follow_goal_adjustment=False)
+        request=dict(self.request,valid_until_s=record['as_of']+self.planning['max_geometry_age_s'])
         if self.reid_intent=='tracking_3d':
             # The measured 3D track can outlive the last visual confirmation.
             measured = self.last_evidence
@@ -496,12 +534,17 @@ class FollowRunner:
                 measured = last
             x, y = request['goal'][:2]
             px, py = measured['position_xy_m']
-            if math.hypot(px - x, py - y) > 1e-6:
+            distance=math.hypot(px - x, py - y)
+            if distance > 1e-6:
                 request['goal'] = [x, y, math.atan2(py - y, px - x)]
+                request['follow_face_distance_m']=distance
+            request['allow_follow_goal_adjustment']='follow_face_distance_m' in request
         action=dict(operation='plan',request=request,target_identity=last['identity'],
                     target_generation=last['lifecycle_generation'])
         if not visual and self.search_pose is not None:
             # Keep the last measured stand-off request separate from the operator's pose.
+            request.pop('follow_face_distance_m',None)
+            request['allow_follow_goal_adjustment']=False
             action=self._reid_motion(action,'manual_search')
             action['request'].update(self.search_pose)
             action['request']['manual_follow_search']=True

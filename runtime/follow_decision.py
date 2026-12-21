@@ -93,6 +93,8 @@ class FollowDecisionWorker:
         self.reid_encoder=self.reid=None
         self.reid_model=None
         self.reid_epoch=None
+        self.gallery_reference=None
+        self.gallery=()
         self.reid_interrupted=False
         self.reid_interrupt_revision=0
         if backend=='reid':
@@ -147,6 +149,9 @@ class FollowDecisionWorker:
             raise ValueError('Local ReID reference does not belong to this follow task')
         with self.lock:
             if self.task is not None:raise ValueError('Follow T2 already active')
+            if self.gallery_reference!=reference['reference_id']:
+                self.gallery_reference=reference['reference_id']
+                self.gallery=()
             self.epoch+=1;self.task=dict(handle=copy.deepcopy(handle),description=description.strip(),
                                         reid_activation=reid_activation)
             self.result=None;self.error=None;self.reference=copy.deepcopy(reference);self.crop=crop
@@ -176,6 +181,11 @@ class FollowDecisionWorker:
                 self.reid_interrupted=True
                 self.reid_interrupt_revision+=1
                 self.result=None
+
+    def carry_pose_history(self, previous, current):
+        """Transfer tracking records in scan order, never borrowed image or scan buffers."""
+        history=(*previous.get('prior_people',()),previous['people'])
+        current['prior_people']=history[-self.buffer.max_frames:]
 
     def submit(self, people, arrays, *, scene, image_metadata, context=None, association=None):
         if self.closed or not isinstance(people,dict):return False
@@ -312,13 +322,20 @@ class FollowDecisionWorker:
                 elif activation is not None:
                     self.reid=self.reid_factory(item['crop'],item['reference'],activation=activation)
                 else:self.reid=self.reid_factory(item['crop'],item['reference'])
+                # The verified reference digest includes the task and plan revision.
+                # Never inherit a previous lock, position, or pending confirmation.
+                with self.lock:
+                    if item['epoch']!=self.epoch:return None
+                    if self.gallery:self.reid.gallery.extend(self.gallery)
                 self.reid_epoch=item['epoch']
             if interrupted:
                 self.reid.interrupt()
             context=item['context'] or {}
             target=context.get('reid_track')
             key=None if target is None else (tuple(target[0]),target[1])
-            locked=key if not context.get('reid_track_lost') and observed is not None and key in observed else None
+            locked=key if not context.get('reid_track_lost') and observed is not None and (
+                key in observed or any(track['confirmed'] and track['state']=='predicted' and
+                    (stable_identity(data,track),track['lifecycle_generation'])==key for track in data['tracks'])) else None
             association_tracks=entry['association']['result']['tracks']
             pose=scene.record['localization'].get('world_from_lidar')
             sensor_xy=None if pose is None else (pose[0][3],pose[1][3])
@@ -404,6 +421,8 @@ class FollowDecisionWorker:
                 self.inflight=False
                 if (outcome is not None and item['epoch']==self.epoch and self.task is not None and
                         item['reid_interrupt_revision']==self.reid_interrupt_revision):
+                    if not outcome.get('error') and hasattr(self.reid,'gallery'):
+                        self.gallery=tuple(self.reid.gallery)
                     self.result=outcome
                     if outcome.get('error') and not outcome.get('transient'):
                         self.error=outcome['error']

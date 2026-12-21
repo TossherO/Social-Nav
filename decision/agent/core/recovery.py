@@ -7,13 +7,13 @@ from .route import visited_checkpoints
 from .tasks import next_unfinished_goal
 
 
-def can_restart(feedback, catalog):
+def can_restart(feedback, catalog, *, chassis_state='armed'):
     binding = feedback.get('map_binding') or {}
     pose = feedback.get('origin_pose')
     now = feedback.get('stamp_s')
     stamps = (feedback.get('stop_measurement_stamp_s'), feedback.get('origin_stamp_s'))
     return (feedback.get('goal_idle') is True and feedback.get('stopped') is True
-            and feedback.get('chassis_state') == 'armed' and feedback.get('chassis_status_fresh') is True
+            and feedback.get('chassis_state') == chassis_state and feedback.get('chassis_status_fresh') is True
             and not feedback.get('input_stale') and not feedback.get('environment_fault')
             and feedback.get('localization_status') == 'valid'
             and isinstance(pose, (list, tuple)) and len(pose) == 3
@@ -49,7 +49,7 @@ def reset_stage(session, reason):
         raise ValueError('没有待恢复的子任务')
     count = stage.get('verified_checkpoint_count', 0)
     fresh = session.task_goals._pending(stage['requirement'])
-    for key in ('assisted_passage_for', 'elevator_departure_for'):
+    for key in ('assisted_passage_for', 'elevator_departure_for', 'table_handoff'):
         if key in stage:
             fresh[key] = stage[key]
     stage.clear()
@@ -80,14 +80,69 @@ def pause(session, reason, feedback):
             or s['status'] in ('stopping','waiting_user','replacing','skipping')
             or s.get('pending_instruction') or s.get('pending_continue')):
         return False
+    follow = feedback.get('follow_status') or {}
+    stamp = follow.get('joystick_stamp_s')
+    # T2 can retire its owner before the next Agent poll sees the joystick event.
+    recorded_takeover = (feedback.get('chassis_reason') == 'operator_disarmed'
+                         and session.skill.record['stage_type'] == 'follow'
+                         and follow.get('handle') and follow['handle'] == session.skill.record['handle']
+                         and follow.get('status') == 'failed'
+                         and type(stamp) in (float,int) and 0 <= feedback['stamp_s'] - stamp <= .5)
     joystick = (s['status'] not in ('paused','needs_clarification')
                 and reason == 'chassis_disarmed_or_status_unavailable'
-                and feedback.get('chassis_reason') == 'joystick_takeover'
+                and (feedback.get('chassis_reason') == 'joystick_takeover' or recorded_takeover)
                 and feedback.get('chassis_state') == 'disarmed' and feedback.get('chassis_status_fresh') is True)
-    s['recovery'] = dict(reason=reason, auto=joystick, arm_revision=feedback.get('chassis_arm_revision'),
+    association = (reason == 'spatial_context_changed' and s['status'] not in ('paused','needs_clarification')
+                   and session.skill.record['handle'] is not None
+                   and feedback.get('handle') == session.skill.record['handle']
+                   and feedback.get('status') not in ('preempted','interrupted','failed')
+                   and feedback.get('chassis_state') == 'armed'
+                   and feedback.get('chassis_status_fresh') is True
+                   and (session.skill.context.get('map_binding') or {}).get('valid') is True
+                   and not (feedback.get('map_binding') or {}).get('valid')
+                   and _same_local(session, feedback))
+    s['recovery'] = dict(reason=reason, auto=joystick or association, arm_revision=None,
+                         interrupted_revision=feedback.get('chassis_arm_revision'),
+                         serial_link_epoch=feedback.get('serial_link_epoch'),
                          context=copy.deepcopy(session.skill.context), stamp_s=feedback.get('stamp_s'))
     session.stop('paused', reason)
     return True
+
+
+def _same_local(session, feedback):
+    current = spatial_context(feedback)
+    return (feedback.get('localization_status') == 'valid' and not feedback.get('input_stale')
+            and not feedback.get('environment_fault') and feedback.get('source') == session.skill.initial.get('source')
+            and all(current[k] == session.skill.context[k] for k in ('clock_domain','local_identity')))
+
+
+def _check_rearm(session, recovery, feedback):
+    """Require a deliberate re-arm after the original map and a new stop are visible."""
+    from navigation.planning.inputs import same_association_lineage
+    binding = feedback.get('map_binding') or {}
+    previous = recovery['context']['map_binding']
+    state = feedback.get('chassis_state')
+    revision = feedback.get('chassis_arm_revision')
+    interrupted = recovery['interrupted_revision']
+    cancelled = feedback.get('operator_cancel_arm_revision')
+    if (not _same_local(session, feedback) or type(revision) is not int
+            or type(interrupted) is not int or revision < interrupted
+            or (type(cancelled) is int and cancelled >= interrupted)
+            or feedback.get('serial_link_epoch') != recovery['serial_link_epoch']
+            or not previous or (not binding.get('valid') and recovery['reason'] != 'spatial_context_changed')
+            or binding.get('map_id') not in (None, '', previous.get('map_id'))
+            or (binding.get('valid') and binding != previous and not same_association_lineage(previous, binding))):
+        recovery['auto'] = False
+    elif state == 'disarmed' and feedback.get('chassis_reason') in ('operator_disarmed','joystick_takeover'):
+        ready = (can_restart(feedback, session.catalog, chassis_state='disarmed')
+                 and min(feedback['origin_stamp_s'],feedback['stop_measurement_stamp_s']) > recovery['stamp_s'])
+        recovery['arm_revision'] = revision if ready else None
+    elif (state == 'armed' and session.state['status'] == 'stopping'
+          and revision == interrupted and recovery['arm_revision'] is None):
+        return  # The cancellation has not reached the chassis yet.
+    elif (state not in ('checking_stationary','arming','armed') or recovery['arm_revision'] is None
+          or revision != recovery['arm_revision'] + 1 or not binding.get('valid')):
+        recovery['auto'] = False
 
 
 def poll(session, *, explicit=False):
@@ -103,11 +158,12 @@ def poll(session, *, explicit=False):
         return
     recovery.pop('disconnected', None)
     if (feedback.get('environment_fault') or feedback.get('chassis_status_fresh') is not True or
-            spatial_context(feedback) != recovery['context'] or feedback.get('input_stale') or
-            (feedback.get('chassis_state') != 'armed' and feedback.get('chassis_reason') != 'joystick_takeover') or
+            feedback.get('input_stale') or
             (not feedback.get('goal_idle') and (not feedback.get('handle') or
              feedback.get('handle') != session.skill.record['handle']))):
         recovery['auto'] = False
+    elif recovery['auto']:
+        _check_rearm(session, recovery, feedback)
     if s['status'] == 'stopping':
         # After takeover the runtime may have removed the owner before our
         # cancel arrived. An idle runtime and a new measured stop reconcile it.

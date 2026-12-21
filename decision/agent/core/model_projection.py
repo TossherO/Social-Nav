@@ -109,6 +109,8 @@ class ModelProjection:
         self.default_visual_review = False
         self.visual_priority = None
         self.waiting_post_stop_rgb = False
+        self.table_handoff = False
+        self.target_seated = False
         self.registered_seating_table = False
         self.local_task = None
         self.numbered_people_preview = False
@@ -164,6 +166,7 @@ class ModelProjection:
         conditional = (monitor.get('conditional_review') or {}).get('phase') == 'reviewing'
         adjustment = selected.get('visual_adjustment')
         if requirement.get('goal_id') == self.goal_id:
+            self.target_seated = bool(requirement.get('target_seated'))
             self.configure_stage_tools(state, requirement, conditional, adjustment)
         arrived = completion.get('arrival_stamp_s') is not None
         if arrived and not conditional and any(key in completion.get('missing', ()) for key in
@@ -227,6 +230,7 @@ class ModelProjection:
             if not (state.get('follow_reference') or state.get('saved_follow_references')):
                 self.hidden_tools['start_local_task'] = 'agent_confirmed_follow_reference_required'
         if stage == 'seating':
+            self.table_handoff = bool(state.get('table_handoff'))
             self.registered_seating_table = bool(requirement.get('table_id'))
             self.hidden_tools['check_candidate'] = 'seating_pose_checked_by_t3'
             start = state.get('seating_start')
@@ -268,6 +272,11 @@ class ModelProjection:
                 hidden.update(('point_id', 'yaw'))
             if self.visual_priority and name == 'record_monitor_review':
                 hidden.add('visual_priority')
+            if name == 'complete_subtask':
+                if self.target_seated:
+                    schema['required'].append('table_roi')
+                else:
+                    hidden.add('table_roi')
             if self.local_task == 'follow' and name == 'start_local_task':
                 hidden.update(('task_type', 'table_id', 'table_roi', 'target_description'))
                 schema['required'].append('reference_id')
@@ -276,7 +285,12 @@ class ModelProjection:
                 hidden.update(('task_type', 'reference_id'))
                 if self.registered_seating_table:
                     hidden.update(('table_id', 'table_roi'))
-                function['description'] = '按已登记的桌边停靠要求启动 T3。可提交空对象，或补充目标桌的描述。'
+                if self.table_handoff:
+                    hidden.add('table_id')
+                    schema['required'].append('table_roi')
+                    function['description'] = '在当前停稳 RGB 框出已选的同一张桌子并启动 T3。历史框只供对照。'
+                else:
+                    function['description'] = '按已登记的桌边停靠要求启动 T3。可提交空对象，或补充目标桌的描述。'
             for key in hidden:
                 schema['properties'].pop(key, None)
             schema['required'] = [key for key in schema['required'] if key not in hidden]

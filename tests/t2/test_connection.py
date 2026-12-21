@@ -247,6 +247,23 @@ class FollowIpcTests(unittest.TestCase):
             target_reference='base_link',goal=[2.5,2.],valid_until_s=10.5)
         self.assertTrue(inbox.follow_goal(handle,request))
         self.assertEqual(events[-1][0],'goal')
+        inbox.agent_state.publish_follow(dict(status='running',handle=handle))
+        from runtime.command import send_request
+        def motion(paused,call_id='call'):
+            return send_request(inbox.path,'follow_motion',dict(call_id=call_id,paused=paused))
+        self.assertFalse(motion(True,'stale')['accepted'])
+        self.assertTrue(motion(True)['accepted'])
+        self.assertTrue(inbox._motion_status_locked()['paused'])
+        self.assertEqual(events[-1],('goal_hold',dict(task_id='follow:call',goal_revision=1)))
+        self.assertFalse(inbox.follow_goal(handle,dict(request,goal_revision=2)))
+        self.assertTrue(inbox.follow_owner_valid(handle))
+        self.assertIn('停稳',motion(False)['error'])
+        inbox.agent_state.publish_follow(dict(status='searching',handle=handle,motion_paused=True))
+        inbox.agent_state.publish_control(packet,dict(health=0,session_id='s',generation=0,frame_id='odom'),
+            map_binding=binding,idle_feedback=dict(status='valid',source='causal_algorithm_poses_not_chassis_feedback',
+                local_identity=['s',0,'odom'],stamp_s=10.,velocity=[0.,0.]))
+        self.assertTrue(motion(False)['accepted'])
+        self.assertTrue(inbox.follow_goal(handle,dict(request,goal_revision=2)))
         self.assertTrue(client.exchange('follow_finish',dict(call_id='call'))['accepted'])
         self.assertEqual(events[-1][0],'goal_hold')
         self.assertFalse(inbox.follow_goal(handle,dict(request,goal_revision=2)))
@@ -409,11 +426,20 @@ class FollowPassageHandoffTests(unittest.TestCase):
             publish(17., exit_xy, cancelled=cancelled)
             with self.assertRaisesRegex(IntentRejected, 'observation_pending'):
                 nav.resume_follow_passage(old, new)
+            if joystick:
+                # A second takeover and re-arm must invalidate the first exit stop.
+                chassis.update(arm_revision=7)
+                state.publish_follow(dict(status='observing_passage',handle=old,
+                    passage=dict(passage,phase='observing',stamp_s=17.,exit_stop_stamp_s=16.2,exit_stop_revision=5)))
+                with self.assertRaisesRegex(IntentRejected,'observation_pending'):
+                    nav.resume_follow_passage(old,new)
+            revision=chassis['arm_revision']
             state.publish_follow(dict(status='observing_passage', handle=old,
-                                      passage=dict(passage, phase='observing', stamp_s=17., exit_stop_stamp_s=16.2)))
+                                      passage=dict(passage, phase='observing', stamp_s=17., exit_stop_stamp_s=16.8,
+                                                   exit_stop_revision=revision-1)))
             armed = nav.tick()
             self.assertTrue(armed['idle_stop_observation'])
-            self.assertEqual(armed['chassis_arm_revision'], stopped['chassis_arm_revision']+1)
+            self.assertEqual(armed['chassis_arm_revision'],revision)
             with self.assertRaisesRegex(ValueError, 'idle_execution_release_unavailable'):
                 client.release_idle_execution(arm_revision=6, map_binding=binding)
             self.assertEqual(inbox.follow_observer_state(old), 'observing')
@@ -440,7 +466,7 @@ class FollowPassageHandoffTests(unittest.TestCase):
             self.assertFalse(inbox.follow_goal(old,old_prediction))
             self.assertEqual(nav.handle, new)
             self.assertFalse(nav.cancel_requested)
-            self.assertEqual(inbox.agent_owner['arm_revision'], 6)
+            self.assertEqual(inbox.agent_owner['arm_revision'],revision)
             [(action, resumed)] = inbox.drain()
             self.assertEqual(action, 'follow_resume')
             self.assertEqual(resumed['observer']['handle'], observer['handle'])
@@ -530,6 +556,11 @@ class PassageFollowGeometryTests(unittest.TestCase):
         guarded = Planner(load_config(), self.body).query(dict(req, allow_follow_goal_adjustment=False), asset=source)
         self.assertEqual((guarded['status'], guarded['reason']), ('no_path', 'goal_occupied'))
         self.assertNotIn('follow_goal_adjustment', guarded)
+        # Entry edge at x=5. A substitute may shift sideways or back, never closer.
+        adjusted=Planner(load_config(),self.body).query(dict(req,allow_follow_goal_adjustment=True,
+            map_keepout_segments=[[[5.,0.],[5.,6.]]]),asset=source)
+        self.assertEqual(adjusted['status'],'path_found',adjusted.get('reason'))
+        self.assertLessEqual(adjusted['follow_goal_adjustment']['selected_goal'][0],req['goal'][0]+1e-8)
 
 
 class LocalTaskTests(unittest.TestCase):

@@ -117,7 +117,7 @@ def normalize_registration(goal):
     for key in ('floor_id','to_floor','exit_side','follow_passage','follow_until_door','person_source_goal_id','table_id','monitor','execution_notes'):
         if key in goal:result[key]=copy.deepcopy(goal[key])
     conditions=goal.get('conditions',{})
-    for key in ('initial_yaw','required_yaw','facing','max_distance_m','nearby_stop','robot_inside_region_id','target_stopped','wait_after'):
+    for key in ('initial_yaw','required_yaw','facing','max_distance_m','nearby_stop','robot_inside_region_id','target_stopped','target_seated','wait_after'):
         if key in conditions:result[key]=copy.deepcopy(conditions[key])
     for item in conditions.get('visual',[]):
         key='semantic_conditions' if item['priority']=='required' else 'visual_preferences'
@@ -140,6 +140,16 @@ def goal_requires_heading(requirement, *, visual_adjustment=False):
 class TaskGoals:
     @staticmethod
     def monitor_for(requirement):
+        if requirement.get('target_seated'):
+            monitor = dict(requirement.get('monitor',{}))
+            region = requirement.get('robot_inside_region_id')
+            if region:
+                monitor.setdefault('continuous_region_id',region)
+            if monitor.get('continuous_region_id'):
+                monitor.setdefault('review_mode','after_result')
+            else:
+                monitor.setdefault('interval_s',5.)
+            return monitor
         if 'monitor' in requirement:
             return requirement['monitor']
         interval={'follow':15.,'elevator':5.}.get(requirement.get('stage_type'))
@@ -276,6 +286,11 @@ class TaskGoals:
             raise ValueError('Use one to sixteen ordered requirements')
         for index, entry in enumerate(registered):
             req = entry['requirement']
+            if req.get('target_seated'):
+                following = registered[index+1]['requirement'] if index+1 < len(registered) else {}
+                if (req.get('stage_type')!='follow' or req.get('target_stopped') or req.get('follow_until_door')
+                        or following.get('stage_type')!='seating' or following.get('table_id')):
+                    raise ValueError('target_seated 要求跟随后紧接未指定 table_id 的停靠任务，不能同时登记 target_stopped')
             if 'follow_until_door' not in req:
                 continue
             quote = req['follow_until_door']

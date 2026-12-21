@@ -183,12 +183,20 @@ class InteractiveSession:
                 epoch = serial_link_epoch
                 if epoch is None:
                     epoch = getattr(self.safety, 'serial_link_epoch', None)
-                if value['enabled'] and type(epoch) is int:
+                if value['enabled']:
                     chassis = self._chassis_status() or {}
-                    if not (chassis.get('status_fresh') and chassis.get('serial_ready') and
-                            chassis.get('serial_link_epoch') == epoch):
+                    if type(epoch) is int and (not chassis.get('serial_ready') or
+                                               chassis.get('serial_link_epoch') != epoch):
                         raise ValueError('chassis_serial_reconnecting')
-                    value = dict(value, serial_link_epoch=epoch)
+                    if not chassis.get('status_fresh'):
+                        raise ValueError('chassis_status_unavailable')
+                    if chassis.get('state') in ('checking_stationary','arming','armed'):
+                        return dict(accepted=True, unchanged=True, execution_feedback=False)
+                    if chassis.get('state') != 'disarmed' or type(chassis.get('arm_revision')) is not int:
+                        raise ValueError('chassis_status_unavailable')
+                    value = dict(value, expected_arm_revision=chassis['arm_revision'])
+                    if type(epoch) is int:
+                        value['serial_link_epoch'] = epoch
                 self.safety.command('arm', value)
             return dict(accepted=True, execution_feedback=False)
         raise ValueError('Unknown interactive session command')

@@ -1,5 +1,6 @@
 """Finite keepout segments bound to a static map and optional request."""
 
+from functools import lru_cache
 import numpy as np
 
 from .footprint import polygon_cells, wrap
@@ -58,8 +59,15 @@ def map_segments(request, asset):
 def segment_cells(grid, segment):
     """Return the flat indices of cells touched by the line between two endpoints."""
     height, width = grid.layers['occupancy'].shape
-    resolution = grid.metadata['resolution']
-    origin = np.asarray(grid.metadata['origin_xy'])
+    return list(_segment_cells(height, width, grid.metadata['resolution'],
+                               tuple(grid.metadata['origin_xy']), tuple(map(tuple, segment))))
+
+
+@lru_cache(maxsize=16)
+def _segment_cells(height, width, resolution, origin, endpoints):
+    # Only grid geometry and the exact line affect rasterization, never occupancy.
+    origin = np.asarray(origin)
+    segment = np.asarray(endpoints)
     # Half a cell of padding includes both neighbors on an exact grid boundary.
     lower = (segment.min(axis=0) - origin) / resolution - .5
     upper = (segment.max(axis=0) - origin) / resolution + .5
@@ -68,7 +76,7 @@ def segment_cells(grid, segment):
     y, x = np.mgrid[lo[1]:hi[1], lo[0]:hi[0]]
     centres = np.column_stack((x.ravel() + .5, y.ravel() + .5)) * resolution + origin
     touched = polygon_cells(segment, centres, resolution / 2)
-    return (y.ravel()[touched] * width + x.ravel()[touched]).tolist()
+    return tuple((y.ravel()[touched] * width + x.ravel()[touched]).tolist())
 
 
 def local_segments(request, scene, asset, geometry, planning, *, now=None):

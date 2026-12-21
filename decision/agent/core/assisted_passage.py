@@ -9,7 +9,7 @@ from ..passage_site import passage_exit_reached, passage_sites, passage_waiting_
 RELEASE_PROMPT_DELAY_S = 3.
 
 
-def start(session, stage, *, follow=None, entry_pose=None, approach_id=None, ending_follow=None):
+def start(session, stage, *, follow=None, entry_pose=None, approach_id=None, ending_follow=None, entry_stop_stamp=None):
     requirement = stage['requirement']
     crossing = requirement if follow is None else follow
     site = passage_sites(session.catalog)[crossing['target_id']]
@@ -17,7 +17,8 @@ def start(session, stage, *, follow=None, entry_pose=None, approach_id=None, end
         goal_id=requirement['goal_id'], target_id=site.target_id, target_name=site.name,
         exit_side=crossing.get('exit_side'), context=copy.deepcopy(session.skill.context),
         phase='releasing', release_started_mono=time.monotonic(), release_failed=False,
-        release_stamp_s=None, ready_stamp_s=None, entry_pose=copy.deepcopy(entry_pose), ready_arm_revision=None)
+        release_stamp_s=entry_stop_stamp, stopped_entry=entry_stop_stamp is not None,
+        ready_stamp_s=None, entry_pose=copy.deepcopy(entry_pose), ready_arm_revision=None)
     if follow is not None:
         session.state['assisted_passage']['follow'] = copy.deepcopy(follow)
     if approach_id is not None:
@@ -75,18 +76,27 @@ def _recover_waiting_map(session, passage, feedback):
     session._save('assisted_passage_association_recovered')
 
 
-def take_over_approach(session, stage, feedback):
-    """Suspend the approach, optionally with a follow whose sole endpoint is this door."""
+def take_over_approach(session, stage, feedback, *, stopped_entry=False):
+    """Release an entrance approach on joystick takeover or a fresh stop in the waiting area."""
     ending = None
     retired = False
     joystick = feedback.get('chassis_reason') == 'joystick_takeover'
+    if stopped_entry:
+        record = session.skill.record
+        handle = record['handle']
+        if (not handle or handle != feedback.get('handle') or handle != (stage.get('selected') or {}).get('handle')
+                or record['status'] not in ('running','blocked') or not record['connected']
+                or feedback.get('chassis_state') != 'armed' or not feedback.get('chassis_status_fresh')
+                or not _stopped(session, session.skill.context, feedback)
+                or not 0 <= feedback['stamp_s'] - feedback['stop_measurement_stamp_s'] <= .5):
+            return False
     if stage['requirement'].get('follow_until_door'):
         record = session.skill.record
         handle = record['handle']
         selected = stage.get('selected') or {}
         follow = feedback.get('follow_status') or {}
         lost = follow.get('joystick_stamp_s')
-        retired = (follow.get('status') == 'failed' and record['follow_ready'] and
+        retired = (not stopped_entry and follow.get('status') == 'failed' and record['follow_ready'] and
                    follow.get('reason') == 'follow_owner_arming_or_agent_heartbeat_lost' and
                    type(lost) in (float,int) and 0 <= feedback['stamp_s'] - lost <= .5)
         joystick = joystick or retired
@@ -100,8 +110,8 @@ def take_over_approach(session, stage, feedback):
         stages = session.task_goals.goals
         stage = stages[stages.index(stage)+1]
     stamp = feedback.get('origin_stamp_s')
-    if (not stage.get('assisted_passage_for') or not _disarmed(feedback) or
-            not joystick or
+    if (not stage.get('assisted_passage_for') or
+            not (stopped_entry or _disarmed(feedback) and joystick) or
             session.state['status'] not in ('ready', 'waiting_navigation', 'waiting_monitor', 'waiting_observation') or
             session.skill.record['status'] not in ('running', 'held', 'blocked', 'idle') or
             session.skill.record['context_lost'] or session.skill.record['association_waiting'] or
@@ -112,12 +122,20 @@ def take_over_approach(session, stage, feedback):
     site = passage_sites(session.catalog)[area['target_id']]
     pose = feedback.get('origin_pose')
     if not passage_waiting_pose(site, area, pose, getattr(session.navigation, 'geometry', None),
-                                minimum_clearance_m=.20):
+                                minimum_clearance_m=.50 if stopped_entry else .20):
         return False
     crossing = next(g for g in session.task_goals.goals if g['requirement']['goal_id'] == stage['assisted_passage_for'])
-    if session.skill.record['handle'] is not None and not retired:
+    if stopped_entry:
+        try:
+            session.navigation.release_passage_execution(handle, feedback)
+        except (OSError, EOFError, ValueError):
+            session.stop('needs_clarification','assisted_passage_release_unconfirmed')
+            return True
+        record.update(status='stopping', reason='assisted_passage_release')
+    elif session.skill.record['handle'] is not None and not retired:
         session.skill.cancel(reason='assisted_passage_release')
-    start(session, crossing, entry_pose=pose, approach_id=stage['requirement']['goal_id'], ending_follow=ending)
+    start(session, crossing, entry_pose=pose, approach_id=stage['requirement']['goal_id'], ending_follow=ending,
+          entry_stop_stamp=feedback['stop_measurement_stamp_s'] if stopped_entry else None)
     return True
 
 
@@ -300,8 +318,9 @@ def _complete(session, passage, feedback):
                                     dict(operator_took_over=True), dict(evidence='跟随至北门后由手柄接管通过'))
         session.follow_reference = session.follow_loss = None
     if passage.get('approach_id'):
+        entry = '入口等候范围内已停稳并完成交接' if passage.get('stopped_entry') else '人工衔接完成，未核定入口停车'
         session.task_goals.complete(passage['approach_id'], dict(proof, source='manual_approach_handoff'),
-                                    dict(whole_vehicle_clear=True), dict(evidence='人工衔接完成，未核定入口停车'))
+                                    dict(whole_vehicle_clear=True), dict(evidence=entry))
         session.monitor.reset_runtime()
     session.state.pop('assisted_passage')
     session.state.update(status='ready', reason=None)
@@ -452,7 +471,7 @@ def tick(session):
             session._save('task_stop_confirmed')
         return
     early = passage.get('approach_id')
-    moving_entry = early or passage.get('joystick')
+    moving_entry = (early and not passage.get('stopped_entry')) or passage.get('joystick')
     released_moving = (moving_entry and passage['phase']=='releasing' and not stopping and
                        _disarmed(feedback) and feedback.get('goal_idle') is True)
     if not stopped and not released_moving and not (stopping and feedback.get('stopped') is True and not feedback.get('input_stale')):

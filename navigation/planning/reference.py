@@ -746,6 +746,7 @@ class ReferenceRuntime:
                 # Fixed vs moving is an endpoint constraint. Keep the worker
                 # context, but still check the exact request on every handover.
                 scope.pop('allow_follow_goal_adjustment',None)
+                scope.pop('follow_face_distance_m',None)
             context=context_binding(scope,scene,asset)
             new_request_id=self.latest is not None and request['request_id']!=self.latest['request']['request_id']
             if self.context is not None and (context!=self.context or follow_key!=self.follow_key or new_request_id):
@@ -794,12 +795,14 @@ class ReferenceRuntime:
             contact=FootprintView(grid,scene.geometry,evidence,observed_objects(scene.geometry) if evidence else ())
             start_status=footprint_status(grid,self.geometry,pose,self.planning['safety_margin_m'],polygon_check=contact.check)
             self.start_status=start_status
-            if (locked_follow_goal and follow_key is not None and endpoint is not None and len(endpoint)==3
+            if ((locked_follow_goal or 'follow_face_distance_m' in request) and
+                    follow_key is not None and endpoint is not None and len(endpoint)==3
                     and (self.reference is None or self.failure)):
                 free=footprint_status(grid,self.geometry,endpoint,self.planning['safety_margin_m'])=='free'
                 self.latest['endpoint_free']=free
                 failure=self.failure
-                if (new_scene and failure and failure['reason'] in ('goal_occupied','goal_footprint_occupied')
+                if (new_scene and failure and failure['reason'] in (
+                        'goal_occupied','goal_footprint_occupied','goal_unknown','goal_footprint_unknown')
                         and failure['goal_binding']==goal_binding(request) and scene.record['as_of']>failure['as_of']):
                     # Only a transition wakes the worker. Local and merged maps can disagree.
                     if free and failure.get('endpoint_free') is False:
@@ -1243,6 +1246,20 @@ class ReferenceRuntime:
             r['as_of']-self.current['as_of']>=self.settings['revalidate_s'])
         new_follow_goal=(self.follow_key is not None and self.current is not None and
                          goal_binding(self.current['result']['request'])!=goal_binding(item['request']))
+        if new_follow_goal:
+            previous=self.current['result']['request']
+            latest=item['request']
+            # The current path already passed identity, direction and geometry
+            # checks. Let small changes accumulate while its endpoint is distant.
+            if (len(previous['goal'])==len(latest['goal'])==2 and previous['mode']==latest['mode']
+                    and not self.current['result'].get('follow_goal_adjustment')
+                    and goal_binding(dict(previous,goal=latest['goal'],goal_revision=latest['goal_revision']))==goal_binding(latest)):
+                distance=np.linalg.norm(np.subtract(previous['goal'],latest['goal']))
+                pose=np.asarray(r['localization']['world_from_lidar'])
+                if previous['mode']=='mapped':
+                    pose=np.asarray(r['prior']['map_from_local'])@pose
+                remaining=np.linalg.norm(np.subtract(previous['goal'],self.geometry.pose(pose)[:2]))
+                new_follow_goal=(distance>self.settings['follow_goal_delta_m']*.5 or remaining<=2*self.geometry.radius)
         rolling=None
         rolling_due=False
         reselect=None
@@ -1376,8 +1393,11 @@ class ReferenceRuntime:
         latest=item['request']
         if request['goal_revision']<self.follow_revision:return False
         if goal_binding(request)==goal_binding(latest):return True
-        locked=item.get('locked_follow_goal') or request.get('allow_follow_goal_adjustment') is False
-        if locked and (retained is None or request['mode']!='local' or
+        if request.get('manual_follow_search') or latest.get('manual_follow_search'):return False
+        fixed=(item.get('locked_follow_goal') and len(latest['goal'])==3 or
+               request.get('allow_follow_goal_adjustment') is False and len(request['goal'])==3 or
+               'follow_face_distance_m' in request or 'follow_face_distance_m' in latest)
+        if fixed and (retained is None or request['mode']!='local' or
                        request['goal'][:2]!=latest['goal'][:2] or
                        retained['result'].get('follow_goal_adjustment')):
             return False
@@ -1385,7 +1405,7 @@ class ReferenceRuntime:
         a=local_goal(request,scene,self.geometry,asset,self.planning)[:2]
         b=local_goal(latest,scene,self.geometry,asset,self.planning)[:2]
         base=self.geometry.pose(scene.record['localization']['world_from_lidar'])[:2]
-        if locked:
+        if fixed:
             # Only bridge the common approach while the new endpoint is
             # planned. Never use an older final turn or a late worker reply.
             return bool(np.linalg.norm(b-base)>self.geometry.radius and

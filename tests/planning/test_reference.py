@@ -102,6 +102,36 @@ class RollingReferenceTests(unittest.TestCase):
         observe([4.,3.,.3],3,'other')
         self.assertIsNone(self.tick()['result'])
 
+    def test_follow_crop_retries_with_full_map_on_search_failure(self):
+        from navigation.planning.pose_grid import PoseGrid
+        self.route=request('mapped',task_id='follow:r',goal=[4.,3.],goal_behavior='stop',
+                           completion_policy='continuous',valid_until_s=11.)
+        scene=observation((2.,3.,0.),self.stamp,self.cells)
+        self.reference.update(self.route,scene,None,self.asset,now=self.stamp,follow_key='person')
+        search=PoseGrid.search
+        calls=[]
+        def attempt(grid,*args,**kwargs):
+            calls.append(grid)
+            if len(calls)==1:return None,dict(reason='no_route')
+            return search(grid,*args,**kwargs)
+        with patch.object(PoseGrid,'search',attempt):
+            envelope,_=self.solve()
+        self.assertEqual(len(calls),2)
+        self.assertEqual(envelope['result']['status'],'path_found')
+
+    def test_locked_moving_follow_keeps_path_on_same_side_of_passage(self):
+        for revision,x in enumerate((4.,4.1),1):
+            self.route=request('mapped',task_id='follow:r',goal=[x,3.],goal_revision=revision,
+                goal_behavior='stop',completion_policy='continuous',valid_until_s=11.,
+                allow_follow_goal_adjustment=False,map_keepout_segments=[[[1.,0.],[1.,6.]]])
+            scene=observation((2.,3.,0.),self.stamp,self.cells)
+            self.assertTrue(self.reference.update(self.route,scene,None,self.asset,now=self.stamp,
+                follow_key='person',locked_follow_goal=True))
+            if revision==1:envelope,_=self.solve()
+            self.assertEqual(self.tick()['result'],envelope)
+            self.assertIsNone(self.reference.worker.job)
+            self.stamp+=.1
+
     def test_adjusted_follow_endpoint_requires_same_goal_and_person(self):
         self.route=request('local',task_id='follow:r',goal=[4.,3.],goal_behavior='stop',
                            completion_policy='continuous',valid_until_s=11.)

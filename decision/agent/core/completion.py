@@ -109,10 +109,11 @@ def same_pose(first, second, settings):
 
 
 def stop_before_follow_review(req):
-    """Latch measured conditions before requesting the Agent's completion decision."""
-    return (req.get('stage_type') == 'follow' and (req.get('robot_inside_region_id') or req.get('target_stopped'))
+    """Only a pure region arrival stops the follow before model review."""
+    return (req.get('stage_type') == 'follow' and req.get('robot_inside_region_id')
+            and not req.get('target_stopped') and not req.get('target_seated')
             and not req.get('semantic_conditions') and not req.get('visual_preferences')
-            and (req.get('target_stopped') or not (req.get('monitor') or {}).get('continuous_region_id')))
+            and not (req.get('monitor') or {}).get('continuous_region_id'))
 
 
 def follow_motion(state, handle):
@@ -128,22 +129,10 @@ def follow_motion(state, handle):
     return motion
 
 
-def follow_stop_ready(motion):
-    """Do not end the approach just because the person stopped far ahead."""
-    if not motion or motion.get('stopped') is not True:
-        return False
-    distance = motion.get('follow_goal_distance_m')
-    person = motion.get('person_distance_m')
-    desired = motion.get('follow_distance_m')
-    adjusted = motion.get('adjusted_goal_distance_m')
-    offset = motion.get('goal_adjustment_m')
-    has_adjustment = adjusted is not None or offset is not None
-    values = (distance, person, desired) + ((adjusted, offset) if has_adjustment else ())
-    if not all(type(v) in (int, float) and math.isfinite(v) and v >= 0 for v in values):
-        return False
-    if has_adjustment:
-        return adjusted <= .25 and person <= desired + max(.5, offset)
-    return distance <= .5 and person <= desired + .5
+def agent_reviews_stop(req):
+    return (req.get('stage_type') == 'follow' and req.get('target_stopped')
+            and not req.get('target_seated') and not req.get('semantic_conditions')
+            and not req.get('visual_preferences'))
 
 
 def completion_region(session, req, state, catalog):
@@ -248,18 +237,24 @@ def stage_evidence(session, goal, *, state=None, presented_seating_rgb=False):
         motion=follow_motion(state,selected.get('handle'))
         if stop_before_follow_review(req):
             proof = proofs[-1] if proofs else {}
-            source='follow_target_stop' if req.get('target_stopped') else 'follow_region_entry'
+            source='follow_region_entry'
             if (not proof.get('stopped') or proof.get('handle') != selected.get('handle')
                     or proof.get('semantic', {}).get('source') != source
                     or not session._follow_stop_confirmed(proof)):
                 missing.append('confirmed_follow_stop')
-            else:
-                motion=proof['semantic'].get('target_motion')
+        elif req.get('target_seated') or agent_reviews_stop(req):
+            # A close or seated target may disappear from the 3D tracker.
+            ref = session.follow_reference or {}
+            if (not session.skill.record.get('follow_ready') or not selected.get('follow_reference_id')
+                    or selected['follow_reference_id']!=ref.get('reference_id')
+                    or not selected.get('handle') or follow.get('handle')!=selected['handle']
+                    or follow.get('status') not in ('running','searching')):
+                missing.append('established_follow_for_table_review' if req.get('target_seated') else 'established_follow')
+            if req.get('target_seated'):
+                facts['requires_visual_seating_and_table_roi'] = True
         elif not target or follow.get('status')!='running' or follow.get('handle')!=selected.get('handle'):
             missing.append('current_follow_target')
         if motion:facts['target_motion']=motion
-        if req.get('target_stopped') and not follow_stop_ready(motion):
-            missing.append('follow_goal_not_reached' if motion and motion.get('stopped') else 'target_stopped')
     elif stage=='elevator':
         proof = goal.get('destination_localization') or {}
         association = proof.get('association') or {}

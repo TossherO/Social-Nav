@@ -32,6 +32,7 @@ class AgentLoop:
         self.before_request = None
         self.model_retry_at = None
         self.save_exit = False
+        self.paused_follow_call = None
         self.model_retry_delay = MODEL_RETRY_DELAY_S
 
     @property
@@ -183,6 +184,7 @@ class AgentLoop:
                     self.state.get('assisted_passage') and self.state['status'] not in TERMINAL or
                     self.state.get('elevator_active') and self.state['status'] not in TERMINAL):
                 self.stop(reason=self.exit_reason)
+            self.session._release_t3_operator()
             self.session._save('agent_run_finished', dict(reason=self.exit_reason))
         return self.state
 
@@ -220,6 +222,18 @@ class AgentLoop:
         if not s.get('elevator_active') and (self.session.skill.record['association_waiting'] or
                 self.session.navigation.snapshot().get('environment_fault')):
             return s
+        record = self.session.skill.record
+        if not s.get('elevator_active') and record.get('stage_type') == 'follow' and self.session.navigation.scope == 'live':
+            paused = self.session.navigation.snapshot().get('follow_motion_paused')
+            call = (record.get('handle') or {}).get('call_id') if paused else None
+            if not call:
+                self.paused_follow_call = None
+            elif (call != self.paused_follow_call and record.get('follow_ready') and record.get('connected')
+                  and record.get('goal_id') == self._decision_stage()[2]
+                  and not record.get('context_lost') and record['status'] in ('running','blocked')
+                  and s['status'] in ('ready','waiting_navigation','waiting_observation','waiting_monitor')):
+                self.event('review')
+                self.paused_follow_call = call
         result = self.model.poll()
         if result is not None:
             timing = result['timing']

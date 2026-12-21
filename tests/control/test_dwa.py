@@ -251,6 +251,23 @@ class DwaTests(unittest.TestCase):
                 self.controller._reference_join(start,velocity,velocity,path,1,projection,None,check_pose)
         connectors.assert_not_called()
 
+    def test_lost_follow_unknown_endpoint_uses_free_pose_facing_last_person(self):
+        cells=np.zeros((60,60),np.int8)
+        cells[20,40]=-1
+        scene=bundle(cells)
+        req=dict(self.req,task_id='follow:test',goal=[4.,2.,.35],goal_behavior='stop',
+                 completion_policy='continuous',allow_follow_goal_adjustment=True,follow_face_distance_m=1.)
+        result=Planner(self.cfg,self.geometry).query(req,scene=scene,now=10.,clock_domain='synthetic')
+        self.assertEqual(result['status'],'path_found',result['reason'])
+        adjusted=result['follow_goal_adjustment']['selected_goal']
+        relative=np.array([4.+np.cos(.35),2.+np.sin(.35)])-adjusted
+        self.assertGreaterEqual(np.linalg.norm(relative),1.-1e-6)
+        self.assertAlmostEqual(result['path'][-1][2],np.arctan2(relative[1],relative[0]),places=4)
+        ref=reference_envelope(result,req,scene,None)
+        proposal=self.controller.command(req,scene,self.feedback,ref,now=10.,clock_domain='synthetic')
+        self.assertEqual(proposal['status'],'candidate',proposal.get('reason'))
+        np.testing.assert_allclose(self.controller.result['local_goal']['pose'],result['path'][-1])
+
     def test_follow_adjustment_is_used_for_control_without_changing_requested_goal(self):
         cells=np.zeros((60,60),np.int8)
         cells[20,40]=100

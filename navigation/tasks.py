@@ -84,52 +84,64 @@ class FollowTrackHistory:
         return key,generation
 
     def continuous_rows(self, binding, key, generation, scene):
-        rows=list(self.rows)
-        start=next((i for i,row in enumerate(rows) if row['scene_binding']==binding),None)
-        end=next((i for i,row in enumerate(rows) if row['scene_binding']==scene.record['input_fingerprint']),None)
-        if start is None or end is None or end<start:
-            raise ValueError('follow_track_history_unavailable')
-        segment=rows[start:end+1]
-        self._check(segment,key,generation)
-        return segment
+        end=scene.record['input_fingerprint']
+        segment=[]
+        for row in reversed(self.rows):
+            if not segment and row['scene_binding']!=end:continue
+            segment.append(row)
+            if row['scene_binding']==binding:
+                segment.reverse()
+                self._check(segment,key,generation)
+                return segment
+        raise ValueError('follow_track_history_unavailable')
 
     def continue_from(self, binding, key, generation, scene):
         return self.continuous_rows(binding,key,generation,scene)[-1]
 
-    def check_measured(self, binding, key, generation, scene, *, position_slack_m, max_speed_mps):
-        """Require measured support and no overlapping pedestrian paths since the anchor."""
+    def check_measured(self, binding, key, generation, scene, *, position_slack_m, max_speed_mps,
+                       continuing=False, passage=False):
+        """Bridge predictions only for an existing lock. Compare actual measurements across gaps."""
         segment=self.continuous_rows(binding,key,generation,scene)
         previous=None
         for row in segment:
             if key not in row['observations']:
+                if continuing and previous is not None and row['tracks'][key][1]=='predicted':
+                    continue
                 raise ValueError('follow_reid_track_not_observed')
             if previous is not None:
                 elapsed=row['people_stamp_s']-previous['people_stamp_s']
                 if elapsed<0 or (elapsed==0 and row['people_fingerprint']!=previous['people_fingerprint']):
                     raise ValueError('follow_reid_track_source_changed')
-                if elapsed>self.config['people']['max_observation_age_s']:
+                limit='max_track_age_s' if continuing else 'max_observation_age_s'
+                if elapsed>self.config['people'][limit]:
                     raise ValueError('follow_reid_track_source_gap')
                 start=np.asarray(previous['observations'][key][0])
                 end=np.asarray(row['observations'][key][0])
                 if np.linalg.norm(end-start)>position_slack_m+elapsed*max_speed_mps:
                     raise ValueError('follow_reid_track_position_inconsistent')
-            position,radius=row['people_xy'][key]
-            for other,(other_position,other_radius) in row['people_xy'].items():
-                if other==key:continue
-                relative=np.subtract(other_position,position)
-                clearance=radius+other_radius
-                if relative@relative<=clearance**2:
-                    raise ValueError('follow_reid_track_crossing')
-                if previous is None or other not in previous['people_xy']:continue
-                old=np.subtract(previous['people_xy'][other][0],previous['people_xy'][key][0])
-                delta=relative-old
-                distance_sq=delta@delta
-                if distance_sq>0:
-                    closest=old+np.clip(-(old@delta)/distance_sq,0.,1.)*delta
-                    if closest@closest<=clearance**2:
-                        raise ValueError('follow_reid_track_crossing')
+            if passage:
+                self._check_passage_overlap(row,previous,key)
             previous=row
         return segment
+
+    @staticmethod
+    def _check_passage_overlap(row,previous,key):
+        """Only manual passage can reuse an identity without another visual lock."""
+        position,radius=row['people_xy'][key]
+        for other,(other_position,other_radius) in row['people_xy'].items():
+            if other==key:continue
+            relative=np.subtract(other_position,position)
+            clearance=radius+other_radius
+            if relative@relative<=clearance**2:
+                raise ValueError('follow_reid_track_crossing')
+            if previous is None or other not in previous['people_xy']:continue
+            old=np.subtract(previous['people_xy'][other][0],previous['people_xy'][key][0])
+            delta=relative-old
+            distance_sq=delta@delta
+            if distance_sq>0:
+                closest=old+np.clip(-(old@delta)/distance_sq,0.,1.)*delta
+                if closest@closest<=clearance**2:
+                    raise ValueError('follow_reid_track_crossing')
 
     def _check(self, rows, key, generation):
         previous=None;last_support=None
@@ -153,13 +165,15 @@ class FollowTrail:
         self.points=[]
         self.goal=None
         self.last_stamp=None
+        self.prediction_gap=False
 
     def advance(self, rows, key, geometry):
         for row in rows:
             observation=row['observations'].get(key)
             if observation is None:
-                # A prediction can hold a valid goal, but cannot extend the walk.
-                self.points.clear()
+                # Only measured samples advance the trail or its gap clock.
+                if self.last_stamp is not None and row['people_stamp_s']>self.last_stamp:
+                    self.prediction_gap=True
                 continue
             stamp=row['people_stamp_s']
             if self.last_stamp is not None:
@@ -167,6 +181,10 @@ class FollowTrail:
                 if stamp-self.last_stamp>self.max_gap_s:self.points.clear()
             self.last_stamp=stamp
             position=np.asarray(observation[0],dtype=float)
+            # Never place the entire stand-off segment on an unobserved jump.
+            if self.prediction_gap and self.points and np.linalg.norm(position-self.points[-1])>=self.distance:
+                self.points.clear()
+            self.prediction_gap=False
             if not self.points:
                 base=geometry.pose(row['world_from_lidar'])[:2]
                 offset=base-position
@@ -209,7 +227,7 @@ class TaskPolicy:
         self.latest=None;self.sequence=0;self.target=None;self.last_visual=None;self.response_stamp=None
         self.revision=0;self.request=None;self.raw=None;self.groups=None;self.cancelled=False
         self.consumed=None
-        self.last_update=None;self.response_binding=None
+        self.response_binding=None
         self.tracked_generation=None;self.track_scene_binding=None
         self.trail=None
 
@@ -224,18 +242,18 @@ class TaskPolicy:
         self.apply_validated_follow_reference(reference,target,generation,scene,history)
         return self.update(scene,now=now,history=history)
 
-    def apply_validated_follow_reference(self,reference,target,generation,scene,history):
+    def apply_validated_follow_reference(self,reference,target,generation,scene,history,*,reacquired=False):
         """Keep the trail across visual confirmations only while 3D support is continuous."""
-        continuous=(target==self.target and generation==self.tracked_generation)
+        continuous=not reacquired and target==self.target and generation==self.tracked_generation
         if continuous:
             try:history.continue_from(self.track_scene_binding,target,generation,scene)
             except ValueError:continuous=False
         if not continuous:
             self._reset_follow_trail(reference['scene_binding'])
-        self.last_update=None
         self.target=target;self.tracked_generation=generation
         self.last_visual=reference['rgb_stamp_s'];self.response_stamp=reference['stamp_s']
         self.response_binding=reference['reference_id']
+        return not continuous
 
     def _reset_follow_trail(self, scene_binding):
         self.trail=FollowTrail(self.distance,min(.15,self.update_distance,self.distance),
@@ -257,7 +275,7 @@ class TaskPolicy:
         scene.verify();r=scene.record
         if self.latest is not None and identity(scene)!=self.latest['local_identity']:
             self.target=self.last_visual=self.response_stamp=self.request=self.groups=None
-            self.last_update=self.response_binding=None
+            self.response_binding=None
         if self.latest is not None and (r['clock_domain']!=self.latest['clock_domain'] or
                 r['as_of']<self.latest['stamp_s']):raise ValueError('Task observation clock changed or moved backwards')
         model=PeopleModel(scene,self.config['people']);mapping=pid_to_track or {}
@@ -356,11 +374,8 @@ class TaskPolicy:
             self.target=None
             return self._stop('follow_track_continuity_lost')
         self.track_scene_binding=scene.record['input_fingerprint']
-        if self.last_update is not None and (stamp<self.last_update or
-                stamp-self.last_update>self.config['people']['max_observation_age_s']):
-            self.target=None
-            return self._stop('follow_continuity_lost')
-        self.last_update=stamp
+        # continuous_rows checks the measurement gaps, including samples
+        # received while control was paused. Control ticks are not observations.
         goal=self.trail.advance(segment,self.target,self.geometry)
         if goal is None:return self._stop('follow_track_not_currently_observed')
         request=self._follow_goal(goal,scene);self.request=request

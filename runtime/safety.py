@@ -15,7 +15,7 @@ from interfaces.shared import SharedArrayReader
 from perception.environment.shared_scene import ScenePool,read_safety_scene
 
 
-def _apply_command(engine, arm, chassis, kind, value, *, vehicle_limits=None):
+def _apply_command(engine, arm, chassis, kind, value, *, vehicle_limits=None,clock=None):
     window=getattr(engine,'commissioning_window',None)
     if kind == 'arm':
         if chassis is None or not isinstance(value,dict) or type(value.get('enabled')) is not bool:
@@ -32,6 +32,9 @@ def _apply_command(engine, arm, chassis, kind, value, *, vehicle_limits=None):
             else:
                 if window.stopped and not arm['enabled']:return
                 window.stop()
+        elif value['enabled'] and value.get('expected_arm_revision', arm['revision']) != arm['revision']:
+            # Another arm or cancel was processed before this status snapshot caught up.
+            return
         arm.update(enabled=value['enabled'],revision=arm['revision']+1)
         if window is not None:engine.wake.set()
     elif kind == 'operator_cancel':
@@ -58,6 +61,8 @@ def _apply_command(engine, arm, chassis, kind, value, *, vehicle_limits=None):
             raise ValueError('invalid_direct_goal_retirement')
         if engine.active_goal is None or engine.active_goal==request:
             engine.command('cancel',{k:request[k] for k in ('task_id','goal_revision')})
+    elif kind=='goal' and clock:
+        engine.command(kind,value,now=clock['stamp']+(time.monotonic()-clock['mono'])*clock['rate'])
     else:
         engine.command(kind,value)
         if kind in ('cancel','override'):
@@ -186,7 +191,7 @@ def _run(control,pose_fd,output_fd,buffer_fd,owner,slots,slot_bytes,scene_overru
                                     if message['command'] == 'goal' or enabling:
                                         if not epoch % 2 or message.get('serial_link_epoch') != epoch:
                                             continue
-                                _apply_command(engine,arm,chassis,message['command'],message['value'],vehicle_limits=vehicle_limits)
+                                _apply_command(engine,arm,chassis,message['command'],value,vehicle_limits=vehicle_limits,clock=clock)
                     except (ValueError,KeyError,TypeError) as error:
                         with engine.lock:
                             reason='input_rejected:'+str(error)

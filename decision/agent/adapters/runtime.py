@@ -197,7 +197,8 @@ class ObservationWorker:
                     last_published_stamp_s=self.last_published_stamp_s)
 
 
-SEATING_COMMANDS = frozenset(('agent_seating_select', 'agent_seating_cancel', 'agent_seating_recheck'))
+SEATING_COMMANDS = frozenset(('agent_seating_operator', 'agent_seating_select', 'agent_seating_cancel',
+                              'agent_seating_recheck', 'agent_seating_reselect'))
 
 
 class RuntimeClient:

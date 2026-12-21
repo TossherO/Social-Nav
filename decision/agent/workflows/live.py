@@ -43,7 +43,7 @@ def run(args):
     model_options(args)
     if args.duration <= 0:
         raise ValueError('Positive duration required')
-    catalog = Catalog.load(args.catalog, condition=args.map_condition)
+    catalog = Catalog.for_agent(args.catalog, condition=args.map_condition)
     resume = getattr(args, 'resume_session', None)
     history = resume or getattr(args, 'reuse_session', None)
     plan = load_registered_task(history, resume=bool(resume)) if history else None
@@ -93,6 +93,7 @@ def run(args):
         gui = getattr(args, 'gui_commands', False)
         session = AgentSession(args.instruction,catalog,navigation,store,use_memory=not args.no_memory,
                                floor_catalogs=catalogs, progress=plan.get('progress') if plan else None)
+        session.t3_selection = getattr(args,'t3_selection','auto')
         if configs is not None:
             from .floor_handoff import ElevatorRide
             store.event('task_asset_provenance',dict(floors=catalog_assets(catalogs)))
@@ -144,6 +145,7 @@ def run(args):
             current = next_unfinished_goal(session.task_goals.goals)
             requirement = {} if current is None else current['requirement']
             record = session.skill.record
+            recovery = session.state.get('recovery') or {}
             if session.state.get('elevator_active'):
                 emit(dict(event='live_status',task_id=session.state['task_id'],revision=session.state['revision'],
                     goal_id=requirement.get('goal_id'),goal_description=requirement.get('description'),
@@ -164,12 +166,14 @@ def run(args):
                 assisted_passage_for=None if current is None else current.get('assisted_passage_for'),
                 floor_id=session.catalog.value.get('floor_id'), call_id=(record.get('handle') or {}).get('call_id'),
                 navigation_status=record['status'], blockage=record.get('blockage'), stage_type=record.get('stage_type'),
+                follow_motion_paused=feedback.get('follow_motion_paused',False),
                 model_busy=current_actor.model.busy, monitor=session.monitor.snapshot(),
                 localization_status=feedback.get('localization_status'), input_stale=feedback.get('input_stale'),
                 origin_pose=feedback.get('origin_pose'), source_stamp_s=feedback.get('origin_stamp_s'),
                 stopped=feedback.get('stopped'), chassis_state=feedback.get('chassis_state'),
                 planning_status=feedback.get('planning_status'), planning_reason=feedback.get('planning_reason'),
-                recovery_auto=(session.state.get('recovery') or {}).get('auto'),
+                recovery_auto=recovery.get('auto'),
+                waiting_rearm_ready=bool(recovery.get('auto') and recovery['arm_revision'] is None),
                 route_count=route_count, route_visited_count=visited, **operator_status(session, feedback)))
 
         actor.run(console=Console(structured=gui) if args.interactive else None,

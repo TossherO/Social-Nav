@@ -11,7 +11,7 @@ from .keyframes import Keyframes
 from .trajectory import Trajectory
 from .route import route_replacement_evidence
 from .monitor import TaskMonitor
-from .completion import completion_region, elevator_departure_evidence, follow_motion, follow_stop_ready, same_pose, stage_evidence, stop_before_follow_review
+from .completion import completion_region, elevator_departure_evidence, follow_motion, agent_reviews_stop, same_pose, stage_evidence, stop_before_follow_review
 from . import assisted_passage, recovery
 from .elevator_links import LIVE_ELEVATOR_DEPARTURES
 from .context import robot_context, selected_goal_context
@@ -68,6 +68,8 @@ class AgentSession:
         self._applying_context = None
         self.presented_completion = None
         self.seating_pending = None
+        self.t3_selection = 'auto'
+        self.t3_operator_binding = None
         self.seating_active = None
         self._revalidated_view = None
         self.environment_epoch=0
@@ -79,7 +81,7 @@ class AgentSession:
             if (origin.get('map_binding') or {}).get('map_id') == catalog.value.get('localization_map_id'):
                 value = copy.deepcopy(catalog.value)
                 value['places'] = [copy.deepcopy(start) if p['place_id']=='mission_start' else p for p in value['places']]
-                self.catalog = type(catalog)(value)
+                self.catalog = type(catalog)(value, navigation_annotations=catalog.navigation_annotations)
         self.keyframes = Keyframes(store,task_id)
         if hasattr(navigation, 'catalog'):
             navigation.catalog = self.catalog
@@ -103,6 +105,7 @@ class AgentSession:
         self._save('task_created')
 
     def _save(self, kind, value=None):
+        self.state['t3_selection'] = self.t3_selection
         self.state['navigation'] = copy.deepcopy(self.skill.record)
         self.state['evidence_memory'] = [] if self.memory is None else self.memory.snapshot()
         self.state['task_goals'] = self.task_goals.snapshot()
@@ -491,11 +494,19 @@ class AgentSession:
         if goal is None or goal['requirement'].get('stage_type') == 'follow':
             self.follow_reference = self.follow_loss = None
 
-    def complete_subtask(self, goal_id, evidence):
+    def complete_subtask(self, goal_id, evidence, table_roi=None):
         goal = self.task_goals.current(goal_id)
         context = self._applying_context
         if not evidence.strip() or not context or not self.valid_context(context):
             return dict(status='refused',reason='current_decision_context_required')
+        handoff = goal['requirement'].get('target_seated')
+        if handoff:
+            if (not isinstance(table_roi,list) or len(table_roi)!=4 or
+                    not all(type(x) in (int,float) for x in table_roi) or
+                    not (0 <= table_roi[0] < table_roi[2] <= 1 and 0 <= table_roi[1] < table_roi[3] <= 1)):
+                return dict(status='refused',reason='current_seated_table_roi_required')
+        elif table_roi is not None:
+            return dict(status='refused',reason='unexpected_table_roi')
         facts, proof = stage_evidence(self,goal,presented_seating_rgb=bool(context.get('completion_offer')))
         if not context.get('completion_offer') or facts['missing']:
             return dict(status='unproven',missing=facts['missing'],reason='completion_evidence_unavailable')
@@ -513,7 +524,13 @@ class AgentSession:
             self._complete_stage(goal_id, proof, dict(follow_stopped=True), semantic)
             return self._close_after_decision(goal_id, evidence)
         if stage_type=='follow':
-            outcome = self.finish_local_task(goal_id,context.get('observation_id'),evidence)
+            table = None
+            if handoff:
+                if not self._current_rgb_context(context,self.observation,self.navigation.snapshot()):
+                    return dict(status='refused',reason='current_seated_rgb_required')
+                frame = self.keyframes.save(self.observation,self.state['revision'],'就座时选定的桌子，仅用于停稳后对照')
+                table = dict(keyframe_id=frame['keyframe_id'], table_roi=list(table_roi))
+            outcome = self.finish_local_task(goal_id,context.get('observation_id'),evidence,table=table)
             if outcome['status']=='stopping' and self.skill.record.get('pending_completion'):
                 self.skill.record['pending_completion']['agent_decision'] = evidence.strip()
                 if facts.get('completion_region') is not None:
@@ -555,6 +572,7 @@ class AgentSession:
         if goal['requirement'].get('stage_type')=='seating':
             from .seating import cancel_selection
             cancel_selection(self)
+            self._release_t3_operator()
         semantic=copy.deepcopy(semantic)
         if self.monitor.last_review is not None:
             semantic['agent_task_review']=copy.deepcopy(self.monitor.last_review)
@@ -562,6 +580,10 @@ class AgentSession:
                 proof.get('handle') is not None):
             self.navigation.release_target(proof['handle'])
         self.task_goals.complete(goal_id, proof, checks, semantic)
+        if semantic.get('table_handoff'):
+            next_goal = next_unfinished_goal(self.task_goals.goals)
+            if next_goal and next_goal['requirement'].get('stage_type') == 'seating':
+                next_goal['table_handoff'] = copy.deepcopy(semantic['table_handoff'])
         self._reset_stage_context(goal)
         if goal['requirement'].get('wait_after'):
             self._wait_for_continue(goal['requirement']['wait_after'],after_goal=goal_id)
@@ -918,6 +940,8 @@ class AgentSession:
             return dict(status='refused',reason='local_task_type_does_not_match_stage')
         if task_type=='seating':
             requirement = current['requirement']
+            if current.get('table_handoff') and (table_roi is None or table_id is not None):
+                return dict(status='refused',reason='locate_same_table_in_current_stopped_rgb')
             if registered_table := requirement.get('table_id'):
                 if table_roi is not None or table_id not in (None, registered_table):
                     return dict(status='refused',reason='seating_use_registered_table',table_id=registered_table)
@@ -1042,7 +1066,7 @@ class AgentSession:
         return dict(target_identity=identity,target_generation=generation,candidate_id=matched[0]['id'],candidate_binding=candidates['binding'],
                     observation_id=record['observation_id'],rgb_stamp_s=record['rgb']['stamp_s'])
 
-    def finish_local_task(self, goal_id, observation_id=None, evidence=None):
+    def finish_local_task(self, goal_id, observation_id=None, evidence=None, *, table=None):
         current=self.task_goals.current(goal_id)
         stage_type=current['requirement'].get('stage_type')
         if stage_type=='seating':
@@ -1061,18 +1085,26 @@ class AgentSession:
                 not isinstance(evidence,str) or not evidence.strip()):
             return dict(status='refused',reason='current_rgb_and_stage_evidence_required')
         target=self._observed_follow_target(state.get('follow_status') or {})
-        if target is None:
+        if current['requirement'].get('target_seated'):
+            if not table or stage_evidence(self,current,state=state)[0]['missing']:
+                return dict(status='refused',reason='visual_table_handoff_required')
+            target=dict(observed_track=target, table_handoff=table)
+        elif agent_reviews_stop(current['requirement']):
+            if stage_evidence(self,current,state=state)[0]['missing']:
+                return dict(status='refused',reason='follow_review_context_unavailable')
+            target=dict(observed_track=target)
+        elif target is None:
             return dict(status='refused',reason='follow_target_not_identified_in_observed_rgb')
         semantic=dict(**target,source_stamp_s=observation.record['rgb']['stamp_s'],
             observation_binding=observation.record['input_fingerprint'],evidence=evidence.strip(),
-            source='agent_visual_judgement_not_independent_ground_truth',
+            source='visual_table_handoff' if table else 'agent_visual_judgement_not_independent_ground_truth',
             observation_age_s=state['stamp_s']-observation.record['rgb']['stamp_s'],
             current_scene_verified=False)
         if current['requirement'].get('target_stopped'):
             motion=follow_motion(state,self.skill.record['handle'])
-            if not follow_stop_ready(motion):
-                return dict(status='refused',reason='target_stopped_unproven')
-            semantic['target_motion']=motion
+            if motion:semantic['target_motion']=motion
+            if agent_reviews_stop(current['requirement']):
+                semantic['source']='agent_follow_stop_review'
         return self.skill.finish_follow(semantic)
 
     def save_keyframe(self, observation_id, reason):
@@ -1465,8 +1497,10 @@ class AgentSession:
         elif event == 'observation':
             self.state.update(status='waiting_observation', waiting_binding=self._observation_key())
         elif event == 'monitor':
-            if self.monitor.settings is None or all(self.monitor.settings.get(k) in (None,[]) for k in
-                    ('interval_s','region_ids','progress_interval_s','distance_m','rotation_rad','stopped_s','timeout_s','continuous_region_id')):
+            stage=next_unfinished_goal(self.task_goals.goals)
+            stop_review=stage and agent_reviews_stop(stage['requirement']) and self.skill.record.get('follow_ready')
+            if self.monitor.settings is None or (not stop_review and all(self.monitor.settings.get(k) in (None,[]) for k in
+                    ('interval_s','region_ids','progress_interval_s','distance_m','rotation_rad','stopped_s','timeout_s','continuous_region_id'))):
                 return dict(status='refused',reason='configure_monitor_trigger_first')
             self.state['status']='waiting_monitor'
         else:
@@ -1555,11 +1589,20 @@ class AgentSession:
                     completed_goals=[g['requirement']['goal_id'] for g in self.task_goals.goals if g['status']=='completed'],
                     skipped_goals=[g['requirement']['goal_id'] for g in self.task_goals.goals if g['status']=='skipped'])
 
+    def _release_t3_operator(self):
+        if self.t3_operator_binding:
+            from .seating import sync_operator
+            try:
+                sync_operator(self,None)
+            except (ValueError,OSError,EOFError):
+                self.t3_operator_binding = None
+
     def stop(self, target, reason):
         from .seating import cancel_selection
         cancel_selection(self)
         self._pending_model_review = None
         self.seating_pending=None
+        self._release_t3_operator()
         self.state.update(stop_target=target, reason=reason)
         if (self.state.get('assisted_passage') or {}).get('follow'):
             self.state['status'] = 'stopping'
@@ -1608,13 +1651,16 @@ class AgentSession:
                 self.elevator.standard_attempted):
             self.elevator.reopen_manual_selection(self)
             return
-        if (name == 'review' and s['status'] in ('ready','waiting_navigation','waiting_observation','waiting_monitor') and
+        if (name=='review' and
+                s['status'] in ('ready','waiting_navigation','waiting_observation','waiting_monitor') and
                 not self.skill.record['context_lost'] and self.skill.record['connected']):
             goal=next_unfinished_goal(self.task_goals.goals)
             if goal is None:raise ValueError('No current subtask to review')
             event=dict(goal_id=goal['requirement']['goal_id'],focus=goal['requirement'].get('description'),
                        handle=copy.deepcopy(self.skill.record.get('handle')),
                        reasons=[dict(kind='operator_review_requested',stamp_s=self.navigation.snapshot().get('stamp_s'))])
+            if self.navigation.snapshot().get('follow_motion_paused'):
+                event['reasons'][0]['follow_motion_paused']=True
             self.monitor.note_trigger(event)
             s.update(status='ready',reason=None,waiting_binding=None)
             self._history('task_monitor',event)
@@ -1815,6 +1861,13 @@ class AgentSession:
             self._save('destination_floor_armed')
             return s
         stage=next_unfinished_goal(self.task_goals.goals)
+        if self.t3_selection != 'auto' and s['status'] not in ('stopping',*TERMINAL):
+            from .seating import sync_operator
+            try:
+                sync_operator(self,stage)
+            except (ValueError,OSError,EOFError):
+                self.stop('needs_clarification','seating_operator_unavailable')
+                return s
         # In manual mode the operator can already be moving into the lift,
         # where the source-floor map may no longer produce valid localization.
         if (stage is not None and stage['requirement'].get('stage_type')=='elevator' and
@@ -1875,6 +1928,10 @@ class AgentSession:
         if (feedback.get('environment_fault') and self.skill.record['connected'] and
                 not self.skill.record['context_lost'] and s['status'] not in TERMINAL):
             return s
+        if (stage and self.navigation.scope=='live' and
+                (stage.get('assisted_passage_for') or stage['requirement'].get('follow_until_door')) and
+                assisted_passage.take_over_approach(self,stage,feedback,stopped_entry=True)):
+            return s
         if assisted_passage.maybe_start_follow(self, stage, feedback):
             assisted_passage.tick(self)
             return s
@@ -1920,11 +1977,8 @@ class AgentSession:
                 and s['status'] in ('ready', 'waiting_navigation', 'waiting_observation', 'waiting_monitor')):
             req=stage['requirement']
             entry=completion_region(self,req,feedback,self.catalog) if req.get('robot_inside_region_id') else None
-            motion=follow_motion(feedback,r['handle']) if req.get('target_stopped') else None
-            if ((not entry or entry['status']=='inside') and
-                    (not req.get('target_stopped') or follow_stop_ready(motion))):
-                semantic=dict(source='follow_target_stop' if motion else 'follow_region_entry',entry=entry)
-                if motion:semantic['target_motion']=motion
+            if entry and entry['status']=='inside':
+                semantic=dict(source='follow_region_entry',entry=entry)
                 outcome = self.skill.finish_follow(semantic)
                 if outcome['status'] == 'stopping':
                     s.update(status='waiting_navigation', waiting_binding=None, reason='follow_condition_stop')
@@ -2016,7 +2070,9 @@ class AgentSession:
                 feedback.get('source') != self.skill.initial.get('source')):
             self.monitor.reset_runtime()
             return
-        self.monitor.update(r, feedback, goal_id=goal_id, session_status=self.state['status'])
+        review_stop = bool(stage and agent_reviews_stop(stage['requirement']) and r.get('follow_ready'))
+        self.monitor.update(r, feedback, goal_id=goal_id, session_status=self.state['status'],
+                            review_follow_stop=review_stop)
         if self.monitor.review_phase=='waiting_observation':
             self.monitor.observe(self._monitor_observation_key(feedback),feedback.get('stamp_s'))
         self._wake_monitor()
@@ -2100,7 +2156,7 @@ class AgentSession:
         fields = ('stamp_s','clock_domain','source','session_id','generation','frame_id','pose','velocity',
                   'origin_pose','origin_frame_id','map_binding','localization_status','input_stale','stopped','execution_feedback',
                   'route_index','route_count','manual_arrival_observation','manual_arrival_invalidation',
-                  'planning_status','planning_reason','follow_status','environment_fault')
+                  'planning_status','planning_reason','follow_status','follow_motion_paused','environment_fault')
         return dict({key:copy.deepcopy(record[key]) for key in
                     ('status','stage_type','goal_id','handle','selected_pose','reason','context_lost','connected','association_waiting')},
                     follow_phase=self.skill.follow_phase if record['stage_type']=='follow' and record['handle'] is not None else None,
@@ -2192,11 +2248,17 @@ class AgentSession:
             origin['display_id'] = next(p['display_id'] for p in self.catalog.annotations()['points'] if p['place_id']=='mission_start')
         current['task_start'] = origin
         messages = self.conversation.messages()
+        if stage and stage.get('table_handoff'):
+            handoff = stage['table_handoff']
+            record,_ = self.keyframes.read(handoff['keyframe_id'],s['revision'])
+            messages = [*messages,dict(role='user',content=encode(dict(source='historical_keyframe',keyframe=record)))]
+            current['table_handoff'] = handoff
         attachments = self.keyframes.attachments(messages,s['revision'])
         follow_image=None
         if (stage is not None and stage['requirement'].get('stage_type')=='follow' and
                 self.follow_reference is not None and
-                self.follow_reference['reference_id'] not in self.saved_follow_references):
+                (stage['requirement'].get('target_seated') or
+                 self.follow_reference['reference_id'] not in self.saved_follow_references)):
             saved=self.store.read_follow_reference(s['task_id'],s['revision'],self.follow_reference['goal_id'],self.follow_reference['reference_id'])
             if saved is not None:
                 follow_image=(saved[0],saved[2])

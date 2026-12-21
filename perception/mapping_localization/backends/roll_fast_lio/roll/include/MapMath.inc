@@ -580,10 +580,10 @@
             bool retry = false;
 #ifdef SOCIAL_NAV_NATIVE_ROLL
             LM.match(localizationVerticalPriorWeight);
-            // A changed scene can supply many distant but geometrically plausible
-            // neighbors. Retry only an isolated residual failure in established
-            // tracking, from the same prediction. Count support against all features.
-            if (localizationMode && localizationGate.isTracking() &&
+            // A changed scene can supply distant but plausible neighbors.
+            // Use the same tight neighborhood during re-confirmation after
+            // a loss, never during initial alignment or coverage re-entry.
+            if (localizationMode && localizationGate.canRetryResidual() &&
                 LM.regiError > localizationGate.maxResidual) {
                 auto check = localizationGate;
                 check.accept(gatePrediction, LM.affine_out, affine_imu_to_odom,
@@ -593,7 +593,7 @@
                     retry = true;
                     LM.reset(lidarCloudCornerLastDS, lidarCloudSurfLastDS, lidarCloudCornerFromMapDS,
                              lidarCloudSurfFromMapDS, affine_imu_to_map, localCornerTree, localSurfaceTree, submapBuilds, retry);
-                    LM.match(localizationVerticalPriorWeight, .6f);
+                    LM.match(localizationVerticalPriorWeight, .45f);
                 }
             }
 #else

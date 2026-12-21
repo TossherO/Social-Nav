@@ -20,7 +20,7 @@ from .metrics import trace_slow
 
 
 ACTIVE_FOLLOW_STATES = ('starting', 'running', 'searching', 'observing_passage')
-SESSION_COMMANDS = ('session_status', 'follow_search_pose', 'playback', 'arm', 'shadow_navigation', 'save_anomaly_review',
+SESSION_COMMANDS = ('session_status', 'seating_point', 'follow_motion', 'follow_search_pose', 'playback', 'arm', 'shadow_navigation', 'save_anomaly_review',
                     'commissioning_prepare', 'record_goal_evidence', 'operator_cancel', 'release_handoff_arm_inhibit')
 
 
@@ -88,7 +88,7 @@ class AgentState:
     def publish_control(self, packet, localization=None, *, map_binding=None, cancelled_request=None, idle_feedback=None,
                         manual_preview=None, reference_observation=None, control_observation=None,
                         agent_mapped_pose=None, environment_epoch=0, environment_fault=None, route_progress=None,
-                        goal_association=None):
+                        goal_association=None,association_follow_call=None):
         value = dict(request=copy.deepcopy(packet.get('request')), stamp_s=packet['stamp_s'], clock_domain=packet['clock_domain'],
             scene_binding=packet.get('scene_binding'), feedback=copy.deepcopy(packet.get('feedback') or {}),
             reason=packet.get('reason'), reference_accepted=packet.get('result_accepted', False),
@@ -103,6 +103,7 @@ class AgentState:
         value['agent_mapped_pose'] = copy.deepcopy(agent_mapped_pose)
         value['route_progress'] = copy.deepcopy(route_progress)
         value['goal_association'] = goal_association
+        if association_follow_call is not None:value['association_follow_call']=association_follow_call
         value.update(environment_epoch=environment_epoch,environment_fault=environment_fault)
         proposal=packet.get('proposal') or {}
         value['planning_status']=proposal.get('status')
@@ -531,6 +532,20 @@ class CommandInbox:
         segments = map_segments(request, asset)
         return dict(request, map_keepout_segments=[segment.tolist() for segment in segments])
 
+    @staticmethod
+    def _motion_available(owner,follow):
+        return (owner.get('kind')=='follow' and owner.get('live') and not owner.get('held') and
+                (follow.get('handle') or {}).get('call_id')==owner['request_id'] and
+                follow.get('status') in ('running','searching') and
+                (follow.get('passage') or {}).get('phase') not in ('stopping','ready','observing'))
+
+    def _motion_status_locked(self):
+        owner=self.agent_owner or {}
+        if not owner:return None
+        with self.agent_state.lock:
+            if not self._motion_available(owner,self.agent_state.follow or {}):return None
+            return dict(call_id=owner['request_id'],paused=bool(owner.get('motion_paused')))
+
     def _search_status_locked(self):
         owner=self.agent_owner or {}
         if (not self.agent_execution or self.follow_backend!='reid' or self.asset is None or
@@ -767,13 +782,7 @@ class CommandInbox:
                             value['task_id']!=owner['task_id'] or value['goal_revision']<=owner['goal_revision']):
                         raise ValueError('previous_agent_goal_not_completed_or_preempted')
                 if value['mode']!='mapped':raise ValueError('Agent execution requires a mapped goal')
-                mapped = control.get('agent_mapped_pose') or {}
-                binding = mapped.get('map_binding') or {}
-                goal_context = None
-                if (binding.get('valid') is True and binding == control['map_binding'] and
-                        all(binding.get(k) is not None for k in ('map_id', 'map_frame', 'map_revision', 'association_session'))
-                        and type(binding.get('association_generation')) is int):
-                    goal_context = {k: copy.deepcopy(mapped[k]) for k in ('clock_domain', 'local_identity', 'map_binding')}
+                goal_context = self._goal_context(control)
                 self.agent_owner=dict(request_id=value['request_id'],task_id=value['task_id'],
                                       goal_revision=value['goal_revision'],arm_revision=chassis.get('arm_revision'),
                                       goal_context=goal_context)
@@ -976,10 +985,29 @@ class CommandInbox:
                     self.live_goal_revisions[handle['task_id']]=handle['goal_revision']
                     self.live_follow_calls.add(handle['call_id'])
                 pending=dict(copy.deepcopy(value),reference_crop=crop)
+                if live:pending['goal_context']=self._goal_context(control)
                 if use_saved:
                     pending['reid_activation_scope']=(control['clock_domain'],tuple(identity))
                 if manual:pending['manual']=True
                 self.pending.append(('follow_start',pending))
+            elif kind=='motion' and live:
+                owner=self.agent_owner or {}
+                follow=state.get('follow') or {}
+                chassis=self.session.status().get('chassis') or {}
+                if (set(value)!={'call_id','paused'} or type(value['paused']) is not bool or
+                        not self._motion_available(owner,follow) or owner['request_id']!=value['call_id'] or
+                        time.monotonic()-owner['heartbeat_mono']>3. or not self._live_chassis_ready(chassis) or
+                        chassis.get('arm_revision')!=owner['arm_revision'] or
+                        bool(owner.get('motion_paused'))==value['paused']):
+                    raise ValueError('follow_motion_unavailable')
+                if not value['paused'] and (not follow.get('motion_paused') or
+                        state.get('received_age_s') is None or state['received_age_s']>.5 or
+                        not (control.get('map_binding') or {}).get('valid') or not self._idle_goal_stopped(control)):
+                    raise ValueError('请等待定位有效且轮椅停稳后再继续跟随')
+                owner['motion_paused']=value['paused']
+                if value['paused'] and owner['internal_revision']>0:
+                    self.safety.command('goal_hold',dict(task_id=owner['internal_task_id'],
+                                                        goal_revision=owner['internal_revision']))
             elif kind=='takeover' and live:
                 self._follow_takeover_locked(value,state,control)
             elif kind=='resume' and live:
@@ -1012,6 +1040,17 @@ class CommandInbox:
             else:raise ValueError('Unknown follow intent')
             self.route_preempted=True
         return dict(accepted=True,scope='follow_intent',executable=False,execution_feedback=False)
+
+    @staticmethod
+    def _goal_context(control):
+        mapped = control.get('agent_mapped_pose') or {}
+        binding = mapped.get('map_binding') or {}
+        goal_context = None
+        if (binding.get('valid') is True and binding == control.get('map_binding') and
+                all(binding.get(k) is not None for k in ('map_id', 'map_frame', 'map_revision', 'association_session'))
+                and type(binding.get('association_generation')) is int):
+            goal_context = {k: copy.deepcopy(mapped[k]) for k in ('clock_domain', 'local_identity', 'map_binding')}
+        return goal_context
 
     @staticmethod
     def _passage_context(control):
@@ -1104,11 +1143,12 @@ class CommandInbox:
                 handle['call_id'] in self.live_follow_calls or type(handle.get('goal_revision')) is not int or
                 handle['goal_revision']<=self.live_goal_revisions.get(previous['task_id'],-1)):
             raise ValueError('follow_passage_resume_needs_new_handle')
-        if (not self._live_chassis_ready(chassis) or chassis['arm_revision']!=observer['release_arm_revision']+2 or
+        if (not self._live_chassis_ready(chassis) or chassis['arm_revision']<=observer['release_arm_revision']+1 or
                 observer['context']!=self._passage_context(control)):
             raise ValueError('follow_passage_context_or_new_arm_unavailable')
         exit_stop=passage.get('exit_stop_stamp_s')
         if (not self.passage_stopped(state,control) or type(exit_stop) not in (int,float) or
+                passage.get('exit_stop_revision')!=chassis['arm_revision']-1 or
                 not observer['release_stamp_s']<exit_stop<control['idle_feedback']['stamp_s']):
             raise ValueError('follow_passage_resume_observation_pending')
         if not passage_exit_reached(self.follow_passage_site,observer['entry_pose'],
@@ -1122,7 +1162,8 @@ class CommandInbox:
             arm_revision=chassis['arm_revision'],live=True,heartbeat_mono=time.monotonic())
         self.live_goal_revisions[handle['task_id']]=handle['goal_revision']
         self.live_follow_calls.add(handle['call_id'])
-        self.pending.append(('follow_resume',dict(handle=copy.deepcopy(handle),observer=copy.deepcopy(observer))))
+        self.pending.append(('follow_resume',dict(handle=copy.deepcopy(handle),observer=copy.deepcopy(observer),
+                                                  goal_context=self._goal_context(control))))
 
     @staticmethod
     def _follow_observer_active(observer, now):
@@ -1165,7 +1206,7 @@ class CommandInbox:
             if epoch is not None and not epoch % 2:return False
             owner=self.agent_owner
             if (owner is None or owner.get('manual') or owner.get('kind')!='follow' or owner.get('held') or
-                    owner['request_id']!=handle['call_id'] or request['task_id']!=owner['internal_task_id'] or
+                    owner.get('motion_paused') or owner['request_id']!=handle['call_id'] or request['task_id']!=owner['internal_task_id'] or
                     request['request_id']!=owner['request_id'] or request['goal_revision']<owner['internal_revision'] or
                     time.monotonic()-owner['heartbeat_mono']>3.):
                 return False
@@ -1176,6 +1217,11 @@ class CommandInbox:
             self._forward_goal(request, epoch, packet=packet)
             owner['internal_revision']=request['goal_revision']
             return True
+
+    def follow_motion_paused(self,handle):
+        with self.lock:
+            owner=self.agent_owner or {}
+            return owner.get('request_id')==handle['call_id'] and bool(owner.get('motion_paused'))
 
     def follow_owner_valid(self, handle):
         """Check ownership even when a follow task is waiting without a goal."""
@@ -1202,7 +1248,7 @@ class CommandInbox:
             target=dict(task_id=owner['internal_task_id'],goal_revision=owner['internal_revision'])
             if owner.get('manual'):
                 self.manual_preview_owner=None
-            elif owner['internal_revision']>0:
+            elif owner['internal_revision']>0 and not owner.get('motion_paused'):
                 self.safety.command('goal_hold' if owner['live'] else 'cancel',target)
             return target
 
@@ -1284,6 +1330,7 @@ class CommandInbox:
             if live:
                 with self.lock:
                     state['agent_owner'] = copy.deepcopy(self.agent_owner)
+                    state['operator_cancel_arm_revision'] = self.operator_cancel_arm_revision
                     observer=self.follow_observer
                     state['follow_passage_observer'] = (observer['handle']['call_id']
                         if self._follow_observer_active(observer,time.monotonic()) else None)
@@ -1304,8 +1351,8 @@ class CommandInbox:
             try:
                 if kind=='agent_follow_reference_save':
                     connection.send(self.agent_follow_reference_save(value))
-                elif kind=='agent_seating_recheck':
-                    connection.send(self.agent_state.seating.recheck(value))
+                elif kind in ('agent_seating_recheck','agent_seating_reselect'):
+                    connection.send(self.agent_state.seating.recheck(value,footprint_rejected=kind=='agent_seating_reselect'))
                 else:
                     self._send_agent_state(connection,live=kind=='agent_live_state',with_image=True,
                                            with_follow_candidates=value)
@@ -1327,8 +1374,24 @@ class CommandInbox:
                 if set(request)!={'kind','value'}:raise ValueError('Use kind and value')
                 if request['kind'] in SESSION_COMMANDS:
                     if self.session is None:raise ValueError('Interactive session is not enabled')
-                    if request['kind']=='follow_search_pose':
+                    if request['kind']=='seating_point':
+                        worker=self.agent_state.seating
+                        if worker is None:raise ValueError('未开启 T3')
+                        value=dict(request['value'])
+                        if value.get('action') in ('observe','park'):
+                            from navigation.planning.regions import ramp_stop_conflict
+                            pose=validate('goal',value['pose'])
+                            if (pose['mode']!='mapped' or len(pose['goal'])!=3 or self.asset is None or
+                                    pose['frame_id']!=self.asset.manifest['frame_id'] or
+                                    pose['map_snapshot_id']!=self.asset.manifest['snapshot_id'] or
+                                    ramp_stop_conflict(pose['goal'],self.asset.ramp_polygons,self.geometry)):
+                                raise ValueError('请在当前地图非坡道区域选择 T3 位姿')
+                            value['pose']=pose['goal']
+                        reply=worker.set_point(value)
+                    elif request['kind']=='follow_search_pose':
                         reply=self.follow_search_pose(request['value'])
+                    elif request['kind']=='follow_motion':
+                        reply=self.agent_follow('motion',request['value'],live=True)
                     elif request['kind']=='operator_cancel':
                         reply=self.operator_cancel(request['value'])
                     elif request['kind']=='arm':
@@ -1336,7 +1399,7 @@ class CommandInbox:
                             epoch = self._sync_serial_link_locked()
                             link = {} if epoch is None else dict(serial_link_epoch=epoch)
                             reply=self.session.handle('arm',request['value'],**link)
-                            if reply.get('accepted') and request['value']['enabled']:
+                            if reply.get('accepted') and not reply.get('unchanged') and request['value']['enabled']:
                                 self.operator_rearm_required=False
                     elif request['kind']=='shadow_navigation':
                         with self.lock:
@@ -1359,7 +1422,10 @@ class CommandInbox:
                         reply=self.session.handle(request['kind'],request['value'])
                         if request['kind']=='session_status' and self.agent_execution:
                             with self.lock:
-                                reply=dict(reply,follow_search=self._search_status_locked())
+                                reply=dict(reply,follow_search=self._search_status_locked(),
+                                           follow_motion=self._motion_status_locked())
+                        if request['kind']=='session_status' and self.agent_state.seating is not None:
+                            reply=dict(reply,seating_operator=self.agent_state.seating.panel())
                     connection.send(reply);continue
                 if request['kind'] in ('agent_state','agent_live_state'):
                     live = request['kind']=='agent_live_state'
@@ -1400,10 +1466,13 @@ class CommandInbox:
                     continue
                 if request['kind']=='agent_manual_preview':
                     connection.send(self.manual_preview(request['value']));continue
+                if request['kind']=='agent_seating_operator':
+                    if self.agent_state.seating is None:raise ValueError('seating_observations_not_enabled')
+                    connection.send(self.agent_state.seating.configure_operator(request['value']));continue
                 if request['kind']=='agent_seating_select':
                     if self.agent_state.seating is None:raise ValueError('seating_observations_not_enabled')
                     connection.send(self.agent_state.seating.select(request['value']));continue
-                if request['kind']=='agent_seating_recheck':
+                if request['kind'] in ('agent_seating_recheck','agent_seating_reselect'):
                     if self.agent_state.seating is None:raise ValueError('seating_observations_not_enabled')
                     try:self.image_requests.put_nowait((connection,request['kind'],request['value']))
                     except queue.Full:raise ValueError('seating_recheck_busy')

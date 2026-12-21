@@ -65,7 +65,7 @@ def goal_requirements(goal,names):
                    for item in value]
         lines.append(label+'：'+('、'.join(map(str,value)) if isinstance(value,list) and key!='position' else str(value)))
     if req.get('target_stopped'):
-        lines.append('被跟随者需停下（三维实测累计）')
+        lines.append('被跟随者需停下（Agent 判断）')
     if req.get('nearby_stop'):
         lines.append('附近停车许可：'+req['nearby_stop']['instruction_quote'])
     monitored=(req.get('monitor') or {}).get('continuous_region_id')

@@ -374,7 +374,7 @@ def parser():
     p.add_argument('--runtime-config', help='Same machine scheduling override inspected by runtime.preflight')
     add_agent_options(p)
     p.add_argument('--trace-timing', action='store_true', help='Record bounded scalar stage timings for diagnosis')
-    p.add_argument('--roll-gravity-deg', type=float, help='Fixed-map gravity correction limit in degrees (bag default: 8)')
+    p.add_argument('--roll-gravity-deg', type=float, help='Fixed-map gravity correction limit in degrees (bag default: 12)')
     p.add_argument('--environment-update-hz', type=float, help='Override environment update rate (at most 10 Hz)')
     p.add_argument('--environment-window-m', type=float, help='Override the square local environment window in metres')
     p.add_argument('--vehicle-profile')
@@ -625,12 +625,14 @@ def main(argv=None):
         return result
 
     last_panel_state = None
+    t3_panel = {}
+    t3_after = 0.
     search_call = None
     search_error = None
     search_after = 0.
 
     def publish_panel_state(status=None):
-        nonlocal last_panel_state, search_call, search_error, search_after
+        nonlocal last_panel_state, search_call, search_error, search_after, t3_panel, t3_after
         with lock:
             preview_selected = args.live and not selection and initial_preview.pose is not None
             preview_ready = preview_selected and initial_preview.ready(time.monotonic())
@@ -651,6 +653,37 @@ def main(argv=None):
         message = dict(controls=controls, playback_state=playback_state, hardware_enabled=args.execute,
                        chassis={key:chassis.get(key) for key in ('state','status_fresh') if key in chassis},
                        shadow_navigation={key:shadow[key] for key in shadow_fields if key in shadow})
+        motion=status.get('follow_motion')
+        if motion:
+            message.update(follow_call_id=motion['call_id'],follow_motion_paused=motion['paused'])
+            controls['follow_motion']=chassis.get('state')=='armed'
+        panel=status.get('seating_operator') or {}
+        if panel.get('task_binding')!=t3_panel.get('task_binding'):
+            t3_after=rospy.Time.now().to_sec()
+        t3_panel=panel
+        if panel:
+            points=panel['points']
+            rejection=panel.get('rejection')
+            controls['clear_t3']=bool(points or rejection)
+            label='T3 等待人工选点' if panel['waiting'] else 'T3 可预选'
+            for phase,title in [('observe','观测位'),('park','停靠位')]:
+                label+=' · '+title+('已选' if phase in points else '未选')
+            if panel['mode']=='assisted' and panel['waiting']:
+                advice=panel.get('advice') or {}
+                controls['adopt_t3']=bool(advice.get('pose'))
+                label+=' · '+({'observe':'模型建议观测','park':'模型建议停靠'}.get(advice.get('phase'))
+                              or advice.get('error') or '模型计算中')
+            if rejection:
+                reason=rejection['reason']
+                hint={'seating_local_footprint_occupied':'车体覆盖占据格',
+                      'seating_footprint_not_currently_free':'当前地图未确认车体范围可通行',
+                      'seating_local_footprint_unknown':'车体覆盖未知格',
+                      'seating_local_footprint_outside':'车体超出局部图',
+                      'seating_observation_budget_exhausted':'观测次数已用完，请选停靠位',
+                      'seating_view_too_similar_to_current':'观测位与当前位置过近',
+                      'seating_pose_too_close_to_table':'离桌面边缘过近'}.get(reason,'路径不可用 · '+reason)
+                label='请重新选点 · '+hint+'\n'+label
+            message['seating']=label
         search=status.get('follow_search') or {}
         if search_call!=search.get('call_id'):
             search_after=rospy.Time.now().to_sec()
@@ -780,6 +813,23 @@ def main(argv=None):
         if args.execute and operator_cancel_stamp_s is not None and 0<stamp<=operator_cancel_stamp_s:
             raise ValueError('该选点早于最近一次取消。')
         return prepare(**values)
+
+    def seating_point(action, message=None):
+        nonlocal t3_after
+        panel=t3_panel
+        def submit():
+            if not panel:
+                raise ValueError('请先进入人工选点的 T3 或其前一段跟随')
+            value=dict(task_binding=panel['task_binding'],action=action,selection_id=panel.get('selection_id'))
+            if message is not None:
+                stamp=message.header.stamp.to_sec()
+                if stamp<=t3_after:raise ValueError('T3 选点已过期')
+                p,q=message.pose.position,message.pose.orientation
+                value['pose']=bridge.prepare_goal(frame=message.header.frame_id,position=[p.x,p.y,p.z],
+                    quaternion=[q.x,q.y,q.z,q.w],stamp_s=stamp)
+            return send('seating_point',value)
+        if action=='clear':t3_after=rospy.Time.now().to_sec()
+        return report(submit)
 
     def search_pose(message=None):
         nonlocal search_error, search_after
@@ -958,6 +1008,12 @@ def main(argv=None):
                 response['message'] = result['message']
             panel_reply_pub.publish(String(data=json.dumps(response, ensure_ascii=False)))
 
+        if command=='follow_motion':
+            reply(report(lambda:send(command,dict(call_id=request.get('call_id'),paused=request.get('paused')))))
+            return
+        if command in ('clear_t3','adopt_t3'):
+            reply(seating_point(command.split('_')[0]))
+            return
         if command=='cancel_search':
             reply(search_pose())
             return
@@ -981,16 +1037,43 @@ def main(argv=None):
         reply(run_operator_command(command))
 
     last_goal = object()
-    def show_goal(request, search=None):
+    def show_goal(request, search=None, seating=None):
         nonlocal last_goal
-        key=(None if request is None else (request['request_id'],request.get('goal_revision')),search)
+        key=(None if request is None else (request['request_id'],request.get('goal_revision')),search,seating)
         if key==last_goal:return
         last_goal=key
         clear=Marker();clear.header.frame_id=asset.manifest['frame_id'];clear.action=Marker.DELETEALL
         markers=[clear]
         from perception.visualization.interactive import goal_geometry
         hint=dict(frame_id=asset.manifest['frame_id'],goal=search['goal']) if search and 'goal' in search else None
-        for item,namespace,color in ((request,'accepted_goal',(1.,.3,1.)),(hint,'follow_search',(0.,.9,1.))):
+        items=[(request,'accepted_goal',(1.,.3,1.)),(hint,'follow_search',(0.,.9,1.))]
+        if seating:
+            rejected=seating.get('rejection')
+            if rejected:
+                anchor=goal_geometry(dict(frame_id=asset.manifest['frame_id'],goal=rejected['pose']),grid)
+                if anchor:
+                    z=anchor['position'][2]+.04
+                    outline=rejected['outline']
+                    for kind,xy,width in ((Marker.LINE_STRIP,outline+outline[:1],.035),
+                                          (Marker.SPHERE_LIST,rejected['conflicts'],.09)):
+                        if not xy:continue
+                        mark=Marker()
+                        mark.header.frame_id=asset.manifest['frame_id']
+                        mark.ns='t3_rejected';mark.id=kind;mark.type=kind;mark.action=Marker.ADD
+                        mark.pose.orientation.w=1.
+                        mark.scale.x=mark.scale.y=mark.scale.z=width
+                        mark.color.r=mark.color.a=1.
+                        mark.color.g=.45 if kind==Marker.LINE_STRIP else 0.
+                        mark.points=[Point(x,y,z) for x,y in xy]
+                        markers.append(mark)
+            for phase,pose in seating['points'].items():
+                items.append((dict(frame_id=asset.manifest['frame_id'],goal=pose),'operator_'+phase,
+                              (0.,1.,1.) if phase=='observe' else (1.,0.,1.)))
+            advice=seating.get('advice') or {}
+            if advice.get('pose'):
+                items.append((dict(frame_id=asset.manifest['frame_id'],goal=advice['pose']),'t3_advice',
+                              (.2,.5,1.) if advice['phase']=='observe' else (0.,1.,0.)))
+        for item,namespace,color in items:
             geometry=goal_geometry(item,grid)
             if geometry is None:continue
             marker=Marker();marker.header.frame_id=item['frame_id']
@@ -1024,6 +1107,10 @@ def main(argv=None):
                    rospy.Subscriber('/social_nav_interactive/panel_command', String, panel_command, queue_size=10),
                    rospy.Subscriber('/social_nav_interactive/confirm_initial_pose', Empty, confirm_initial_topic, queue_size=1)]
     search_enabled=args.agent_execution and args.agent_follow_candidates and args.t2_backend=='reid'
+    if args.agent_seating:
+        for phase in ('observe','park'):
+            subscribers.append(rospy.Subscriber('/social_nav_interactive/t3_'+phase,PoseStamped,
+                lambda msg,kind=phase: seating_point(kind,msg),queue_size=1))
     if search_enabled:
         subscribers.append(rospy.Subscriber('/social_nav_interactive/follow_search_pose',PoseStamped,search_pose,queue_size=1))
     if not commissioning:
@@ -1070,6 +1157,9 @@ def main(argv=None):
                 manager['Tools'] = [tool for tool in manager['Tools']
                                     if tool['Class'] not in ('social_nav_rviz/GroundGoal', 'rviz/PublishPoint')]
             static_resolution=float(grid.metadata['resolution'])
+            if args.agent_seating:
+                for tool in ('TableView','TablePark'):
+                    manager['Tools'].append({'Class':'social_nav_rviz/'+tool,'Cell size':static_resolution})
             if search_enabled:
                 manager['Tools'].append({'Class':'social_nav_rviz/FollowSearch','Cell size':static_resolution})
             local_resolution=float(ground_config['resolution'])
@@ -1144,7 +1234,7 @@ def main(argv=None):
                         if status.get('accepted') is False:
                             raise OSError(status.get('error', 'Cannot read interactive session status'))
                         show_notice(status)
-                        show_goal(status.get('goal_intent'),status.get('follow_search'))
+                        show_goal(status.get('goal_intent'),status.get('follow_search'),status.get('seating_operator'))
                         state_pub.publish(String(data=json.dumps(status, ensure_ascii=False, allow_nan=False)))
                         preview = status.get('preview')
                         key = None if preview is None else (preview.get('scene_binding'), (preview.get('request') or {}).get('request_id'))

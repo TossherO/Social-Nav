@@ -441,6 +441,7 @@ class LatestMapTests(unittest.TestCase):
         released=[]
         try:
             worker.submit(dict(stamp=1),identity='a',release=lambda:released.append(1));self.assertTrue(entered.wait(3))
+            worker.flush(.2,pending_only=True)
             worker.submit(dict(stamp=2),identity='a',release=lambda:released.append(2))
             worker.submit(dict(stamp=3),identity='a',release=lambda:released.append(3))
             self.assertEqual(released,[2])
@@ -449,6 +450,24 @@ class LatestMapTests(unittest.TestCase):
             self.assertEqual([r['stamp'] for r in self.published],[1,3])
             self.assertEqual(worker.counts['replaced'],1);self.assertEqual(len(self.resets),1)
             self.assertEqual(worker.latest(),dict(stamp=3))
+        finally:release.set();worker.close()
+
+    def test_next_scan_can_queue_while_agent_receives_previous_map(self):
+        entered=threading.Event();release=threading.Event()
+        published=[]
+        def publish(result,job):
+            if result==1:
+                entered.set()
+                self.assertTrue(release.wait(3))
+            published.append(result)
+        worker=LatestMapWorker(lambda job:job,publish,lambda:None)
+        try:
+            worker.submit(1,identity='a')
+            self.assertTrue(entered.wait(3))
+            worker.submit(2,identity='a')
+            release.set()
+            worker.flush(3)
+            self.assertEqual(published,[1,2])
         finally:release.set();worker.close()
 
     def test_invalid_pose_and_new_lifecycle_discard_inflight_result(self):

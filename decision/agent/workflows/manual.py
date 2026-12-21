@@ -91,7 +91,7 @@ def floor_catalogs_for_manual(catalog):
     catalogs={}
     for floor in ('floor1','floor2'):
         configs[floor],catalog_path=floor_files(floor)
-        selected=Catalog.load(catalog_path)
+        selected=Catalog.for_agent(catalog_path)
         if floor==catalog.value.get('floor_id') and selected.fingerprint!=catalog.fingerprint:
             raise ValueError('Cross-floor mode requires the configured, matching floor catalog')
         asset=load_catalog_map(selected)
@@ -106,7 +106,7 @@ def run(args):
     model_options(args)
     if args.duration <= 0 or not args.interactive:
         raise ValueError('Manual driving requires interactive input and a positive duration')
-    catalog=Catalog.load(args.catalog,condition=args.map_condition)
+    catalog=Catalog.for_agent(args.catalog,condition=args.map_condition)
     from ..core.reuse import load_registered_task,verify_registered_task,catalog_assets,import_registered_task
     reuse_path=getattr(args,'reuse_session',None)
     if not reuse_path and getattr(args,'reuse_digest',None):raise ValueError('历史任务校验值需要对应的历史会话')
@@ -149,6 +149,7 @@ def run(args):
     try:
         session=AgentSession(args.instruction,catalog,navigation,store,use_memory=not args.no_memory,
                              floor_catalogs=catalogs)
+        session.t3_selection = getattr(args,'t3_selection','auto')
         assets=verified_assets if verified_assets is not None else catalog_assets(configured)
         store.event('task_asset_provenance',dict(floors=assets))
         if plan is not None:

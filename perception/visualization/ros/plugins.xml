@@ -1,4 +1,6 @@
 <library path="lib/libsocial_nav_rviz_tools">
+  <class name="social_nav_rviz/TableView" type="social_nav_rviz::TableViewTool" base_class_type="rviz::Tool"/>
+  <class name="social_nav_rviz/TablePark" type="social_nav_rviz::TableParkTool" base_class_type="rviz::Tool"/>
   <class name="social_nav_rviz/FollowSearch" type="social_nav_rviz::FollowSearchTool" base_class_type="rviz::Tool">
     <description>Choose a recovery pose for the current person-following task.</description>
   </class>

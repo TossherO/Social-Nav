@@ -72,7 +72,7 @@ class PlaybackTests(unittest.TestCase):
                     self.assertTrue(session.handle(release,dict(token='destination'))['accepted'])
                     safety.command.assert_not_called()
                     self.assertTrue(session.handle('arm',dict(enabled=True))['accepted'])
-                    safety.command.assert_called_once_with('arm',dict(enabled=True))
+                    safety.command.assert_not_called()
             finally:
                 session.close()
 

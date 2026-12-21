@@ -41,7 +41,7 @@ def observation(stamp, generation=0, *, stamp_ns=None):
     return row, arrays, association, scene
 
 
-def two_person_window(start=10., *, include_predicted=False, predict_last=False, second_y=2.5):
+def two_person_window(start=10., *, include_predicted=False, predict_last=False, missing_last=False, second_y=2.5):
     buffer = DecisionBuffer(max_frames=16, slot_bytes=32768)
     try:
         for i in range(12):
@@ -49,6 +49,9 @@ def two_person_window(start=10., *, include_predicted=False, predict_last=False,
             row, arrays, association, scene = observation(stamp)
             if predict_last and i == 11:
                 row['tracks'][0].update(state='predicted', last_observed_stamp_s=round(stamp - .1, 1))
+            if missing_last and i == 11:
+                row['tracks'].clear()
+                association['result']['tracks'].clear()
             row['tracks'].append(dict(track(4., second_y, id='b', stamp=stamp), lifecycle_generation=7, state='observed'))
             row.pop('input_fingerprint')
             row['input_fingerprint'] = fingerprint(row)

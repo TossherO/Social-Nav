@@ -156,6 +156,17 @@ def refine_waiting_suggestion(site, area, grid, geometry, margin):
     pose = [*xy, yaw]
     if passage_waiting_pose(site, area, pose, geometry) and footprint_status(grid, geometry, pose, margin) == 'free':
         area['suggested_pose'] = pose
+        return
+    # The generated approach is an area, not an exact user destination.
+    # Check nearby poses facing the entrance before asking the Agent to pick.
+    from navigation.planning.planner import follow_goal_alternatives
+    origin = 2*np.asarray(xy) - center
+    for point in follow_goal_alternatives(grid,geometry,origin,np.asarray(xy),margin):
+        candidate=[*point.tolist(),yaw]
+        if (passage_waiting_pose(site,area,candidate,geometry) and
+                footprint_status(grid,geometry,candidate,margin)=='free'):
+            area['suggested_pose']=candidate
+            return
 
 
 def passage_exit_reached(site, entry_xy, current_pose, geometry, *, exit_side=None):

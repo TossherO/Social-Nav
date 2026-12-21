@@ -159,6 +159,7 @@ class ShadowSafety:
             self.commissioning_tokens.add(commissioning.token)
         self.lock=threading.RLock();self.inbox=ObservationInbox(self.settings['inbox_size']);self.rows=deque(maxlen=256)
         self.packet=None;self.packet_received=self.grid_received=None;self.active_goal=None;self.cancelled={}
+        self.renewed_request=None
         self.manual=False;self.emergency=False;self.sequence=0;self.last_packet=None;self.barrier=None
         self.scene_epoch=0;self.scene_fault=None
         self.state_received=None;self.checked_scene_selection=None
@@ -306,7 +307,7 @@ class ShadowSafety:
             self.wake.set()
             return True
 
-    def command(self,kind,value):
+    def command(self,kind,value,*,now=None):
         with self.lock:
             if kind=='goal':
                 request=goal_request(value)
@@ -328,6 +329,13 @@ class ShadowSafety:
                 if old is not None and old['task_id']==request['task_id']:
                     if request['goal_revision']<old['goal_revision']:raise ValueError('old_goal_revision')
                     if request['goal_revision']==old['goal_revision'] and goal_binding(request)!=goal_binding(old):raise ValueError('changed_goal_without_revision')
+                # A standalone extension must arrive while this exact packet's
+                # request is still live. Never bridge a gap between leases.
+                if self.packet is not None and request!=old:
+                    prior=self.renewed_request or self.packet['request']
+                    timely=(now is not None and prior==old and follow_lease_extended(prior,request)
+                            and self.packet['stamp_s']<=now<prior['valid_until_s'])
+                    self.renewed_request=request if timely else None
                 self.active_goal=request
             elif kind=='cancel':
                 if not isinstance(value,dict) or not isinstance(value.get('task_id'),str) or type(value.get('goal_revision')) is not int or value['goal_revision']<0:
@@ -367,6 +375,7 @@ class ShadowSafety:
                     raise ValueError('goal_packet_mismatch')
                 if self.active_goal!=goal:self.command('goal',goal)
             self.last_packet=key;self.packet=accepted;self.packet_received=time.monotonic() if mono is None else mono
+            self.renewed_request=None
             # Identical heartbeats refresh the watchdog but do not race the
             # periodic tick into two checks of the same proposal every period.
             if changed:self.wake.set()
@@ -436,9 +445,13 @@ class ShadowSafety:
                     if packet['clock_domain']!=self.clock_domain or not 0<=check_now-packet['stamp_s']<=self.settings['packet_timeout_s']:
                         raise ValueError('proposal_clock_or_age_invalid')
                     if packet['reason']:raise ValueError('controller_'+packet['reason'])
-                    request=packet['request']
-                    if (fingerprint(request)!=fingerprint(self.active_goal) and
-                            not follow_lease_extended(request,self.active_goal)):
+                    out.pop('source_request_binding',None)
+                    request=self.renewed_request or packet['request']
+                    if self.renewed_request is not None:
+                        out['source_request_binding']=fingerprint(packet['request'])
+                    if fingerprint(request)!=fingerprint(self.active_goal):
+                        if follow_lease_extended(request,self.active_goal) and check_now>=request['valid_until_s']:
+                            raise ValueError('request_expired')
                         raise ValueError('active_goal_mismatch')
                     if self.grid_received is None or check_mono-self.grid_received>self.settings['grid_timeout_s']:raise ValueError('grid_wall_timeout')
                     original=packet['proposal']
@@ -497,7 +510,8 @@ class ShadowSafety:
                     request=request,proposal_binding=packet['packet_binding'],trajectory_binding=proposal.get('trajectory_binding'),
                     trajectory_as_of=proposal.get('trajectory_as_of'),feedback=feedback,people_status=scene.record['people']['status'])
                 gate=guard.gate(proposal,request,scene,feedback,now=check_now,clock_domain=self.clock_domain,
-                    dt=self.settings['period_s'],pending=pending)
+                    dt=self.settings['period_s'],pending=pending,
+                    source_request=packet['request'] if request is not packet['request'] else None)
                 out.update(velocity=gate['velocity'],state=gate['state'],reason=gate['reason'],
                     check=gate.get('check'),people_check=gate.get('people_check'),
                     motion_uncertainty_margin_m=gate.get('motion_uncertainty_margin_m'),motion_sweep=gate.get('motion_sweep'),
@@ -514,10 +528,10 @@ class ShadowSafety:
                     active=self.active_goal
                     if active is None:raise ValueError('goal_changed_during_gate')
                     if active is not request and fingerprint(active)!=fingerprint(request):
-                        if follow_lease_extended(request,active) and self.packet is packet:
+                        if active==self.renewed_request and self.packet is packet and follow_lease_extended(request,active):
                             # The gate checked the original, still-live proposal. Only
                             # the request deadline changes, never its sensor/packet ages.
-                            out['source_request_binding']=out['request_binding']
+                            out['source_request_binding']=fingerprint(packet['request'])
                             request=active
                             out.update(request=request,request_binding=fingerprint(request))
                         elif (not attempt and window is None and gate['state']=='allowed' and

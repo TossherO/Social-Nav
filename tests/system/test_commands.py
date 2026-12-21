@@ -27,6 +27,30 @@ from tests.fixtures.navigation import mapped_scan, request, shadow_inputs, surve
 
 
 class RuntimeCommandTests(unittest.TestCase):
+    def test_arm_clicks_share_one_handshake_until_disarmed(self):
+        from runtime.safety import _apply_command
+        arm=dict(enabled=False,revision=4)
+        safety=SimpleNamespace(serial_link_epoch=1,command=Mock())
+        session=InteractiveSession(live=True,execute=True,safety=safety,output=Path('.'))
+        self.addCleanup(session.close)
+        chassis=dict(state='disarmed',status_fresh=True,serial_ready=True,serial_link_epoch=1,arm_revision=4)
+        session._chassis_status=lambda:dict(chassis)
+        for _ in range(2):
+            session.handle('arm',dict(enabled=True))
+        for call in safety.command.call_args_list:
+            _apply_command(SimpleNamespace(),arm,object(),*call.args)
+        self.assertEqual(arm,dict(enabled=True,revision=5))
+        safety.command.reset_mock()
+        for state in ('checking_stationary','arming','armed'):
+            chassis.update(state=state,arm_revision=5)
+            self.assertTrue(session.handle('arm',dict(enabled=True))['accepted'])
+        chassis.update(status_fresh=False)
+        with self.assertRaises(ValueError):
+            session.handle('arm',dict(enabled=True))
+        safety.command.assert_not_called()
+        session.handle('arm',dict(enabled=False))
+        safety.command.assert_called_once_with('arm',dict(enabled=False))
+
     def test_operator_cancel_revokes_agent_goal_before_rearm(self):
         from decision.agent.adapters.runtime import LiveRuntimeClient
         from navigation.planning.manual_goal import ManualGoals
@@ -64,11 +88,12 @@ class RuntimeCommandTests(unittest.TestCase):
                     LiveRuntimeClient(inbox.path).exchange('operator_cancel',{})
                 with self.assertRaisesRegex(ValueError,'manual_arming_required'):
                     inbox.agent_live('goal',dict(goal,task_id='new'))
+                chassis.update(state='disarmed',arm_revision=arm['revision'])
                 self.assertTrue(send('arm',dict(enabled=True))['accepted'])
                 self.assertTrue(arm['enabled'])
                 with self.assertRaisesRegex(ValueError,'manual_arming_required'):
                     inbox.agent_live('goal',dict(goal,task_id='new'))
-                chassis.update(arm_revision=arm['revision'])
+                chassis.update(state='armed',arm_revision=arm['revision'])
                 with self.assertRaisesRegex(ValueError,'retired_or_superseded'):
                     inbox.agent_live('goal',goal)
 

@@ -3,6 +3,7 @@ import copy
 import math
 
 from .tasks import inside
+from .completion import follow_motion
 
 
 class TaskMonitor:
@@ -52,6 +53,7 @@ class TaskMonitor:
         self._clear_pose()
         self.started_at = None
         self.timeout_notified = False
+        self.person_stop_notified = False
 
     def _clear_pose(self):
         self._region_state('unknown')
@@ -129,7 +131,7 @@ class TaskMonitor:
             self.pending['timeout']=dict(kind='monitor_timeout',stamp_s=now,duration_s=now-self.started_at)
             self.timeout_notified=True
 
-    def update(self, navigation, feedback, *, goal_id=None, session_status=None):
+    def update(self, navigation, feedback, *, goal_id=None, session_status=None, review_follow_stop=False):
         handle = navigation['handle']
         if self.settings is None:
             return
@@ -149,9 +151,9 @@ class TaskMonitor:
         if handle != self.handle:
             self.reset_runtime()
             self.handle = copy.deepcopy(handle)
-        self._update_feedback(feedback)
+        self._update_feedback(feedback, review_follow_stop=review_follow_stop)
 
-    def _update_feedback(self, feedback):
+    def _update_feedback(self, feedback, *, review_follow_stop=False):
         now = feedback.get('stamp_s')
         if (type(now) not in (int, float) or not math.isfinite(now) or feedback.get('input_stale') or
                 feedback.get('localization_status', 'valid') != 'valid'):
@@ -191,9 +193,19 @@ class TaskMonitor:
             self._region_state('inside' if inside(pose[:2],self.catalog.regions[region]['polygon']) else 'outside',stamp)
         if self.settings['distance_m'] is not None or self.settings['rotation_rad'] is not None:
             self._update_travel(pose, stamp)
-        if self.settings['stopped_s'] is not None and feedback.get('stopped') is True:
+        stop_interval = self.settings['stopped_s']
+        if review_follow_stop:
+            stop_interval = min(stop_interval or 1.5, 1.5)
+            motion = follow_motion(feedback, self.handle)
+            if motion and motion.get('stopped') and not self.person_stop_notified:
+                self.pending['person_stop'] = dict(kind='follow_person_stopped', stamp_s=motion['stamp_s'])
+                self.person_stop_notified = True
+            elif motion and not motion.get('stopped'):
+                self.person_stop_notified = False
+                self.pending.pop('person_stop', None)
+        if stop_interval is not None and feedback.get('stopped') is True:
             if self.stop_since is None:self.stop_since=stamp
-            if not self.stop_notified and stamp-self.stop_since>=self.settings['stopped_s']:
+            if not self.stop_notified and stamp-self.stop_since>=stop_interval:
                 self.pending['stopped']=dict(kind='stopped_duration',stamp_s=stamp,duration_s=stamp-self.stop_since)
                 self.stop_notified=True
         for region in self.settings['region_ids']:

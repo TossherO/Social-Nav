@@ -5,12 +5,13 @@ import json
 import math
 from pathlib import Path
 
-from .. import ROOT
-from ..passage_site import passage_sites
+from .. import CONFIG_DIR, ROOT
+from ..passage_site import passage_sites, transit_ramp, RAMP_ID
 
 
 class Catalog:
-    def __init__(self, value):
+    def __init__(self, value, *, navigation_annotations=None):
+        self.navigation_annotations = navigation_annotations
         self.value = copy.deepcopy(value)
         # Legacy object annotations become ordinary named points in memory;
         # the source catalog is never edited and identities stay unchanged.
@@ -78,6 +79,31 @@ class Catalog:
                          places=[], regions=[], access={})
         return cls(value)
 
+    @classmethod
+    def for_agent(cls, path, *, condition=None):
+        """Filter decision inputs only. Runtime navigation always loads the original catalog."""
+        source = cls.load(path, condition=condition)
+        if source.condition != 'complete':
+            return source
+        config = json.loads((CONFIG_DIR/'hidden_annotations.json').read_text(encoding='utf-8'))
+        if not isinstance(config, dict):
+            raise ValueError('屏蔽标注配置应为楼层名称到标注列表的映射')
+        names = config.get(source.value['floor_id'], [])
+        if not isinstance(names, list) or any(not isinstance(n, str) or not n.strip() for n in names):
+            raise ValueError('屏蔽标注配置应按楼层填写名称列表')
+        hidden = {key for group in (source.places, source.regions)
+                  for key, item in group.items() if item['name'] in names}
+        if not hidden:
+            return source
+        protected = {'mission_start', *passage_sites(source)}
+        if transit_ramp(source):
+            protected.add(RAMP_ID)
+        if hidden & protected:
+            raise ValueError('不能屏蔽任务起点、人工通行点或坡道')
+        value = dict(source.value, places=[p for k,p in source.places.items() if k not in hidden],
+                     regions=[r for k,r in source.regions.items() if k not in hidden])
+        return cls(value, navigation_annotations=source.annotations())
+
     def require_complete(self):
         if self.condition != 'complete':
             raise ValueError('map_condition_not_implemented:'+self.condition)
@@ -100,7 +126,7 @@ class Catalog:
         value = copy.deepcopy(self.value)
         origin = next((p for p in value['places'] if p['place_id'] == 'mission_start'), None)
         if origin is None:
-            return Catalog(value)
+            return Catalog(value, navigation_annotations=self.navigation_annotations)
         pose = navigation.get('origin_pose')
         if (pose is not None and len(pose) == 3 and all(math.isfinite(v) for v in pose) and
                 navigation.get('origin_frame_id') == value['frame_id'] and
@@ -116,7 +142,7 @@ class Catalog:
             origin['task_origin'] = dict(task_id=task_id, source=navigation['source'], stamp_s=navigation.get('origin_stamp_s', navigation['stamp_s']),
                 clock_domain=navigation['clock_domain'], local_identity=[navigation.get(k) for k in ('session_id', 'generation', 'frame_id')],
                 map_binding=copy.deepcopy(navigation.get('map_binding')), measured_pose=list(pose))
-        return Catalog(value)
+        return Catalog(value, navigation_annotations=self.navigation_annotations)
 
     def destination(self, place_id, scope):
         p = self.places[place_id]

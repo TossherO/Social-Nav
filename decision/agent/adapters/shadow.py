@@ -65,7 +65,7 @@ def load_catalog_map(catalog, *, directory=None):
     from perception.environment.storage import StaticEnvironmentMap
     value = catalog.value
     asset = StaticEnvironmentMap(ROOT/value['map_asset'] if directory is None else directory,
-                                 navigation_annotations=catalog.annotations())
+                                 navigation_annotations=catalog.navigation_annotations or catalog.annotations())
     if (asset.manifest['snapshot_id'] != value.get('map_snapshot_id') or
             asset.manifest['frame_id'] != value['frame_id'] or
             value.get('localization_map_id',asset.snapshot.metadata.get('map_id')) != asset.snapshot.metadata.get('map_id')):
@@ -479,6 +479,7 @@ class RuntimeLiveNavigation(RuntimeShadowNavigation):
     def follow_passage_enabled(self):
         return (self.value.get('local_skills') or {}).get('follow_passage') is True
 
+
     def take_over_follow_passage(self, handle):
         from ..tools.navigation import IntentRejected
         if self.handle != handle or not self.follow_active:
@@ -599,7 +600,12 @@ class RuntimeLiveNavigation(RuntimeShadowNavigation):
         passage_observation = follow.get('status') == 'observing_passage'
         passage_observer = self.value.get('follow_passage_observer')
         idle = goal_idle and (self.handle is None or passage_observation)
-        feedback = (control.get('idle_feedback') if cancelled or goal_idle or
+        follow_owned=bool(enabled and self.follow_active and self.handle and follow.get('handle')==self.handle and
+                          owner.get('kind')=='follow' and not owner.get('held') and (not active or match) and
+                          owner.get('request_id')==self.handle['call_id'] and not self.cancel_requested and
+                          owner.get('arm_revision')==chassis.get('arm_revision'))
+        result.update(follow_owned=follow_owned,follow_motion_paused=follow_owned and bool(owner.get('motion_paused')))
+        feedback = (control.get('idle_feedback') if cancelled or goal_idle or (follow_owned and not active) or
                     (follow.get('passage') or {}).get('phase') == 'ready' and not active
                     else control.get('feedback')) or {}
         velocity = feedback.get('velocity')
@@ -641,8 +647,14 @@ class RuntimeLiveNavigation(RuntimeShadowNavigation):
                       idle_stop_observation=bool(idle and stopped and enabled and not result['input_stale']),
                       stop_reason=follow.get('reason') if failed_follow else None,
                       chassis_state=chassis.get('state'),chassis_status_fresh=chassis.get('status_fresh') is True,
+                      serial_link_epoch=chassis.get('serial_link_epoch'),
+                      operator_cancel_arm_revision=self.value.get('operator_cancel_arm_revision'),
                       chassis_arm_revision=chassis.get('arm_revision'),chassis_reason=chassis.get('reason'),goal_idle=goal_idle,
-                      goal_association=control.get('goal_association') if match else None,
+                      goal_association=control.get('goal_association') if match or (
+                          self.follow_active and self.handle is not None and follow.get('handle')==self.handle
+                          and control.get('association_follow_call')==self.handle['call_id']
+                          and owner.get('request_id')==self.handle['call_id'] and
+                          owner.get('arm_revision')==chassis.get('arm_revision')) else None,
                       follow_passage_observer=copy.deepcopy(passage_observer),
                       joystick_passage_entry=copy.deepcopy(self.value.get('joystick_passage_entry')),
                       planning_status=control.get('planning_status'),planning_reason=control.get('planning_reason'),

@@ -7,6 +7,7 @@ from navigation.control.vehicle import EXECUTION_REVERSE_SPEED_FIELD
 from navigation.control.speed_zones import ramp_limit
 from navigation.kinematics import DIRECTIONAL_RATE_AXES,motion_rates,ramp_path,stopping_time,turning_residual
 from navigation.planning.motion import interpolate_se2,motion_uncertainty_margin
+from navigation.planning.continuity import follow_lease_extended
 from navigation.planning.people import PeopleModel
 from navigation.planning.inputs import association_status,load_config,request_status,scene_status
 from navigation.planning.near_people import NearPeopleMemory
@@ -155,7 +156,7 @@ class LocalSafety:
         return self._near_people.observe(scene,self._people(scene),now=now)
 
     def gate(self,proposal,request,scene,feedback,*,now,clock_domain,dt,emergency_stop=False,manual_override=False,
-             pending=None):
+             pending=None,source_request=None):
         began=time.perf_counter()
         result=dict(velocity=[0.,0.],state='braking',reason=None,executable=False,scope='execution_check' if self.execution else 'shadow_safety' if self.shadow else 'simulation_safety',
             request_binding=fingerprint(request),scene_binding=scene.record['input_fingerprint'])
@@ -205,7 +206,9 @@ class LocalSafety:
             if (proposal.get('control_mode')!=CONTROL_MODE or not self.commissioning.matches(request,scene) or
                     not self.commissioning.allows(proposal.get('velocity'))):
                 reason='commissioning_target_invalid'
-        if not reason and (proposal.get('request_binding')!=fingerprint(request) or proposal.get('scene_binding')!=r['input_fingerprint'] or
+        if not reason and source_request is not None and not follow_lease_extended(source_request,request):
+            reason='proposal_binding_or_age_invalid'
+        if not reason and (proposal.get('request_binding')!=fingerprint(source_request if source_request is not None else request) or proposal.get('scene_binding')!=r['input_fingerprint'] or
                 not 0<=now-proposal.get('trajectory_as_of',-np.inf)<=self.settings['max_input_age_s']):reason='proposal_binding_or_age_invalid'
         if not reason:
             desired=np.asarray(proposal.get('velocity'),float)

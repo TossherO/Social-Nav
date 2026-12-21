@@ -10,11 +10,11 @@ from collections import OrderedDict, deque
 import numpy as np
 
 from decision.vlm.project_config import load_config as load_vlm_config
-from decision.vlm.t3 import table_keepout_circle
+from decision.vlm.t3 import POSE_REJECTION_REASONS, table_keepout_circle
 from decision.vlm.t3.direct import MAX_HISTORY, T3_DECISION_TIMEOUT_S, RequestSignal, prepare_direct, request_direct
 from decision.vlm.t3.geometry import round_clearance, validate_round_table
 from navigation.control.tracking import load_config as load_tracking_config
-from navigation.planning.footprint import footprint_status, swept_check, wrap
+from navigation.planning.footprint import footprint_details, footprint_status, swept_check, wrap
 from navigation.planning.inputs import navigation_grid
 from navigation.planning.motion import planning_motion_constraints
 from navigation.planning.overlay import flat_navigation, mapped_people_background
@@ -27,6 +27,12 @@ from perception.environment.navigation import navigation_geometry
 
 
 RGB_SOURCE_MAX_AGE_S = 8.
+POINT_ERRORS = POSE_REJECTION_REASONS | {
+    'seating_local_footprint_unknown', 'seating_local_path_unknown',
+    'seating_view_reference_not_supported_by_map',
+    'seating_observation_budget_exhausted', 'seating_footprint_not_currently_free',
+    'goal_footprint_unknown', 'seating_approach_not_feasible',
+}
 
 
 def _transform_pose(pose, transform):
@@ -59,6 +65,13 @@ class SeatingWorker:
         self.latest_geometry = None
         self.stopped = None
         self.lock = threading.Lock()
+        self.changed = threading.Condition(self.lock)
+        self.operator = None
+        self.points = {}
+        self.advice = None
+        self.waiting = False
+        self.rejection = self.retry_context = None
+        self.adopt = False
         self.thread = None
         self.signal = None
         self.result = None
@@ -141,6 +154,53 @@ class SeatingWorker:
             if (self.result or {}).get('status') == 'selecting':
                 self._discard('seating_vehicle_no_longer_stopped')
 
+    def configure_operator(self, value):
+        """Scope queued map poses to one upcoming seating stage, including its preceding follow."""
+        if value is not None and (not isinstance(value, dict) or set(value) != {'task_binding','mode'}
+                or not isinstance(value['task_binding'], str) or not value['task_binding']
+                or value['mode'] not in ('assisted','manual')):
+            raise ValueError('invalid_seating_operator')
+        with self.lock:
+            if self.operator != value:
+                if self.operator and self.result and self.operator['task_binding']==self.result.get('task_binding'):
+                    self._discard('seating_operator_changed')
+                self.operator = copy.deepcopy(value)
+                self.rejection = self.retry_context = None
+                self.points.clear()
+                self.advice = None
+                self.adopt = False
+        return dict(accepted=True, executable=False, execution_feedback=False)
+
+    def panel(self):
+        with self.lock:
+            if not self.operator:
+                return None
+            return dict(**self.operator, points=copy.deepcopy(self.points), waiting=self.waiting,
+                        rejection=copy.deepcopy(self.rejection),
+                        advice=copy.deepcopy(self.advice) if self.waiting else None,
+                        selection_id=(self.result or {}).get('selection_id'))
+
+    def set_point(self, value):
+        with self.changed:
+            if not self.operator or value.get('task_binding') != self.operator['task_binding']:
+                raise ValueError('T3 任务已变化，请重新选点')
+            action = value.get('action')
+            if action == 'clear':
+                self.rejection = None
+                self.points.clear()
+                self.adopt = False
+            elif action == 'adopt':
+                if (not self.waiting or not (self.advice or {}).get('pose') or
+                        value.get('selection_id') != self.result['selection_id']):
+                    raise ValueError('当前没有可采用的 T3 建议')
+                self.adopt = True
+            elif action in ('park','observe') and _vector(value.get('pose'),3):
+                self.points[action] = list(value['pose'])
+            else:
+                raise ValueError('invalid_seating_point')
+            self.changed.notify_all()
+        return dict(accepted=True, execution_feedback=False)
+
     def _expire(self):
         if self.deadline is not None and time.monotonic() >= self.deadline:
             self._discard('seating_selection_timeout')
@@ -148,6 +208,9 @@ class SeatingWorker:
     def _discard(self, reason, *, status='unavailable'):
         if self.signal is not None:
             self.signal.cancel()
+        self.waiting = self.adopt = False
+        self.rejection = self.retry_context = None
+        self.changed.notify_all()
         self.epoch += 1
         self.proposal = None
         self.deadline = None
@@ -160,6 +223,7 @@ class SeatingWorker:
             self.displayed_frames.clear()
             self.keyframes.clear()
             self.history_scope = self.latest_geometry = self.stopped = None
+            self.points.clear()
             self._discard(reason)
 
     def _source_now(self, clock):
@@ -186,7 +250,7 @@ class SeatingWorker:
     def select(self, value):
         required = {'selection_id', 'task_binding', 'observation_binding', 'instruction'}
         if (not isinstance(value, dict) or not required <= value.keys() or
-                value.keys()-required-{'roi', 'round_table', 'manual_observation'} or
+                value.keys()-required-{'roi', 'round_table', 'manual_observation', 'operator_mode'} or
                 not all(isinstance(value[k], str) and 0 < len(value[k]) <= 2048 for k in required)):
             raise ValueError('Invalid seating selection request')
         roi, table = value.get('roi'), value.get('round_table')
@@ -209,6 +273,10 @@ class SeatingWorker:
             raise ValueError('Invalid rejected seating observation poses')
         with self.lock:
             self._expire()
+            mode = value.get('operator_mode')
+            if mode is not None and (mode not in ('manual','assisted') or
+                    self.operator != dict(task_binding=value['task_binding'],mode=mode)):
+                raise ValueError('seating_operator_context_changed')
             if self.closed or self.thread is not None and self.thread.is_alive():
                 raise ValueError('seating_selection_busy')
             if (self.result or {}).get('selection_id') == value['selection_id']:
@@ -237,7 +305,11 @@ class SeatingWorker:
                             error='seating_waiting_for_new_view')
             self.epoch += 1
             self.proposal = None
-            self.deadline = time.monotonic() + T3_DECISION_TIMEOUT_S
+            self.deadline = None if mode else time.monotonic() + T3_DECISION_TIMEOUT_S
+            self.advice = None
+            self.waiting = bool(mode)
+            self.rejection = self.retry_context = None
+            self.adopt = False
             self.result = dict(status='selecting', **{k: value[k] for k in
                                ('selection_id', 'task_binding', 'observation_binding')})
             self.signal = RequestSignal()
@@ -307,6 +379,66 @@ class SeatingWorker:
             keyframe['directory'] = folder.name
         return keyframe
 
+    @staticmethod
+    def _model_pose(prepared, source_to_map, timeout_s, signal, result):
+        request_binding = prepared.input_binding
+        response = request_direct(prepared, timeout_s=timeout_s, signal=signal)
+        result.update(raw_response=response.get('raw_content'), raw_output=response.get('raw_output'),
+                      timing=response.get('timing'), usage=response.get('usage'), cache=response.get('cache'),
+                      requested_model=response.get('requested_model'), server_model=response.get('server_model'),
+                      http_status=response.get('http_status'), provider_error_code=response.get('provider_error_code'))
+        if response['status'] != 'complete':
+            raise ValueError(response.get('reason') or 'seating_model_unavailable')
+        if response['input_binding'] != request_binding or response['source'] != prepared.source:
+            raise ValueError('seating_model_source_mismatch')
+        phase = response['decision']
+        if phase == 'insufficient':
+            raise ValueError(response.get('reason') or 'seating_model_insufficient_evidence')
+        local_pose = response['goal']
+        if phase not in ('observe', 'park') or not _vector(local_pose, 3) or abs(local_pose[2]) > math.pi:
+            raise ValueError('seating_invalid_model_pose')
+        xy = np.asarray(local_pose[:2])
+        lower, upper = np.asarray(prepared.bounds_xy_m).reshape(2, 2)
+        if np.any(xy < lower) or np.any(xy > upper):
+            raise ValueError('seating_pose_outside_displayed_area')
+        map_pose = _transform_pose(local_pose, source_to_map)
+        return phase, map_pose
+
+    def _suggest(self, prepared, transform, epoch, signal, result):
+        # This thread can write advice and an audit file, never an executable proposal.
+        record = {}
+        try:
+            phase, pose = self._model_pose(prepared, transform, T3_DECISION_TIMEOUT_S, signal, record)
+            advice = dict(phase=phase, pose=pose)
+        except Exception as error:
+            advice = dict(error=str(error)[:180] if isinstance(error, ValueError) else type(error).__name__)
+        with self.lock:
+            current = epoch == self.epoch and self.waiting
+            if current:
+                self.advice = advice
+        if self.output is not None:
+            path = self.output / result['keyframe']['directory'] / 'advice.json'
+            try:
+                path.write_text(json.dumps(dict(**record, **advice, current=current), ensure_ascii=False, indent=2))
+            except OSError:
+                import logging
+                logging.exception('Could not save T3 advice')
+
+    def _operator_pose(self, epoch):
+        with self.changed:
+            self.changed.wait_for(lambda: epoch != self.epoch or self.points or self.adopt)
+            if self.closed or epoch != self.epoch:
+                raise ValueError('seating_selection_superseded')
+            self.waiting = False
+            self.rejection = None
+            if self.adopt:
+                self.adopt = False
+                phase = self.advice['phase']
+                self.points.pop(phase, None)
+                return phase, self.advice['pose'], 'adopted'
+            phase = 'observe' if 'observe' in self.points else 'park'
+            return phase, self.points.pop(phase), 'operator'
+
     def _run(self, value, event, frame, binding, since, epoch, history, signal):
         scene, observation, _ = frame
         result = dict(sequence=1, **{k: value[k] for k in ('selection_id', 'task_binding', 'observation_binding')})
@@ -346,31 +478,24 @@ class SeatingWorker:
                 if self._stopped_epoch(binding) != since:
                     raise ValueError('seating_selection_superseded')
                 self.keyframes.append(prepared)
-                timeout_s = self.deadline-time.monotonic()
+                timeout_s = self.deadline-time.monotonic() if self.deadline else T3_DECISION_TIMEOUT_S
             result.update(source_stamp_s=stamp, source_rgb_stamp_s=prepared.source['rgb_stamp_s'],
                           source_observation_binding=prepared.source['observation_binding'],
                           request_binding=request_binding, local_identity=binding[0],
                           clock_domain=binding[1], map_binding=binding[2])
-            response = request_direct(prepared, timeout_s=timeout_s, signal=signal)
-            result.update(raw_response=response.get('raw_content'), raw_output=response.get('raw_output'),
-                          timing=response.get('timing'), usage=response.get('usage'), cache=response.get('cache'),
-                          requested_model=response.get('requested_model'), server_model=response.get('server_model'),
-                          http_status=response.get('http_status'), provider_error_code=response.get('provider_error_code'))
-            if response['status'] != 'complete':
-                raise ValueError(response.get('reason') or 'seating_model_unavailable')
-            if response['input_binding'] != request_binding or response['source'] != prepared.source:
-                raise ValueError('seating_model_source_mismatch')
-            phase = response['decision']
-            if phase == 'insufficient':
-                raise ValueError(response.get('reason') or 'seating_model_insufficient_evidence')
-            local_pose = response['goal']
-            if phase not in ('observe', 'park') or not _vector(local_pose, 3) or abs(local_pose[2]) > math.pi:
-                raise ValueError('seating_invalid_model_pose')
-            xy = np.asarray(local_pose[:2])
-            lower, upper = np.asarray(prepared.bounds_xy_m).reshape(2, 2)
-            if np.any(xy < lower) or np.any(xy > upper):
-                raise ValueError('seating_pose_outside_displayed_area')
-            map_pose = _transform_pose(local_pose, source_to_map)
+            mode = value.get('operator_mode')
+            if mode:
+                if mode == 'assisted':
+                    threading.Thread(target=self._suggest, name='seating-advice', daemon=True,
+                                     args=(prepared, source_to_map, epoch, signal, result)).start()
+                context = (dict(result, sequence=0), table, binding, since, stamp, visited, epoch)
+                with self.lock:
+                    if epoch != self.epoch:
+                        return
+                    self.retry_context = context
+                return self._run_operator(*context)
+            phase, map_pose = self._model_pose(prepared, source_to_map, timeout_s, signal, result)
+            result['pose_source'] = 'model'
             result.update(proposed_pose=map_pose, proposal_phase=phase)
             if phase == 'observe' and not allow_observe:
                 raise ValueError('seating_observation_budget_exhausted')
@@ -386,6 +511,60 @@ class SeatingWorker:
         except Exception as error:
             result.update(status='unavailable',
                           reason=str(error)[:240] if isinstance(error, ValueError) else type(error).__name__)
+        self._finish(result, proposal, binding, since, epoch)
+
+    def _retry_point_locked(self, epoch, phase, pose, checked):
+        reason = checked.get('geometry_rejection') or checked.get('reason')
+        if reason not in POINT_ERRORS:
+            return False
+        if self.closed or epoch != self.epoch or not self.retry_context:
+            return False
+        if phase == 'observe':
+            self.points.pop('park', None)
+        self.rejection = dict(reason=reason, pose=pose, outline=self.geometry.polygon(pose).tolist(),
+                              conflicts=checked.get('conflicts', []))
+        if self.output is not None:
+            original = self.retry_context[0]
+            path = self.output / original['keyframe']['directory'] / 'rejections.jsonl'
+            try:
+                with path.open('a') as stream:
+                    stream.write(json.dumps(dict(self.rejection, phase=phase, sequence=original['sequence']))+'\n')
+            except OSError:
+                import logging
+                logging.exception('Could not save T3 rejection')
+        self.waiting = True
+        self.changed.notify_all()
+        return True
+
+    def _run_operator(self, original, table, binding, since, stamp, visited, epoch):
+        proposal = None
+        result = original.copy()
+        try:
+            while True:
+                phase, pose, source = self._operator_pose(epoch)
+                original['sequence'] += 1
+                result = dict(original, proposed_pose=pose, proposal_phase=phase, pose_source=source)
+                result['request_binding'] = fingerprint(dict(input=original['request_binding'], phase=phase,
+                                                              pose=pose, source=source, sequence=result['sequence']))
+                proposal = (phase, pose, table, binding, since, stamp)
+                if table and phase == 'park':
+                    result['mapped_round_table'] = dict(table, min_clearance_m=self.seating['table_clearance_m'])
+                try:
+                    if phase == 'observe' and len(visited) >= 2:
+                        raise ValueError('seating_observation_budget_exhausted')
+                    checked = self._check(result['selection_id'], epoch, proposal, refresh_expired=True)
+                except ValueError as error:
+                    checked = dict(status='unavailable', reason=str(error)[:240])
+                with self.changed:
+                    if checked['status']=='unavailable' and self._retry_point_locked(epoch, phase, pose, checked):
+                        continue
+                result.update(checked)
+                break
+        except Exception as error:
+            result.update(status='unavailable', reason=str(error)[:240] if isinstance(error, ValueError) else type(error).__name__)
+        self._finish(result, proposal, binding, since, epoch)
+
+    def _finish(self, result, proposal, binding, since, epoch):
         if self.output is not None and 'keyframe' in result:
             folder = self.output / result['keyframe']['directory']
             try:
@@ -398,6 +577,10 @@ class SeatingWorker:
                 if result['status'] in ('selected', 'observation') and not self._same_stop(binding, since):
                     result.update(status='unavailable', reason='seating_selection_superseded')
                 self.proposal = proposal if result['status'] in ('selected', 'observation') else None
+                if result['status']=='unavailable' and result.get('proposal_phase')=='observe':
+                    # Never silently bypass a rejected observation and dispatch a queued park.
+                    self.points.clear()
+                self.waiting = False
                 self.result = result
                 self.deadline = None
 
@@ -436,6 +619,12 @@ class SeatingWorker:
                                       include_confirmed_free=bool(table) and self.allow_local_approach)
         endpoint = footprint_status(current, self.geometry, local, margin)
         if endpoint != 'free' and not (phase == 'observe' and mapped and self.allow_local_approach and endpoint == 'unknown'):
+            if endpoint == 'occupied':
+                details = footprint_details(current, self.geometry, local, margin, source_snapshot=current)
+                centres = details.get('occupied_cells', {}).get('xy_m', [])
+                to_map = np.linalg.inv(current_from_map)
+                return dict(status='unavailable', reason='seating_local_footprint_occupied',
+                            conflicts=[_transform_pose([*xy, 0.], to_map)[:2] for xy in centres])
             raise ValueError('seating_local_footprint_'+endpoint)
         planner = Planner(self.planner_config, self.geometry, require_actual_start=True)
         route = planner.query(request, scene=scene, asset=self.asset, now=now, clock_domain=binding[1])
@@ -493,7 +682,7 @@ class SeatingWorker:
         if audit['status'] != 'free':
             raise ValueError('seating_view_current_path_'+audit['status'])
 
-    def recheck(self, value):
+    def recheck(self, value, *, footprint_rejected=False):
         required = {'selection_id', 'task_binding', 'request_binding'}
         if not isinstance(value, dict) or not required <= value.keys() or value.keys()-required-{'sequence'}:
             raise ValueError('Invalid seating recheck request')
@@ -506,7 +695,10 @@ class SeatingWorker:
             proposal, epoch = self.proposal, self.epoch
         _, _, _, binding, since, _ = proposal
         try:
-            checked = self._check(value['selection_id'], epoch, proposal)
+            if footprint_rejected:
+                checked = dict(status='unavailable', reason='seating_footprint_not_currently_free')
+            else:
+                checked = self._check(value['selection_id'], epoch, proposal)
         except ValueError as error:
             checked = dict(status='unavailable', reason=str(error)[:240], path_status=None,
                            path_result_binding=None, geometry_stamp_s=None, geometry_scene_binding=None)
@@ -514,6 +706,14 @@ class SeatingWorker:
             if self.closed or epoch != self.epoch or not self._same_stop(binding, since):
                 return dict(accepted=False, error='seating_selection_superseded',
                             executable=False, execution_feedback=False)
+            if self.result is not result or self.proposal is not proposal:
+                return dict(accepted=False, error='seating_proposal_not_current', executable=False, execution_feedback=False)
+            if checked['status']=='unavailable' and self._retry_point_locked(epoch, proposal[0], proposal[1], checked):
+                self.proposal = None
+                self.result = dict(status='selecting', selection_id=value['selection_id'], task_binding=value['task_binding'])
+                self.thread = threading.Thread(target=self._run_operator, args=self.retry_context, daemon=True)
+                self.thread.start()
+                return dict(self.result, accepted=True, executable=False, execution_feedback=False)
             return dict(copy.deepcopy(result), **checked, accepted=True, executable=False, execution_feedback=False)
 
     def snapshot(self):

@@ -316,6 +316,12 @@ class ManualWindow(QtWidgets.QMainWindow):
         form.addLayout(model_settings, 4, 1, 1, 3)
         form.addWidget(QtWidgets.QLabel('历史任务'),5,0);form.addWidget(self.reuse_label,5,1)
         form.addWidget(self.reuse_button,5,2);form.addWidget(self.reuse_clear,5,3)
+        self.t3_selection=QtWidgets.QComboBox()
+        for title,mode in [('T3 自动选点','auto'),('T3 人工辅助（模型提供建议）','assisted'),('T3 纯人工选点','manual')]:
+            self.t3_selection.addItem(title,mode)
+        self.t3_selection.setToolTip('只影响桌边选点。辅助和纯人工模式等待 RViz 指定观测位或停靠位，外层 Agent 仍负责复核。')
+        self.t3_selection.setVisible(not self.replay)
+        form.addWidget(self.t3_selection,6,0)
         form.addWidget(self.record_bag,6,1,1,2)
         form.addWidget(self.bag_rgb,6,3)
         outer.addWidget(QtWidgets.QLabel('任务、地图、实时状态和 RGB 可能发送至已配置的托管模型服务。'))
@@ -582,6 +588,8 @@ class ManualWindow(QtWidgets.QMainWindow):
             args.extend([flag,self.reuse_path,'--reuse-digest',self.reuse_plan['digest']])
         if self.cross_floor.isChecked():
             args.append('--cross-floor')
+        if not self.replay:
+            args.extend(['--t3-selection',self.t3_selection.currentData()])
         if not self.replay and self.record_bag.isChecked():
             args.append('--record-bag')
             if not self.bag_rgb.isChecked():args.append('--bag-without-rgb')
@@ -959,6 +967,8 @@ class ManualWindow(QtWidgets.QMainWindow):
                     if visited<count:
                         route_progress+=f' ｜ 当前目标：第 {visited+1} 点'
             task=STATUS.get(s.get('status'),s.get('status'));nav=STATUS.get(s.get('navigation_status'),s.get('navigation_status'))
+            if s.get('status')=='waiting_seating' and self.t3_selection.currentData()!='auto':
+                task='T3 等待 RViz 人工选点或检查选定目标'
             if self.execute and s.get('status')=='waiting_navigation':
                 task='自主导航中，等待到达检查'
             stopped='是' if s.get('stopped') is True else '否' if s.get('stopped') is False else '未知'
@@ -989,6 +999,8 @@ class ManualWindow(QtWidgets.QMainWindow):
                 route+=f" ｜ 底盘：{s.get('chassis_state') or '未知'}"
                 if s.get('recovery_auto') is not None:
                     task=('等待撤销目标并停稳' if s.get('status')=='stopping' else
+                          '等待有效定位和停稳，请先不要使能' if s.get('waiting_rearm_ready') else
+                          '正在重新使能，请等待' if s['recovery_auto'] and s.get('chassis_state') in ('checking_stationary','arming') else
                           '已暂停，停稳后重新使能即可续跑' if s['recovery_auto'] else
                           '已暂停，核对定位、停稳并使能后点击恢复')
             mode=self.mode
@@ -1015,6 +1027,9 @@ class ManualWindow(QtWidgets.QMainWindow):
                 ('\n判断依据：'+str(review['evidence']) if review.get('evidence') else ''))
             if s.get('reason')=='awaiting_destination_manual_arm':
                 summary='等待一楼重新使能。请确认定位与停稳，再在新 RViz 点击“轮椅使能”。\n'+summary
+            if s.get('follow_motion_paused'):
+                hint='跟随运动已暂停，仍在复核结束条件。可在 RViz 继续跟随。' if s.get('stopped') is True else '已暂停跟随指令，等待确认停稳。'
+                summary=hint+'\n'+summary
             passage_hint = s.get('operator_instruction')
             if passage_hint:
                 summary=passage_hint+'\n'+summary
@@ -1142,6 +1157,7 @@ class ManualWindow(QtWidgets.QMainWindow):
         self.start_button.setEnabled(self.process.state()==QtCore.QProcess.NotRunning)
         self.history_button.setEnabled(self.process.state()==QtCore.QProcess.NotRunning)
         editable=self.process.state()==QtCore.QProcess.NotRunning
+        self.t3_selection.setEnabled(editable)
         self.bag_rgb.setEnabled(editable and self.record_bag.isChecked())
         for field in (self.socket,self.catalog,self.instruction,self.duration,self.floor,self.cross_floor,self.record_bag,self.reuse_button,self.reuse_clear,*self.browse_buttons):field.setEnabled(editable)
         for field in (self.model, self.execution_thinking, self.monitor_thinking):

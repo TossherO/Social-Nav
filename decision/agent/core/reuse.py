@@ -63,6 +63,8 @@ def _progress(state):
         raise ValueError('没有连续可恢复的未完成阶段')
     current = remaining[0]
     req = current['requirement']
+    if current.get('table_handoff'):
+        raise ValueError('历史进度不包含就座时的原始画面，请在原会话恢复或重新指定停靠桌子')
     if state.get('elevator_active') or state.get('assisted_passage') or req.get('stage_type') == 'assisted_passage':
         raise ValueError('人工通行或乘梯仍在进行，不能从历史状态推断已通过')
     count = current.get('verified_checkpoint_count', 0)

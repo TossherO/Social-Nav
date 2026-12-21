@@ -126,7 +126,7 @@ def run(args):
         model_options(args)
     if args.duration <= 0 or args.interactive and args.observations:
         raise ValueError('Positive duration required; interactive input is for runtime shadow')
-    catalog = Catalog.load(args.catalog,condition=args.map_condition)
+    catalog = Catalog.for_agent(args.catalog,condition=args.map_condition)
     reuse_path=getattr(args,'reuse_session',None)
     auto_follow=bool(getattr(args,'auto_follow',False))
     local_follow=bool(getattr(args,'auto_follow_single_person',False))
