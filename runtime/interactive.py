@@ -178,6 +178,8 @@ def session_notice(status, *, selected=False, candidate=False, commissioning=Fal
         if detail:
             text += '\n' + detail
         return ('chassis_serial_stopped', text, True)
+    if chassis.get('reason') == 'chassis_command_echo_suspected':
+        return ('chassis_command_echo_suspected', '底盘疑似将自动指令回传为摇杆速度，已退出使能。\n请核对控制器反馈协议，勿重复使能。', True)
     observation = status.get('observation') or {}
     row = observation.get('localization') or {}
     if not row:
@@ -325,6 +327,8 @@ def runtime_command(args, config, pose):
             command += ['--t2-jpeg-quality',str(args.t2_jpeg_quality)]
     if args.t2_raw_rgb:command += ['--t2-raw-rgb']
     if args.record_t2_requests:command += ['--record-t2-requests']
+    if getattr(args, 'canteen_route', False):
+        command += ['--canteen-route']
     if args.agent_seating:
         command += ['--agent-seating']
     if args.agent_execution:

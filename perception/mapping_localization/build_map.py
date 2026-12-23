@@ -31,6 +31,7 @@ def parser():
     value.add_argument('--gpu', help='CUDA_VISIBLE_DEVICES selection; otherwise preserve current visibility')
     value.add_argument('--start', type=float, default=0., help='Start offset in recorded seconds')
     value.add_argument('--duration', type=float, help='Optional recorded duration; default is the full remainder')
+    value.add_argument('--trim-end-s', type=float, default=0., help='Exclude this many seconds at the end of the bag')
     value.add_argument('--lidar-imu-calibration', help='Explicit calibration YAML; otherwise current project default')
     value.add_argument('--sensor-clock-group', help='Operator-declared sensor clock session')
     value.add_argument('--sensor-session', help='Bag-bound clock declaration; otherwise BAG.clock.json if present')
@@ -50,6 +51,8 @@ def parser():
 
 
 def validate(args):
+    if not math.isfinite(args.trim_end_s) or args.trim_end_s < 0 or (args.trim_end_s and (args.start or args.duration is not None)):
+        raise ValueError('--trim-end-s must be nonnegative and cannot be combined with --start or --duration')
     if not math.isfinite(args.start) or args.start < 0:
         raise ValueError('--start must be finite and nonnegative')
     if not math.isfinite(args.loop_min_gap) or args.loop_min_gap < 0:
@@ -76,6 +79,23 @@ def validate(args):
     if output in bag.parents:
         raise ValueError('Output must not contain the input bag')
     return bag, output
+
+
+def trimmed_duration(path, topic, seconds):
+    """Convert a bag-record cutoff into the LiDAR measurement interval used by both passes."""
+    import rosbag
+    import genpy
+    with rosbag.Bag(str(path)) as data:
+        cutoff = data.get_end_time() - seconds
+        first = next(data.read_messages(topics=[topic])).message.header.stamp.to_sec()
+        last = None
+        if cutoff > data.get_start_time():
+            for row in data.read_messages(topics=[topic], start_time=genpy.Time.from_sec(max(data.get_start_time(), cutoff-2)),
+                                          end_time=genpy.Time.from_sec(cutoff)):
+                last = row.message.header.stamp.to_sec()
+            if last is not None and last > first:
+                return last - first
+    raise ValueError('No usable LiDAR interval near the requested cutoff')
 
 
 def bag_metadata(path, config):
@@ -170,6 +190,8 @@ def _build_raw(args, stop=None):
                                     session_file=args.sensor_session, source_file=calibration)
     print('检查输入元数据；仅处理雷达和 IMU，不启动 ROS master。', flush=True)
     source = bag_metadata(bag, config)
+    if args.trim_end_s:
+        args.duration = trimmed_duration(bag, config['common']['lid_topic'], args.trim_end_s)
     fingerprint = file_fingerprint(bag)
     environment = load_config()
     output.mkdir(parents=True, exist_ok=False)
@@ -177,7 +199,7 @@ def _build_raw(args, stop=None):
     config_path.write_text(yaml.safe_dump(config))
     run = dict(success=False, source='bag', clock_domain='recorded_bag_offline',
                backend='native_roll_fast_lio', mode='mapping', bag=str(bag), map=str(output/'map'),
-               start=args.start, duration=args.duration, algorithm_parameters=config,
+               start=args.start, duration=args.duration, trim_end_s=args.trim_end_s, algorithm_parameters=config,
                imu_time_calibration=timing, scheduling='offline_bounded_backpressure_all_selected_scans',
                roll_library=None if roll_library is None else dict(path=str(roll_library),fingerprint=file_fingerprint(roll_library)),
                driver='perception.mapping_localization.build_map', people_filter=dict(mode=args.people_filter),

@@ -7,14 +7,14 @@ from navigation.control.vehicle import EXECUTION_REVERSE_SPEED_FIELD
 from navigation.control.speed_zones import ramp_limit
 from navigation.kinematics import DIRECTIONAL_RATE_AXES,motion_rates,ramp_path,stopping_time,turning_residual
 from navigation.planning.motion import interpolate_se2,motion_uncertainty_margin
-from navigation.planning.continuity import follow_lease_extended
+from navigation.planning.continuity import follow_lease_extended,local_goal
 from navigation.planning.people import PeopleModel
 from navigation.planning.inputs import association_status,load_config,request_status,scene_status
 from navigation.planning.near_people import NearPeopleMemory
 from navigation.planning.map_keepout import local_segments,sweep_hits_segments
 from navigation.planning.collision import CertificationBudget,SweepChecker
-from navigation.planning.footprint import footprint_status,warm_polygon_status
-from navigation.planning.mapped_footprint import FootprintView
+from navigation.planning.footprint import footprint_status,warm_polygon_status,goal_geometry,swept_check
+from navigation.planning.mapped_footprint import FootprintView,parking_margin_grid
 from perception.environment.footprint_evidence import prepare_footprint_evidence
 from perception.environment.person_objects import observed_objects
 from perception.environment.navigation import navigation_geometry
@@ -246,6 +246,13 @@ class LocalSafety:
             if check_map_first:
                 contact_grid=navigation_geometry(scene,now=now,asset=self.asset,check_asset=True)
             evidence=prepare_footprint_evidence(scene,self.asset)
+            body=goal_geometry(self.geometry,request)
+            padding=None
+            if body is not self.geometry:
+                if association_status(scene,self.asset,self.planning,now=now):
+                    raise ValueError('parking_map_unavailable')
+                goal=local_goal(request,scene,self.geometry,self.asset,self.planning)
+                padding=parking_margin_grid(contact_grid,self.geometry,body,request,goal,scene.geometry)
         except (ValueError,KeyError,TypeError) as error:
             self.last_target=np.zeros(2)
             reason=str(error)
@@ -277,7 +284,9 @@ class LocalSafety:
         # Never erase current contact by moving a person into a predicted future.
         result['navigation_geometry']=scene.geometry.metadata.get('navigation_fusion')
         contact=FootprintView(contact_grid,scene.geometry,evidence,observed_objects(scene.geometry) if evidence else ())
-        current=footprint_status(contact_grid,self.geometry,feedback['pose'],self.margin,polygon_check=contact.check)
+        current=footprint_status(contact_grid,body,feedback['pose'],self.margin,polygon_check=contact.check)
+        if current=='free' and padding is not None:
+            current=footprint_status(padding,self.geometry,feedback['pose'],self.margin)
         if current!='free':
             self.last_target=np.zeros(2)
             return dict(result,state='stop_request',reason='motion_sweep_'+current)
@@ -307,7 +316,7 @@ class LocalSafety:
         prediction_view=FootprintView(grid,scene.geometry,evidence,dynamic.get('fallback_circles', ()))
         try:
             keepout=local_segments(request,scene,self.asset,self.geometry,self.planning,now=now)
-            if keepout:
+            if keepout or padding is not None:
                 result['map_keepout_valid_until_s']=(r['prior']['measurement_stamp_s']+
                     self.planning['max_association_age_s'])
         except (ValueError,KeyError,TypeError) as error:
@@ -335,8 +344,11 @@ class LocalSafety:
                 if reason:
                     self.last_target=np.zeros(2)
                     return dict(result,reason=reason,state='stop_request')
-            check=self.sweep.check(grid,self.geometry,dense,self.margin+error+uncertainty,self.settings['max_sweep_samples'],
+            check=self.sweep.check(grid,body,dense,self.margin+error+uncertainty,self.settings['max_sweep_samples'],
                 binding=grid_binding,budget=budget,polygon_check=prediction_view.check)
+            if check['status']=='free' and padding is not None:
+                check=swept_check(padding,self.geometry,dense,self.margin+error+uncertainty,
+                                  self.settings['max_sweep_samples'],prefix=False,budget=budget)
             reason='motion_sweep_'+check['status'] if check['status']!='free' else None
             # A delegated track still covers the extended sweep until the model stops.
             # Otherwise the configured hard horizon starts at this check's now.

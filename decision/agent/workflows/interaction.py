@@ -68,7 +68,7 @@ def dispatch_structured(command, actor, consumed):
         return dict(event='operator_command',command_id=command_id,accepted=False,reason='task_or_goal_changed')
     if scope!='manual' and name in ('arrived','skip'):
         return dict(event='operator_command',command_id=command_id,accepted=False,reason='unavailable_in_'+scope)
-    if name not in ('continue','pause','resume','cancel','arrived','review','answer','replace','skip','save_exit'):
+    if name not in ('continue','pause','resume','cancel','arrived','review','answer','replace','skip','save_exit','enter_t3'):
         return dict(event='operator_command',command_id=command_id,accepted=False,reason='unknown_command')
     if name in ('answer','replace'):
         if not isinstance(text,str) or not text.strip() or len(text)>4096:

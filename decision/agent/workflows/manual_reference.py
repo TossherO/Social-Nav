@@ -12,9 +12,9 @@ def request_preview(path, owner, request):
 
 
 def reference_request(handle, pose, route, route_index, catalog, *, require_yaw=False, use_local_approach=False,
-                      map_keepout_circle=None, route_context=None):
+                      map_keepout_circle=None, route_context=None, t3_parking=None):
     if route is not None and route_index is None:return None
-    target=pose if require_yaw else pose[:2]
+    target=pose if require_yaw or t3_parking else pose[:2]
     if route is not None:
         target=route['waypoints'][-1]
         if require_yaw:target=[*target,route['final_yaw']]
@@ -28,6 +28,8 @@ def reference_request(handle, pose, route, route_index, catalog, *, require_yaw=
                        route_checkpoint_indices=copy.deepcopy(route.get('checkpoint_waypoint_indices',[])))
         if route_context is not None:
             request['route_context']=copy.deepcopy(route_context)
+    if t3_parking:
+        request['t3_parking'] = copy.deepcopy(t3_parking)
     if use_local_approach:
         request['use_local_approach'] = True
     if map_keepout_circle is not None:

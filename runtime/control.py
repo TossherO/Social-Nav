@@ -183,6 +183,7 @@ class ControlLoop:
             self.direct_goal_evidence=GoalObservationEvidence(max_gap_s=controller.settings['packet_timeout_s'])
         self.manual_preview_key=None
         self.lock=threading.Lock();self.pending=(None,None);self.rows=deque(maxlen=256)
+        self.scene_ready=threading.Event()
         self.environment_epoch=0;self.environment_fault=None
         self.device=None;self.scene=None;self.done=threading.Event();self.error=None;self.count=0;self.clock=None
         self.cancelled_request=None
@@ -211,6 +212,7 @@ class ControlLoop:
                 try:self.follow.observe(scene)
                 except (ValueError,KeyError,TypeError):self.follow.history.rows.clear()
             self.pending=(scene,device);self.offered_mono=time.monotonic()
+            self.scene_ready.set()
             if scene is not None:self.environment_fault=None
             self.metrics.trace('control_scene_offer',scene_binding=None if scene is None else scene.record['input_fingerprint'],
                 measurement_stamp_s=None if scene is None else scene.record['as_of'],offered_mono=self.offered_mono)
@@ -219,6 +221,7 @@ class ControlLoop:
         with self.lock:
             self.environment_epoch+=1;self.environment_fault=fault.reason
             self.pending=(None,None);self.offered_mono=time.monotonic()
+            self.scene_ready.set()
             if self.follow is not None:self.follow.history.rows.clear()
             self.commands.agent_state.invalidate_environment(fault,self.environment_epoch)
 
@@ -344,6 +347,18 @@ class ControlLoop:
             route_progress=None
             association_request=goal_association=follow_association=None
             checked_scene=None
+
+            def check_follow_scene(scene, now, *, newly_paired=False):
+                nonlocal checked_scene
+                if not self.last_follow_pair or scene is None:
+                    return
+                fingerprint = scene.record['input_fingerprint']
+                # An observation already checked against the previous packet
+                # may still need checking against the pair produced by DWA.
+                if newly_paired or fingerprint != checked_scene:
+                    checked_scene = fingerprint
+                    self._renew_supported_follow(scene, now)
+
             with torch.cuda.stream(stream):
                 while not self.done.is_set():
                     while True:
@@ -517,14 +532,13 @@ class ControlLoop:
                     period=self.settings['control_period_s']
                     fresh=self.rows[-1]['stamp_s']!=last_state
                     earliest=mono if last_tick is None else last_tick+period*.8
+                    self.scene_ready.clear()
                     if not (fresh and mono>=earliest) and mono<next_tick:
                         pending_scene=self.pending[0]
-                        if self.last_follow_pair and pending_scene is not None and pending_scene is not self.scene:
-                            if checked_scene!=pending_scene.record['input_fingerprint']:
-                                checked_scene=pending_scene.record['input_fingerprint']
-                                now=self.clock['clock_s']+(mono-self.clock['clock_mono'])*self.clock['clock_rate']
-                                self._renew_supported_follow(pending_scene,now)
-                        self.done.wait(min(.005,next_tick-mono));continue
+                        if self.last_follow_pair and pending_scene is not self.scene:
+                            now=self.clock['clock_s']+(mono-self.clock['clock_mono'])*self.clock['clock_rate']
+                            check_follow_scene(pending_scene, now)
+                        self.scene_ready.wait(min(.005,next_tick-mono));continue
                     dt=period if last_tick is None else min(period,mono-last_tick)
                     last_tick=mono;last_state=self.rows[-1]['stamp_s']
                     # Wait for the next real measurement rather than calculating
@@ -586,12 +600,8 @@ class ControlLoop:
                         elif environment_fault is None:
                             if association_status=='recovered' and handle is not None:
                                 self._recover_follow_support(now)
-                            elif (self.last_follow_pair and self.scene is not None and
-                                  self.scene.record['input_fingerprint']!=checked_scene):
-                                # A map arriving during DWA can miss the between-tick
-                                # check. Verify support before doing another planning pass.
-                                checked_scene=self.scene.record['input_fingerprint']
-                                self._renew_supported_follow(self.scene,now)
+                            else:
+                                check_follow_scene(self.scene, now)
                             self._update_follow(now)
                         elif self.follow_passage is not None:
                             self._fail_follow_passage(environment_fault)
@@ -707,6 +717,12 @@ class ControlLoop:
                             packet=self.controller.step(None,self.scene,list(self.rows),None,now=now,
                                 clock_domain=self.clock_domain,dt=dt,reason='follow_owner_lost_before_handover')
                     self.last_follow_pair=(follow_key,control_request) if paired and not packet['reason'] else None
+                    # A map can arrive during planning or DWA. Check it before
+                    # recording/display work, without changing the packet's goal.
+                    incoming=self.pending[0]
+                    if self.last_follow_pair and incoming is not None and incoming is not self.scene:
+                        check_follow_scene(incoming, now+(time.monotonic()-mono)*self.clock['clock_rate'],
+                                           newly_paired=True)
                     route_evidence=None
                     if route_progress is not None and route_fault is None:
                         diagnostic=packet.get('recorded_goal_diagnostic') or {}
@@ -728,6 +744,8 @@ class ControlLoop:
                             controller_started_mono=control_begin,controller_ended_mono=control_compute_end,
                             controller_wall_ms=1000*(control_compute_end-control_begin),
                             controller_thread_cpu_ms=control_cpu_ms,
+                            request_remaining_ms=None if not control_request or 'valid_until_s' not in control_request else
+                                1000*(control_request['valid_until_s']-now-(time.monotonic()-mono)*self.clock['clock_rate']),
                             reference_epoch=self.reference.epoch,
                             goal_key=None if planning_request is None else [planning_request[k] for k in ('task_id','request_id','goal_revision')],
                             reference_goal_key=None if reference_request is None else [reference_request[k] for k in ('task_id','request_id','goal_revision')],
@@ -1082,8 +1100,10 @@ class ControlLoop:
                 follow.reid_intent!='tracking_3d' or follow.reid_motion_paused or follow.reid_track_lost or
                 follow.reid_track_conflict or follow.reid_camera_state=='conflict' or
                 key[1:]!=(policy.target,policy.tracked_generation) or
-                len(previous['goal'])!=2 or previous['valid_until_s']<=now or
-                dict(previous,valid_until_s=self.request['valid_until_s'])!=self.request):
+                len(previous['goal'])!=2 or previous['valid_until_s']<=now):
+            return
+        if (dict(previous,valid_until_s=self.request['valid_until_s'])!=self.request and
+                not self.reference.retains_follow_goal(previous,self.request,key,now)):
             return
         cfg=follow.planning
         with self.lock:
@@ -1108,6 +1128,10 @@ class ControlLoop:
             renewed=dict(previous,valid_until_s=deadline)
             if self.commands.follow_goal(follow.handle,renewed):
                 self.last_follow_pair=(key,renewed)
+                if self.metrics.trace_path is not None:
+                    self.metrics.trace('follow_renewed',measurement_stamp_s=scene.record['as_of'],
+                        old_remaining_ms=1000*(previous['valid_until_s']-now),
+                        goal_revision=previous['goal_revision'],pending_revision=self.request['goal_revision'])
 
     def _suspend_follow(self, handle, reason):
         self.last_follow_pair=None
@@ -1295,6 +1319,9 @@ class ControlLoop:
                 return
             if action is not None:
                 search_reason=action.get('reason')
+                if self.metrics.trace_path is not None:
+                    self.metrics.trace('follow_hold',reason=search_reason,now=now,
+                        measurement_stamp_s=None if self.scene is None else self.scene.record['as_of'])
                 self._hold_follow_motion(handle)
             status='starting' if pending is not None else 'searching'
             report=dict(status=status,handle=handle,reason=search_reason,last_evidence=self.follow_context()['last'])

@@ -26,6 +26,56 @@ from tests.fixtures.tracking import track, tracked_scene
 
 
 class MotionSafetyTests(unittest.TestCase):
+    def test_parking_unknown_is_limited_to_supported_terminal_padding(self):
+        from navigation.control.vehicle import load_observation_geometry
+        from navigation.planning.footprint import parking_geometry, footprint_status
+        from navigation.planning.mapped_footprint import parking_margin_grid
+        geometry = load_observation_geometry('configs/wheelchair_vehicle.yaml')
+        body = parking_geometry(geometry)
+        goal = np.array([2.,2.,np.pi/2])
+        req = request('mapped',goal=goal.tolist(),goal_behavior='stop',
+                      t3_parking=dict(selection='test',contacts=[]))
+        raw = grid()
+        cells = raw.layers['occupancy']
+        for key in ('ground_support','ground_conflict','current_obstacle_hits','obstacle_expiry_unknown'):
+            raw.layers[key] = np.full(cells.shape,key=='ground_support',bool)
+        def check():
+            view = parking_margin_grid(raw,geometry,body,req,goal,raw)
+            return footprint_status(view,geometry,goal,0.)
+        cells[27,20] = -1
+        self.assertEqual(check(),'free')
+        self.assertEqual(cells[27,20],-1)
+        for key in ('ground_support','ground_conflict','current_obstacle_hits','obstacle_expiry_unknown'):
+            raw.layers[key][27,20] ^= True
+            self.assertEqual(check(),'unknown')
+            raw.layers[key][27,20] ^= True
+        cells[27,20] = 100
+        self.assertEqual(check(),'occupied')
+        cells[27,20] = 0
+        cells[26,20] = -1
+        self.assertEqual(check(),'unknown')
+
+    def test_parking_keeps_body_and_unapproved_obstacles_protected(self):
+        from navigation.control.vehicle import load_observation_geometry
+        from navigation.control.tracking import goal_feedback, load_config as tracking_config
+        self.geometry = load_observation_geometry('configs/wheelchair_vehicle.yaml')
+        self.req = request('mapped',goal=[2.,2.,0.],goal_behavior='stop')
+        cells = np.zeros((60,60),np.int8)
+        cells[20,27] = 100
+        self.assertEqual(self.gate(bundle(cells.copy()),desired=0.,asset=asset())['reason'],'motion_sweep_occupied')
+        self.req['t3_parking'] = dict(selection='sample',contacts=[[2.75,2.05]])
+        for value,reason in [(0,None),(100,'motion_sweep_occupied'),(-1,'motion_sweep_unknown')]:
+            cells[19,27] = value
+            scene = bundle(cells.copy())
+            result = self.gate(scene,desired=0.,asset=asset())
+            self.assertEqual(result.get('reason'),reason,result)
+            arrived = goal_feedback(self.req,scene,self.feedback,tracking_config(),now=10.,
+                clock_domain='synthetic',active=True,geometry=self.geometry,asset=asset())
+            self.assertEqual(arrived['status']=='criteria_met',reason is None,arrived)
+        cells[19,27] = 0
+        self.feedback['pose'][0] += .1
+        self.assertEqual(self.gate(bundle(cells),desired=0.,asset=asset())['reason'],'motion_sweep_occupied')
+
     def setUp(self):
         self.motion=load_motion_config(profile='trial')
         self.motion.update(parameters_assumed=False,collision_backend='cpu',collision_library=None,
@@ -472,6 +522,22 @@ class RampSpeedTests(unittest.TestCase):
         self.assertFalse(front.mask(box,pose,association,row,10.,points)[0])
         for extra in ([0.,-.72,.55],[.18,-.4,-.15]):
             self.assertTrue(front.mask(box,pose,association,row,10.,np.vstack([points,extra,extra]))[0])
+
+        # A covered scooter beyond the end of a rail can have low returns too.
+        from types import SimpleNamespace
+        self.asset.flat_prior = SimpleNamespace(origin=np.zeros(2))
+        self.asset.parking_mask = np.zeros((64,64), bool)
+        self.asset.parking_mask[16,54] = True
+        corner = RampRailFilter(self.asset, .5)
+        parked_box = np.array([[5.45,1.65,.8,.6,1.,1.6,0.,.7]])
+        echoes = np.vstack([rail(5.45, 25), [5.4,1.5,.25], [5.4,1.6,.35]])
+        def retained(sample):
+            return corner.mask(parked_box, np.eye(4), association, row, 10., sample)[0]
+        self.assertFalse(retained(echoes))
+        self.assertTrue(retained(np.vstack([echoes, [5.5,2.05,.8]])))
+        self.assertTrue(retained(np.vstack([echoes, [5.5,1.65,1.4]])))
+        self.asset.parking_mask.fill(False)
+        self.assertTrue(retained(echoes))
 
     def test_contact_limits_both_gears_until_the_entire_footprint_leaves(self):
         for gear, entry, rear_overlap, clear in ((1, 2.45, 3.65, 4.25), (-1, 3.65, 2.45, 1.85)):

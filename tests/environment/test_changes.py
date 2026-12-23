@@ -189,6 +189,25 @@ def _layers(cells, height):
 
 
 class IncrementalEnvironmentTests(unittest.TestCase):
+    def test_regional_replacement_needs_fresh_free_evidence_and_respects_bounds(self):
+        from perception.mapping_localization.update_map import survey_masks
+        policy = dict(bounds_xy=[0, 0, 5, 1], replacement_polygons={
+            'parking': [[1,0],[6,0],[6,1],[1,1]]})
+        _, replace = survey_masks(policy, np.c_[np.arange(6)+.5, np.full(6,.5)])
+        np.testing.assert_array_equal(replace, [False, True, True, True, True, False])
+        config = load_config()
+        parent = _layers([100]*6, [0]*6)
+        survey = _layers([0,0,-1,-1,100,0], [0]*6)
+        survey['observed'][:] = True
+        survey['last_observed'][:] = 20.
+        survey['coverage'][0,2:4] = .5
+        survey['ground_scan_column_observed'] = survey['ground_support'].copy()
+        ground, masks = plan_survey_ground(parent, survey, config)
+        masks.update(replacement_area=replace[None,:], probe_crossed=np.arange(6)[None,:]==2)
+        merge_survey_evidence(parent, survey, ground, masks, config, survey_start=19.,
+                              survey_index=1, protected_occupied=np.ones((1,6),bool))
+        np.testing.assert_array_equal(parent['occupancy'], [[100,0,0,-1,100,100]])
+
 
     def test_merge_retains_times_and_manual_edits_and_only_accepts_supported_changes(self):
         config = load_config()

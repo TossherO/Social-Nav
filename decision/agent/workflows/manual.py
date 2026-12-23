@@ -247,6 +247,7 @@ def run(args):
                                           require_yaw=navigation.request['require_yaw'],
                                           use_local_approach=navigation.request.get('use_local_approach') is True,
                                           map_keepout_circle=navigation.request.get('map_keepout_circle'),
+                                          t3_parking=navigation.request.get('t3_parking'),
                                           route_context=spatial_context(navigation.snapshot()))
                 reference.set(handle['call_id'],request)
             else:reference.set(None,None)

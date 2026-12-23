@@ -46,7 +46,10 @@ class FloorHandoffTests(unittest.TestCase):
              patch.object(floor_handoff,'exchange_request',side_effect=[EOFError('reply lost'),dict(accepted=True)]) as release, \
              patch.object(FloorHandoff,'_source_stopped',side_effect=[False,True]):
             source=Path(folder)/'source';source.mkdir()
-            (source/'command.json').write_text(json.dumps(['--execute','--chassis-port','/dev/source']))
+            args=['--execute','--chassis-port','/dev/source']
+            (source/'command.json').write_text(json.dumps(args))
+            self.assertNotIn('--trace-timing',floor_handoff.source_execution_options(source/'run/commands.sock'))
+            (source/'command.json').write_text(json.dumps(args+['--trace-timing','--canteen-route']))
             launch.return_value.poll.return_value=None
             handoff=FloorHandoff(session=session,transition=transition,target_catalog=catalog,
                 config_path='floor1.yaml',seed=None,output=folder,source_socket=source/'run/commands.sock',
@@ -56,6 +59,8 @@ class FloorHandoffTests(unittest.TestCase):
             self.assertEqual(handoff.tick()['status'],'waiting_manual_pose')
             command=launch.call_args.args[0]
             self.assertIn('--agent-execution',command)
+            self.assertEqual(command.count('--trace-timing'),1)
+            self.assertIn('--canteen-route',command)
             self.assertIn('ROS_MASTER_URI=http://source-master:11312',command)
             self.assertEqual(command[command.index('--chassis-port')+1],'/dev/source')
             self.assertEqual(command[command.index('--handoff-arm-token')+1],handoff.run_dir.name)

@@ -84,6 +84,7 @@ def source_execution_options(socket_path):
             '--execute' not in args or args.count('--chassis-port')!=1):
         raise ValueError('The source execution command is missing its chassis port')
     options=['--execute','--agent-execution']
+    options.extend(flag for flag in ('--canteen-route','--trace-timing') if flag in args)
     for flag in ('--chassis-port','--vehicle-profile','--motion-config','--motion-profile'):
         if flag in args:
             index=args.index(flag)

@@ -16,7 +16,7 @@ from navigation.kinematics import (advance,bound_target,minimum_turning_radius,m
 from navigation.planning.continuity import check_reference,local_goal,context_binding
 from navigation.planning.collision import SweepChecker,CertificationBudget
 from navigation.planning.curvature import motion_valid,reconnect_paths
-from navigation.planning.footprint import footprint_status,swept_check,wrap
+from navigation.planning.footprint import footprint_status,swept_check,wrap,goal_geometry
 from navigation.planning.inputs import scene_status,request_status,validate_grid
 from navigation.planning.map_keepout import local_segments,sweep_hits_segments
 from navigation.planning.mapped_footprint import FootprintView
@@ -647,7 +647,7 @@ class _ControlStep:
     def __init__(self, controller, request, scene, feedback, reference, now, clock_domain, dt, pending):
         self.began = time.perf_counter()
         self.controller = controller
-        self.motion, self.geometry = controller.motion, controller.geometry
+        self.motion, self.geometry = controller.motion, goal_geometry(controller.geometry,request)
         self.settings = controller.settings
         self.planning = controller.planning
         self.goal_settings, self.safety_settings = controller.goal_settings, controller.safety_settings
@@ -1827,20 +1827,20 @@ class _ControlStep:
                 if self.risk_model.tracks:
                     if can_offset and not self.groups:
                         profile.meeting = profile.meeting_candidate(
-                            self.model, self.geometry, self.now, self.yaw_tol,
+                            self.model, self.controller.geometry, self.now, self.yaw_tol,
                             continuing=self.rejoining or abs(self.initial[1]) > self.goal_settings['stopped_angular_rps'],
                         )
                         if profile.meeting is not None and not self.rejoining:
                             side = np.array([-np.sin(self.start[2]), np.cos(self.start[2]), 0.])
                             side_pose = self.start + profile.meeting[0].offset_m * side
-                            if not self.controller._coarse_free_poses(side_pose, self.grid):
+                            if not self.controller._coarse_free_poses(side_pose, self.grid, self.geometry.footprint):
                                 profile.meeting = None
                     if profile.meeting is not None:
                         profile.detour_span = abs(profile.meeting[0].offset_m)
                         active, offset_needed, interaction_pace = True, True, None
                     else:
                         active, offset_needed, interaction_pace = profile.interaction(
-                            self.risk_model, self.groups, self.geometry, self.join_margin, self.now, self.dt
+                            self.risk_model, self.groups, self.controller.geometry, self.join_margin, self.now, self.dt
                         )
                     if interaction_pace is not None:
                         profile.speed = min(self.speed, max(self.minimum_speed, interaction_pace))
@@ -2013,7 +2013,7 @@ class _ControlStep:
             end = self.now + self.settings['prediction_s']
             if end - self.risk_model.origin <= self.risk_model.config['horizon_s']:
                 nearby = self.risk_model.near_path(
-                    self.start[None, :2], self.now, end, self.geometry.radius + reach, include_risk=True
+                    self.start[None, :2], self.now, end, self.controller.geometry.radius + reach, include_risk=True
                 )
                 if nearby.tracks or self.groups:
                     self.short_people = nearby
@@ -2050,7 +2050,7 @@ class _ControlStep:
         near = self.timed.near_steps + 1
         self.exit_poses = courses[:, near - 1]
         self.continuation_clear = np.zeros(len(courses), bool)
-        nearby_clear = self.controller._coarse_free_poses(courses[:, : near], screening_grid).all(axis=1)
+        nearby_clear = self.controller._coarse_free_poses(courses[:, : near], screening_grid, self.geometry.footprint).all(axis=1)
         nearby_candidates = np.flatnonzero(nearby_clear).tolist()
         resolution = self.grid.metadata['resolution']
         footprint = self.geometry.footprint
@@ -2087,7 +2087,7 @@ class _ControlStep:
                 courses[:, :, :2].reshape(-1, 2),
                 self.now,
                 self.now + self.risk_horizon,
-                self.geometry.radius,
+                self.controller.geometry.radius,
                 include_risk=True,
             )
             selection = nearby_candidates if rejected else slice(None)
@@ -2100,7 +2100,7 @@ class _ControlStep:
                 ranking_people,
                 self.model,
                 self.groups,
-                self.geometry,
+                self.controller.geometry,
                 self.now,
                 self.join_margin + self.dynamic.get('projection_margin_m', 0.0),
                 self.previous_pace,
@@ -2130,7 +2130,7 @@ class _ControlStep:
         self.rejects = {}
         clearance = screening_grid.layers.get('clearance')
         courses = poses.transpose(1, 0, 2)
-        clear = self.controller._coarse_free_poses(courses, screening_grid).all(axis=1)
+        clear = self.controller._coarse_free_poses(courses, screening_grid, self.geometry.footprint).all(axis=1)
         nearby_candidates = np.flatnonzero(clear).tolist()
         if nearby_candidates:
             selection = nearby_candidates if len(nearby_candidates) < len(self.choices) else slice(None)
@@ -2172,7 +2172,7 @@ class _ControlStep:
             self.rejects['coarse_obstacle_or_unknown'] = rejected
         if self.short_people is not None and self.results:
             scores = short_social_cost(
-                feasible, times, self.model, self.short_people, self.groups, self.geometry, self.now
+                feasible, times, self.model, self.short_people, self.groups, self.controller.geometry, self.now
             )
             self.baseline = {j: score for score, j, _ in self.results}
             self.results = [(score + cost, j, points) for (score, j, points), cost in zip(self.results, scores)]
@@ -2334,7 +2334,7 @@ class _ControlStep:
         def people_check(points, margin, start_time, **options):
             if not self.budget.check():
                 raise ValueError(self.budget.reason)
-            result = self.model.check(points, self.geometry, margin, start_time=start_time, **options)
+            result = self.model.check(points, self.controller.geometry, margin, start_time=start_time, **options)
             if not self.budget.check():
                 raise ValueError(self.budget.reason)
             return result
@@ -2454,7 +2454,7 @@ class _ControlStep:
                     )
                     retained = self.near_people.check(
                         approach,
-                        self.geometry,
+                        self.controller.geometry,
                         self.planning['safety_margin_m']
                         + err
                         + motion_uncertainty_margin(self.feedback, self.geometry, float(approach[-1, 0])),

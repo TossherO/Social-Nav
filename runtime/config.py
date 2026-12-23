@@ -20,6 +20,7 @@ REGION_OPTIONS = {
 def add_agent_options(parser):
     """The RViz launcher and direct runtime accept the same Agent inputs."""
     group = parser.add_argument_group('Agent, T2 and T3')
+    group.add_argument('--canteen-route', action='store_true', help='Check transient floor offsets on the surveyed canteen route')
     group.add_argument('--agent-observations', action='store_true', help='Publish synchronized Agent observations')
     group.add_argument('--agent-execution', action='store_true', help='Accept Agent goals only with supervised execution and manual arming')
     group.add_argument('--agent-follow-candidates', action='store_true', help='Prepare candidates and continuous T2 follow input')

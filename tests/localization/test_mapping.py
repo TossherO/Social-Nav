@@ -328,6 +328,23 @@ class LocalMapUpdateTests(unittest.TestCase):
 
 class MapUpdateWorkflowTests(unittest.TestCase):
 
+    def test_near_start_uses_same_trimmed_run_for_registration_and_fusion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root/'update'
+            args = workflow.arguments(['--bag', 'survey.bag', '--near', '1', '2', '90', '--trim-end-s', '10'])
+            estimate = dict(pose_rpy_xyz=[0., 0., 1.57, 1., 2., 0.])
+            with patch.object(workflow, 'prepare', return_value=(root/'survey.bag', root/'map', None, None, out)), \
+                    patch.object(workflow, 'refine_start', return_value=estimate), \
+                    patch.object(workflow.subprocess, 'run') as run, contextlib.redirect_stdout(io.StringIO()):
+                workflow.run(args)
+            mapping, registration, fusion = [call.args[0] for call in run.call_args_list]
+            self.assertEqual(mapping[mapping.index('--trim-end-s')+1], '10.0')
+            self.assertEqual(registration[registration.index('--mapping-run')+1], mapping[mapping.index('--out')+1])
+            self.assertEqual(fusion[fusion.index('--localization-run')+1], registration[registration.index('--out')+1])
+            self.assertNotIn('--bag', registration)
+            self.assertIn('--pose', registration)
+
     def test_existing_or_symlink_output_is_not_overwritten(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

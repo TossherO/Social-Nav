@@ -27,6 +27,49 @@ from tests.fixtures.navigation import asset, bundle, scene_at
 
 
 class SeatingUpdateTests(unittest.TestCase):
+    def test_parking_keeps_pose_and_only_approves_the_checked_front_cells_once(self):
+        from navigation.control.vehicle import load_observation_geometry
+        from runtime.command import validate
+        worker = self.worker
+        worker.geometry = load_observation_geometry('configs/wheelchair_vehicle.yaml')
+        cells = np.zeros((60,60),np.int8)
+        cells[20,37] = 100
+        worker.asset = asset(cells.copy())
+        scene = bundle(cells)
+        worker.latest_geometry = (scene,(10.,100.))
+        worker._current = Mock(return_value=(scene,10.))
+        worker._same_stop = Mock(return_value=True)
+        pose = [3.,2.,0.]
+        proposal = ('park',pose,None,worker._binding(scene),9.,10.)
+        observation = worker._check('sample',0,('observe',*proposal[1:]))
+        self.assertEqual(observation['reason'],'seating_local_footprint_occupied')
+        worker.proposal = proposal
+        identity = dict(selection_id='sample',task_binding='task',request_binding='input')
+        worker.result = dict(identity,status='selected')
+        selected = worker.recheck(identity)
+        self.assertEqual(selected['path_status'],'path_found')
+        self.assertEqual(selected['pose'],pose)
+        self.assertTrue(footprint_approved(None,{},selected,selected['parking_footprint_check']))
+        self.assertEqual(selected['t3_parking']['contacts'],[[3.75,2.05]])
+        request = dict(goal=pose,t3_parking=selected['t3_parking'],map_snapshot_id='static-a')
+        with self.assertRaisesRegex(ValueError,'rechecked Agent'):
+            validate('goal',request)
+        worker.consume_parking(request)
+        with self.assertRaisesRegex(ValueError,'not_current'):
+            worker.consume_parking(request)
+        worker.recheck(identity)
+        self.clock.return_value += .521
+        with self.assertRaisesRegex(ValueError,'seating_parking_geometry_expired'):
+            worker.consume_parking(request)
+        with self.assertRaisesRegex(ValueError,'not_current'):
+            worker.consume_parking(request)
+        cells[20,30] = 100
+        current = bundle(cells.copy())
+        worker._current.return_value = current,10.
+        self.assertEqual(worker.recheck(identity)['reason'],'seating_local_footprint_occupied')
+        with self.assertRaisesRegex(ValueError,'not_current'):
+            worker.consume_parking(request)
+
     def setUp(self):
         self.geometry = VehicleGeometry([[-.15,-.15],[.2,-.15],[.2,.15],[-.15,.15]],
                                         np.eye(4), source='synthetic', assumed=False)
@@ -403,18 +446,35 @@ class SeatingUpdateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'seating_view_current_path_occupied'):
             self.worker._audit_view(scene, route, grid, np.eye(3))
 
-    def test_manual_round_static_override_requires_local_free_and_bound_result(self):
-        session = SimpleNamespace(navigation=SimpleNamespace(scope='manual'))
-        pending = {'manual_observation': {}}
-        result = {'conditional_prior_cleared': True}
+    def test_unmarked_parking_requires_rechecked_fused_free_footprint(self):
+        from tests.fixtures.navigation import mapped_scan, surveyed_asset
+        from perception.environment.layers import load_config as environment_config
+        from perception.environment.scene import assemble_scene
+        cells = np.zeros((60,60), np.int8)
+        cells[20,30] = 100
+        self.worker.asset = surveyed_asset(cells)
+        self.worker.asset.parking_mask = cells == 100
+        self.worker.asset.parking_binding = 'movable-chairs'
+        config = environment_config()
+        heights = np.linspace(config['min_obstacle_height_m'],config['max_height_m'],
+                              2*config['ray_height_layers']+1)[1::2] - .85
+        raw = mapped_scan(self.worker.asset, points=[[3.04,2.05,-.85],[3.06,2.05,-.85]] +
+                          [[4.,2.05,z] for z in heights],
+                          ray_origins=[[2.,2.05,0.]]*2 + [[2.,2.05,z] for z in heights])
+        scene = assemble_scene(raw, clock_domain='synthetic', settings=config['scene'])
+        proposal = ('park', [3.,2.,0.], None, self.worker._binding(scene), 9., 10.)
+        with patch.object(self.worker, '_current', return_value=(scene,10.)):
+            result = self.worker._check('unmarked',0,proposal)
+        self.assertTrue(result.get('conditional_prior_cleared'),result)
         checked = dict(status='available', static_footprint={'status':'occupied'}, local_footprint={'status':'free'})
-        self.assertTrue(footprint_approved(session,pending,result,checked))
-        self.assertFalse(footprint_approved(session,pending,{},checked))
-        session.navigation.scope = 'live'
-        self.assertFalse(footprint_approved(session,pending,result,checked))
-        session.navigation.scope = 'manual'
-        checked['local_footprint']['status'] = 'unknown'
-        self.assertFalse(footprint_approved(session,pending,result,checked))
+        for scope in ('manual','live'):
+            session = SimpleNamespace(navigation=SimpleNamespace(scope=scope))
+            pending = {'manual_observation': {}}
+            self.assertTrue(footprint_approved(session,pending,result,checked))
+            self.assertFalse(footprint_approved(session,pending,{},checked))
+            for status in ('unknown','occupied','not_covered'):
+                conflict = dict(checked,local_footprint=dict(status=status))
+                self.assertFalse(footprint_approved(session,pending,result,conflict))
 
     def test_manual_retarget_updates_preview_and_clears_arrival_evidence(self):
         from decision.agent.adapters.manual import ManualNavigation
@@ -543,6 +603,34 @@ class SeatingTests(unittest.TestCase):
         poll_navigation(self.session)
         self.assertEqual(self.session.seating_pending['manual_observation']['after_s'], 11.)
         self.assertEqual(self.session.seating_pending['observation_binding'], 'after_cancel_stop')
+
+    def test_parking_dispatch_refreshes_only_explicit_expiry_without_rendering(self):
+        for second in ('accepted','refused','uncertain'):
+            with self.subTest(second=second):
+                self.reset_selection()
+                self.selection.pop('handle')
+                self.session.seating_pending=dict(self.selection,operator_mode='manual')
+                self.session.observation_stop.return_value=True
+                proposal=dict(status='selected',selection_id='selection',task_binding='task',
+                              source_observation_binding='first',request_binding='bound',sequence=1,
+                              source_stamp_s=9.,pose=[4.,4.,0.],geometry_stamp_s=10.,**self.context)
+                self.nav.value['seating']=proposal
+                checked=dict(proposal,accepted=True,path_status='path_found',conditional_prior_cleared=True,
+                    t3_parking=dict(selection='selection',contacts=[]),
+                    parking_footprint_check=dict(status='available',static_footprint=dict(status='occupied'),
+                                                 local_footprint=dict(status='free')))
+                self.nav.client.exchange.side_effect=lambda kind,_: checked if kind=='agent_seating_recheck' else {}
+                expired=dict(status='refused',reason='seating_parking_geometry_expired')
+                self.skill.start.side_effect=[expired,dict(expired,status=second,handle=dict(call_id='park'))]
+                poll_selection(self.session)
+                self.assertEqual(self.session.state['status'],'waiting_seating')
+                self.feedback['stamp_s']=checked['geometry_stamp_s']=10.6
+                poll_selection(self.session)
+                self.assertEqual(self.skill.start.call_count,2)
+                self.assertIsNone(self.session.seating_pending)
+                self.session.prepare_current_images.assert_not_called()
+                if second!='refused':
+                    self.assertEqual(self.goal['selected']['seating']['geometry_stamp_s'],10.6)
 
     def test_manual_final_footprint_conflict_keeps_selection_open(self):
         self.reset_selection()

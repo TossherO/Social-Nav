@@ -139,6 +139,50 @@ def _refine_weak_ground(layers, ground, masks, config):
                 ground_refinement_blocked_seam=seam)
 
 
+def _crossed_obstacles(item, origin, layers, targets, config):
+    """Check repeated visible ray crossings at the old obstacle's low probe."""
+    from .flat_map import _ray_columns, PARKING_PROBE_OFFSET_M
+    from .fusion import _scan_geometry
+    from .scans import read_scans
+
+    floor = layers['ground_z']
+    low, high = layers['obstacle_min_z'], layers['obstacle_max_z']
+    rows = np.where(targets & (low >= config['min_obstacle_height_m']) &
+                    (high <= config['max_height_m']) & (low <= high))
+    result = np.zeros_like(targets)
+    if not len(rows[0]):
+        return result
+    probe = floor[rows]+low[rows]+np.minimum(PARKING_PROBE_OFFSET_M, (high[rows]-low[rows])/2)
+    index = np.full(floor.shape,-1,np.int32)
+    index[rows] = np.arange(len(probe))
+    flags = np.where(index >= 0, 4, 0).astype(np.uint8)
+    offsets = np.zeros(floor.size+1,np.int32)
+    last = np.full(len(probe),-np.inf)
+    votes = np.zeros(len(probe),np.int32)
+    margin = config['static']['ray_end_margin_m']
+    for record, data in read_scans(item['path']):
+        scan = _scan_geometry(record,data,item['timeline'])
+        if scan is None or not record['rays_used']:
+            continue
+        stamp, _, _, _, points, origins = scan
+        if origins is None:
+            continue
+        delta = points-origins
+        length = np.linalg.norm(delta,axis=1)
+        # Stay off the return surface and within the validated observation range.
+        reach = np.minimum(length,config['max_range_m'])-margin
+        selected = np.flatnonzero(reach>0)
+        ends = origins + delta*(reach/np.maximum(length,1.e-6))[:,None]
+        _, _, crossed = _ray_columns(ends, origins, selected, floor, origin, config['resolution'],
+            config['min_obstacle_height_m'], config['max_height_m'], 1, offsets, np.empty((0,2)),
+            index, probe, flags)
+        accepted = crossed & (stamp-last >= config['dynamic']['static_observation_interval_s'])
+        votes[accepted] += 1
+        last[accepted] = stamp
+    result[rows] = votes >= config['static']['free_min_observations']
+    return result
+
+
 def merge_survey_evidence(layers, survey, ground, masks, config, *, survey_start, survey_index,
                           protected_occupied=None):
     """Merge classified changes while carrying the original evidence everywhere else."""
@@ -155,9 +199,18 @@ def merge_survey_evidence(layers, survey, ground, masks, config, *, survey_start
     # and a new fully observed free column. Candidate endpoint guards may veto.
     protected = np.zeros(old_cells.shape, bool) if protected_occupied is None else protected_occupied
     clear = free & (old_cells == 100) & masks['ground_compatible'] & ~protected
-    changed = (hit & (old_cells != 100)) | (free & ((old_cells == -1) | assumed)) | clear
+    replace = masks.get('replacement_area', np.zeros_like(manual))
+    # Only the new survey can confirm a movable object. Do not let historical
+    # endpoints veto a clear column, or infer free space from absence alone.
+    movable = replace & valid & (old_cells == 100)
+    direct = masks['ground_compatible'] & ground['ground_scan_column_observed']
+    lower_free = masks.get('probe_crossed', np.zeros_like(manual)) & direct
+    partial = movable & (new_cells == -1) & lower_free
+    clear |= movable & ((free & masks['ground_compatible']) | partial)
+    changed = (hit & ((old_cells != 100) | replace)) | (free & ((old_cells == -1) | assumed)) | clear
     for name in _MEASUREMENT_LAYERS:
         layers[name][changed] = survey[name][changed]
+    layers['occupancy'][partial] = 0
     if 'assumed_free' in layers:
         layers['assumed_free'][changed] = False
     if 'survey_index' in layers:
@@ -181,18 +234,20 @@ def merge_survey_evidence(layers, survey, ground, masks, config, *, survey_start
     # Carried-forward manual edits always remain available for explicit review.
     height_disputed = (masks['ground_height_conflict'] & ground['ground_scan_column_observed'] &
                        (old_cells == 0) & ~manual & (~np.isfinite(last) | (last < survey_start)))
+    uncertain = movable & ~hit & ~clear & (survey['coverage'] > 0)
     for name, absent in (('occupancy', -1), ('observed', False), ('last_observed', np.nan), ('coverage', 0.),
                          ('obstacle_min_z', np.nan), ('obstacle_max_z', np.nan), ('endpoint_count', 0)):
-        layers[name][height_disputed] = absent
+        layers[name][height_disputed | uncertain] = absent
     if 'assumed_free' in layers:
         layers['assumed_free'][height_disputed] = False
     if 'survey_index' in layers:
-        layers['survey_index'][height_disputed] = -1
+        layers['survey_index'][height_disputed | uncertain] = -1
     manual_disputed = (manual & ((survey['observed'] & np.isin(new_cells, (0, 100)) &
                                    (new_cells != old_cells)) | masks['ground_height_conflict']))
     refinements = _refine_weak_ground(layers, ground, masks, config)
     masks = dict(masks, **refinements, ground_added=added, survey_selected=changed, height_disputed_free=height_disputed,
-                 manual_review=manual_disputed, retained_occupied_against_free=free & (old_cells == 100) & ~clear)
+                 manual_review=manual_disputed, probe_cleared=partial, withdrawn_occupied=uncertain,
+                 retained_occupied_against_free=free & (old_cells == 100) & ~clear & ~uncertain)
     counts = {name: int(mask.sum()) for name, mask in masks.items()}
     counts.update(classified_cells=int((valid & np.isin(new_cells, (0, 100))).sum()),
                   newly_free=int((changed & (old_cells == -1) & (new_cells == 0)).sum()),
@@ -281,7 +336,7 @@ def _candidate_lineage(candidate_map, old_map, item):
     guard_m = lineage['evidence']['deletion_hit_guard_m']
     if not np.isfinite(guard_m) or guard_m < 0:
         raise ValueError('Candidate localization map has an invalid obstacle deletion guard')
-    return manifest['frame'], lineage_digest, guard_m
+    return manifest['frame'], lineage_digest, guard_m, lineage.get('survey_policy')
 
 
 def export_incremental_environment(old_static, old_map, candidate_map, evidence_run, reference_run, output, *,
@@ -313,7 +368,7 @@ def export_incremental_environment(old_static, old_map, candidate_map, evidence_
     frame = parent.metadata['frame_id']
     old_digest, candidate_digest = map_fingerprint(old_map), map_fingerprint(candidate_map)
     item = _registered_source(evidence_run, reference_run, old_digest, frame, config)
-    candidate_frame, lineage_digest, guard_m = _candidate_lineage(candidate_map, old_map, item)
+    candidate_frame, lineage_digest, guard_m, policy = _candidate_lineage(candidate_map, old_map, item)
     if candidate_frame != frame:
         raise ValueError('Candidate localization map is not expressed in the old map frame')
     first, end = item['source']['observation_interval_s']
@@ -342,6 +397,18 @@ def export_incremental_environment(old_static, old_map, candidate_map, evidence_
                      shape=list(local['occupancy'].shape))
     seed = GridSnapshot(seed_meta, {name: local[name] for name in ('ground_z','ground_support')})
     survey, ground, masks, diagnostics = measure_registered_survey(seed, local, item, config, progress=progress)
+    if policy:
+        from perception.mapping_localization.update_map import survey_masks
+        yy,xx = np.indices(local['occupancy'].shape)
+        xy = survey_origin + (np.c_[xx.ravel(),yy.ravel()]+.5)*resolution
+        inside, replace = (v.reshape(xx.shape) for v in survey_masks(policy,xy))
+        for key in ('ground_added','ground_compatible','ground_height_conflict'):
+            masks[key] &= inside
+        ground['ground_support'] = ground['ground_support'] & inside
+        masks['update_area'], masks['replacement_area'] = inside, replace
+        check = (replace & (local['occupancy']==100) & (survey.layers['occupancy']==-1) &
+                 masks['ground_compatible'] & ground['ground_scan_column_observed'])
+        masks['probe_crossed'] = _crossed_obstacles(item,survey_origin,local,check,config)
     endpoints = endpoint_layers(points, ground['ground_z'], survey_origin, config)
     nearby_hit = (endpoints['occupancy'] == 100) | (survey.layers['occupancy'] == 100)
     protected = distance_to_zero(~nearby_hit)*resolution <= guard_m+1e-6 if nearby_hit.any() else nearby_hit
@@ -407,7 +474,7 @@ def export_incremental_environment(old_static, old_map, candidate_map, evidence_
                   parent_offset_yx=[int(axis.start) for axis in parent_region],
                   survey_offset_yx=lower[::-1].tolist(), survey_shape=list(local['occupancy'].shape),
                   survey_origin_xy=survey_origin.tolist()),
-        policy=dict(acquisition_interval_s=[first, end], prior_acquisition_end_s=previous_end,
+        policy=dict(acquisition_interval_s=[first, end], prior_acquisition_end_s=previous_end, survey_policy=policy,
                     grid_extent='union_of_parent_grid_and_candidate_localization_endpoints',
                     ground_conflict_m=config['ground_tracking']['height_tolerance_m'], hit_guard_m=guard_m,
                     max_weak_ground_refinement_m=config['ground_tolerance_m'],

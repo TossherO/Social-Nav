@@ -85,6 +85,10 @@ def load_static_map(directory, catalog_path=None, *, ramp_regions=None, parking_
         polygons[key] = tuple(selected)
     asset.ramp_polygons = polygons['ramp_regions']
     asset.ground_adjustment_polygons = polygons['ground_adjustment_regions']
+    # Raster labels are one-based, in catalog registration order.
+    surfaces = registered['ground_adjustment_regions'] or ()
+    if asset.manifest['snapshot_id'] == NORTH_DOOR_MAP_SNAPSHOT_ID and 'platform' in surfaces:
+        asset.platform_label = surfaces.index('platform') + 1
     asset.parking_polygons = polygons['parking_regions']
     asset.no_long_obstacle_polygons = polygons['no_long_obstacle_regions']
     return asset

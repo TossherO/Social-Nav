@@ -7,13 +7,15 @@ NORTH_DOOR_ID = 'p-02-2'
 RIDGE_ID = 'a-06'
 RAMP_ID = 'a-03'
 PASSAGE_IDS = (NORTH_DOOR_ID, RIDGE_ID)
-NORTH_DOOR_MAP_SNAPSHOT_ID = 'manual_static:0f0d22a9a599a731cadc233612fbb648b2e2b2301c5ec5d9232e57189366e030'
-NORTH_DOOR_LOCALIZATION_MAP_ID = 'roll:2e8d086411f6b4fde54bce4a9a4af77ce51b1addd4f7eb268ff65d2bb8d4dc74'
+NORTH_DOOR_LOCALIZATION_MAP_ID = 'roll:3f715bcc813891fb539dea605804a246c436b970a8beab625a9775b9e4079bc1'
+NORTH_DOOR_MAP_SNAPSHOT_ID = 'roll:3f715bcc813891fb539dea605804a246c436b970a8beab625a9775b9e4079bc1:incremental:a6af1c8778dcf1e7717d'
 # The mapped traversals go outside toward +Y. The line reaches into both
 # sides of the doorway, so its length does not represent the free width.
 NORTH_DOOR_SEGMENT = ((6.856744352388038, 16.374496169825928), (9.856744352388038, 16.374496169825928))
 FOLLOW_WAIT_CLEARANCE_M = .50
 FOLLOW_EXIT_CLEARANCE_M = .20
+NORTH_DOOR_TAKEOVER_DEPTH_M = 6.
+NORTH_DOOR_TAKEOVER_HALF_WIDTH_M = 3.5
 
 
 @dataclass(frozen=True)
@@ -125,14 +127,16 @@ def passage_waiting_area(site, origin_pose, exit_side=None):
     return dict(status='available', target_id=site.target_id, current_side=side, suggested_xy=suggested)
 
 
-def passage_waiting_pose(site, area, pose, geometry, *, minimum_clearance_m=.50):
+def passage_waiting_pose(site, area, pose, geometry, *, minimum_clearance_m=.50, takeover=False):
     if (area.get('status') != 'available' or not _pose_valid(pose, 2) or
             geometry is None or geometry.assumed):
         return False
     along, signed_distance = site.coordinates(pose)
     sign = 1. if area['current_side'] == site.exit_sides[1] else -1.
     distance = sign * signed_distance - site.edge_distance(sign)
-    if abs(along) > 2.5 or distance > 4.:
+    early = takeover and site.target_id == NORTH_DOOR_ID and area['current_side'] == 'inside'
+    width, depth = (NORTH_DOOR_TAKEOVER_HALF_WIDTH_M, NORTH_DOOR_TAKEOVER_DEPTH_M) if early else (2.5, 4.)
+    if abs(along) > width or distance > depth:
         return False
     if len(pose) != 2 and not _pose_valid(pose, 3):
         return False
@@ -169,7 +173,7 @@ def refine_waiting_suggestion(site, area, grid, geometry, margin):
             return
 
 
-def passage_exit_reached(site, entry_xy, current_pose, geometry, *, exit_side=None):
+def passage_exit_reached(site, entry_xy, current_pose, geometry, *, exit_side=None, crossed_segment=False):
     if (not _pose_valid(entry_xy, 2) or not _pose_valid(current_pose, 3) or
             geometry is None or geometry.assumed):
         return False
@@ -177,9 +181,13 @@ def passage_exit_reached(site, entry_xy, current_pose, geometry, *, exit_side=No
     along, distance = site.coordinates(current_pose)
     side = site.side(distance)
     sign = 1. if distance > 0 else -1.
-    if (max(abs(entry_along), abs(along)) > 3. or
-            not site.edge_distance(-sign) + .20 <= abs(entry_distance) <= site.edge_distance(-sign) + 5. or
-            abs(distance) > site.edge_distance(sign) + 5. or
+    # The exit proximity bound guards endpoint-only inference. A measured
+    # crossing also permits stopping farther along the same exit corridor.
+    indoor = site.target_id == NORTH_DOOR_ID and site.side(entry_distance) == 'inside'
+    width, depth = (NORTH_DOOR_TAKEOVER_HALF_WIDTH_M, NORTH_DOOR_TAKEOVER_DEPTH_M) if indoor else (3., 5.)
+    if (abs(entry_along) > width or abs(along) > 3. or
+            not site.edge_distance(-sign) + .20 <= abs(entry_distance) <= site.edge_distance(-sign) + depth or
+            (not crossed_segment and abs(distance) > site.edge_distance(sign) + 5.) or
             side == site.side(entry_distance) or exit_side not in (None, side)):
         return False
     return bool(_body_clearance(site, current_pose[:3], geometry, sign) >= .20)

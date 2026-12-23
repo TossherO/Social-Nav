@@ -281,6 +281,15 @@ def goal_request(value, *, allow_local_approach=False):
         raise ValueError('Online goals require mapped/local mode and base_link reference')
     point=np.asarray(value.get('goal'),float)
     if point.shape not in ((2,),(3,)) or not np.isfinite(point).all():raise ValueError('Invalid goal')
+    if 't3_parking' in value:
+        proof = value['t3_parking']
+        if (value['mode'] != 'mapped' or point.shape != (3,) or value.get('goal_behavior') != 'stop'
+                or value.get('completion_policy','goal') != 'goal' or 'route_waypoints' in value
+                or not isinstance(proof,dict) or set(proof) != {'selection','contacts'}
+                or not isinstance(proof['selection'],str) or not proof['selection']
+                or not isinstance(proof['contacts'],list) or len(proof['contacts']) > 128
+                or any(np.shape(xy) != (2,) or not np.isfinite(xy).all() for xy in proof['contacts'])):
+            raise ValueError('Invalid T3 parking proof')
     if _invalid_search(value):raise ValueError('Invalid manual follow search')
     if _invalid_follow_face(value):raise ValueError('Invalid follow face distance')
     if value['mode']=='mapped' and not value.get('map_snapshot_id'):raise ValueError('Missing map_snapshot_id')

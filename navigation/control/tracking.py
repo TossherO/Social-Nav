@@ -62,8 +62,8 @@ def goal_feedback(request,scene,feedback,settings,*,now,clock_domain,active,geom
         try:
             scene.verify()
             if geometry is not None:
-                from navigation.planning.footprint import footprint_status
-                from navigation.planning.mapped_footprint import FootprintView
+                from navigation.planning.footprint import footprint_status, goal_geometry
+                from navigation.planning.mapped_footprint import FootprintView, parking_margin_grid
                 from perception.environment.footprint_evidence import prepare_footprint_evidence
                 from perception.environment.navigation import navigation_geometry
                 from perception.environment.person_objects import observed_objects
@@ -73,8 +73,13 @@ def goal_feedback(request,scene,feedback,settings,*,now,clock_domain,active,geom
                 grid = navigation_geometry(scene,now=now,asset=asset,check_asset=True)
                 evidence = prepare_footprint_evidence(scene,asset)
                 contact = FootprintView(grid,scene.geometry,evidence,observed_objects(scene.geometry) if evidence else ())
-                if footprint_status(grid,geometry,pose,planning['safety_margin_m'],polygon_check=contact.check)!='free':
+                body = goal_geometry(geometry,request)
+                if footprint_status(grid,body,pose,planning['safety_margin_m'],polygon_check=contact.check)!='free':
                     return result
+                if body is not geometry:
+                    padding = parking_margin_grid(grid,geometry,body,request,goal,scene.geometry)
+                    if footprint_status(padding,geometry,pose,planning['safety_margin_m'])!='free':
+                        return result
                 keepout = local_segments(request,scene,asset,geometry,planning,now=now)
                 if sweep_hits_segments(keepout,geometry,pose[None],planning['safety_margin_m']):
                     return result

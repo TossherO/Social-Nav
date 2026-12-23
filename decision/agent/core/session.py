@@ -538,13 +538,34 @@ class AgentSession:
                 self.monitor.note_review(goal_id,'satisfied',evidence.strip(),source_stamp_s=facts['rgb']['source_stamp_s'])
             return outcome
         semantic = dict(source='agent_decision',evidence=evidence.strip(),rgb=facts.get('rgb'),map_view=facts.get('map_view'))
-        self.monitor.note_review(goal_id,'satisfied',evidence.strip(),source_stamp_s=facts['measurement_stamp_s'])
+        return self._commit_arrival(goal_id, proof, facts, semantic)
+
+    def _commit_arrival(self, goal_id, proof, facts, semantic):
+        self.monitor.note_review(goal_id,'satisfied',semantic['evidence'],source_stamp_s=facts['measurement_stamp_s'])
         checks=dict(facts.get('checks',{}))
         checks.update({k:copy.deepcopy(facts[k]) for k in ('measured_pose','measurement_stamp_s','distance_to_selected_m',
                       'yaw_error_rad','table_selection','destination_association','completion_region',
                       'seating_stop_since_s') if k in facts})
         self._complete_stage(goal_id,proof,checks,semantic)
-        return self._close_after_decision(goal_id,evidence.strip())
+        return self._close_after_decision(goal_id,semantic['evidence'])
+
+    def _finish_operator_parking(self, stage, feedback):
+        """A hand-drawn parking pose supplies the table choice, never the arrival proof."""
+        selection = (stage.get('selected') or {}).get('seating') or {}
+        if (selection.get('pose_source') != 'operator' or selection.get('status') != 'selected'
+                or self.seating_pending is not None or self.seating_active is not None):
+            return False
+        facts, proof = stage_evidence(self, stage, state=feedback)
+        # All navigation, orientation, stop and task checks still apply.
+        if not proof or any(reason != 'current_rgb' for reason in facts['missing']):
+            return False
+        goal_id = stage['requirement']['goal_id']
+        semantic = dict(source='operator_parking_pose', evidence='已到达人工指定的停靠位姿并停稳')
+        self.state.update(status='ready',reason=None)
+        self._commit_arrival(goal_id,proof,facts,semantic)
+        self.conversation.notice('operator_parking_completed',goal_id=goal_id,evidence=semantic['evidence'])
+        self._save('operator_parking_completed',dict(goal_id=goal_id,handle=proof['handle']))
+        return True
 
     def _offer_identity(self, goal, proof, facts):
         offer = dict(binding=goal['binding'],selected=(goal.get('selected') or {}).get('handle'),
@@ -1628,11 +1649,43 @@ class AgentSession:
             self.state['status'] = target
         self._save('task_stop_requested')
 
+    def can_enter_t3(self):
+        s = self.state
+        if (self.navigation.scope != 'live' or self.t3_selection != 'manual'
+                or not (getattr(self.navigation,'value',{}).get('local_skills') or {}).get('seating')
+                or s['status'] not in ('ready','waiting_navigation','waiting_monitor','waiting_observation',
+                                       'needs_clarification','paused')
+                or any(s.get(k) for k in ('assisted_passage','elevator_active','waiting_floor_arm','pending_continue'))
+                or (s.get('recovery') or {}).get('enter_t3')):
+            return False
+        goals = self.task_goals.goals
+        current = next_unfinished_goal(goals)
+        if current is None or current.get('assisted_passage_for') or current.get('elevator_departure_for'):
+            return False
+        i = goals.index(current)
+        req = current['requirement']
+        if (i+1 >= len(goals) or req.get('stage_type','navigation') not in ('navigation','follow')
+                or req.get('wait_after') or req.get('follow_passage') and not current.get('follow_passage_proof')):
+            return False
+        following = goals[i+1]
+        floor = self.catalog.value.get('floor_id')
+        return (following['status']=='pending' and following['requirement'].get('stage_type')=='seating'
+                and all(g['requirement'].get('floor_id',floor)==floor for g in (current,following)))
+
     def event(self, name, text=None):
         s = self.state
         previous_revision = s['revision']
         if s['status'] in TERMINAL:
             raise ValueError('Task already terminal')
+        if name == 'enter_t3':
+            if not self.can_enter_t3():
+                raise ValueError('仅在纯人工选点、下一项为同层 T3 且无待交接事项时可用')
+            if not s.get('recovery') and not recovery.pause(self, 'pause', self.navigation.snapshot()):
+                raise ValueError('无法暂停当前任务')
+            goal = next_unfinished_goal(self.task_goals.goals)
+            s['recovery'].update(auto=False, enter_t3=goal['requirement']['goal_id'])
+            self._save('operator_t3_requested')
+            return
         if s.get('recovery'):
             if name == 'resume' and s['status']=='paused':
                 recovery.poll(self, explicit=True)
@@ -1752,7 +1805,7 @@ class AgentSession:
         goal_id=s.pop('pending_skip_goal')
         goal=self.task_goals.current(goal_id)
         selected=(goal.get('selected') or {}).get('handle')
-        if selected is not None and getattr(self.navigation,'handle',None)==selected:
+        if self.navigation.scope=='manual' and selected is not None and getattr(self.navigation,'handle',None)==selected:
             self.navigation.release_target(selected)
         self.task_goals.skip(goal_id)
         self._reset_stage_context(goal)
@@ -1760,7 +1813,11 @@ class AgentSession:
         self.conversation.notice('subtask_skipped',goal_id=goal_id,operator='user',completed=False)
         s.update(status='partial' if self.task_goals.resolved() else 'ready',
                  reason='operator_skipped_subtask' if self.task_goals.resolved() else None,waiting_binding=None,stop_target=None)
-        if s['status']=='ready':self._enter_current_stage()
+        if s['status']=='ready':
+            self._enter_current_stage()
+            if self.navigation.scope=='live':
+                next_unfinished_goal(self.task_goals.goals)['operator_handoff']=uuid.uuid4().hex
+                s.update(status='waiting_seating',reason='operator_t3_waiting_for_frame')
         self._save('subtask_skipped',dict(goal_id=goal_id,source='operator',completed=False))
 
     def _drain_manual_arrival_events(self):
@@ -1949,6 +2006,10 @@ class AgentSession:
                 return s
             # Seating can accept or cancel a goal while polling.
             feedback = self.navigation.snapshot()
+        if s['status']=='waiting_seating' and s.get('reason')=='operator_t3_waiting_for_frame':
+            from .seating import start_operator_selection
+            start_operator_selection(self,stage,feedback)
+            return s
         if self.seating_pending is not None:
             if s['status']=='waiting_seating' and self.skill.record['connected'] and not self.skill.record['context_lost']:
                 from .seating import poll_selection
@@ -1991,6 +2052,11 @@ class AgentSession:
                 self._archive_route_attempt(stage,selected,feedback,blockage)
         if r['stage_type']=='follow' and r['status']=='failed' and r['goal_id'] is not None:
             self._remember_follow_loss(r['goal_id'])
+        if (stage and stage['requirement'].get('stage_type') == 'seating'
+                and s['status'] in ('ready','waiting_navigation','waiting_monitor','waiting_observation')
+                and r['connected'] and not r['context_lost'] and r['status'] in ('held','succeeded')
+                and self._finish_operator_parking(stage,feedback)):
+            return s
         if s['status'] in ('ready','waiting_navigation','waiting_monitor') and not r['context_lost'] and r['connected']:
             stage = next_unfinished_goal(self.task_goals.goals)
             proof = r['completed'][-1] if r['completed'] else {}

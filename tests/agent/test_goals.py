@@ -197,9 +197,26 @@ class IndoorGoalTests(AgentCase):
         session.tick()
         self.assertEqual(session.state['assisted_passage']['phase'],'waiting')
 
+    def test_north_door_early_takeover_is_not_an_automatic_stop(self):
+        from decision.agent.passage_site import passage_sites, passage_waiting_area, passage_waiting_pose, passage_exit_reached
+        site = passage_sites(stitched_catalog(self.catalog))[NORTH_DOOR_ID]
+        body = VehicleGeometry([[-.28,-.33],[.82,-.33],[.82,.33],[-.28,.33]], np.eye(4),
+                               source='unit_fixture', assumed=False)
+        for along, distance in [(2.79, 4.97), (2.33, 5.09), (-3.4, 5.9)]:
+            pose = [*site.map_point(along, -distance), 1.57]
+            area = passage_waiting_area(site, pose, 'outside')
+            self.assertFalse(passage_waiting_pose(site, area, pose, body))
+            self.assertTrue(passage_waiting_pose(site, area, pose, body, takeover=True))
+            self.assertFalse(passage_exit_reached(site, pose, pose, body, exit_side='outside'))
+            self.assertFalse(passage_exit_reached(site, pose, [8., 16.5, 1.57], body, exit_side='outside'))
+            self.assertTrue(passage_exit_reached(site, pose, [8., 18., 1.57], body, exit_side='outside'))
+        for along, normal in [(0., -6.1), (3.6, -5.), (0., 5.)]:
+            pose = [*site.map_point(along, normal), 1.57]
+            self.assertFalse(passage_waiting_pose(site, passage_waiting_area(site, pose), pose, body, takeover=True))
+
     def test_joystick_ends_door_follow_only_after_crossing(self):
         nav,session,old,_=self.start_stitched_follow(door=True)
-        nav.state.update(origin_pose=[8.,14.,1.57],origin_stamp_s=10.,stopped=False,
+        nav.state.update(origin_pose=[10.69,11.28,1.57],origin_stamp_s=10.,stopped=False,
                          follow_status=dict(status='running',handle=old,target_identity=[1,2]))
         session.tick()
         nav.state.update(chassis_state='disarmed',chassis_reason='operator_disarmed',goal_idle=True,
@@ -217,6 +234,97 @@ class IndoorGoalTests(AgentCase):
         self.assertEqual([g['status'] for g in session.task_goals.goals],['completed']*3+['pending'])
         self.assertIsNone(session.follow_reference)
         self.assertEqual(session.state['status'],'ready')
+
+    def test_interrupted_door_follow_reconciles_only_after_measured_crossing(self):
+        nav,session,old,_=self.start_stitched_follow(door=True)
+        nav.state['map_binding']['map_id']=NORTH_DOOR_LOCALIZATION_MAP_ID
+        session.skill.context['map_binding']['map_id']=NORTH_DOOR_LOCALIZATION_MAP_ID
+        nav.state.update(chassis_state='disarmed',chassis_reason='joystick_takeover',
+                         origin_pose=[8.,9.,1.57],origin_stamp_s=10.,stopped=False,
+                         follow_status=dict(status='running',handle=old,target_identity=[1,2]))
+        session.tick()
+        self.assertIn('recovery',session.state)
+        nav.state.update(goal_idle=True,handle=None,chassis_reason='operator_disarmed')
+        for y in [14.,16.2,16.6,23.]:
+            stamp=10.+nav.t+.05
+            nav.state.update(origin_pose=[8.,y,1.57],origin_stamp_s=stamp,stopped=y==23.,
+                             stop_measurement_stamp_s=stamp)
+            session.tick()
+        self.assertEqual(session.state['status'],'paused')
+        nav.state.update(chassis_state='armed',chassis_arm_revision=5,origin_stamp_s=10.55,
+                         stop_measurement_stamp_s=10.55)
+        session.tick()
+        self.assertEqual([g['status'] for g in session.task_goals.goals],['completed']*3+['pending'])
+
+    def test_interrupted_region_before_door_requires_visit_crossing_and_rearm(self):
+        from decision.agent.core import assisted_passage
+        nav=self.nav
+        nav.scope='live'
+        nav.geometry=VehicleGeometry([[-.5,-.3],[.5,-.3],[.5,.3],[-.5,.3]],np.eye(4),
+                                     source='unit_fixture',assumed=False)
+        nav.state.update(localization_status='valid',origin_frame_id='map',origin_pose=[7.89,12.88,1.29],
+                         map_binding=dict(valid=True,map_id=NORTH_DOOR_LOCALIZATION_MAP_ID),
+                         chassis_state='disarmed',chassis_reason='joystick_takeover',chassis_status_fresh=True,
+                         chassis_arm_revision=4,origin_stamp_s=10.,stopped=False,goal_idle=True,serial_link_epoch=1)
+        base=stitched_catalog(self.catalog)
+        entrance=dict(region_id='a-06-1',name='北门口',polygon=[[7.6,15.17],[10.,15.17],[9.5,18.],[8.,18.]])
+        catalog=Catalog(dict(base.value,regions=[*base.value['regions'],entrance]))
+        session=AgentSession('到北门口，人工通过北门出楼后继续导航',catalog,nav,self.store)
+        region=dict(goal_id='near',stage='region',description='到北门口',target=dict(id='a-06-1'))
+        session.task_goals.record([region,passage('door',NORTH_DOOR_ID,exit_side='outside'),
+                                   point_goal('p-02-3')])
+        goals=session.task_goals.goals
+        with patch.dict(goals[0]['requirement'],required_yaw=1.57):
+            self.assertIsNone(assisted_passage.interrupted_approach(session))
+        session.tick()
+        p=session.state['recovery']['passage']
+        self.assertNotIn('entry_pose',p)
+        for y in [15.45,16.2,16.6,20.25]:
+            stamp=10.+nav.t+.05
+            nav.state.update(origin_pose=[8.44,y,1.57],origin_stamp_s=stamp,stop_measurement_stamp_s=stamp,
+                             stopped=y==20.25,chassis_reason='operator_disarmed')
+            session.tick()
+            self.assertEqual('crossed_s' in p,y>16.37)
+        self.assertEqual([g['status'] for g in goals],['pending']*4)
+        nav.state.update(chassis_state='armed',chassis_arm_revision=5,origin_stamp_s=10.55,
+                         stop_measurement_stamp_s=10.55)
+        session.tick()
+        self.assertEqual([g['status'] for g in goals],['completed']*3+['pending'])
+        self.assertEqual(session.state['status'],'ready')
+
+    def test_interrupted_route_requires_prior_visits_and_real_passage(self):
+        from decision.agent.core import assisted_passage
+        nav=self.nav
+        nav.scope='live'
+        nav.geometry=VehicleGeometry([[-.5,-.3],[.5,-.3],[.5,.3],[-.5,.3]],np.eye(4),
+                                     source='unit_fixture',assumed=False)
+        nav.state.update(localization_status='valid', origin_frame_id='map', origin_pose=[13.,46.,1.57],
+                         map_binding=dict(valid=True,map_id=NORTH_DOOR_LOCALIZATION_MAP_ID),
+                         chassis_state='disarmed',chassis_reason='joystick_takeover',chassis_status_fresh=True,
+                         chassis_arm_revision=4,origin_stamp_s=10.,stopped=False,goal_idle=True,serial_link_epoch=1)
+        session=AgentSession('经食堂门到路口1后人工通过凸起再返回食堂门',stitched_catalog(self.catalog),nav,self.store)
+        route=dict(goal_id='via',stage='sequence',description='经食堂门到路口1',
+                   target=dict(checkpoints=['p-02-3','a-04-1']))
+        session.task_goals.record([route,passage('cross',RIDGE_ID),point_goal('p-02-3')])
+        goals=session.task_goals.goals
+        self.assertIsNone(assisted_passage.interrupted_approach(session))
+        goals[0]['verified_checkpoint_count']=1
+        session.tick()
+        p=session.state['recovery']['passage']
+        for x,y in [(8.,49.3),(5.,52.),(7.,50.9),(7.,51.2),(5.4,53.5)]:
+            stamp=10.+nav.t+.05
+            nav.state.update(origin_pose=[x,y,1.57],origin_stamp_s=stamp,stop_measurement_stamp_s=stamp,
+                             stopped=y==53.5,serial_link_epoch=2)
+            session.tick()
+            if x==5.:
+                self.assertNotIn('crossed_s',p)
+        nav.state.update(chassis_state='armed',chassis_arm_revision=5,origin_stamp_s=10.65,
+                         stop_measurement_stamp_s=10.65)
+        session.tick()
+        self.assertEqual(session.state['status'],'paused')
+        session.event('resume')
+        self.assertEqual([g['status'] for g in goals],['completed']*3+['pending'])
+        self.assertEqual(goals[0]['completion']['proof']['source'],'manual_route_handoff')
 
     def test_joystick_during_ridge_approach_preserves_follow(self):
         nav,session,old,report=self.start_stitched_follow()

@@ -101,7 +101,7 @@ def _runtime_inputs(args):
     if args.chassis_port and not args.execute:raise ValueError('--chassis-port requires --execute')
     if args.gpu is not None:os.environ['CUDA_VISIBLE_DEVICES']=str(args.gpu)
     os.environ.setdefault('OMP_NUM_THREADS','2');os.environ.setdefault('OPENBLAS_NUM_THREADS','1')
-    from perception.mapping_localization.configuration import algorithm_config,DEFAULT_CALIBRATION,replay_start
+    from perception.mapping_localization.configuration import algorithm_config,DEFAULT_CALIBRATION,replay_start,REPLAY_GRAVITY_DEG
     from perception.sensors.clock_session import check_time_calibration
     source=Path(args.source_run).resolve() if args.source_run else None
     run={} if source is None else json.loads((source/'run.json').read_text())
@@ -138,7 +138,7 @@ def _runtime_inputs(args):
         roll_backend=args.roll_backend,deskew_backend=args.deskew_backend,linearization_backend=args.linearization_backend)
     gravity_deg=args.roll_gravity_deg
     if gravity_deg is None and mode=='localization' and bag is not None and source is None:
-        gravity_deg=12.
+        gravity_deg=REPLAY_GRAVITY_DEG
     if gravity_deg is not None:
         if mode!='localization' or not np.isfinite(gravity_deg) or not 0<gravity_deg<=15:
             raise ValueError('--roll-gravity-deg requires fixed-map localization and a finite value in (0,15] degrees')
@@ -277,6 +277,8 @@ def _run(args, resources, handles):
     handles.callback(metrics.write_trace)
     if args.trace_timing:
         metrics.watch_gc()
+        uuid = getattr(torch.cuda.get_device_properties(device), 'uuid', None)
+        metrics.watch_hardware('GPU-'+str(uuid).removeprefix('GPU-') if uuid else None)
     warm_polygon_status()
     det_cfg=detection_config()
     has_ramps=asset is not None and bool(asset.ramp_polygons)
@@ -308,7 +310,8 @@ def _run(args, resources, handles):
         environment = LocalFlatEnvironment(env_config)
     else:
         from perception.environment.flat_map import FlatMapEnvironment
-        environment = FlatMapEnvironment(asset, env_config, replay_fixed_map=args.replay_fixed_map)
+        environment = FlatMapEnvironment(asset, env_config, replay_fixed_map=args.replay_fixed_map,
+                                         canteen_route=args.canteen_route)
     resources['environment'] = environment
     environment.warmup()
     planning['motion_constraints']=planning_motion_constraints(motion)
@@ -465,6 +468,9 @@ def _run(args, resources, handles):
             capsule = environment.update(job['points'],job['pose'],job['stamp'],job['identity'],
                 observation_id=job['observation_id'],stamp_ns=job['stamp_ns'],**options)
             support_counts[capsule.metadata['navigation_support_status']] += 1
+            if args.trace_timing:
+                metrics.trace('map_grid_ready',measurement_stamp_s=job['stamp'],
+                              map_thread_cpu_ms=1000*(time.thread_time()-map_cpu))
             grid = DeviceGridSnapshot.upload(capsule, device, metrics)
             current = assemble_scene(capsule,clock_domain=clock_domain,people=job['people'],
                                      stamp_ns=job['stamp_ns'],settings=env_config['scene'])
@@ -492,6 +498,8 @@ def _run(args, resources, handles):
             for previous in job.get('prior_people',()):
                 follow_decision.submit(previous,{},scene=None,image_metadata=None)
             offer_agent_observation(packet, arrays, job['people'], current, current)
+        if args.trace_timing:
+            metrics.trace('map_delivery_done',measurement_stamp_s=job['stamp'])
     archiving=any(source is not None for source in (journal,exporter,decision_recorder))
     agent_pipeline=_live_agent_scan_queue(args,archiving=archiving)
     on_replace=(follow_decision.carry_pose_history if agent_pipeline and follow_decision is not None
@@ -606,6 +614,8 @@ def _run(args, resources, handles):
                 if commands.agent_state.seating is not None and (scene is None or current_scene is not None):
                     commands.agent_state.seating.update_scene(current_scene,clock)
                 if follow_decision is not None:
+                    if args.trace_timing:
+                        metrics.trace('follow_submit_start',measurement_stamp_s=packet['stamp_s'])
                     follow_decision.submit(people,arrays,scene=current_scene,context=control_loop.follow_context(),
                         image_metadata=dict(rgb_stamp_ns=packet['rgb_stamp_ns'],rgb_frame=packet['rgb_frame'],
                                             camera_info=packet['camera_info']))

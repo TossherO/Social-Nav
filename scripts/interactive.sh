@@ -40,6 +40,7 @@ SOCIAL_NAV_T2_REID_WEIGHTS=''
 SOCIAL_NAV_AGENT_SEATING=0
 SOCIAL_NAV_AGENT_EXECUTION=0
 SOCIAL_NAV_TRACE_TIMING=0
+SOCIAL_NAV_CANTEEN_ROUTE=0
 SOCIAL_NAV_AGENT_FLOOR=''
 SOCIAL_NAV_INITIAL_Z=''
 SOCIAL_NAV_INITIAL_Z_SET=0
@@ -58,6 +59,7 @@ while [[ $# -gt 0 ]]; do
     --agent-seating) SOCIAL_NAV_AGENT_SEATING=1 ;;
     --agent-execution) SOCIAL_NAV_AGENT_EXECUTION=1 ;;
     --trace-timing) SOCIAL_NAV_TRACE_TIMING=1 ;;
+    --canteen-route) SOCIAL_NAV_CANTEEN_ROUTE=1 ;;
     --floor)
       if [[ $# -lt 2 || -n "$SOCIAL_NAV_AGENT_FLOOR" || ( "$2" != floor1 && "$2" != floor2 ) ]]; then echo '--floor 仅接受 floor1 或 floor2，且只能指定一次。' >&2; exit 2; fi
       SOCIAL_NAV_AGENT_FLOOR="$2"; shift ;;
@@ -81,7 +83,7 @@ if [[ "$SOCIAL_NAV_MODE_ARG" == --help ]]; then
   else
     printf '%s\n' 'bash scripts/interactive.sh observe [--dry-run]' '先启动传感器。观察会话只规划，不连接底盘。'
   fi
-  printf '%s\n' '默认在 RViz 选点。可加 --floor floor1|floor2、--initial-z 米、--trace-timing。' \
+  printf '%s\n' '默认在 RViz 选点。可加 --floor floor1|floor2、--initial-z 米、--trace-timing。食堂路线可加 --canteen-route。' \
     '使用 --agent-observations 提供长程任务观察。以下选项会自动准备所需观察，可组合使用。' \
     '  T2  --t2-backend reid|dspark|hosted 或 --agent-follow-candidates 使用本机配置' \
     '      reid 可用 --t2-reid-weights 指定本机 .onnx 或 .engine 权重' \
@@ -165,6 +167,7 @@ if ((SOCIAL_NAV_AGENT_FOLLOW_CANDIDATES)); then
 fi
 if ((SOCIAL_NAV_AGENT_SEATING)); then SOCIAL_NAV_LAUNCH_COMMAND+=(--agent-seating); fi
 if ((SOCIAL_NAV_AGENT_EXECUTION)); then SOCIAL_NAV_LAUNCH_COMMAND+=(--agent-execution); fi
+if ((SOCIAL_NAV_CANTEEN_ROUTE)); then SOCIAL_NAV_LAUNCH_COMMAND+=(--canteen-route); fi
 if [[ "$SOCIAL_NAV_TRACE_TIMING" == 1 ]]; then
   SOCIAL_NAV_LAUNCH_COMMAND+=(--trace-timing)
 fi

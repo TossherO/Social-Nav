@@ -122,7 +122,7 @@ def take_over_approach(session, stage, feedback, *, stopped_entry=False):
     site = passage_sites(session.catalog)[area['target_id']]
     pose = feedback.get('origin_pose')
     if not passage_waiting_pose(site, area, pose, getattr(session.navigation, 'geometry', None),
-                                minimum_clearance_m=.50 if stopped_entry else .20):
+                                minimum_clearance_m=.50 if stopped_entry else .20, takeover=not stopped_entry):
         return False
     crossing = next(g for g in session.task_goals.goals if g['requirement']['goal_id'] == stage['assisted_passage_for'])
     if stopped_entry:
@@ -303,6 +303,110 @@ def event(session, name):
     session._save('user_event', dict(name=name))
 
 
+def interrupted_approach(session):
+    """Match only the current approach and its immediately adjacent crossing."""
+    goals = session.task_goals.goals
+    i = next((i for i, g in enumerate(goals) if g['status'] not in ('completed', 'skipped')), len(goals))
+    if i >= len(goals):
+        return
+    stage = goals[i]
+    req = stage['requirement']
+    result = dict(binding=stage['binding'])
+    if not stage.get('assisted_passage_for'):
+        i += 1
+        if req.get('wait_after'):
+            return
+        if req.get('follow_until_door'):
+            selected = stage.get('selected') or {}
+            ref = selected.get('follow_reference_id')
+            handle = selected.get('handle')
+            if (not ref or ref != (session.follow_reference or {}).get('reference_id')
+                    or not handle or handle != session.skill.record['handle']):
+                return
+            result['ending_follow'] = dict(goal_id=req['goal_id'], handle=handle, reference_id=ref)
+        else:
+            # Only an unconstrained region visit can be proved while driving through.
+            fields = {'kind', 'floor_id', 'description', 'goal_id', 'target_id'}
+            if req['kind'] == 'region' and set(req) <= fields:
+                region = req['target_id']
+            elif (req['kind'] == 'sequence' and set(req) <= fields | {'checkpoints'}
+                  and stage.get('verified_checkpoint_count', 0) == len(req['checkpoints']) - 1):
+                region = req['checkpoints'][-1]
+            else:
+                return
+            if not isinstance(region, str) or region not in session.catalog.regions:
+                return
+            result.update(route_id=req['goal_id'], region=region)
+    if i + 1 >= len(goals):
+        return
+    approach, crossing = goals[i:i+2]
+    target = crossing['requirement']
+    site = passage_sites(session.catalog).get(target.get('target_id'))
+    if (not site or target.get('stage_type') != 'assisted_passage'
+            or approach.get('assisted_passage_for') != target['goal_id']
+            or any(g['status'] != 'pending' or g['requirement'].get('floor_id', 'floor1') != 'floor1'
+                   for g in (stage, approach, crossing))):
+        return
+    return dict(result, goal_id=target['goal_id'], approach_id=approach['requirement']['goal_id'],
+                target_id=site.target_id, target_name=site.name, exit_side=target.get('exit_side'))
+
+
+def observe_crossing(session, p, context, feedback):
+    """Keep bounded evidence while the operator drives, including across serial outages."""
+    pose, stamp = feedback.get('origin_pose'), feedback.get('origin_stamp_s')
+    if (spatial_context(feedback) != context or feedback.get('localization_status') != 'valid'
+            or not (feedback.get('map_binding') or {}).get('valid')
+            or feedback.get('origin_frame_id') != session.catalog.value['frame_id']
+            or feedback.get('input_stale') or feedback.get('environment_fault')
+            or not isinstance(pose,(list,tuple)) or len(pose) != 3
+            or not all(type(v) in (float,int) and math.isfinite(v) for v in pose)
+            or type(stamp) not in (int,float) or not 0 <= feedback['stamp_s'] - stamp <= .5):
+        p.pop('previous', None)
+        p.pop('crossed_s', None)
+        return
+    site = passage_sites(session.catalog)[p['target_id']]
+    along, normal = site.coordinates(pose)
+    if 'entry_pose' not in p:
+        area = passage_waiting_area(site, pose, p['exit_side'])
+        if (not _disarmed(feedback) or not passage_waiting_pose(site, area, pose,
+                getattr(session.navigation,'geometry',None), minimum_clearance_m=.20, takeover=True)
+                or ('region' in p and not session.task_goals.checkpoint_met(p['region'], pose[:2]))):
+            return
+        p.update(entry_pose=list(pose), entry_stamp_s=stamp)
+    entry_side = site.side(site.coordinates(p['entry_pose'])[1])
+    previous = p.get('previous')
+    if previous and stamp <= previous[0]:
+        return
+    p['previous'] = (stamp, along, normal)
+    if site.side(normal) == entry_side:
+        p.pop('crossed_s', None)
+    elif previous and site.side(previous[2]) == entry_side and normal != previous[2]:
+        # Intersect adjacent measured positions with the finite passage segment.
+        _, x, y = previous
+        if (stamp - previous[0] <= .5 and math.hypot(along-x, normal-y) <= .8
+                and abs(x - y*(along-x)/(normal-y)) <= math.dist(*site.segment)/2):
+            p['crossed_s'] = stamp
+
+
+def complete_interruption(session, recovery, feedback):
+    p = recovery.get('passage')
+    if not p or 'crossed_s' not in p:
+        return False
+    site = passage_sites(session.catalog)[p['target_id']]
+    if (session.skill.context != recovery['context'] or spatial_context(feedback) != session.skill.context
+            or feedback['stop_measurement_stamp_s'] <= p['crossed_s']
+            or feedback['origin_stamp_s'] < p['crossed_s']
+            or not passage_exit_reached(site, p['entry_pose'], feedback['origin_pose'],
+                                        session.navigation.geometry, exit_side=p['exit_side'], crossed_segment=True)):
+        return False
+    first = p.get('route_id') or p.get('ending_follow', {}).get('goal_id') or p['approach_id']
+    if session.task_goals.current(first)['binding'] != p['binding']:
+        return False
+    p.update(context=session.skill.context, ready_arm_revision=feedback['chassis_arm_revision'])
+    _complete(session, p, feedback)
+    return True
+
+
 def _complete(session, passage, feedback):
     proof = dict(source='localized_passage_stop', scope=session.navigation.scope, stopped=True, physical_acceptance=False,
                  target_id=passage['target_id'], exit_side=passage['exit_side'], context=passage['context'],
@@ -311,6 +415,13 @@ def _complete(session, passage, feedback):
                  resumed_arm_revision=feedback.get('chassis_arm_revision') if passage['ready_arm_revision'] is not None else None)
     if 'entry_context' in passage:
         proof['entry_context'] = passage['entry_context']
+    if 'crossed_s' in passage:
+        proof['crossed_s'] = passage['crossed_s']
+    if 'entry_stamp_s' in passage:
+        proof['entry_stamp_s'] = passage['entry_stamp_s']
+    if 'route_id' in passage:
+        session.task_goals.complete(passage['route_id'], dict(proof, source='manual_route_handoff'),
+                                    dict(final_region_visited=True), dict(evidence='人工接管后经过目标区域进入通行段'))
     evidence = f"定位显示整车已通过{passage['target_name']}并停稳"
     ending = passage.get('ending_follow')
     if ending:
@@ -322,7 +433,7 @@ def _complete(session, passage, feedback):
         session.task_goals.complete(passage['approach_id'], dict(proof, source='manual_approach_handoff'),
                                     dict(whole_vehicle_clear=True), dict(evidence=entry))
         session.monitor.reset_runtime()
-    session.state.pop('assisted_passage')
+    session.state.pop('assisted_passage', None)
     session.state.update(status='ready', reason=None)
     session._complete_stage(passage['goal_id'], proof, dict(whole_vehicle_clear=True, stopped=True),
                             dict(source=proof['source'], evidence=evidence))
@@ -470,6 +581,8 @@ def tick(session):
             state.update(status=state['stop_target'])
             session._save('task_stop_confirmed')
         return
+    if not following and passage.get('entry_pose') is not None and passage['phase'] == 'waiting':
+        observe_crossing(session, passage, passage['context'], feedback)
     early = passage.get('approach_id')
     moving_entry = (early and not passage.get('stopped_entry')) or passage.get('joystick')
     released_moving = (moving_entry and passage['phase']=='releasing' and not stopping and
@@ -539,13 +652,15 @@ def tick(session):
             passage['ready_arm_revision'] = None
             return
         area = passage_waiting_area(site, passage['entry_pose'], passage['exit_side'])
-        same_side = passage_waiting_pose(site, area, feedback['origin_pose'], geometry, minimum_clearance_m=.20)
+        same_side = passage_waiting_pose(site, area, feedback['origin_pose'], geometry,
+                                         minimum_clearance_m=.20, takeover=bool(moving_entry))
         if same_side != passage.get('same_side', False):
             passage.update(same_side=same_side, ready_arm_revision=None)
     if (stopping or feedback['stop_measurement_stamp_s'] <= passage['ready_stamp_s'] or
             following and not _follow_observing(passage, feedback) or
             (not same_side and not passage_exit_reached(site, passage['entry_pose'], feedback['origin_pose'],
-                                                       geometry, exit_side=passage['exit_side']))):
+                                                       geometry, exit_side=passage['exit_side'],
+                                                       crossed_segment='crossed_s' in passage))):
         passage['ready_arm_revision'] = None
         return
     if navigation.scope == 'manual':

@@ -352,9 +352,7 @@ class BagShadow:
 
 
 def main():
-    from perception.mapping_localization.build_map import wait_for_backend
-    from perception.mapping_localization.runtime import LocalizationSession
-    from perception.sensors.observations import bag_observations, selected_messages
+    from perception.mapping_localization.runtime import registered_bag_rows
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bag', required=True)
@@ -363,22 +361,10 @@ def main():
     parser.add_argument('--start', type=float, required=True)
     parser.add_argument('--duration', type=float)
     args = parser.parse_args()
-    config = yaml.safe_load(args.config.read_text())
-    source = selected_messages(args.bag, config, start=args.start, duration=args.duration)
-    session = LocalizationSession(args.config, mode='localization', allow_local_only=True)
-    stop = threading.Event()
     fields = ('stamp_s', 'session_id', 'generation', 'frame_id', 'source', 'status', 'health',
               'has_map_pose', 'map_frame', 'map_revision', 'map_position', 'map_quaternion_xyzw')
-    rows = []
-    try:
-        for batch in bag_observations(None, config, messages=source):
-            wait_for_backend(session, stop, 120., max_pending=1)
-            row, _, _, _, _ = session.step(batch)
-            rows.append({key: row[key] for key in fields if key in row})
-    finally:
-        session.close()
-    if session.error:
-        raise RuntimeError(session.error)
+    source = registered_bag_rows(args.config, args.bag, start=args.start, duration=args.duration)
+    rows = [{key: row[key] for key in fields if key in row} for row in source]
     args.output.write_text(json.dumps(rows, allow_nan=False))
 
 

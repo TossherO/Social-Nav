@@ -13,7 +13,7 @@ from .continuity import context_binding,check_reference,goal_binding,local_goal,
 from .inputs import (
     PLANNING_CONFIG_PATH, association_status, navigation_grid, request_status, scene_status,
 )
-from .footprint import compact_poses,footprint_status,swept_check,wrap
+from .footprint import compact_poses,footprint_status,swept_check,wrap,goal_geometry
 from .map_keepout import local_segments, map_segments, sweep_hits_segments
 from .mapped_footprint import FootprintView
 from perception.environment.footprint_evidence import prepare_footprint_evidence
@@ -138,6 +138,7 @@ def planning_config(planning,settings=None):
 class ReferenceRuntime:
     def __init__(self,planning,motion,geometry,settings=None,*,worker_factory=Worker):
         self.motion=motion;self.geometry=geometry;self.settings=copy.deepcopy(settings) if settings is not None else load_config()
+        self._base_geometry=geometry
         if 'control_blockage_confirm_s' not in self.settings:
             self.settings['control_blockage_confirm_s']=load_config()['control_blockage_confirm_s']
         self.planning=planning_config(planning,self.settings)
@@ -715,6 +716,7 @@ class ReferenceRuntime:
                             goal_binding(request)!=goal_binding(previous_request)):
                         self.invalidate('observation_out_of_order')
                     return False
+            self.geometry=goal_geometry(self._base_geometry,request)
             self.start_evidence=None
             self.start_status=None
             if not np.isfinite(clock_rate) or clock_rate<=0:raise ValueError('Invalid planning source clock rate')
@@ -1375,6 +1377,22 @@ class ReferenceRuntime:
                 self.reason in ('reference_obstructed_by_new_observation','reference_unconfirmed_by_new_observation')):
             return min(self.settings['retry_s'],self.settings['follow_retry_s'])
         return self.settings['retry_s']
+
+    def retains_follow_goal(self,issued,pending,follow_key,now):
+        """Only bridge the exact waypoint already selected while a replacement is pending."""
+        if (self.follow_key!=follow_key or self.blocked or self.current is None or
+                self.latest is None or self.latest['request']!=pending or
+                len(pending['goal'])!=2 or len(issued['goal'])!=2 or
+                issued.get('completion_policy')!='continuous' or pending.get('completion_policy')!='continuous' or
+                issued['goal_revision']>=pending['goal_revision'] or
+                not 0<=now-reference_validation_stamp(self.current)<=self.settings['max_age_s']):
+            return False
+        selected=self.current['result']['request']
+        if dict(selected,valid_until_s=issued['valid_until_s'])!=issued:return False
+        try:
+            return self._compatible_follow(selected,self.latest,retained=self.current)
+        except (ValueError,KeyError,TypeError):
+            return False
 
     def adjusted_follow_endpoint(self,request,follow_key,scene,asset,now):
         """Only expose a current alternative for this exact person and goal."""

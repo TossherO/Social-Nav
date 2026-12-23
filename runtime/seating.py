@@ -14,8 +14,9 @@ from decision.vlm.t3 import POSE_REJECTION_REASONS, table_keepout_circle
 from decision.vlm.t3.direct import MAX_HISTORY, T3_DECISION_TIMEOUT_S, RequestSignal, prepare_direct, request_direct
 from decision.vlm.t3.geometry import round_clearance, validate_round_table
 from navigation.control.tracking import load_config as load_tracking_config
-from navigation.planning.footprint import footprint_details, footprint_status, swept_check, wrap
+from navigation.planning.footprint import footprint_details, footprint_status, parking_geometry, swept_check, wrap
 from navigation.planning.inputs import navigation_grid
+from navigation.planning.mapped_footprint import parking_margin_grid
 from navigation.planning.motion import planning_motion_constraints
 from navigation.planning.overlay import flat_navigation, mapped_people_background
 from navigation.planning.people import PeopleModel
@@ -24,6 +25,7 @@ from navigation.planning.reference import planning_config
 from perception.environment.context import fingerprint
 from perception.environment.layers import GridSnapshot
 from perception.environment.navigation import navigation_geometry
+from perception.environment.person_objects import observed_objects, circle_indices
 
 
 RGB_SOURCE_MAX_AGE_S = 8.
@@ -52,6 +54,7 @@ class SeatingWorker:
     def __init__(self, geometry, planning, motion, *, clock_rate=1., asset=None, output=None,
                  allow_local_approach=False):
         self.geometry, self.planning, self.asset = geometry, planning, asset
+        self.parking_approval = None
         self.clock_rate, self.output = clock_rate, output
         self.allow_local_approach = allow_local_approach
         self.tracking = load_tracking_config()
@@ -206,6 +209,7 @@ class SeatingWorker:
             self._discard('seating_selection_timeout')
 
     def _discard(self, reason, *, status='unavailable'):
+        self.parking_approval = None
         if self.signal is not None:
             self.signal.cancel()
         self.waiting = self.adopt = False
@@ -521,7 +525,8 @@ class SeatingWorker:
             return False
         if phase == 'observe':
             self.points.pop('park', None)
-        self.rejection = dict(reason=reason, pose=pose, outline=self.geometry.polygon(pose).tolist(),
+        body = parking_geometry(self.geometry) if phase == 'park' else self.geometry
+        self.rejection = dict(reason=reason, pose=pose, outline=body.polygon(pose).tolist(),
                               conflicts=checked.get('conflicts', []))
         if self.output is not None:
             original = self.retry_context[0]
@@ -593,14 +598,16 @@ class SeatingWorker:
     def _check(self, selection_id, epoch, proposal, *, refresh_expired=False):
         phase, pose, table, binding, since, stamp = proposal
         scene, now = self._current(epoch, binding, since, stamp)
-        current_from_map = np.linalg.inv(self._map_from_local(scene))
+        map_from_current = self._map_from_local(scene)
+        current_from_map = np.linalg.inv(map_from_current)
         local = _transform_pose(pose, current_from_map)
         base = self.geometry.pose(scene.record['localization']['world_from_lidar'])
         margin = self.planning['safety_margin_m']
+        body = parking_geometry(self.geometry) if phase == 'park' and self.asset is not None else self.geometry
         if phase == 'observe' and math.dist(local[:2], base[:2]) < .35 and abs(wrap(local[2]-base[2])) < math.pi/6:
             raise ValueError('seating_view_too_similar_to_current')
         if table:
-            gap = round_clearance(table, self.geometry.polygon(pose))
+            gap = round_clearance(table, body.polygon(pose))
             required_gap = max(margin, self.seating['table_clearance_m'] if phase == 'park' else 0.)
             if gap + 1e-6 < required_gap or gap <= 0.:
                 raise ValueError('seating_pose_too_close_to_table')
@@ -617,14 +624,34 @@ class SeatingWorker:
                 request['use_local_approach'] = True
         current = navigation_geometry(scene, now=now, asset=self.asset, check_asset=True,
                                       include_confirmed_free=bool(table) and self.allow_local_approach)
-        endpoint = footprint_status(current, self.geometry, local, margin)
+        endpoint = footprint_status(current, body, local, margin)
+        parking = None
+        if body is not self.geometry and endpoint == 'free':
+            # Unknown cells never authorize later occupancy. Recheck them on each grid.
+            full = footprint_details(current, self.geometry, local, margin, source_snapshot=current)
+            if full.get('status') == 'outside':
+                raise ValueError('seating_local_footprint_unknown')
+            parking = dict(selection=selection_id, contacts=[])
+            if full['occupied']:
+                xy = np.asarray(full['occupied_cells']['xy_m'])
+                ij = np.floor((xy-current.metadata['origin_xy'])/current.metadata['resolution']).astype(int)
+                indices = ij[:,1]*current.layers['occupancy'].shape[1]+ij[:,0]
+                if any(np.intersect1d(indices,circle_indices(current,o['xy'],o['radius_m'])).size
+                       for o in observed_objects(scene.geometry)):
+                    raise ValueError('seating_local_footprint_occupied')
+                contacts = transform_poses(np.c_[xy,np.zeros(len(xy))],map_from_current)
+                parking['contacts'] = contacts[:,:2].tolist()
+            request['t3_parking'] = parking
+            padding = parking_margin_grid(current, self.geometry, body, request, local, scene.geometry)
+            extra = footprint_status(padding, self.geometry, local, margin)
+            if extra != 'free':
+                raise ValueError('seating_local_footprint_'+extra)
         if endpoint != 'free' and not (phase == 'observe' and mapped and self.allow_local_approach and endpoint == 'unknown'):
             if endpoint == 'occupied':
-                details = footprint_details(current, self.geometry, local, margin, source_snapshot=current)
+                details = footprint_details(current, body, local, margin, source_snapshot=current)
                 centres = details.get('occupied_cells', {}).get('xy_m', [])
-                to_map = np.linalg.inv(current_from_map)
                 return dict(status='unavailable', reason='seating_local_footprint_occupied',
-                            conflicts=[_transform_pose([*xy, 0.], to_map)[:2] for xy in centres])
+                            conflicts=[_transform_pose([*xy, 0.], map_from_current)[:2] for xy in centres])
             raise ValueError('seating_local_footprint_'+endpoint)
         planner = Planner(self.planner_config, self.geometry, require_actual_start=True)
         route = planner.query(request, scene=scene, asset=self.asset, now=now, clock_domain=binding[1])
@@ -642,20 +669,31 @@ class SeatingWorker:
             self._audit_view(scene, route, current, current_from_map)
         elif not route.get('current_path_valid'):
             raise ValueError('seating_local_path_'+route.get('local_check', {}).get('status', 'unavailable'))
+        if parking:
+            audit = swept_check(padding, self.geometry, transform_poses(route['path'], current_from_map),
+                                margin, self.planning['max_path_samples'], prefix=False)
+            if audit['status'] != 'free':
+                raise ValueError('seating_local_path_'+audit['status'])
+        static = footprint_status(navigation_grid(self.asset), body, pose, margin) if mapped else None
+        revised = (mapped and endpoint == 'free'
+                   and (scene.geometry.metadata.get('navigation_fusion') or request.get('use_local_approach'))
+                   and static in ('occupied', 'unknown'))
+        if parking and static != 'free' and not revised:
+            raise ValueError('seating_footprint_not_currently_free')
         latest, checked_now = self._current(epoch, binding, since, scene.record['as_of'])
         if checked_now-scene.record['as_of'] > self.tracking['observation_max_age_s']:
-            # A cold path search can outlive its input. Only the background
-            # worker may repeat the full geometry check, once at the same stop.
+            # Repeat at most once, on a newer scene from the same stop.
             if refresh_expired and latest.record['as_of'] > scene.record['as_of']:
                 return self._check(selection_id, epoch, proposal)
             raise ValueError('seating_checked_geometry_expired')
-        revised = request.get('use_local_approach') and footprint_status(
-            navigation_grid(self.asset), self.geometry, pose, margin) in ('occupied', 'unknown')
         return dict(status='observation' if phase == 'observe' else 'selected', reason=None,
                     pose=pose, geometry_stamp_s=scene.record['as_of'],
                     geometry_scene_binding=scene.record['input_fingerprint'], path_status='path_found',
                     path_result_binding=route.get('result_binding'),
-                    mapped_reference_verified=mapped_view, conditional_prior_cleared=bool(revised))
+                    mapped_reference_verified=mapped_view, conditional_prior_cleared=bool(revised),
+                    parking_footprint_check=(dict(status='available',static_footprint=dict(status=static),
+                                                  local_footprint=dict(status=endpoint)) if parking else None),
+                    t3_parking=parking)
 
     def _audit_view(self, scene, route, current, local_from_map):
         """Verify static support and check occupied cells along the whole observation reference."""
@@ -698,7 +736,7 @@ class SeatingWorker:
             if footprint_rejected:
                 checked = dict(status='unavailable', reason='seating_footprint_not_currently_free')
             else:
-                checked = self._check(value['selection_id'], epoch, proposal)
+                checked = self._check(value['selection_id'], epoch, proposal, refresh_expired=True)
         except ValueError as error:
             checked = dict(status='unavailable', reason=str(error)[:240], path_status=None,
                            path_result_binding=None, geometry_stamp_s=None, geometry_scene_binding=None)
@@ -708,6 +746,10 @@ class SeatingWorker:
                             executable=False, execution_feedback=False)
             if self.result is not result or self.proposal is not proposal:
                 return dict(accepted=False, error='seating_proposal_not_current', executable=False, execution_feedback=False)
+            self.parking_approval = None
+            if checked.get('status') == 'selected' and checked.get('t3_parking'):
+                self.parking_approval = (proposal, copy.deepcopy(checked['t3_parking']),
+                                         checked['geometry_stamp_s'])
             if checked['status']=='unavailable' and self._retry_point_locked(epoch, proposal[0], proposal[1], checked):
                 self.proposal = None
                 self.result = dict(status='selecting', selection_id=value['selection_id'], task_binding=value['task_binding'])
@@ -715,6 +757,25 @@ class SeatingWorker:
                 self.thread.start()
                 return dict(self.result, accepted=True, executable=False, execution_feedback=False)
             return dict(copy.deepcopy(result), **checked, accepted=True, executable=False, execution_feedback=False)
+
+    def consume_parking(self, request):
+        """An Agent may submit only the exact, freshly checked stop, once."""
+        with self.lock:
+            approval, self.parking_approval = self.parking_approval, None
+            if not approval or approval[0] is not self.proposal or self.closed:
+                raise ValueError('seating_parking_not_current')
+            (phase, pose, table, binding, since, _), parking, stamp = approval
+            if (phase != 'park' or request['goal'] != pose or request['t3_parking'] != parking
+                    or request.get('map_keepout_circle') != (table_keepout_circle(table) if table else None)
+                    or request.get('map_snapshot_id') != self.asset.manifest['snapshot_id']
+                    or not self.latest_geometry or self._binding(self.latest_geometry[0]) != binding
+                    or not self._same_stop(binding,since)):
+                raise ValueError('seating_parking_not_current')
+            age = self._source_now(self.latest_geometry[1])-stamp
+            if age < 0 or self.latest_geometry[0].record['as_of'] < stamp:
+                raise ValueError('seating_parking_not_current')
+            if age > self.tracking['observation_max_age_s']:
+                raise ValueError('seating_parking_geometry_expired')
 
     def snapshot(self):
         with self.lock:

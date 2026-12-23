@@ -319,7 +319,7 @@ class ManualWindow(QtWidgets.QMainWindow):
         self.t3_selection=QtWidgets.QComboBox()
         for title,mode in [('T3 自动选点','auto'),('T3 人工辅助（模型提供建议）','assisted'),('T3 纯人工选点','manual')]:
             self.t3_selection.addItem(title,mode)
-        self.t3_selection.setToolTip('只影响桌边选点。辅助和纯人工模式等待 RViz 指定观测位或停靠位，外层 Agent 仍负责复核。')
+        self.t3_selection.setToolTip('手选最终停靠位后，到位并停稳即完成。自动选点和采用模型建议仍由 Agent 复核。')
         self.t3_selection.setVisible(not self.replay)
         form.addWidget(self.t3_selection,6,0)
         form.addWidget(self.record_bag,6,1,1,2)
@@ -410,6 +410,10 @@ class ManualWindow(QtWidgets.QMainWindow):
             controls.addWidget(button);self.buttons[name]=button
             if self.execute and name in ('arrived','skip'):button.hide()
         if self.execute:
+            button=QtWidgets.QPushButton('结束当前段，进入 T3')
+            button.clicked.connect(lambda: self.send_command('enter_t3'))
+            controls.addWidget(button)
+            self.buttons['enter_t3']=button
             button=QtWidgets.QPushButton('暂停并保存退出')
             button.clicked.connect(lambda: self.send_command('save_exit'))
             controls.addWidget(button)
@@ -969,6 +973,8 @@ class ManualWindow(QtWidgets.QMainWindow):
             task=STATUS.get(s.get('status'),s.get('status'));nav=STATUS.get(s.get('navigation_status'),s.get('navigation_status'))
             if s.get('status')=='waiting_seating' and self.t3_selection.currentData()!='auto':
                 task='T3 等待 RViz 人工选点或检查选定目标'
+                if s.get('reason')=='operator_t3_waiting_for_frame':
+                    task='T3 等待停稳后的新画面'
             if self.execute and s.get('status')=='waiting_navigation':
                 task='自主导航中，等待到达检查'
             stopped='是' if s.get('stopped') is True else '否' if s.get('stopped') is False else '未知'
@@ -1138,7 +1144,9 @@ class ManualWindow(QtWidgets.QMainWindow):
                 else:
                     enabled=enabled and self.status.get('goal_id') is not None and status in ('ready','waiting_navigation','waiting_observation','waiting_monitor')
             elif name=='skip':enabled=enabled and self.status.get('goal_id') is not None and status not in ('waiting_user','stopping','succeeded','partial','failed','cancelled') and not (self.status.get('elevator_status') or self.status.get('assisted_passage_for'))
-            elif name=='resume':enabled=enabled and status=='paused'
+            elif name=='resume':
+                button.setText('已使能，进入 T3' if fresh and self.status.get('entering_t3') else '恢复')
+                enabled=enabled and status=='paused'
             elif name=='save_exit':
                 enabled=enabled and status not in ('waiting_user','succeeded','partial','failed','cancelled') and (
                     status!='stopping' or self.status.get('recovery_auto') is not None)
@@ -1153,6 +1161,9 @@ class ManualWindow(QtWidgets.QMainWindow):
             if passage and name in ('arrived','review','skip','replace'):
                 enabled=False
             if (self.replay or self.execute) and name in ('arrived','skip'):enabled=False
+            if name=='enter_t3':
+                button.setVisible(bool(fresh and self.status.get('can_enter_t3')))
+                enabled=fresh and not busy and self.status.get('can_enter_t3')
             button.setEnabled(bool(enabled))
         self.start_button.setEnabled(self.process.state()==QtCore.QProcess.NotRunning)
         self.history_button.setEnabled(self.process.state()==QtCore.QProcess.NotRunning)
@@ -1183,11 +1194,14 @@ class ManualWindow(QtWidgets.QMainWindow):
 
     def send_command(self,name):
         if self.status is None or self.pending or time.monotonic()-self.status_received>=3.:return
-        if name=='skip':
+        if name in ('skip','enter_t3'):
             identity=tuple(self.status.get(k) for k in ('task_id','revision','goal_id','call_id'))
             goal=self.status.get('goal_description') or '当前子任务'
-            result=QtWidgets.QMessageBox.question(self,'跳过当前子任务',
-                '跳过“'+str(goal)+'”？该子任务会记录为未完成，活动参考目标将被取消。\n此操作不会让轮椅或手柄停车。',
+            prompt=('结束“'+str(goal)+'”并记为跳过？将撤销当前目标和提前选点。\n'
+                    '停稳后请检查定位和使能状态，必要时重新使能，再点击“已使能，进入 T3”。\n'
+                    '随后在 RViz 重新选点，通过检查后轮椅会自动行驶。' if name=='enter_t3' else
+                    '跳过“'+str(goal)+'”？该子任务会记录为未完成，活动参考目标将被取消。\n此操作不会让轮椅或手柄停车。')
+            result=QtWidgets.QMessageBox.question(self,'结束当前段，进入 T3' if name=='enter_t3' else '跳过当前子任务',prompt,
                 QtWidgets.QMessageBox.Yes|QtWidgets.QMessageBox.No,QtWidgets.QMessageBox.No)
             if result!=QtWidgets.QMessageBox.Yes:return
             if (self.status is None or self.pending or time.monotonic()-self.status_received>=3. or

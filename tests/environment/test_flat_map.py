@@ -34,6 +34,34 @@ class FlatEnvironmentTest(unittest.TestCase):
         self.config = load_config()
         self.config['window_m'] = 4.
 
+    def test_canteen_floor_requires_clearance_change_and_preserves_local_hazards(self):
+        from perception.environment.ground_adjustment import adjust_heights, clearance_change
+        history = []
+        for t in np.arange(0., 2., .1):
+            clearance_change(history, t, .8)
+        self.assertAlmostEqual(clearance_change(history, 2., .56), -.24)
+        self.assertIsNone(clearance_change(history, 3., .56))
+        x, y = np.meshgrid(np.arange(0., 6., .25), np.arange(-2., 2., .25))
+        xy = np.c_[x.ravel(), y.ravel()]
+        def corrected(height, shift, label=1):
+            return adjust_heights(height, xy, np.full(len(xy), label), self.config,
+                                  np.array([[4., 0.]]), np.zeros(2), platform=1, shift=shift)
+        for bias in (-.24, .22):
+            heights = np.full(len(xy), bias)
+            heights[0] -= .26
+            heights[1] += .18
+            for shift in (None, 0., -bias):
+                np.testing.assert_array_equal(corrected(heights, shift), heights)
+            result = corrected(heights, bias)
+            self.assertAlmostEqual(result[10], 0.)
+            self.assertEqual(result[0], heights[0])
+            self.assertEqual(result[1], heights[1])
+            self.assertEqual(result[np.argmin(np.linalg.norm(xy-[4., 0.], axis=1))], bias)
+            if bias > 0:
+                np.testing.assert_array_equal(corrected(heights, bias, 2), heights)
+            step = np.where(xy[:, 0] < 3., 0., bias)
+            np.testing.assert_array_equal(corrected(step, bias), step)
+
     def test_survey_correction_preserves_steps_people_and_unregistered_hits(self):
         from perception.environment.ground_adjustment import adjust_heights
         x, y = np.meshgrid(np.arange(0., 7., .25), np.arange(-1., 1., .25))

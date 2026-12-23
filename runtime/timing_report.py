@@ -20,6 +20,19 @@ def distribution(values):
     return dict(n=len(values), p50=float(p50), p95=float(p95), maximum=float(max(values)))
 
 
+def hardware_summary(samples):
+    fields = ('cpu_package_c','cpu_busy_pct','gpu_temperature_c','gpu_sm_mhz',
+              'gpu_memory_mhz','gpu_utilization_pct','sample_ms')
+    result = {key:distribution([s[key] for s in samples if s.get(key) is not None]) for key in fields}
+    peaks = [max(values) for s in samples if (values := [v for v in s['cpu_mhz'].values() if v is not None])]
+    counts = [s['package_throttle_count'] for s in samples if s.get('package_throttle_count') is not None]
+    delta = None
+    if len(counts)>=2 and all(b>=a for a,b in zip(counts,counts[1:])):
+        delta = counts[-1]-counts[0]
+    return dict(samples=len(samples), package_throttle_delta=delta,
+                cpu_peak_mhz=distribution(peaks), **result)
+
+
 def map_and_goal_timings(trace, input_ready=None):
     first_control = {}
     control_ages, goal_ages = [], []
@@ -39,10 +52,13 @@ def map_and_goal_timings(trace, input_ready=None):
     stages = defaultdict(list)
     slow = []
     timeouts = []
+    hardware = []
     for row in trace:
         event = row['event']
         stamp = row.get('measurement_stamp_s')
-        if event == 'slow_stage':
+        if event == 'hardware_sample':
+            hardware.append(row)
+        elif event == 'slow_stage':
             slow.append(row)
             stages['slow_only_' + row['stage'] + '_ms'].append(row['wall_ms'])
         elif event == 't2_yolo_warmup_start':
@@ -114,6 +130,7 @@ def map_and_goal_timings(trace, input_ready=None):
         details.append(dict(sequence_id=row['sequence_id'], stamp_s=row['now'], wall_ms=row['controller_wall_ms'],
                             thread_cpu_ms=row.get('controller_thread_cpu_ms'), overlapping_slow_stages=overlaps))
     return dict(published_maps=publications, published_maps_per_wall_s=hz,
+                hardware=hardware_summary(hardware),
                 certification_timeouts=details,
                 t2_warmup_ms=warmup_ms, t2_reid_stable_skipped=skipped, t2_reid_worker_ms=distribution(reid_ms),
                 t2_accepted_source_age_ms=distribution(applied_ms),

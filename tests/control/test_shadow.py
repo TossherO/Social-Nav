@@ -255,13 +255,17 @@ class ShadowTests(unittest.TestCase):
         self.assertEqual(self.safety.packet_received,0.)
         def replace(*args,**kwargs):
             result=gate(*args,**kwargs)
-            if args[1]['goal_revision']==1:issue(2,10.4)
+            if args[1]['goal_revision']==1:
+                fresh=issue(2,10.4)
+                self.safety.command('goal',dict(fresh,valid_until_s=10.5),now=10.)
             return result
         with patch.object(self.safety.guard,'gate',side_effect=replace) as calls:
             result=self.safety.tick(10.,mono=0.,clock_now=lambda:10.)
         self.assertEqual(calls.call_count,2)
         self.assertEqual(result['state'],'allowed',result)
         self.assertEqual(result['request']['goal_revision'],2)
+        self.assertEqual(result['request']['valid_until_s'],10.5)
+        self.assertEqual(result['source_request_binding'],fingerprint(self.safety.packet['request']))
         self.safety.command('goal',dict(result['request'],valid_until_s=10.6),now=10.)
         def cancel(*args,**kwargs):
             result=gate(*args,**kwargs)

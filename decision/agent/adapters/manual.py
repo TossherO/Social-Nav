@@ -56,6 +56,8 @@ class ManualNavigation(RuntimeShadowNavigation):
         self.request=dict(place_id=place['place_id'],pose=copy.deepcopy(place['pose']),require_yaw=require_yaw)
         if place.get('use_local_approach') is True:
             self.request['use_local_approach'] = True
+        if 't3_parking' in place:
+            self.request['t3_parking'] = copy.deepcopy(place['t3_parking'])
         if 'map_keepout_circle' in place:
             self.request['map_keepout_circle'] = copy.deepcopy(place['map_keepout_circle'])
         self.detour_check=copy.deepcopy(place.get('route_blocked_position_check'))
@@ -285,6 +287,7 @@ class ManualNavigation(RuntimeShadowNavigation):
                                       self.catalog,require_yaw=self.request['require_yaw'],
                                       use_local_approach=self.request.get('use_local_approach') is True,
                                       map_keepout_circle=self.request.get('map_keepout_circle'),
+                                      t3_parking=self.request.get('t3_parking'),
                                       route_context=spatial_context(state))
             preview=control.get('manual_preview') or {}
             if preview.get('owner')==self.handle['call_id'] and preview.get('route_index')==request.get('route_index'):

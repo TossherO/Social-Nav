@@ -232,6 +232,11 @@ def prepare_direct(scene, observation, vehicle, *, selection_id, instruction, ta
     composite = _compose(rgb, bev, bounds[2]-bounds[0])
     geometry = dict(ego_base_pose=ego.tolist(), vehicle_footprint_xy_m=vehicle.footprint.tolist(),
                     bounds_xy_m=list(bounds), round_table=table)
+    if record.get('prior', {}).get('valid'):
+        from navigation.planning.footprint import parking_geometry
+        body = parking_geometry(vehicle)
+        if body is not vehicle:
+            geometry['parking_footprint_xy_m'] = body.footprint.tolist()
     # Keep source identities local. Round only the model's explanatory metadata.
     view_text = encode(dict(source='rgb_and_local_bev',
                             geometry=_rounded_geometry(geometry), rgb_table_roi=roi is not None))

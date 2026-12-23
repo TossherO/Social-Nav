@@ -16,6 +16,44 @@ def parser():
     return p
 
 
+def _add_grid(ax, data, origin, resolution):
+    """Sample the editable grid at visible pixel centres, without a full-map copy."""
+    from matplotlib.artist import Artist
+
+    # int8 occupancy indices: 0 free, 100 occupied, -1 unknown.
+    palette = np.zeros((102, 4), dtype=np.uint8)
+    palette[[0, 100, -1]] = [(250, 250, 250, 255), (36, 44, 54, 255), (156, 169, 183, 255)]
+    height, width = data.shape
+
+    class OccupancyGrid(Artist):
+        def draw(self, renderer):
+            left, bottom, right, top = np.rint(ax.bbox.extents).astype(int)
+            scale = renderer.get_image_magnification()
+            lower, upper = ax.transData.inverted().transform([(left, bottom), (right, top)])
+
+            def indices(axis, pixels, size):
+                pos = (np.arange(round(pixels * scale)) + .5) / (pixels * scale)
+                world = lower[axis] + pos * (upper[axis] - lower[axis])
+                cells = np.floor((world - origin[axis]) / resolution).astype(int)
+                valid = (cells >= 0) & (cells < size)
+                return cells[valid], int(valid.argmax())
+
+            if right <= left or top <= bottom:
+                return
+            x, dx = indices(0, right-left, width)
+            y, dy = indices(1, top-bottom, height)
+            if len(x) and len(y):
+                rgba = palette[data[np.ix_(y, x)]]
+                gc = renderer.new_gc()
+                gc.set_clip_rectangle(ax.bbox)
+                renderer.draw_image(gc, left+dx/scale, bottom+dy/scale, rgba)
+                gc.restore()
+
+    ax.add_artist(OccupancyGrid())
+    ax.update_datalim([origin, origin + np.array([width, height])*resolution])
+    ax.margins(0)
+
+
 def make_figure(source, output, *, localization=False):
     import matplotlib
     matplotlib.use('Qt5Agg')
@@ -27,7 +65,6 @@ def make_figure(source, output, *, localization=False):
         matplotlib.rcParams['font.sans-serif'] = [font_manager.FontProperties(fname=str(font)).get_name(), 'DejaVu Sans']
     matplotlib.rcParams['axes.unicode_minus'] = False
     import matplotlib.pyplot as plt
-    from matplotlib.colors import ListedColormap
     from matplotlib.patches import Circle
     from PyQt5 import QtCore, QtGui, QtWidgets
     from perception.environment.storage import StaticEnvironmentMap
@@ -70,12 +107,9 @@ def make_figure(source, output, *, localization=False):
         fig.colorbar(cloud, ax=ax, label='地图 Z（米）')
     else:
         ax.set_facecolor('#64717e')  # Outside the map, distinct from unknown and free cells.
-        colors = ListedColormap(['#9ca9b7', '#fafafa', '#242c36'])
-        display = np.where(data == -1, 0, np.where(data == 0, 1, 2))
-        raster = ax.imshow(display, origin='lower', interpolation='nearest', cmap=colors, vmin=0, vmax=2,
-                           extent=[origin[0], origin[0]+width*resolution, origin[1], origin[1]+height*resolution])
-    # Keep metres equally scaled while letting the axes fill the available window.
-    ax.set_aspect('equal', adjustable='datalim');ax.set_xlabel('地图 X（米）');ax.set_ylabel('地图 Y（米）')
+        _add_grid(ax, data, origin, resolution)
+    # Keep the requested view fixed when Qt resizes the canvas.
+    ax.set_aspect('equal', adjustable='box');ax.set_xlabel('地图 X（米）');ax.set_ylabel('地图 Y（米）')
     status = fig.text(.02, .02, '')
     window = fig.canvas.manager.window
     if fig.canvas.manager.toolbar is not None:
@@ -87,6 +121,7 @@ def make_figure(source, output, *, localization=False):
         mode.addItem('多边形选择三维删除区域', 'polygon')
     else:
         mode.addItem('画笔', 'brush');mode.addItem('多边形', 'polygon')
+    mode.addItem('平移（左键拖动）', 'pan')
     toolbar.addWidget(mode)
     value = None
     fit_ground = None
@@ -113,18 +148,35 @@ def make_figure(source, output, *, localization=False):
     save = toolbar.addAction('保存为新地图');save.setShortcut(QtGui.QKeySequence('Ctrl+S'));save.setObjectName('edit_save')
     reset_view = toolbar.addAction('恢复视图');reset_view.setObjectName('reset_view')
     window.addToolBar(QtCore.Qt.BottomToolBarArea, toolbar)
+    if not localization:
+        # Fit the full raster once. Later pans and zooms own both limits.
+        size = np.array([width, height])*resolution
+        centre = origin+size/2
+        pixels = np.array([ax.bbox.width, ax.bbox.height])
+        half = pixels*np.max(size/pixels)/2
+        ax.set_xlim(centre[0]-half[0], centre[0]+half[0])
+        ax.set_ylim(centre[1]-half[1], centre[1]+half[1])
     fig.canvas.draw()
     initial_view = (ax.get_xlim(), ax.get_ylim())
     stroke = [None]
     pan = [None]
     pointer = [None]
     brush_outline = []
+    background = None
+
+    def cache_background(event):
+        nonlocal background
+        background = fig.canvas.copy_from_bbox(ax.bbox)
+        for circle in brush_outline:
+            ax.draw_artist(circle)
+
     if not localization:
         # Two contrasting outlines remain visible over both free and occupied cells.
         for color, linewidth in (('white', 3), ('black', 1)):
             circle = Circle((0, 0), radius.value(), fill=False, edgecolor=color,
-                            linewidth=linewidth, visible=False, zorder=20)
+                            linewidth=linewidth, visible=False, animated=True, zorder=20)
             ax.add_patch(circle);brush_outline.append(circle)
+        fig.canvas.mpl_connect('draw_event', cache_background)
 
     def update_pointer(event=None):
         if event is not None:
@@ -136,7 +188,11 @@ def make_figure(source, output, *, localization=False):
             if visible:
                 circle.center = pointer[0]
                 circle.set_radius(radius.value())
-        fig.canvas.draw_idle()
+        if brush_outline and background is not None and not fig.stale:
+            fig.canvas.restore_region(background)
+            for circle in brush_outline:
+                ax.draw_artist(circle)
+            fig.canvas.blit(ax.bbox)
 
     def redraw(message=''):
         for artist in artists:artist.remove()
@@ -153,13 +209,15 @@ def make_figure(source, output, *, localization=False):
             for item in selections:
                 closed = np.r_[np.asarray(item['vertices_xy']), np.asarray(item['vertices_xy'])[:1]]
                 line, = ax.plot(closed[:, 0], closed[:, 1], color='#e12c49', lw=1);artists.append(line)
-            default = f'{len(selections)} 个删除区域，预览命中 {selected.sum()} 个显示点；保存时处理所有关键帧。'
-        else:
-            raster.set_data(np.where(data == -1, 0, np.where(data == 0, 1, 2)))
-            default = f'空闲 {int((data==0).sum())}　占据 {int((data==100).sum())}　未知 {int((data==-1).sum())}；人工空闲不等于传感器观测。'
+            if not message:
+                message = f'{len(selections)} 个删除区域，预览命中 {selected.sum()} 个显示点；保存时处理所有关键帧。'
+        elif not message:
+            free = np.count_nonzero(data == 0)
+            occupied = np.count_nonzero(data == 100)
+            message = f'空闲 {free}　占据 {occupied}　未知 {data.size-free-occupied}；人工空闲不等于传感器观测。'
         if vertices:
             line, = ax.plot(*np.asarray(vertices).T, 'o-', color='#e12c49', markersize=4);artists.append(line)
-        status.set_text(message or default)
+        status.set_text(message)
         fig.canvas.draw_idle()
 
     def remember():
@@ -177,29 +235,30 @@ def make_figure(source, output, *, localization=False):
         delta=end-start;length2=float(delta @ delta)
         t=np.clip((dx*delta[0]+dy*delta[1])/length2,0,1) if length2 else 0
         inside=((dx-t*delta[0])**2+(dy-t*delta[1])**2<=r*r)
-        data[y[inside],x[inside]]=int(value.currentData());redraw()
+        rows, cols = y[inside], x[inside]
+        state = int(value.currentData())
+        if np.any(data[rows,cols] != state):
+            data[rows,cols] = state
+            fig.canvas.draw_idle()
 
     def click(event):
-        if event.inaxes is not ax or event.xdata is None:return
-        if event.button in (2, 3):
-            stroke[0]=None
-            pan[0]=(event.button,event.x,event.y,ax.get_xlim(),ax.get_ylim())
-            update_pointer(event)
-            return
-        if event.button != 1 or pan[0] is not None:return
+        # A fresh press supersedes any gesture whose release was lost.
+        cancel_drag()
+        if event.button != 1 or mode.currentData() == 'pan' or event.inaxes is not ax or event.xdata is None:return
         if not localization and mode.currentData() == 'brush':
             remember();stroke[0]=(event.xdata,event.ydata);paint(stroke[0],stroke[0]);update_pointer(event)
         else:
             vertices.append([float(event.xdata),float(event.ydata)]);redraw('继续左键添加顶点，按 Enter 完成。')
 
-    def motion(event):
-        if pan[0] is not None:
-            _, x, y, xlim, ylim = pan[0]
-            dx=(event.x-x)*(xlim[1]-xlim[0])/ax.bbox.width
-            dy=(event.y-y)*(ylim[1]-ylim[0])/ax.bbox.height
-            ax.set_xlim(xlim[0]-dx,xlim[1]-dx);ax.set_ylim(ylim[0]-dy,ylim[1]-dy)
-            fig.canvas.draw_idle()
-            return
+    def move_view(pos):
+        _, start, xlim, ylim = pan[0]
+        delta = (pos - start) * fig.canvas.device_pixel_ratio
+        dx=delta.x()*(xlim[1]-xlim[0])/ax.bbox.width
+        dy=-delta.y()*(ylim[1]-ylim[0])/ax.bbox.height
+        ax.set_xlim(xlim[0]-dx,xlim[1]-dx);ax.set_ylim(ylim[0]-dy,ylim[1]-dy)
+        fig.canvas.draw_idle()
+
+    def brush_motion(event):
         update_pointer(event)
         if stroke[0] is not None and not localization:
             if pointer[0] is None:
@@ -209,23 +268,85 @@ def make_figure(source, output, *, localization=False):
                 paint(stroke[0] if len(stroke[0]) else current, current)
                 stroke[0] = current
 
+    def cancel_drag():
+        pan[0] = None
+        if stroke[0] is not None:
+            stroke[0] = None
+            redraw()
+
+    def motion(event):
+        held = getattr(event, 'buttons', None)
+        if stroke[0] is not None and held is not None and 1 not in held:
+            cancel_drag()
+        brush_motion(event)
+
     def release(event):
-        if event.button == 1:stroke[0]=None
-        if pan[0] is not None and event.button == pan[0][0]:
-            pan[0]=None;update_pointer(event)
+        if event.button == 1 and stroke[0] is not None:
+            brush_motion(event)
+            cancel_drag()
+
 
     def leave(event):
-        stroke[0]=None;pan[0]=None;pointer[0]=None;update_pointer()
+        if stroke[0] is not None:
+            cancel_drag()
+        pointer[0]=None;update_pointer()
+
+    class MapGestures(QtCore.QObject):
+        """Consume pans before Qt events are converted into plotting gestures."""
+        def eventFilter(self, obj, event):
+            kind = event.type()
+            if obj is not fig.canvas:
+                # With a stale X11 left-button mask Qt forwards the press to
+                # the canvas, but only the native window sees motion/release.
+                # Only continue a pan that started inside this canvas.
+                if (pan[0] is not None and pan[0][0] != QtCore.Qt.LeftButton and
+                        kind in (QtCore.QEvent.MouseMove, QtCore.QEvent.MouseButtonRelease)
+                        and event.buttons() & QtCore.Qt.LeftButton):
+                    pos = event.localPos() - fig.canvas.mapTo(window, QtCore.QPoint())
+                    if event.buttons() & pan[0][0] or event.button() == pan[0][0]:
+                        move_view(pos)
+                    if not event.buttons() & pan[0][0]:
+                        cancel_drag()
+                return False
+            if kind in (QtCore.QEvent.WindowDeactivate, QtCore.QEvent.FocusOut):
+                cancel_drag()
+            elif kind in (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseButtonDblClick):
+                button = event.button()
+                if (button in (QtCore.Qt.MiddleButton, QtCore.Qt.RightButton) or
+                        (button == QtCore.Qt.LeftButton and mode.currentData() == 'pan')):
+                    cancel_drag()
+                    pan[0] = (button, event.localPos(), ax.get_xlim(), ax.get_ylim())
+                    pointer[0] = None
+                    update_pointer()
+                    return True
+            elif pan[0] is not None:
+                if kind == QtCore.QEvent.MouseMove:
+                    if event.buttons() & pan[0][0]:
+                        move_view(event.localPos())
+                        return True
+                    cancel_drag()
+                elif kind == QtCore.QEvent.MouseButtonRelease and event.button() == pan[0][0]:
+                    move_view(event.localPos())
+                    cancel_drag()
+                    return True
+            return False
+
+    fig.canvas.map_gestures = MapGestures(fig.canvas)
+    fig.canvas.installEventFilter(fig.canvas.map_gestures)
+    window.winId()  # Create the native handle before the first drag.
+    window.windowHandle().installEventFilter(fig.canvas.map_gestures)
+
 
     def scroll(event):
-        if pan[0] is not None or event.inaxes is not ax or event.xdata is None or not event.step:return
-        stroke[0]=None
+        cancel_drag()
+        if event.inaxes is not ax or event.xdata is None or not event.step:return
         scale=1.2**(-event.step)
         xlim,ylim=ax.get_xlim(),ax.get_ylim()
         if not 1e-4 < (xlim[1]-xlim[0])*scale < 1e7:return
         ax.set_xlim(event.xdata+(xlim[0]-event.xdata)*scale,event.xdata+(xlim[1]-event.xdata)*scale)
         ax.set_ylim(event.ydata+(ylim[0]-event.ydata)*scale,event.ydata+(ylim[1]-event.ydata)*scale)
         update_pointer(event)
+        fig.canvas.draw_idle()
 
     def finish_polygon():
         if len(vertices)<3:
@@ -272,11 +393,16 @@ def make_figure(source, output, *, localization=False):
     def key(event):
         if event.key=='enter':finish_polygon()
         elif event.key=='backspace' and vertices:vertices.pop();redraw()
-        elif event.key=='escape':vertices.clear();redraw()
+        elif event.key=='escape':cancel_drag();vertices.clear();redraw()
 
-    matplotlib.rcParams['keymap.save'] = []
-    matplotlib.rcParams['keymap.pan'] = []
-    matplotlib.rcParams['keymap.zoom'] = []
+    def restore_view():
+        cancel_drag()
+        ax.set_xlim(*initial_view[0])
+        ax.set_ylim(*initial_view[1])
+        fig.canvas.draw_idle()
+
+    # Keep the hidden Matplotlib toolbar from changing axis scales or modes.
+    fig.canvas.mpl_disconnect(fig.canvas.manager.key_press_handler_id)
     fig.canvas.mpl_connect('button_press_event', click)
     fig.canvas.mpl_connect('motion_notify_event', motion)
     fig.canvas.mpl_connect('button_release_event', release)
@@ -285,14 +411,14 @@ def make_figure(source, output, *, localization=False):
     fig.canvas.mpl_connect('key_press_event', key)
     back.triggered.connect(undo_edit);clear.triggered.connect(lambda: (vertices.clear(),redraw()))
     save.triggered.connect(save_edit)
-    reset_view.triggered.connect(lambda: (ax.set_xlim(*initial_view[0]), ax.set_ylim(*initial_view[1]), fig.canvas.draw_idle()))
+    reset_view.triggered.connect(restore_view)
+    mode.currentIndexChanged.connect(lambda _: (cancel_drag(),update_pointer()))
     if localization:
         zmin.valueChanged.connect(lambda _:redraw());zmax.valueChanged.connect(lambda _:redraw())
         ax.set_title('左键绘制多边形并按 Enter；滚轮缩放，右键或中键拖动平移。红色为删除预览。')
     else:
-        mode.currentIndexChanged.connect(lambda _: (stroke.__setitem__(0,None),update_pointer()))
         radius.valueChanged.connect(lambda _:update_pointer())
-        ax.set_title('左键画笔或多边形；滚轮缩放，右键或中键拖动平移。')
+        ax.set_title('左键画笔或多边形；滚轮缩放，中键或右键拖动平移。')
     redraw()
     return fig
 

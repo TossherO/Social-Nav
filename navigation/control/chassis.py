@@ -73,6 +73,7 @@ class DriveState:
         self.feedback = deque(maxlen=32)
         self.vehicle_limits = vehicle_limits
         self.last_written = None
+        self.last_written_at = None
         self.last_linear_direction = 0
         self.commissioning_tokens = set()
         self._install_commissioning(commissioning)
@@ -215,8 +216,16 @@ class DriveState:
         self.feedback.append((now, row))
         if not row['candidate_checksum_matches']:
             self.stop('feedback_checksum_mismatch')
-        elif any(row['joystick_mps_rps']) or any(row['joystick_axes_raw']):
+        elif any(row['joystick_axes_raw']):
             self.stop('joystick_takeover')
+        elif any(row['joystick_mps_rps']):
+            # Some controllers return the commanded pair in bytes 22..25.
+            # A match changes the diagnosis only. It cannot prove the stick is idle.
+            v, w = row['joystick_mps_rps']
+            echo = (self.state == 'armed' and row['mode_raw'] == 1 and
+                    self.last_written_at is not None and 0 <= now - self.last_written_at <= COMMAND_PERIOD_S and
+                    self.last_written == (round(v * 1000), round(w * 1000), 1))
+            self.stop('chassis_command_echo_suspected' if echo else 'joystick_takeover')
         elif self.state == 'armed' and row['mode_raw'] != 1:
             self.stop('controller_mode_changed')
         elif self.state == 'armed':
@@ -294,6 +303,7 @@ class DriveState:
 
     def written(self, command, now):
         self.last_written = command
+        self.last_written_at = now
         if command[0]:
             self.last_linear_direction = 1 if command[0] > 0 else -1
         if self.state == 'armed' and self.hold_deadline is None and command[:2] == self.hold_target:

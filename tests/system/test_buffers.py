@@ -216,6 +216,21 @@ class DeviceBoundaryTests(unittest.TestCase):
 
 
 class BufferTests(unittest.TestCase):
+    def test_hardware_trace_is_optional_and_throttle_count_is_a_delta(self):
+        from runtime.timing_report import map_and_goal_timings
+        metrics = Metrics()
+        metrics.watch_hardware(None)
+        self.assertIsNone(metrics.hardware_thread)
+        rows = [dict(event='hardware_sample',cpu_mhz={'0':1200.,'1':None},
+                     cpu_package_c=temp,package_throttle_count=count)
+                for temp,count in [(None,100),(70,100),(75,103)]]
+        report = map_and_goal_timings(rows)['hardware']
+        self.assertEqual(report['package_throttle_delta'],3)
+        self.assertEqual(report['cpu_package_c']['n'],2)
+        self.assertEqual(report['gpu_sm_mhz']['n'],0)
+        self.assertEqual(report['cpu_peak_mhz']['p50'],1200.)
+        self.assertIsNone(map_and_goal_timings(rows[::-1])['hardware']['package_throttle_delta'])
+
     def test_timeout_matches_late_gc_record_and_releases_callback(self):
         import gc
         from runtime.timing_report import map_and_goal_timings

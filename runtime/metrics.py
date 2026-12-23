@@ -46,9 +46,19 @@ class Metrics:
         self.closing = False
         self.trace_error = None
         self._gc_start = None
+        self.hardware_thread = None
         if self.trace_path is not None:
             self.writer = threading.Thread(target=self._stream, name='timing-writer', daemon=True)
             self.writer.start()
+
+    def watch_hardware(self, gpu_uuid):
+        if self.trace_path is None or self.closing or self.hardware_thread is not None:
+            return
+        from .hardware import sample_hardware
+        self.hardware_stop = threading.Event()
+        self.hardware_thread = threading.Thread(target=sample_hardware, name='timing-hardware',
+                                                args=(self, self.hardware_stop, gpu_uuid), daemon=True)
+        self.hardware_thread.start()
 
     def watch_gc(self):
         if self.trace_path is not None and not self.closing and self._on_gc not in gc.callbacks:
@@ -105,6 +115,9 @@ class Metrics:
             return
         if self._on_gc in gc.callbacks:
             gc.callbacks.remove(self._on_gc)
+        if self.hardware_thread is not None:
+            self.hardware_stop.set()
+            self.hardware_thread.join(timeout=1.)
         with self.trace_lock:
             self.closing = True
             self.trace_lock.notify()

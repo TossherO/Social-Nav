@@ -541,10 +541,11 @@ class ShadowSafety:
                                   ('task_id','request_id','local_identity','clock_domain')) and
                               (active['goal_revision']>request['goal_revision'] or
                                active.get('decision_source')==request.get('decision_source')) and
-                              self.packet is not packet and self.packet['request']==active and
+                              self.packet is not packet and self.packet is not None and
+                              (self.renewed_request or self.packet['request'])==active and
                               time.perf_counter()-began<self.settings['period_s']):
-                            # A new observation changes decision_source. Recheck the
-                            # entire new pair, never transfer the old authorization.
+                            # The new packet may itself have been renewed. Recheck
+                            # its original binding and all ages on the next attempt.
                             continue
                         else:raise ValueError('goal_changed_during_gate')
                     latest=self.rows[-1] if self.rows else None

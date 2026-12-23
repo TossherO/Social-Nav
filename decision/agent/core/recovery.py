@@ -3,6 +3,7 @@ import copy
 import math
 
 from ..tools.navigation import NavigationSkill, spatial_context
+from . import assisted_passage
 from .route import visited_checkpoints
 from .tasks import next_unfinished_goal
 
@@ -105,6 +106,12 @@ def pause(session, reason, feedback):
                          interrupted_revision=feedback.get('chassis_arm_revision'),
                          serial_link_epoch=feedback.get('serial_link_epoch'),
                          context=copy.deepcopy(session.skill.context), stamp_s=feedback.get('stamp_s'))
+    if reason == 'chassis_disarmed_or_status_unavailable' and (joystick or
+            feedback.get('chassis_reason') == 'operator_disarmed'):
+        passage = assisted_passage.interrupted_approach(session)
+        if passage:
+            s['recovery']['passage'] = passage
+            assisted_passage.observe_crossing(session, passage, s['recovery']['context'], feedback)
     session.stop('paused', reason)
     return True
 
@@ -157,6 +164,8 @@ def poll(session, *, explicit=False):
             raise ValueError('导航连接不可用，请重新连接后恢复') from None
         return
     recovery.pop('disconnected', None)
+    if recovery.get('passage'):
+        assisted_passage.observe_crossing(session, recovery['passage'], recovery['context'], feedback)
     if (feedback.get('environment_fault') or feedback.get('chassis_status_fresh') is not True or
             feedback.get('input_stale') or
             (not feedback.get('goal_idle') and (not feedback.get('handle') or
@@ -191,5 +200,9 @@ def poll(session, *, explicit=False):
     session.skill.record.update(goal_revision=previous['goal_revision'], completed=previous['completed'])
     s.pop('recovery')
     s.update(status='ready', reason=None, stop_target=None, assistant_text=None)
-    reset_stage(session, recovery['reason'])
+    if recovery.get('enter_t3'):
+        s.update(status='skipping',pending_skip_goal=recovery['enter_t3'])
+        session._apply_skip()
+    elif not assisted_passage.complete_interruption(session, recovery, feedback):
+        reset_stage(session, recovery['reason'])
     session._save('task_resumed', dict(automatic=not explicit, reason=recovery['reason']))

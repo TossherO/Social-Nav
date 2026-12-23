@@ -90,6 +90,25 @@ class ManualUiTests(unittest.TestCase):
         bad=dispatch_structured(self.command(command_id='live'),self.actor,used)
         self.assertFalse(bad['accepted']);self.assertEqual(len(self.calls),1)
 
+    def test_live_t3_button_uses_current_call_and_confirmation(self):
+        from PyQt5 import QtCore, QtWidgets
+        window=self.create_window(execute=True)
+        self.session.navigation.scope='live'
+        try:
+            window.status=dict(task_id='task',revision=2,goal_id='first',call_id='call',status='waiting_navigation',
+                               navigation_status='running',can_enter_t3=True)
+            window.status_received=time.monotonic()
+            with patch.object(window.process,'state',return_value=QtCore.QProcess.Running):
+                window.refresh_status()
+            button=window.buttons['enter_t3']
+            self.assertTrue(button.isEnabled())
+            with patch.object(QtWidgets.QMessageBox,'question',return_value=QtWidgets.QMessageBox.Yes), patch.object(window.process,'write',return_value=1) as write:
+                button.click()
+                self.assertTrue(dispatch_structured(write.call_args.args[0].decode(),self.actor,set())['accepted'])
+                self.assertEqual(self.calls,[('enter_t3',None)])
+        finally:
+            window.close();self.application.processEvents()
+
     def test_skip_button_requires_confirmation_and_submits_current_identity(self):
         from PyQt5 import QtWidgets
         window=self.create_window()

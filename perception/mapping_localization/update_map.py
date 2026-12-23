@@ -232,7 +232,53 @@ def _plot(path, before, removed, added):
     plt.close(fig)
 
 
-def update(old_map,mapping_run,reference_run,output,*,old_static=None,max_voxels=None,progress=None):
+def survey_policy(parent, bounds, catalog, replace_regions):
+    """Freeze the update extent and the explicitly surveyed changeable areas."""
+    if bounds is None and not replace_regions:
+        return None
+    if bounds is not None:
+        x0,y0,x1,y1 = bounds
+        if not np.isfinite(bounds).all() or x0 >= x1 or y0 >= y1:
+            raise ValueError('Expected increasing map bounds in metres')
+    polygons = {}
+    if replace_regions:
+        from perception.visualization.edit_geometry import validate_polygon
+        if not catalog or parent is None:
+            raise ValueError('Replacement requires a parent static map and its catalog')
+        record = json.loads(Path(catalog).read_text())
+        meta = parent.snapshot.metadata
+        if (record['frame_id'],record['map_snapshot_id'],record['localization_map_id']) != (
+                meta['frame_id'],meta['snapshot_id'],meta['map_id']):
+            raise ValueError('Replacement catalog must belong to the parent map')
+        for name in replace_regions:
+            matches = [r['polygon'] for r in record['regions'] if r['region_id']==name]
+            if len(matches)!=1:
+                raise ValueError('Missing or ambiguous replacement region: '+name)
+            polygons[name] = validate_polygon(matches[0]).tolist()
+    return dict(bounds_xy=bounds, replacement_polygons=polygons)
+
+
+def survey_masks(policy, xy):
+    inside = np.ones(len(xy),bool)
+    replace = np.zeros(len(xy),bool)
+    if policy:
+        bounds = policy['bounds_xy']
+        if bounds:
+            inside = ((xy >= bounds[:2]) & (xy < bounds[2:])).all(axis=1)
+        if policy['replacement_polygons']:
+            from perception.visualization.edit_geometry import polygon_mask
+            for polygon in policy['replacement_polygons'].values():
+                replace |= polygon_mask(xy,polygon)
+    return inside, inside & replace
+
+
+def add_survey_arguments(parser):
+    parser.add_argument('--update-bounds',type=float,nargs=4,metavar=('XMIN','YMIN','XMAX','YMAX'))
+    parser.add_argument('--replace-region',action='append',default=[],help='Resurveyed movable region ID in the parent catalog')
+
+
+def update(old_map,mapping_run,reference_run,output,*,old_static=None,max_voxels=None,progress=None,
+           update_bounds=None,catalog=None,replace_regions=()):
     if max_voxels is not None:
         _validate_max_voxels(max_voxels)
     output=Path(output).absolute()
@@ -243,9 +289,11 @@ def update(old_map,mapping_run,reference_run,output,*,old_static=None,max_voxels
     protected=inputs+[old_static] if old_static is not None else inputs
     if any(destination==p or p in destination.parents or destination in p.parents for p in protected):
         raise ValueError('Output must not contain or be inside an input')
+    parent = None
     if old_static is not None:
         from perception.environment.incremental import export_incremental_environment, validate_static_parent
-        validate_static_parent(old_static,inputs[0])
+        parent = validate_static_parent(old_static,inputs[0])
+    policy = survey_policy(parent,update_bounds,catalog,replace_regions)
     data=_prepare_evidence(*inputs)
     voxel_limit=data['config']['static']['max_voxels'] if max_voxels is None else max_voxels
     tree,hit_tree,review=_evidence(data,max_voxels=voxel_limit)
@@ -255,11 +303,32 @@ def update(old_map,mapping_run,reference_run,output,*,old_static=None,max_voxels
             package=Path(temp)/'candidate';keydir=package/'map/keyframes';keydir.mkdir(parents=True)
             rows=[];world_parts=[];removed=[];added=[];counts=dict(old_removed=0,new_kept=0,new_skipped_keyframes=0)
             resolution=float(data['manifest'].get('visualization_resolution',.2))
+            # Only replace nearby old surfaces if a retained new keyframe can
+            # supply them. Keep unobserved structures for localization.
+            replacements = []
+            if policy and policy['replacement_polygons']:
+                for index,stamp,pose,indoor in data['keys']:
+                    world = _world(read_xyzi(data['local']/'keyframes'/f'surf{index}.pcd'),pose)
+                    world = world[survey_masks(policy,world[:,:2])[1]]
+                    if len(world):
+                        replacements.append(world[_masks(tree,world,data['config'],new=True)])
+            fresh = cKDTree(np.concatenate(replacements)) if replacements else None
             for index,row in enumerate(data['old_rows']):
                 clouds=[];worlds=[]
                 for kind in ('corner','surf'):
                     cloud=read_xyzi(data['old']/'keyframes'/f'{kind}{index}.pcd')
                     world=_world(cloud,row[1:7]);mask=_masks(tree,world,data['config'],hit_tree=hit_tree)
+                    if policy:
+                        inside,replace = survey_masks(policy,world[:,:2])
+                        mask &= inside
+                        if replace.any():
+                            target = world[replace]
+                            remove = _masks(tree,target,data['config'])
+                            if fresh is not None and kind=='surf':
+                                remove |= fresh.query(target,distance_upper_bound=data['config']['resolution'])[0] < np.inf
+                            mask[replace] = remove
+                            if kind=='surf' and mask.all():
+                                mask[replace] = _masks(tree,target,data['config'])
                     clouds.append(cloud[~mask]);worlds.append(world[~mask]);removed.append(world[mask])
                     counts['old_removed']+=int(mask.sum())
                 if not len(clouds[1]):raise ValueError('Update would empty old surface keyframe '+str(index))
@@ -272,6 +341,8 @@ def update(old_map,mapping_run,reference_run,output,*,old_static=None,max_voxels
                 for kind in ('corner','surf'):
                     cloud=read_xyzi(data['local']/'keyframes'/f'{kind}{index}.pcd')
                     world=_world(cloud,pose);mask=_masks(tree,world,data['config'],new=True)
+                    if policy:
+                        mask &= survey_masks(policy,world[:,:2])[0]
                     clouds.append(cloud[mask]);worlds.append(world[mask])
                 if not len(clouds[1]):
                     counts['new_skipped_keyframes']+=1;continue
@@ -300,7 +371,7 @@ def update(old_map,mapping_run,reference_run,output,*,old_static=None,max_voxels
             report=dict(status='candidate_not_accepted',old_map=asset_reference(data['old']),
                 old_binding=data['old_binding'],local_mapping=asset_reference(data['source']),
                 fixed_localization=asset_reference(data['reference']),bag_fingerprint=data['run']['playback']['bag_fingerprint'],
-                evidence=review,counts=counts,registered_keyframes=len(data['keys']),
+                evidence=review,counts=counts,registered_keyframes=len(data['keys']),survey_policy=policy,
                 local_keyframes=data['local_keyframes'],
                 local_map_binding=data['local_binding'],input_fingerprints=data['inputs'],
                 evidence_policy=dict(resolution_m=data['config']['resolution'],
@@ -344,6 +415,8 @@ def update(old_map,mapping_run,reference_run,output,*,old_static=None,max_voxels
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
+    add_survey_arguments(parser)
+    parser.add_argument('--catalog')
     parser.add_argument('--old-map',required=True)
     parser.add_argument('--static-map',help='Old static package bound to --old-map; also produce a static candidate')
     parser.add_argument('--mapping-run',required=True,help='Same-bag local mapping with sealed scan journal')
@@ -357,6 +430,7 @@ def main():
         except ValueError as error:
             parser.error(str(error))
     report=update(args.old_map,args.mapping_run,args.localization_run,args.out,old_static=args.static_map,
+                  update_bounds=args.update_bounds,catalog=args.catalog,replace_regions=args.replace_region,
                   max_voxels=args.max_voxels,progress=lambda message: print(message,file=sys.stderr,flush=True))
     print(json.dumps(report,ensure_ascii=False,indent=2))
 

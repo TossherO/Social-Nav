@@ -131,6 +131,15 @@ class RollingReferenceTests(unittest.TestCase):
             self.assertEqual(self.tick()['result'],envelope)
             self.assertIsNone(self.reference.worker.job)
             self.stamp+=.1
+        issued=envelope['result']['request']
+        retains=self.reference.retains_follow_goal
+        self.assertTrue(retains(issued,self.route,'person',self.stamp))
+        self.assertFalse(retains(issued,self.route,'other',self.stamp))
+        self.assertFalse(retains(dict(issued,goal=[4.01,3.]),self.route,'person',self.stamp))
+        self.assertFalse(retains(issued,dict(self.route,goal_revision=3),'person',self.stamp))
+        self.assertFalse(retains(issued,self.route,'person',self.stamp+10.))
+        self.reference.blocked=True
+        self.assertFalse(retains(issued,self.route,'person',self.stamp))
 
     def test_adjusted_follow_endpoint_requires_same_goal_and_person(self):
         self.route=request('local',task_id='follow:r',goal=[4.,3.],goal_behavior='stop',

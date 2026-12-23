@@ -179,10 +179,15 @@ class GoalRecording:
             self.message = ('片段正在校验。' if evidence is not None else '片段正在校验，缺少停稳证据。')
 
     @staticmethod
-    def _takeover(chassis, since):
-        return (chassis.get('status_fresh') is True and _finite(chassis.get('status_mono')) and
-                chassis['status_mono'] >= since and chassis.get('reason') in
-                ('joystick_takeover', 'manual_override', 'emergency_stop', 'controller_mode_changed'))
+    def _interruption(chassis, since):
+        if not (chassis.get('status_fresh') is True and _finite(chassis.get('status_mono')) and
+                chassis['status_mono'] >= since):
+            return None
+        reason = chassis.get('reason')
+        if reason == 'chassis_command_echo_suspected':
+            return reason
+        if reason in ('joystick_takeover', 'manual_override', 'emergency_stop', 'controller_mode_changed'):
+            return 'operator_takeover'
 
     def _capture_link(self):
         try:
@@ -199,7 +204,10 @@ class GoalRecording:
     def _dispatch_pending(self, status, control, capture, now):
         goal = self.pending
         try:
-            if self._takeover(status.get('chassis') or {}, goal.selected_mono):
+            interruption = self._interruption(status.get('chassis') or {}, goal.selected_mono)
+            if interruption == 'chassis_command_echo_suspected':
+                raise RuntimeError('底盘反馈协议异常，未发送目标。')
+            if interruption:
                 raise RuntimeError('手柄已接管或急停，未发送目标。')
             if now - goal.selected_mono >= self.prepare_timeout:
                 raise RuntimeError('录包准备超时，未发送目标。')
@@ -314,8 +322,9 @@ class GoalRecording:
                 self._finish_active(evidence)
             return
         current = self.store.poll(goal.segment_id) or {}
-        if self._takeover(status.get('chassis') or {}, goal.sent_mono):
-            self._request_stop('operator_takeover', source_stamp=control.get('stamp_s'))
+        interruption = self._interruption(status.get('chassis') or {}, goal.sent_mono)
+        if interruption:
+            self._request_stop(interruption, source_stamp=control.get('stamp_s'))
             return
         if ((goal.external is None and current.get('status') != 'recording') or
                 (goal.external is not None and not self._same_capture(goal.external, capture))):

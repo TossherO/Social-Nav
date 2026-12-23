@@ -134,6 +134,80 @@ class _HitBands:
 
 
 @njit(nogil=True, cache=True)
+def _review_obstacles(times, stamp, vote_window, ttl, short_ttl):
+    """Expire locks before ray checks, retaining the cutoff until a column clears."""
+    latest, _, _, ordinary, locked, cutoff, _, _, _ = times
+    pending = np.empty(latest.shape, np.bool_)
+    persistent = np.empty_like(pending)
+    retire = np.empty_like(pending)
+    for y in range(latest.shape[0]):
+        for x in range(latest.shape[1]):
+            i = (y, x)
+            if np.isfinite(locked[i]) and stamp > locked[i]:
+                cutoff[i] = locked[i]
+                locked[i] = -np.inf
+            pending[i] = np.isfinite(cutoff[i])
+            persistent[i] = pending[i] or np.isfinite(locked[i])
+            retire[i] = (np.isfinite(latest[i]) and not persistent[i] and
+                         stamp-latest[i] > vote_window+HIT_TIME_TOLERANCE_S and
+                         stamp > latest[i]+short_ttl and stamp > ordinary[i]+ttl)
+    return pending, persistent, retire
+
+
+@njit(nogil=True, cache=True)
+def _update_obstacle_memory(times, hit, transient, retire, long_hits, free, occupancy,
+                            stamp, ttl, short_ttl, confirmation, gap, span, hold):
+    """Apply one scan in a single pass over the strided history window."""
+    latest, previous, streak, ordinary, locked, cutoff, drops, transient_at, free_at = times
+    state = np.empty(hit.shape, np.uint8)
+    observed = np.empty(hit.shape, np.float64)
+    for y in range(hit.shape[0]):
+        for x in range(hit.shape[1]):
+            i = (y, x)
+            if retire[i]:
+                for k in range(6):
+                    times[k, y, x] = -np.inf
+            if hit[i]:
+                if stamp-previous[i] <= confirmation+HIT_TIME_TOLERANCE_S:
+                    ordinary[i] = stamp
+                if long_hits[i]:
+                    if stamp-latest[i] > gap+HIT_TIME_TOLERANCE_S:
+                        streak[i] = stamp
+                    if np.isfinite(locked[i]) or stamp-streak[i] >= span-HIT_TIME_TOLERANCE_S:
+                        locked[i] = stamp+hold
+                        cutoff[i] = -np.inf
+                previous[i] = latest[i]
+                latest[i] = stamp
+            elif transient[i]:
+                transient_at[i] = stamp
+
+            recent = np.isfinite(locked[i]) or (stamp <= latest[i]+short_ttl and latest[i] > cutoff[i])
+            fleeting = stamp <= transient_at[i]+short_ttl+HIT_TIME_TOLERANCE_S
+            seen = latest[i] if recent or hit[i] else ordinary[i]
+            if fleeting:
+                seen = max(seen, transient_at[i])
+            if np.isfinite(drops[i]):
+                value = GROUND_DROP
+            elif hit[i] or transient[i]:
+                value = CURRENT_HIT
+            elif recent or fleeting or (stamp <= ordinary[i]+ttl and ordinary[i] > cutoff[i]):
+                value = RETAINED
+            elif np.isfinite(cutoff[i]):
+                value = PENDING
+            elif free[i] and occupancy[i] != 100:
+                value = LOCAL_FREE
+                seen = stamp
+                if occupancy[i] == -1:
+                    free_at[i] = stamp
+            else:
+                value = 0
+            if hit[i] or value == GROUND_DROP:
+                free_at[i] = -np.inf
+            state[i], observed[i] = value, seen
+    return state, observed
+
+
+@njit(nogil=True, cache=True)
 def _ray_columns(endpoints, origins, selected, floor, origin, resolution, lower, upper, layers,
                  offsets, hit_heights, parking_index, parking_heights, targets):
     """Measure column coverage, live hit-band boundaries and parking probe heights."""
@@ -145,7 +219,7 @@ def _ray_columns(endpoints, origins, selected, floor, origin, resolution, lower,
     for index in selected:
         end = endpoints[index]
         start = origins[0 if len(origins) == 1 else index]
-        dx, dy, dz = end-start
+        dx, dy, dz = end[0]-start[0], end[1]-start[1], end[2]-start[2]
         length2 = dx*dx+dy*dy+dz*dz
         if length2 < 1e-8:
             continue
@@ -463,7 +537,7 @@ def _matched_detections(people, meta, config, clock_domain, observation_id, stam
 class FlatMapEnvironment:
     """Keep scan evidence on the map lattice and publish a local-frame capsule."""
 
-    def __init__(self, asset, config, *, replay_fixed_map=False):
+    def __init__(self, asset, config, *, replay_fixed_map=False, canteen_route=False):
         self.asset = asset
         self.model = None if asset is None else asset.flat_prior
         self.config = config
@@ -489,6 +563,7 @@ class FlatMapEnvironment:
         self.parking_last_stamp = None
         self.no_long_obstacle = getattr(asset, 'no_long_obstacle_mask', None)
         self.ground_labels = getattr(asset, 'ground_adjustment_labels', None)
+        self.platform_label = getattr(asset, 'platform_label', None) if canteen_route else None
         self.reset()
 
     def reset(self):
@@ -496,6 +571,8 @@ class FlatMapEnvironment:
         self.history = None
         # Absolute map cells only. Confirmed drops live in history, not in this cache.
         self.pending_drops = {}
+        self.clearances = []
+        self.clearance_shift = None
         self.partial_clearance = []
         self.bands = None
         self.parking_ray_at = None
@@ -631,7 +708,8 @@ class FlatMapEnvironment:
         candidate = np.einsum('ij,ij->i', local, local) <= config['max_range_m']**2
         endpoints = endpoints[candidate]
         ij = np.floor((endpoints[:, :2]-origin)/model.resolution).astype(np.int32)
-        inside = ((ij >= 0) & (ij < np.asarray(shape[::-1]))).all(axis=1)
+        ix, iy = ij.T
+        inside = (ix >= 0) & (ix < shape[1]) & (iy >= 0) & (iy < shape[0])
         keep = np.flatnonzero(inside)
         x, y = ij[keep].T
         relative = endpoints[keep, 2]-floor[y, x]
@@ -643,7 +721,8 @@ class FlatMapEnvironment:
                 labels[model.dates[y, x] > stamp] = 0
             if labels.any():
                 xy = endpoints[keep, :2] - lidar[:2, 3]
-                relative = adjust_heights(relative, xy, labels, config, measured, lidar[:3, 3])
+                relative = adjust_heights(relative, xy, labels, config, measured, lidar[:3, 3],
+                                          platform=self.platform_label, shift=self.clearance_shift)
                 # An inferred offset alone must not clear a recorded drop.
                 ground &= np.abs(relative) <= config['ground_tolerance_m']
         counts = np.zeros(shape, np.uint32)
@@ -746,15 +825,14 @@ class FlatMapEnvironment:
         occupancy, floor = model.occupancy, _available_floor(model,stamp,self.fixed)
         shape = floor.shape
         times = self.history[(slice(None), *window)]
-        latest, previous, streak_start, ordinary_hit, locked_until, cutoff, drop_time, transient_time, free_time = times
+        latest, cutoff, drop_time, free_time = times[0], times[5], times[6], times[8]
         timing = self.obstacle_timing
         ttl = config['obstacle_ttl_s']
         short_ttl = min(ttl, config.get('dynamic', {}).get('transient_ttl_s', .2))
-        expiry = np.isfinite(locked_until) & (stamp > locked_until)
-        cutoff[expiry] = locked_until[expiry]
-        locked_until[expiry] = -np.inf
-        pending_review = np.isfinite(cutoff)
-        long_obstacle = np.isfinite(locked_until) | pending_review
+        if not _review_obstacles.signatures or not _ray_columns.signatures:
+            _warm_rays()
+        vote_window = max(timing['obstacle_confirmation_window_s'], timing['long_obstacle_max_gap_s'])
+        pending_review, long_obstacle, retire = _review_obstacles(times, stamp, vote_window, ttl, short_ttl)
         parking = self.asset.parking_mask[window] if self.parking_revoked is not None else None
         endpoints, candidate, keep, x, y, relative, grounded, obstacle = self._classify_returns(
             points, lidar, stamp, model, window, measured, drop_time, parking, floor)
@@ -766,10 +844,6 @@ class FlatMapEnvironment:
         hit[y, x] = True
         bands = self.bands
         rows, band_y, band_x = bands.in_window(window)
-        vote_window = max(timing['obstacle_confirmation_window_s'], timing['long_obstacle_max_gap_s'])
-        keep_votes = stamp-latest <= vote_window+HIT_TIME_TOLERANCE_S
-        retire = np.isfinite(latest) & ~(long_obstacle | keep_votes |
-                                        (stamp <= latest+short_ttl) | (stamp <= ordinary_hit+ttl))
         obscured = occluded | transient_hit | np.isfinite(drop_time)
         clear_column = ~(hit | obscured)
         bands.records['crossed_at'][rows[obscured[band_y, band_x]]] = -np.inf
@@ -796,8 +870,6 @@ class FlatMapEnvironment:
                 if self.parking_probe_at is None:
                     self.parking_probe_at = np.full(self.parking_probe_heights.shape, -np.inf)
         if origins is not None and len(endpoints):
-            if not _ray_columns.signatures:
-                _warm_rays()
             if len(origins) != 1:
                 origins = origins[candidate]
             selected = np.linspace(0, len(endpoints)-1, min(len(endpoints),config['max_rays']), dtype=np.int64)
@@ -809,7 +881,7 @@ class FlatMapEnvironment:
             supported = model.trusted | grounded
             targets = (grounded & clear_column).astype(np.uint8)
             if unknown is not None:
-                targets[unknown] |= 1
+                targets |= unknown
             targets[band_y, band_x] |= 2
             if parking_index.size:
                 targets[py[historical], px[historical]] |= 4
@@ -820,39 +892,16 @@ class FlatMapEnvironment:
             if len(rows):
                 retire |= clear_column & self._clear_bands(
                     crossed, rows, band_y, band_x, long_obstacle, supported, obscured, latest, cutoff, stamp)
-        times[:6, retire] = -np.inf
         band = np.clip(np.floor((relative-lower)/model.resolution).astype(np.int64), 0, bands.bins-1)
         cell = (y.astype(np.int64)+window[0].start)*bands.width + x + window[1].start
         hit_keys = cell*bands.bins+band
         bands.update(rows[retire[band_y, band_x]], hit_keys, endpoints[keep[obstacle], 2])
-        confirmed = hit & (stamp-previous <= timing['obstacle_confirmation_window_s']+HIT_TIME_TOLERANCE_S)
-        ordinary_hit[confirmed] = stamp
         long_hits = hit if self.no_long_obstacle is None else hit & ~self.no_long_obstacle[window]
-        streak_start[long_hits] = np.where(
-            stamp-latest[long_hits] <= timing['long_obstacle_max_gap_s']+HIT_TIME_TOLERANCE_S,
-            streak_start[long_hits], stamp)
-        locked = long_hits & (np.isfinite(locked_until) |
-                        (stamp-streak_start >= timing['long_obstacle_min_span_s']-HIT_TIME_TOLERANCE_S))
-        locked_until[locked] = stamp+timing['long_obstacle_hold_s']
-        cutoff[locked] = -np.inf
-        previous[hit], latest[hit] = latest[hit], stamp
-        state = np.zeros(shape, np.uint8)
         full_free = self._local_free(coverage, grounded, clear_column, stamp)
-        state[full_free & (occupancy != 100)] = LOCAL_FREE
-        state[np.isfinite(cutoff)] = PENDING
-        latest_active = np.isfinite(locked_until) | ((stamp <= latest+short_ttl) & (latest > cutoff))
-        retained = latest_active | ((stamp <= ordinary_hit+ttl) & (ordinary_hit > cutoff))
-        transient_time[transient_hit & ~hit] = stamp
-        transient_active = stamp <= transient_time + short_ttl + HIT_TIME_TOLERANCE_S
-        state[retained | transient_active] = RETAINED
-        state[hit | transient_hit] = CURRENT_HIT
-        drops = np.isfinite(drop_time)
-        state[drops] = GROUND_DROP
-        observed_at = np.where(latest_active | hit, latest, ordinary_hit)
-        observed_at = np.maximum(observed_at, np.where(transient_active, transient_time, -np.inf))
-        observed_at[state == LOCAL_FREE] = stamp
-        free_time[(state == LOCAL_FREE) & (occupancy == -1)] = stamp
-        free_time[hit | drops] = -np.inf
+        state, observed_at = _update_obstacle_memory(
+            times, hit, transient_hit, retire, long_hits, full_free, occupancy, stamp, ttl, short_ttl,
+            timing['obstacle_confirmation_window_s'], timing['long_obstacle_max_gap_s'],
+            timing['long_obstacle_min_span_s'], timing['long_obstacle_hold_s'])
         if unknown is not None:
             unknown &= (state == 0)
             self._complete_unknown(window, unknown, coverage, grounded, stamp, free_time)
@@ -861,7 +910,7 @@ class FlatMapEnvironment:
         observed_at[remembered] = free_time[remembered]
         if parking is not None:
             revoked = self.parking_revoked[window]
-            occupied = hit | transient_hit | retained | transient_active | drops
+            occupied = (state == CURRENT_HIT) | (state == RETAINED) | (state == GROUND_DROP)
             blocked = occupied | occluded | pending_review
             revoked |= parking & grounded & ~blocked
             # Revoking a static prior does not certify clearance. Current
@@ -873,7 +922,7 @@ class FlatMapEnvironment:
             # Keep confirmed clearance across scans. A new obstacle or floor
             # drop invalidates it, while temporary masking only hides it.
             confirmed_at = np.maximum(self.parking_confirmed_at[parking_rows], free_at)
-            confirmed_at[(hit | drops)[py, px]] = -np.inf
+            confirmed_at[hit[py, px] | (state[py, px] == GROUND_DROP)] = -np.inf
             self.parking_confirmed_at[parking_rows] = confirmed_at
             free = revoked[py, px] & ~blocked[py, px] & np.isfinite(confirmed_at)
             state[py[free], px[free]] = PARKING_FREE
@@ -933,19 +982,28 @@ class FlatMapEnvironment:
         points = np.asarray(points, np.float32)
         if points.ndim != 2 or points.shape[1] != 3:
             raise ValueError('Expected Nx3 deskewed points')
-        finite = np.isfinite(points).all(axis=1)
-        complete = finite.all()
-        if not complete:
-            points = points[finite]
         explicit_origins = ray_origins is not None
         if explicit_origins:
             ray_origins = np.asarray(ray_origins,np.float32)
-            if ray_origins.shape != (len(finite),3) or not np.isfinite(ray_origins).all():
+            if ray_origins.shape != points.shape or not np.isfinite(ray_origins).all():
                 raise ValueError('Invalid per-point ray origins')
+        finite = np.isfinite(points)
+        if not finite.all():
+            keep = finite.all(axis=1)
+            points = points[keep]
+            if explicit_origins:
+                ray_origins = ray_origins[keep]
         transform, lidar, altitude, reason = self._prepare(meta, points, pose)
         if reason is not None:
             meta.update(geometry_status='GROUND_UNAVAILABLE', navigation_support_status=reason)
             return GridSnapshot(meta, dict(occupancy=np.full((size,size),-1,np.int8))).with_immutable_layers()
+        if self.platform_label is not None:
+            from .ground_adjustment import clearance_change
+            surveyed = _reference(self.model, lidar[:3, 3], stamp, self.fixed,
+                                  (config['ground_min_below_sensor_m'], config['ground_max_below_sensor_m']),
+                                  measured_only=True)
+            self.clearance_shift = clearance_change(self.clearances, stamp,
+                None if surveyed is None else lidar[2, 3] - surveyed)
         if self.parking_revoked is not None:
             # A replay rewind must not reuse evidence from a later scan.
             if self.parking_last_stamp is not None and stamp < self.parking_last_stamp:
@@ -961,8 +1019,6 @@ class FlatMapEnvironment:
         if explicit_origins:
             # The input worker interpolates origins in the local odometry
             # frame. Only the endpoints are in the deskewed LiDAR frame.
-            if not complete:
-                ray_origins = ray_origins[finite]
             ray_origins = (ray_origins@transform[:3,:3].T+transform[:3,3]).astype(np.float32)
         elif self.stamp is not None and scan_duration is not None:
             dt = stamp-self.stamp
@@ -1167,6 +1223,13 @@ def _readonly(dtype, dimensions):
 
 
 def _warm_rays():
+    if not _review_obstacles.signatures:
+        _review_obstacles.compile((types.Array(types.float64,3,'A'), *(types.float64,)*4))
+        _review_obstacles.disable_compile()
+    if not _update_obstacle_memory.signatures:
+        _update_obstacle_memory.compile((types.Array(types.float64,3,'A'),
+            *(_readonly(types.bool_,2),)*5, _readonly(types.int8,2), *(types.float64,)*7))
+        _update_obstacle_memory.disable_compile()
     if _ray_columns.signatures:
         return
     f32, f64, i64 = types.float32, types.float64, types.int64

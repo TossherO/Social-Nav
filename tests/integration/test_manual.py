@@ -187,6 +187,7 @@ class ManualReferenceTests(unittest.TestCase):
     def test_control_tick_plans_preview_but_keeps_controller_idle(self):
         from runtime.control import ControlLoop
         loop=object.__new__(ControlLoop);loop.done=threading.Event();loop.error=None
+        loop.scene_ready=threading.Event()
         loop.pose_socket=SimpleNamespace(recv=MagicMock(side_effect=BlockingIOError))
         loop.clock=dict(clock_s=10.,clock_mono=time.monotonic(),clock_rate=1.)
         loop.rows=[dict(stamp_s=10.,session_id='s',generation=0,frame_id='odom')]

@@ -12,6 +12,19 @@
 namespace roll_storage {
 namespace fs = std::filesystem;
 
+// Region clipping can leave usable surfaces but no corners. Older PCL
+// readers reject the zero-point binary PCD emitted by the map editor.
+inline bool emptyCornerFile(const fs::path& file) {
+    if (fs::file_size(file) > 512) return false;
+    std::ifstream input(file, std::ios::binary);
+    std::ostringstream contents;
+    contents << input.rdbuf();
+    return contents.str() ==
+        "# .PCD v0.7\nVERSION 0.7\nFIELDS x y z intensity\nSIZE 4 4 4 4\n"
+        "TYPE F F F F\nCOUNT 1 1 1 1\nWIDTH 0\nHEIGHT 1\n"
+        "VIEWPOINT 0 0 0 1 0 0 0\nPOINTS 0\nDATA binary\n";
+}
+
 template<class PosePoint>
 void load(const std::string& directory, pcl::PointCloud<PosePoint>& poses,
           pcl::PointCloud<pcl::PointXYZI>& positions,
@@ -48,6 +61,7 @@ void load(const std::string& directory, pcl::PointCloud<PosePoint>& poses,
         const auto index = std::to_string(poses.size());
         for (auto entry : {std::make_pair("corner", corner), std::make_pair("surf", surface)}) {
             auto file = fs::path(directory) / (entry.first + index + ".pcd");
+            if (entry.second == corner && emptyCornerFile(file)) continue;
             if (pcl::io::loadPCDFile(file.string(), *entry.second) < 0)
                 throw std::runtime_error("Cannot read map cloud: " + file.string());
             for (const auto& point : *entry.second)

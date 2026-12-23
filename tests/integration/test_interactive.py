@@ -308,6 +308,19 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(self.state.state, 'disarmed')
         self.assertEqual(self.state.reason, 'not_stationary')
 
+    def test_possible_command_echo_is_not_proof_of_operator_takeover(self):
+        from runtime.interactive import session_notice
+        now = self.arm()
+        self.state.written((150, 200, 1), now)
+        feedback = decode_feedback(bytes.fromhex(
+            'bf010000000000004c8effffee640a06ff9c012a2801009600c8000000000087'))
+        self.state.observe(feedback, now + .038)
+        self.assertEqual(self.state.command(now + .038), (0, 0, 3))
+        self.assertEqual(self.state.reason, 'chassis_command_echo_suspected')
+        notice = session_notice(dict(chassis=dict(reason=self.state.reason)), selected=True)
+        self.assertEqual(notice[0], self.state.reason)
+        self.assertTrue(notice[2])
+
     def test_takeover_latches_until_new_operator_revision(self):
         now=self.arm()
         feedback=decode_feedback(frame());feedback['joystick_axes_raw']=[1,0]

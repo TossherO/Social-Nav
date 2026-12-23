@@ -143,6 +143,21 @@ class LocalFollowRuntimeTests(unittest.TestCase):
             release.set()
             worker.close()
 
+    def test_visual_reconfirmation_preserves_issued_goal_source_until_goal_changes(self):
+        from navigation.planning.continuity import follow_lease_extended
+
+        for stamp in (10.1,10.2,10.3):
+            self.feed(stamp)
+        old=self.control.request
+        self.feed(10.4)
+        current=self.control.request
+        policy=self.control.follow.policy
+        self.assertNotEqual(policy.response_binding,old['decision_source'])
+        self.assertTrue(follow_lease_extended(old,current))
+        moved=policy._follow_goal(np.asarray(old['goal'])+[1.,0.],self.control.scene)
+        self.assertGreater(moved['goal_revision'],old['goal_revision'])
+        self.assertEqual(moved['decision_source'],policy.response_binding)
+
     def test_only_measured_still_live_follow_can_renew_between_ticks(self):
         for stamp in (10.1,10.2,10.3):
             self.feed(stamp)

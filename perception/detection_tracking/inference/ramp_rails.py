@@ -9,6 +9,7 @@ from .geometry import corners_xy, transform_boxes, validate_transform
 SIDE_WIDTH_M = .25
 INNER_MARGIN_M = .18
 END_EXTENSION_M = .25
+PARKING_CORNER_M = 1.
 RAIL_HEIGHT_M = (.48, 1.20)
 GROUND_RETURN_HEIGHT_M = .12
 MIN_RAIL_RETURNS = 20
@@ -23,6 +24,10 @@ class RampRailFilter:
             self.base_from_lidar = validate_transform(base_from_lidar)
         self.max_association_age_s = max_association_age_s
         self.flanks = []
+        self.parking = getattr(asset, 'parking_mask', None)
+        self.corners = []
+        if self.parking is not None:
+            self.parking_origin = asset.flat_prior.origin
         for polygon in asset.ramp_polygons:
             axes = ramp_axes(polygon).astype(float)
             projected = polygon @ axes.T
@@ -34,6 +39,12 @@ class RampRailFilter:
                     (axes, np.array([start, low[1]-SIDE_WIDTH_M]), np.array([end, low[1]+INNER_MARGIN_M])),
                     (axes, np.array([start, high[1]-INNER_MARGIN_M]), np.array([end, high[1]+SIDE_WIDTH_M])),
                 ))
+                if self.parking is not None:
+                    # Beyond the rail ends, only consider echoes outside the ramp lane.
+                    for start in (low[0] - PARKING_CORNER_M, high[0]):
+                        for side in (low[1] - PARKING_CORNER_M, high[1]):
+                            corner = np.array([start, side])
+                            self.corners.append((axes, corner, corner + PARKING_CORNER_M))
 
     def mask(self, boxes, local_from_lidar, association, row, stamp, points):
         keep = np.ones(len(boxes), dtype=bool)
@@ -63,7 +74,15 @@ class RampRailFilter:
                 footprint = corners @ axes.T
                 if (footprint.max(axis=0) >= low).all() and (footprint.min(axis=0) <= high).all():
                     flanks.append((axes, low, high))
-            if not flanks:
+            parked = []
+            if self.corners:
+                x, y = np.floor((map_boxes[i, :2] - self.parking_origin) / meta['resolution']).astype(int)
+                if 0 <= y < self.parking.shape[0] and 0 <= x < self.parking.shape[1] and self.parking[y, x]:
+                    for axes, low, high in self.corners:
+                        center = map_boxes[i, :2] @ axes.T
+                        if ((center >= low) & (center <= high)).all():
+                            parked.append((axes, low, high))
+            if not flanks and not parked:
                 continue
 
             c, s = np.cos(box[6]), np.sin(box[6])
@@ -90,10 +109,20 @@ class RampRailFilter:
                 continue
             elevated = heights > GROUND_RETURN_HEIGHT_M
             plausible_height = (heights >= RAIL_HEIGHT_M[0]) & (heights <= RAIL_HEIGHT_M[1])
+            # Both the rail and parking-corner tests need this many returns.
+            if np.count_nonzero(plausible_height) < MIN_RAIL_RETURNS:
+                continue
             rail = np.zeros(len(returns), dtype=bool)
             for axes, low, high in flanks:
                 xy = returns[:, :2] @ axes.T
                 rail |= plausible_height & ((xy >= low) & (xy <= high)).all(axis=1)
             keep[i] = (np.count_nonzero(rail) < MIN_RAIL_RETURNS or
                        np.count_nonzero(elevated & ~rail) > MAX_OTHER_RETURNS)
+            if not keep[i]:
+                continue
+            for axes, low, high in parked:
+                xy = returns[elevated, :2] @ axes.T
+                if ((xy >= low) & (xy <= high)).all():
+                    keep[i] = False
+                    break
         return keep

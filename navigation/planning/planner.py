@@ -8,7 +8,7 @@ from perception.environment.changes import PriorRevisions, reference_grid
 from perception.environment.layers import GridSnapshot
 from perception.environment.navigation import navigation_geometry
 from .backend import GlobalPlanner
-from .footprint import footprint_status, footprint_details, goal_obstruction, path_poses, swept_check, wrap
+from .footprint import footprint_status, footprint_details, goal_obstruction, path_poses, swept_check, wrap, goal_geometry
 from .mapped_footprint import FootprintView
 from .map_keepout import SEGMENT_FIELDS, map_segments, request_segments, segment_cells
 from perception.environment.footprint_evidence import prepare_footprint_evidence
@@ -185,6 +185,7 @@ def follow_goal_alternatives(grid,geometry,start,goal,margin,*,barriers=(),face_
 class Planner:
     def __init__(self, config, geometry, backend=None, *, require_actual_start=False,retain_reference_prefix=False):
         self.config, self.geometry = copy.deepcopy(config), geometry
+        self._base_geometry = geometry
         self.backend = backend
         self.require_actual_start = require_actual_start
         self.retain_reference_prefix=retain_reference_prefix
@@ -293,6 +294,11 @@ class Planner:
               rolling=None):
         begin = time.perf_counter()
         request = copy.deepcopy(request)
+        geometry = goal_geometry(self._base_geometry, request)
+        if geometry is not self.geometry:
+            self.geometry = geometry
+            self._local_planner = None
+            self.reset()
         result = dict(status='invalid_input', reason=None, executable=False, current_path_valid=False,
             request=request, request_binding=fingerprint(request), path=[], frame_id=request.get('frame_id'),
             geometry_assumed=self.geometry.assumed, geometry_source=self.geometry.source,

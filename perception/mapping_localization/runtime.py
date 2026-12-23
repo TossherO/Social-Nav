@@ -23,6 +23,24 @@ def quaternion(rotation):
     return q if q[3]>=0 else -q
 
 
+def registered_bag_rows(config_path, bag, *, start=0., duration=None):
+    """Offline fixed-map localization without navigation or dropped matches."""
+    from .build_map import wait_for_backend
+    from perception.sensors.observations import bag_observations, selected_messages
+    config = yaml.safe_load(Path(config_path).read_text())
+    messages = selected_messages(bag, config, start=start, duration=duration)
+    session = LocalizationSession(config_path, mode='localization', allow_local_only=True)
+    stop = threading.Event()
+    try:
+        for batch in bag_observations(None, config, messages=messages):
+            wait_for_backend(session, stop, 120., max_pending=1)
+            yield session.step(batch)[0]
+    finally:
+        session.close()
+    if session.error:
+        raise RuntimeError(session.error)
+
+
 class LocalizationSession:
     def __init__(self,config_path,*,mode='odometry',coverage=None,allow_local_only=False,metrics=None,association_ready=None,latest_matching=False,roll_library=None,mapping_scan_filter=None):
         if mode not in ('mapping','localization','odometry'):raise ValueError('Unsupported native localization mode')

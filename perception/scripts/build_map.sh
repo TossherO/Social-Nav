@@ -13,4 +13,8 @@ elif [[ -n "${SOCIAL_NAV_MAPPING_ENV:-}" ]]; then
   exit 2
 fi
 export PYTHONPATH="$MAP_PROJECT:${PYTHONPATH:-}"
+if [[ ${1:-} == --register-update ]]; then
+  shift
+  exec "${SOCIAL_NAV_MAPPING_PYTHON:-/usr/bin/python3}" -B -m perception.mapping_localization.register_update "$@"
+fi
 exec "${SOCIAL_NAV_MAPPING_PYTHON:-/usr/bin/python3}" -B -m perception.mapping_localization.build_map "$@"

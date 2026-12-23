@@ -61,7 +61,10 @@ def current_frame_binding(navigation, feedback, *, after_s=0.):
 
 
 def task_binding(session, goal):
-    return fingerprint(dict(task_id=session.state['task_id'], revision=session.state['revision'], goal=goal['binding']))
+    identity = dict(task_id=session.state['task_id'], revision=session.state['revision'], goal=goal['binding'])
+    if goal.get('operator_handoff'):
+        identity['operator_handoff'] = goal['operator_handoff']
+    return fingerprint(identity)
 
 
 def sync_operator(session, stage):
@@ -100,6 +103,35 @@ def start_selection(session,goal,instruction,roi,*,table_id=None):
     binding = context['observation_binding']
     if roi is None:
         binding = current_frame_binding(nav,feedback) or binding
+    return _submit_selection(session,goal,feedback,binding,instruction,roi,table_id)
+
+
+def start_operator_selection(session, goal, feedback):
+    """A human chose to end the preceding stage. No model ROI or arrival is implied."""
+    req = goal['requirement']
+    after = goal['entered']['stamp_s']
+    binding = current_frame_binding(session.navigation,feedback,after_s=after)
+    try:
+        if (session.observation_stop(feedback) and binding and session.skill.context==spatial_context(feedback)
+                and feedback.get('goal_idle') and session.t3_selection=='manual' and req.get('stage_type')=='seating'):
+            result = _submit_selection(session,goal,feedback,binding,req['description'],None,req.get('table_id'))
+            if result['status']=='selecting':
+                session.state['reason']=None
+                session._save('operator_t3_started')
+                return
+            if result['reason'] not in ('seating_waiting_for_new_view','seating_vehicle_stop_unavailable',
+                                        'seating_rgb_observation_expired','seating_selection_busy'):
+                session.stop('needs_clarification',result['reason'])
+                return
+    except (OSError,EOFError,ValueError):
+        session.stop('needs_clarification','seating_selection_unavailable')
+        return
+    if feedback['stamp_s']-after > 8.:
+        session.stop('needs_clarification','seating_waiting_for_new_view')
+
+
+def _submit_selection(session,goal,feedback,binding,instruction,roi,table_id):
+    nav=session.navigation
     selection = dict(selection_id=uuid.uuid4().hex, observation_binding=binding,
                      task_binding=task_binding(session,goal),
                      instruction=instruction, manual_observation=observation_history(goal, 0.))
@@ -135,12 +167,13 @@ def footprint_approved(session, pending, result, checked):
         return False
     local = checked['local_footprint']['status']
     static = checked['static_footprint']['status']
-    if (result.get('status')=='observation' and result.get('mapped_reference_verified') is True and
-            'manual_observation' in pending and session.navigation.scope=='manual'):
-        return static=='free' and local in ('free','unknown')
-    return (local=='free' and (static=='free' or
-             (session.navigation.scope=='manual' and 'manual_observation' in pending and
-              result.get('conditional_prior_cleared') is True and static in ('occupied','unknown'))))
+    if local=='unknown':
+        return (static=='free' and result.get('status')=='observation'
+                and result.get('mapped_reference_verified') is True
+                and 'manual_observation' in pending and session.navigation.scope=='manual')
+    return local=='free' and (static=='free' or (
+        static in ('occupied','unknown') and result.get('conditional_prior_cleared') is True
+        and result.get('path_status')=='path_found'))
 
 
 def current_context(session, selection, feedback):
@@ -164,6 +197,14 @@ def matching_proposal(session, pending, result, feedback):
             result['map_binding'].get('map_frame')==session.catalog.value['frame_id'] and
             isinstance(result.get('request_binding'),str) and bool(result['request_binding']) and
             session.observation_stop(feedback))
+
+
+def _await_reselection(session, pending, response):
+    if (response.get('accepted') and response.get('status') == 'selecting'
+            and all(response.get(k) == pending[k] for k in ('selection_id', 'task_binding'))):
+        session.state['status'] = 'waiting_seating'
+        return True
+    return False
 
 
 def poll_selection(session):
@@ -197,14 +238,16 @@ def poll_selection(session):
             proposal_id = {key: result[key] for key in ('selection_id','task_binding','request_binding','sequence')}
             checked_result = session.navigation.client.exchange('agent_seating_recheck', proposal_id)
             session.navigation.tick()
-            session.prepare_current_images()
+            # Reuse the exact same map and body the runtime just checked. Rendering
+            # another RGB and map here can outlive the one-shot parking approval.
+            parking = checked_result.get('t3_parking') if not observing else None
+            if not parking:
+                session.prepare_current_images()
             feedback=session.navigation.snapshot()
             if time.monotonic()>=deadline:
                 reason='seating_selection_timeout'
-            elif (pending.get('operator_mode') and checked_result.get('accepted') and
-                  checked_result.get('status')=='selecting' and current_context(session,pending,feedback) and
-                  all(checked_result.get(k)==pending[k] for k in ('selection_id','task_binding'))):
-                session.state['status']='waiting_seating'
+            elif (pending.get('operator_mode') and current_context(session,pending,feedback)
+                  and _await_reselection(session, pending, checked_result)):
                 return
             elif not checked_result.get('accepted') or checked_result.get('status')=='unavailable':
                 reason=checked_result.get('reason') or checked_result.get('error') or 'seating_current_geometry_unavailable'
@@ -221,8 +264,12 @@ def poll_selection(session):
             else:
                 result=checked_result
         if reason is None:
-            view=session.spatial_view.record['view_id'] if session.spatial_view else None
-            checked=session.check_candidate(result['pose'],view)
+            if parking:
+                view = None
+                checked = result.get('parking_footprint_check') or {}
+            else:
+                view = session.spatial_view.record['view_id'] if session.spatial_view else None
+                checked = session.check_candidate(result['pose'], view)
             if not footprint_approved(session,pending,result,checked):
                 reason='seating_footprint_not_currently_free'
                 footprint_check = dict(status=checked.get('status'), reason=checked.get('reason'),
@@ -230,9 +277,7 @@ def poll_selection(session):
                     local=checked.get('local_footprint', {}).get('status'))
                 if pending.get('operator_mode') and footprint_check['status']=='available':
                     retry=session.navigation.client.exchange('agent_seating_reselect',proposal_id)
-                    if (retry.get('accepted') and retry.get('status')=='selecting' and
-                            all(retry.get(k)==pending[k] for k in ('selection_id','task_binding'))):
-                        session.state['status']='waiting_seating'
+                    if _await_reselection(session, pending, retry):
                         return
                 if footprint_check['status']=='available' and (
                         {footprint_check['static'],footprint_check['local']} & {'occupied','outside'}):
@@ -242,6 +287,8 @@ def poll_selection(session):
                 destination=dict(goal_id=pending['goal_id'],task_goal_binding=goal['binding'],place_id=pending['goal_id'],
                     pose=result['pose'],orientation_source='semantic',view_id=view,reference='base_link',
                     frame_id=session.catalog.value['frame_id'],requirement=goal['requirement'])
+                if parking:
+                    destination['t3_parking'] = parking
                 if 'round_table' in pending:
                     destination['map_keepout_circle'] = table_keepout_circle(pending['round_table'])
                     if not observing and session.navigation.scope=='manual':
@@ -258,6 +305,15 @@ def poll_selection(session):
                             session.seating_active['observation_pose'] = result['pose']
                             goal.setdefault('seating_views',[]).append(result['pose'][:2])
                             session.conversation.notice('seating_observation_goal',pose=result['pose'])
+                elif (parking and outcome['status']=='refused' and
+                      outcome.get('reason')=='seating_parking_geometry_expired' and
+                      not pending.get('parking_refresh')):
+                    # The runtime explicitly rejected this goal before forwarding.
+                    # Recheck the same proposal once on the next tick, never retry an uncertain ACK.
+                    pending['parking_refresh'] = True
+                    session.state.update(status='waiting_seating',reason='seating_parking_geometry_expired')
+                    session._save('seating_parking_refresh',proposal_id)
+                    return
                 else:reason=outcome.get('reason') or 'seating_navigation_refused'
     if rejected_pose is not None:
         remember_rejected_pose(goal,*rejected_pose)

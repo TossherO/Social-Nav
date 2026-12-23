@@ -163,6 +163,7 @@ def run(args):
             emit(dict(event='live_status', task_id=session.state['task_id'], revision=session.state['revision'],
                 status=session.state['status'], reason=session.state.get('reason'),
                 goal_id=requirement.get('goal_id'), goal_description=requirement.get('description'),
+                can_enter_t3=session.can_enter_t3(), entering_t3=bool(recovery.get('enter_t3')),
                 assisted_passage_for=None if current is None else current.get('assisted_passage_for'),
                 floor_id=session.catalog.value.get('floor_id'), call_id=(record.get('handle') or {}).get('call_id'),
                 navigation_status=record['status'], blockage=record.get('blockage'), stage_type=record.get('stage_type'),

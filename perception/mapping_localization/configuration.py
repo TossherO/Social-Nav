@@ -7,6 +7,7 @@ import yaml
 
 ROOT=Path(__file__).resolve().parents[2]
 DEFAULT_CALIBRATION=ROOT/'perception/sensors/calibration/lidar_imu.yaml'
+REPLAY_GRAVITY_DEG = 12.
 
 
 def ros_calibration(path):

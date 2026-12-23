@@ -62,6 +62,7 @@ def goal_binding(request):
     if 'search_bounds' in request:value['search_bounds']=request['search_bounds']
     if request.get('use_local_approach') is True:value['use_local_approach']=True
     if 'map_keepout_circle' in request:value['map_keepout_circle']=request['map_keepout_circle']
+    if 't3_parking' in request:value['t3_parking']=request['t3_parking']
     for field in SEGMENT_FIELDS:
         if field in request:value[field]=request[field]
     if 'allow_follow_goal_adjustment' in request:

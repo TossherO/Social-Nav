@@ -69,6 +69,23 @@ class VehicleGeometry:
         return self.footprint @ np.array([[c, s], [-s, c]])+np.array([x, y])
 
 
+@lru_cache(maxsize=8)
+def parking_geometry(geometry):
+    """Measured low body of this chair at the tested tables, same base and sensors."""
+    if (geometry.assumed or not isinstance(geometry.source, dict)
+            or geometry.source.get('vehicle_id') != 'wheelchair_tl_local'
+            or geometry.axis_aligned_box != (-.28, -.33, .82, .33)
+            or not np.allclose(geometry.base_from_lidar[:2, 3], [.67, .33])):
+        return geometry
+    body = geometry.footprint.copy()
+    body[body[:, 0] == .82, 0] = .62
+    return VehicleGeometry(body, geometry.base_from_lidar, source=geometry.source, assumed=False)
+
+
+def goal_geometry(geometry, request):
+    return parking_geometry(geometry) if request and request.get('t3_parking') else geometry
+
+
 def footprint_status(snapshot, geometry, pose, margin, *, polygon_check=None):
     """SAT intersection includes touched cells and a conservative square margin."""
     return (polygon_status if polygon_check is None else polygon_check)(snapshot, geometry.polygon(pose), margin)

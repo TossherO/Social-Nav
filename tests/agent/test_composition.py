@@ -339,6 +339,18 @@ class CompositionTests(CompositionCase):
         self.assertIsNotNone(self.session.skill.record['handle'])
 
     def test_table_selection_arrival_and_single_agent_completion(self):
+        self._arrive_at_table('model')
+
+    def test_adopted_table_pose_still_requires_visual_review(self):
+        self._arrive_at_table('adopted')
+
+    def test_operator_parking_finishes_only_with_current_stop(self):
+        self._arrive_at_table('operator')
+
+    def test_operator_parking_advances_to_next_stage(self):
+        self._arrive_at_table('operator', more=True)
+
+    def _arrive_at_table(self, source, more=False):
         from types import SimpleNamespace
         from unittest.mock import patch
         import numpy as np
@@ -369,8 +381,11 @@ class CompositionTests(CompositionCase):
             return dict(request, accepted=True)
         self.nav.client = SimpleNamespace(exchange=exchange)
         self.session.skill.context = spatial_context(self.nav.state)
-        self.session.record_task([dict(goal_id='seat', kind='skill', stage_type='seating', target_id='',
-                                       description='面向桌沿停靠')])
+        goals = [dict(goal_id='seat', kind='skill', stage_type='seating', target_id='',
+                      description='面向桌沿停靠')]
+        if more:
+            goals.append(point_goal('elevator'))
+        self.session.record_task(goals)
         self.nav.tick()
         obs = self.nav.observe()
         self.assertEqual(self.session.observe_scene()['status'], 'available')
@@ -378,7 +393,7 @@ class CompositionTests(CompositionCase):
         context = self.session.context()
         result = self.session.call('start_local_task', _context=context, goal_id='seat', task_type='seating')
         self.assertEqual(result['status'], 'selecting', result)
-        self.nav.value['seating'] = dict(status='selected', selection_id=result['selection_id'],
+        self.nav.value['seating'] = dict(status='selected', pose_source=source, selection_id=result['selection_id'],
             source_observation_binding=context['observation_binding'], local_identity=['test',0,'odom'],
             clock_domain='synthetic', map_binding=binding, geometry_stamp_s=self.nav.state['stamp_s']-5.,
             task_binding=self.session.seating_pending['task_binding'], sequence=1,
@@ -390,10 +405,20 @@ class CompositionTests(CompositionCase):
         self.assertFalse(self.session.task_goals.finished())
         self.nav.arrive()
         self.nav.state.update(arrival_observation=True, origin_pose=self.nav.target_pose)
+        if source == 'operator':
+            self.nav.state['seating_stop_since_s'] = None
         self.session.tick()
         self.session.tick()
         self.assertEqual(self.session.skill.record['status'], 'held')
+        self.assertFalse(self.session.task_goals.finished())
         self.nav.state['seating_stop_since_s'] = self.nav.state['stamp_s']
+        if source == 'operator':
+            self.session.tick()
+            self.assertEqual(self.session.state['status'],'ready' if more else 'succeeded')
+            completion = self.session.task_goals.goals[0]['completion']
+            self.assertEqual(completion['semantic']['source'],'operator_parking_pose')
+            self.assertEqual(completion['checks']['distance_to_selected_m'],0.)
+            return
         self.assertEqual(self.session.observe_scene()['status'], 'available')
         self.assertIn('current_rgb', self.session.prompt()['current_state']['completion_evidence']['missing'])
         self.nav.tick()

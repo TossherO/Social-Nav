@@ -3,6 +3,7 @@ import copy
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import Mock
 
 from decision.agent import CONFIG_DIR
 from decision.agent.core.loop import AgentLoop
@@ -41,6 +42,41 @@ class LiveRecoveryTests(unittest.TestCase):
         store=Store(path)
         self.addCleanup(store.close)
         return AgentSession('two stops',self.catalog,self.nav,store,progress=progress)
+
+    def test_manual_t3_transition_retires_previous_call_before_opening_picker(self):
+        nav=self.nav
+        nav.value=dict(local_skills=dict(seating=True))
+        nav.client=Mock()
+        nav.client.exchange.side_effect=lambda kind,value: dict(value or {},accepted=True)
+        session=self.new(self.path.parent/'seating.sqlite')
+        session.task_goals.record([point_goal('elevator'),dict(goal_id='seat',stage='seating',description='桌边停靠')])
+        self.assertFalse(session.can_enter_t3())
+        session.t3_selection='manual'
+        self.assertEqual(navigate(session,'elevator')['status'],'accepted')
+        nav.state.update(goal_idle=False)
+        session.event('enter_t3')
+        self.assertEqual(nav.state['status'],'stopping')
+        session.tick()
+        self.assertEqual(session.state['status'],'stopping')
+        nav.state.update(goal_idle=True,stopped=True,handle=None,chassis_state='disarmed',
+                         stop_measurement_stamp_s=10.15,origin_stamp_s=10.15)
+        session.tick()
+        with self.assertRaises(ValueError):
+            session.event('resume')
+        self.assertEqual(session.task_goals.goals[0]['status'],'pending')
+        nav.state.update(chassis_state='armed',chassis_arm_revision=2,idle_stop_observation=True,
+                         stop_measurement_stamp_s=10.35,origin_stamp_s=10.35)
+        session.event('resume')
+        self.assertEqual([g['status'] for g in session.task_goals.goals],['skipped','pending'])
+        session.tick()
+        self.assertIsNone(session.seating_pending)
+        nav.value['observation']=dict(clock_domain=nav.state['clock_domain'],map_binding=nav.state['map_binding'],
+            local_identity=['unit',0,'sim_odom'],stamp_s=10.55,rgb=dict(status='valid',stamp_s=10.55),
+            input_fingerprint='fresh')
+        session.tick()
+        self.assertEqual(session.seating_pending['operator_mode'],'manual')
+        self.assertEqual(session.seating_pending['observation_binding'],'fresh')
+        self.assertEqual(session.state['status'],'waiting_seating')
 
     def test_takeover_requires_new_arm_idle_and_new_stop(self):
         s=self.session

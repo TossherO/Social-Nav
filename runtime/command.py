@@ -336,8 +336,10 @@ class GoalObservationEvidence:
                     source=feedback['source'],execution_feedback=False,physical_acceptance=False)
 
 
-def validate(kind,value):
+def validate(kind,value,*,agent_parking=False):
     from navigation.planning.inputs import goal_request
+    if not agent_parking and kind=='goal' and isinstance(value,dict) and 't3_parking' in value:
+        raise ValueError('T3 parking requires a rechecked Agent proposal')
     if kind=='goal':return goal_request(value)
     if kind=='cancel':
         if (not isinstance(value,dict) or set(value)!={'task_id','goal_revision'} or not isinstance(value['task_id'],str) or
@@ -427,9 +429,13 @@ class CommandInbox:
         self.worker=threading.Thread(target=self._work,name='runtime-commands',daemon=True);self.worker.start()
 
     def offer(self,kind,value,*,direct_rviz=True):
-        value=validate(kind,value)
+        value=validate(kind,value,agent_parking=not direct_rviz)
         if kind=='goal':
             value=self._bind_passage_keepouts(value)
+            if 't3_parking' in value:
+                if getattr(self.session,'execute',False) or self.agent_state.seating is None:
+                    raise ValueError('seating_shadow_unavailable')
+                self.agent_state.seating.consume_parking(value)
         if kind=='goal' and 'route_waypoints' in value:
             raise ValueError('route_goal_requires_agent_owner')
         with self.lock:
@@ -741,7 +747,7 @@ class CommandInbox:
         """Admit only owned goal/cancel intents into the ordinary safety path."""
         if not self.agent_execution:
             raise ValueError('Agent execution is not enabled')
-        value=validate('cancel' if kind=='hold' else kind,value)
+        value=validate('cancel' if kind=='hold' else kind,value,agent_parking=True)
         if kind=='goal':
             value=self._bind_passage_keepouts(value)
         with self.lock:
@@ -782,6 +788,10 @@ class CommandInbox:
                             value['task_id']!=owner['task_id'] or value['goal_revision']<=owner['goal_revision']):
                         raise ValueError('previous_agent_goal_not_completed_or_preempted')
                 if value['mode']!='mapped':raise ValueError('Agent execution requires a mapped goal')
+                if 't3_parking' in value:
+                    if self.agent_state.seating is None:
+                        raise ValueError('seating_observations_not_enabled')
+                    self.agent_state.seating.consume_parking(value)
                 goal_context = self._goal_context(control)
                 self.agent_owner=dict(request_id=value['request_id'],task_id=value['task_id'],
                                       goal_revision=value['goal_revision'],arm_revision=chassis.get('arm_revision'),
@@ -831,7 +841,7 @@ class CommandInbox:
             chassis=self.session.status().get('chassis') or {}
             if (epoch is not None and not epoch % 2 or
                     len(self.pending)>=64 or not owner or owner.get('kind')=='follow' or owner.get('held') or
-                    'route_waypoints' in request or 'route_waypoints' in active or
+                    'route_waypoints' in request or 'route_waypoints' in active or 't3_parking' in active or
                     type(previous) is not int or owner['goal_revision']!=previous or
                     active.get('request_id')!=owner['request_id'] or active.get('goal_revision')!=previous or
                     request['request_id']!=owner['request_id'] or request['task_id']!=owner['task_id'] or

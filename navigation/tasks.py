@@ -323,12 +323,17 @@ class TaskPolicy:
 
     def _follow_goal(self,goal,scene):
         r=scene.record
+        source=self.response_binding
         if self.request is None or np.linalg.norm(goal-self.request['goal'])>=self.update_distance:
             self.revision+=1
-        else:goal=self.request['goal']
+        else:
+            # Visual confirmation advances response_binding, not the source
+            # of an already issued waypoint. Track resets clear self.request.
+            goal=self.request['goal']
+            source=self.request['decision_source']
         return dict(task_id=self.task_id,request_id=self.task_id+':'+str(self.revision),goal_revision=self.revision,
             mode='local',frame_id=r['frame_id'],target_reference='base_link',goal=list(map(float,goal)),
-            goal_behavior='stop',decision_source=self.response_binding,completion_policy='continuous',
+            goal_behavior='stop',decision_source=source,completion_policy='continuous',
             local_identity=identity(scene),clock_domain=r['clock_domain'])
 
     def update(self,scene,*,now,history=None):
