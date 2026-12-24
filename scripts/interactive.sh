@@ -43,6 +43,7 @@ SOCIAL_NAV_TRACE_TIMING=0
 SOCIAL_NAV_CANTEEN_ROUTE=0
 SOCIAL_NAV_AGENT_FLOOR=''
 SOCIAL_NAV_INITIAL_Z=''
+SOCIAL_NAV_PEDESTRIAN_POLICY=''
 SOCIAL_NAV_INITIAL_Z_SET=0
 SOCIAL_NAV_MODE_ARG=''
 SOCIAL_NAV_LAUNCH_CONFIG=navigation/commissioning/interactive.yaml
@@ -58,6 +59,9 @@ while [[ $# -gt 0 ]]; do
       SOCIAL_NAV_T2_REID_WEIGHTS="$2"; shift ;;
     --agent-seating) SOCIAL_NAV_AGENT_SEATING=1 ;;
     --agent-execution) SOCIAL_NAV_AGENT_EXECUTION=1 ;;
+    --pedestrian-policy)
+      if [[ $# -lt 2 || ( "$2" != transit && "$2" != interaction ) ]]; then echo '--pedestrian-policy 仅接受 transit 或 interaction。' >&2; exit 2; fi
+      SOCIAL_NAV_PEDESTRIAN_POLICY="$2"; shift ;;
     --trace-timing) SOCIAL_NAV_TRACE_TIMING=1 ;;
     --canteen-route) SOCIAL_NAV_CANTEEN_ROUTE=1 ;;
     --floor)
@@ -83,7 +87,7 @@ if [[ "$SOCIAL_NAV_MODE_ARG" == --help ]]; then
   else
     printf '%s\n' 'bash scripts/interactive.sh observe [--dry-run]' '先启动传感器。观察会话只规划，不连接底盘。'
   fi
-  printf '%s\n' '默认在 RViz 选点。可加 --floor floor1|floor2、--initial-z 米、--trace-timing。食堂路线可加 --canteen-route。' \
+  printf '%s\n' '默认在 RViz 选点。可加 --floor floor1|floor2、--initial-z 米、--trace-timing。食堂路线可加 --canteen-route。行人避让可选 --pedestrian-policy transit|interaction。' \
     '使用 --agent-observations 提供长程任务观察。以下选项会自动准备所需观察，可组合使用。' \
     '  T2  --t2-backend reid|dspark|hosted 或 --agent-follow-candidates 使用本机配置' \
     '      reid 可用 --t2-reid-weights 指定本机 .onnx 或 .engine 权重' \
@@ -164,6 +168,9 @@ if ((SOCIAL_NAV_AGENT_FOLLOW_CANDIDATES)); then
   if [[ -n "$SOCIAL_NAV_T2_BACKEND" ]]; then SOCIAL_NAV_LAUNCH_COMMAND+=(--t2-backend "$SOCIAL_NAV_T2_BACKEND"); fi
   if [[ -n "$SOCIAL_NAV_T2_REID_WEIGHTS" ]]; then SOCIAL_NAV_LAUNCH_COMMAND+=(--t2-reid-weights "$SOCIAL_NAV_T2_REID_WEIGHTS"); fi
   if [[ "$SOCIAL_NAV_T2_BACKEND" != reid ]]; then SOCIAL_NAV_LAUNCH_COMMAND+=(--t2-jpeg-quality 80); fi
+fi
+if [[ -n "$SOCIAL_NAV_PEDESTRIAN_POLICY" ]]; then
+  SOCIAL_NAV_LAUNCH_COMMAND+=(--pedestrian-policy "$SOCIAL_NAV_PEDESTRIAN_POLICY")
 fi
 if ((SOCIAL_NAV_AGENT_SEATING)); then SOCIAL_NAV_LAUNCH_COMMAND+=(--agent-seating); fi
 if ((SOCIAL_NAV_AGENT_EXECUTION)); then SOCIAL_NAV_LAUNCH_COMMAND+=(--agent-execution); fi

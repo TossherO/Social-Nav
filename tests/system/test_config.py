@@ -23,6 +23,25 @@ from runtime import preflight
 
 
 class RuntimeConfigTests(unittest.TestCase):
+    def test_pedestrian_config_rejects_unknown_fields(self):
+        from navigation.control.config import DEFAULT_CONTROL_CONFIG
+        from navigation.control.dwa import load_config as dwa_config
+        from navigation.planning.inputs import PLANNING_CONFIG_PATH, load_config as planning_config
+        from navigation.planning.reference import load_config as reference_config
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'settings.yaml'
+            for source, section, key, loader in (
+                (DEFAULT_CONTROL_CONFIG, 'dwa', 'people_unused_s', dwa_config),
+                (PLANNING_CONFIG_PATH, 'people', 'unused_s', planning_config),
+                (PLANNING_CONFIG_PATH, 'reference', 'person_unused_s', reference_config),
+            ):
+                with self.subTest(section=section):
+                    document = yaml.safe_load(source.read_text())
+                    document[section][key] = 1.
+                    path.write_text(yaml.safe_dump(document))
+                    with self.assertRaisesRegex(ValueError, key):
+                        loader(path)
+
     def test_both_launchers_preserve_task_options_and_require_execution_consent(self):
         from runtime import __main__ as direct, interactive
         from runtime.config import resolve_agent_options
@@ -32,6 +51,7 @@ class RuntimeConfigTests(unittest.TestCase):
                        '--agent-follow-candidates', '--t2-backend', 'dspark']
             args = parser.parse_args(command)
             resolve_agent_options(args)
+            self.assertEqual(args.pedestrian_policy, 'transit')
             self.assertEqual(args.t2_backend, 'dspark')
             self.assertTrue(args.agent_seating and args.agent_follow_candidates)
             self.assertFalse(args.agent_execution or args.execute)
@@ -140,7 +160,7 @@ class TrialConfigTests(unittest.TestCase):
 
 
 class PreflightTests(unittest.TestCase):
-    def test_preflight_requires_current_people_risk_kernel(self):
+    def test_preflight_requires_current_trajectory_prediction_kernel(self):
         from navigation.control.device import DWA_PREDICTION_SYMBOL
 
         with tempfile.TemporaryDirectory() as folder:

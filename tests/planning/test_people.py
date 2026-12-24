@@ -9,7 +9,7 @@ from navigation.planning.footprint import VehicleGeometry
 from navigation.planning.inputs import load_config
 from navigation.planning.motion import load_motion_config
 from navigation.planning.people import PeopleModel, social_groups
-from navigation.planning.planner import Planner
+from navigation.planning.planner import Planner, compare_person_detour
 from navigation.safety.config import load_safety_config
 from navigation.safety.guard import LocalSafety
 from navigation.safety.shadow import ShadowSafety
@@ -23,8 +23,7 @@ from tests.fixtures.follow import reference as follow_reference
 from tests.fixtures.navigation import (
     bundle, grid, mapped_scan, request, shadow_packet_fixture, square_vehicle_geometry, surveyed_asset,
 )
-from tests.fixtures.scenes import person
-from tests.fixtures.tracking import track, tracked_scene
+from tests.fixtures.tracking import object_scene, track, tracked_scene
 
 
 class PredictionTests(unittest.TestCase):
@@ -47,37 +46,26 @@ class PredictionTests(unittest.TestCase):
         self.assertEqual(model.summary()['unknown_velocities'],1)
         self.assertEqual(model.summary()['unknown_velocity_policy'],'current_occupancy_hold_not_measured_motion')
 
-    def test_gaussian_preserves_position_velocity_cross_covariance_and_unknown_occupancy(self):
-        moving=track(3.,4.,(.5,-1.,0.))
-        P=np.diag([.09,.16,.04,.05]);P[0,2]=P[2,0]=.03;P[1,3]=P[3,1]=-.04
-        full=np.zeros((10,10));indices=[0,1,7,8];full[np.ix_(indices,indices)]=P
-        moving['covariance']=full.ravel().tolist()
-        unknown=track(4.,4.,None,id='b');unknown['covariance']=None
-        model=PeopleModel(tracked_scene([moving,unknown]),self.cfg)
-        centers,cov,radii=model.gaussians([10.,12.])
-        F=np.c_[np.eye(2),2*np.eye(2)]
-        process=(.5*self.cfg['risk_acceleration_sigma_mps2']*2**2)**2
-        np.testing.assert_allclose(centers,[[[3.,4.],[4.,4.]],[[4.,2.],[4.,4.]]])
-        np.testing.assert_allclose(cov[1,0],F@P@F.T+process*np.eye(2))
-        np.testing.assert_allclose(cov[:,1],np.broadcast_to(self.cfg['risk_fallback_position_sigma_m']**2*np.eye(2),(2,2,2)))
-        np.testing.assert_allclose(radii,self.cfg['body_radius_m'])
+    def test_passage_uses_observation_age_and_checks_both_crossing_orders(self):
+        model = PeopleModel(tracked_scene([track(3.,2.,(0.,1.,0.))]), self.cfg)
+        poses = np.array([[3., 2., 0.], [3., 2., 0.]])
+        gaps = model.clearance(poses, [0., 1.], self.geometry, start_time=10.4)
+        self.assertLess(gaps[0],0.)
+        self.assertGreater(gaps[1],0.)
+        delayed = model.clearance([poses,poses], [0.,1.], self.geometry, start_time=10.4, time_gap=.3)
+        self.assertLess(delayed[0,1],gaps[1])
+        np.testing.assert_allclose(delayed[0],delayed[1])
 
-    def test_soft_risk_uses_the_footprint_and_arrival_time(self):
-        target=track(3.,1.,(0.,1.,0.));target['covariance']=None
-        model=PeopleModel(tracked_scene([target]),self.cfg)
-        pose=[[2.55,2.,0.]]
-        peak,mean=model.risk(pose,[1.],self.geometry)
-        self.assertEqual((peak,mean),(1.,1.))
-        base=PeopleModel(tracked_scene([target]),dict(self.cfg,comfort=0.))
-        early=base.risk(pose,[0.],self.geometry)[0]
-        self.assertLess(early,.06)
-        self.assertAlmostEqual(model.risk(pose,[0.],self.geometry)[0],.5*(early+np.sqrt(early)))
-        # The same poses include a longer dwell at the conflict in the second trajectory.
-        timed_poses=[[2.,2.,0.],[2.55,2.,0.],[2.55,2.,0.],[2.,2.,0.]]
-        self.assertGreater(model.risk(timed_poses,[0.,.75,1.25,2.],self.geometry)[1],
-            model.risk(timed_poses,[0.,.1,.25,2.],self.geometry)[1])
-        expired=PeopleModel(tracked_scene([track(stamp=8.)]),self.cfg)
-        self.assertEqual(expired.risk(pose,[1.],self.geometry),(0.,0.))
+    def test_detour_compares_predicted_passage_to_the_same_route_station(self):
+        model = PeopleModel(tracked_scene([track(3.,2.,(0.,1.,0.))]), self.cfg)
+        path = np.array([[2.,2.,0.],[4.,2.,0.]])
+        detour = np.array([[2.,2.,0.],[3.,1.,0.],[4.,2.,0.]])
+        settings = dict(linear_mps=.5,reverse_mps=.2,angular_rps=.5)
+        comparison = compare_person_detour(model,self.geometry,path[0],path,detour,settings)
+        self.assertEqual(comparison['wait']['delay_s'],0.)
+        self.assertFalse(comparison['prefer_detour'])
+        self.assertIsNone(compare_person_detour(model,self.geometry,path[0],path,detour[:2],settings,
+                                                rolling_segment=True))
 
     def test_covariance_order_and_future_track_are_invalid_not_background(self):
         for bad in [track(stamp=10.1),dict(track(),covariance=[-1.]+[0.]*99)]:
@@ -86,17 +74,16 @@ class PredictionTests(unittest.TestCase):
         scene=tracked_scene([track()]);scene.record['people']['data']['covariance_order']=[]
         self.assertEqual(PeopleModel(scene,self.cfg).reason,'unknown_person_covariance_order')
 
-    def test_people_comfort_expands_the_soft_kernel_and_keeps_the_hard_body(self):
+    def test_people_comfort_only_changes_preferred_separation(self):
         scene=tracked_scene([track(3.,2.,None)])
         values=[];checks=[]
         poses=[[2.3,2.,0.],[2.3,2.,0.]]
         points=[[0.,*poses[0]],[1.,*poses[1]]]
         for comfort in (0.,.5,1.):
             model=PeopleModel(scene,dict(self.cfg,comfort=comfort))
-            values.append(model.risk(poses,[0.,1.],self.geometry)[0])
+            values.append(model.planning_clearance_m)
             checks.append(model.check(points,self.geometry))
-        base=np.exp(-.5*(.2/self.cfg['risk_sigma_min_m'])**2)
-        np.testing.assert_allclose(values,[base,(base+np.sqrt(base))*.5,np.sqrt(base)])
+        np.testing.assert_allclose(values,[0.,.15,.30])
         self.assertTrue(checks[0]['valid'])
         self.assertEqual(checks[0],checks[1])
         self.assertEqual(checks[0],checks[2])
@@ -181,29 +168,38 @@ class PredictionTests(unittest.TestCase):
         self.assertGreater(near['future_conflict_duration_s'],0.)
         self.assertFalse(model.check(path,self.geometry)['valid'])
 
-    def test_stopping_check_replaces_only_proven_person_cells_and_checks_actual_contact(self):
-        current=grid();current.metadata['stamp_s']=10.;current.layers['occupancy'][20,27]=100
-        mask=np.zeros_like(current.layers['occupancy'],bool);mask[20,27]=True
-        current.layers['person_background_free']=mask
-        data=person(10.);data.update(tracks=[track(2.8,2.,(0.,1.,0.))],
-            localization_binding=dict(session_id='test',generation=0,frame_id='odom'),
-            covariance_order=['x','y','z','dx','dy','dz','yaw','vx','vy','vz'])
-        data['input_fingerprint']=fingerprint(data['tracks'])
-        current.metadata['dynamic_filter']=dict(status='valid',input_fingerprint=data['input_fingerprint'])
-        scene=assemble_scene(current,clock_domain='synthetic',settings=environment_config()['scene'],people=data)
+    def test_simulation_preserves_unknown_background_and_checks_current_contact(self):
+        from navigation.simulation import PlanarWorld
+        from perception.environment.navigation import navigation_geometry
+        world=PlanarWorld('crossing')
+        for t,row,background in ((0.,50,-1),(5.,20,0)):
+            scene=world.scene(t,[2.,2.,0.],self.geometry).verify()
+            self.assertEqual(scene.geometry.layers['occupancy'][row,50],background)
+            self.assertEqual(navigation_geometry(scene).layers['occupancy'][row,50],100)
+            if t>0:
+                grid,_,report=PeopleModel(scene,self.cfg).navigation_grid(scene)
+                self.assertEqual(report['delegated_tracks'],1)
+                self.assertEqual(grid.layers['occupancy'][row,50],0)
+
+    def test_stopping_check_delegates_tracked_circle_and_checks_current_contact(self):
+        scene=object_scene([track(3.,2.,(0.,1.,0.))])
         req=request('local');motion=load_motion_config()
         feedback=dict(status='valid',source='synthetic',pose=[2.,2.,0.],velocity=[.3,0.],stamp_s=10.,clock_domain='synthetic',local_identity=['test',0,'odom'])
         proposal=dict(status='candidate',control_mode='dwa',velocity=[.6,0.],request_binding=fingerprint(req),scene_binding=scene.record['input_fingerprint'],
             trajectory_as_of=10.,trajectory_binding='synthetic')
         guard=LocalSafety(self.geometry,motion,.05,people_settings=self.cfg,shadow=True)
+        # A measured body circle can extend beyond the default track radius.
+        closer=dict(feedback,pose=[2.2,2.,0.])
+        denied=guard.gate(proposal,req,scene,closer,now=10.,clock_domain='synthetic',dt=.1)
+        self.assertEqual(denied['reason'],'predicted_people_collision')
         result=guard.gate(proposal,req,scene,feedback,now=10.,clock_domain='synthetic',dt=.1)
         self.assertEqual(result['state'],'allowed',result['reason'])
-        self.assertEqual(result['dynamic_geometry']['restored_cells'],1)
+        self.assertEqual(result['dynamic_geometry']['delegated_tracks'],1)
         cached=guard._people_cache[2];derived=guard.sweep.snapshot
-        result['dynamic_geometry']['projection_margin_m']=999.
+        result['dynamic_geometry']['delegated_tracks']=999
         again=guard.gate(proposal,req,scene,feedback,now=10.01,clock_domain='synthetic',dt=.1)
         self.assertIs(guard._people_cache[2],cached);self.assertIs(guard.sweep.snapshot,derived)
-        self.assertLess(again['dynamic_geometry']['projection_margin_m'],.1)
+        self.assertEqual(again['dynamic_geometry']['delegated_tracks'],1)
         self.assertEqual(again['motion_sweep']['prediction_start_s'],10.)
         guard.people_settings=dict(self.cfg,body_radius_m=.31)
         guard.gate(proposal,req,scene,feedback,now=10.,clock_domain='synthetic',dt=.1)

@@ -80,7 +80,7 @@ def control_planning_observation(packet, scene, max_age_s):
     status,kind='unknown',None
     if proposal.get('reference_replan_required'):
         kind='reference_join_failed'
-    elif proposal.get('yielding_to_person') or (complete and (reason in ('predicted_people_collision','retained_people_collision') or
+    elif proposal.get('pedestrian_conflict') or proposal.get('yielding_to_person') or (complete and (reason in ('predicted_people_collision','retained_people_collision') or
             reason=='no_admissible_velocity' and rejects and rejects<={'predicted_people_collision','retained_people_collision'})):
         kind='waiting_for_person'
     elif reason=='no_admissible_velocity' and complete and rejects:
@@ -105,20 +105,19 @@ def blocked_position(result, request):
     return None
 
 
-def load_config(path=None, *, planning_path=None):
+def load_config(path=None):
     """Read the planning reference section or an explicit standalone reference override."""
-    document = yaml.safe_load(Path(path or planning_path or PLANNING_CONFIG_PATH).read_text())
+    document = yaml.safe_load(Path(path or PLANNING_CONFIG_PATH).read_text())
     if not isinstance(document, dict):
         raise ValueError('Invalid reference budgets')
-    if not path and planning_path and 'reference' not in document:
-        document = yaml.safe_load(PLANNING_CONFIG_PATH.read_text())
-    settings = document.get('reference', document) if path else document['reference']
+    settings = document.get('reference', document)
     if not isinstance(settings, dict) or any(
             type(v) not in (int,float) or not np.isfinite(v) or v<=0 for v in settings.values()):
         raise ValueError('Invalid reference budgets')
-    if path or planning_path:
-        defaults=yaml.safe_load(PLANNING_CONFIG_PATH.read_text())['reference']
-        settings={**{key:value for key,value in defaults.items() if key.startswith('rolling_')},**settings}
+    fields = {'person_blockage_confirm_s', 'person_progress_ratio', 'person_search_interval_s'}
+    actual = {key for key in settings if key.startswith('person_')}
+    if actual != fields:
+        raise ValueError(f'Invalid reference pedestrian settings (missing or unknown): {sorted(fields ^ actual)}')
     if settings['revalidate_s']>=settings['max_age_s']:raise ValueError('Reference refresh must precede expiry')
     if ('rolling_horizon_m' in settings and
             (settings['rolling_horizon_m']<=2*settings['rolling_overlap_m'] or
@@ -139,8 +138,7 @@ class ReferenceRuntime:
     def __init__(self,planning,motion,geometry,settings=None,*,worker_factory=Worker):
         self.motion=motion;self.geometry=geometry;self.settings=copy.deepcopy(settings) if settings is not None else load_config()
         self._base_geometry=geometry
-        if 'control_blockage_confirm_s' not in self.settings:
-            self.settings['control_blockage_confirm_s']=load_config()['control_blockage_confirm_s']
+        self.policy_epoch=0
         self.planning=planning_config(planning,self.settings)
         self.worker=worker_factory(self.planning,geometry)
         self.events=deque(maxlen=512);self.sequence=0;self.epoch=0;self.context=None
@@ -157,6 +155,10 @@ class ReferenceRuntime:
         self._display_failure_map=None
         self.retry_after_observation=None
         self.control_blocked_since=None
+        self.person_progress=deque()
+        self.person_search_due=False
+        self.person_search_mono=-np.inf
+        self.detour_blocker=None
         self.blockage_key=None
         self.last_blockage_stamp=None
         self.force_new_route_after=None
@@ -174,6 +176,43 @@ class ReferenceRuntime:
         self.last_reselection=-np.inf
         self.rolling_clearance_attempt=None
         self.safety_settings=load_safety_config(navigation_execution=True)
+
+    def set_policy_epoch(self, epoch):
+        if epoch != self.policy_epoch:
+            self.policy_epoch = epoch
+            self.person_progress.clear()
+            self.person_search_due = False
+            self.detour_blocker = None
+            if self.blockage_key and self.blockage_key[1]=='waiting_for_person':
+                self.blockage_key=self.control_blocked_since=self.last_blockage_stamp=None
+                self.failed_blockage_search=None
+                self.next_retry=-np.inf
+
+    def _person_blockage(self, conflict, stamp, key):
+        """Use net motion over distinct observations, not a count of zero commands."""
+        history=self.person_progress
+        if not conflict:
+            history.clear()
+            return (self.control_blocked_since is not None and self.blockage_key==key[0]
+                    and stamp-self.control_blocked_since>=self.settings['person_blockage_confirm_s']-1e-8)
+        if (not conflict['allow_detour'] or conflict.get('matching_speed') or conflict['oncoming']
+                or conflict['crossing']):
+            history.clear()
+            return False
+        anchor=np.asarray(conflict['position'])
+        period=self.settings['person_blockage_confirm_s']
+        if history and (history[-1][1]!=key or stamp-history[-1][0] > min(period,self.planning['max_geometry_age_s'])
+                        or np.linalg.norm(history[-1][2]-anchor)>self.geometry.radius):
+            history.clear()
+        if not history or stamp>history[-1][0]:
+            history.append((stamp,key,anchor,conflict['progress_m'],conflict['reference_speed_mps']))
+        while len(history)>2 and stamp-history[1][0]>=period-1e-8:
+            history.popleft()
+        if stamp-history[0][0]<period-1e-8:
+            return False
+        expected=sum((b[0]-a[0])*a[4] for a,b in zip(history,list(history)[1:]))
+        ratio=(history[-1][3]-history[0][3])/expected if expected>1e-6 else 1.
+        return conflict.get('action')=='wait' or ratio < self.settings['person_progress_ratio']
 
     def __enter__(self):return self
     def __exit__(self,*args):self.close()
@@ -209,6 +248,10 @@ class ReferenceRuntime:
         self._display_reference_map=self._display_failure_map=None
         self.retry_after_observation=None
         self.control_blocked_since=None
+        self.person_progress=deque()
+        self.person_search_due=False
+        self.person_search_mono=-np.inf
+        self.detour_blocker=None
         self.blockage_key=None
         self.last_blockage_stamp=None
         self.force_new_route_after=None
@@ -563,7 +606,14 @@ class ReferenceRuntime:
         clearance_due=(allow_clearance and self.rolling_clearance_attempt!=active['result_binding'] and
             clearance_cost>=minimum_gain and
             scene.record['as_of']-self.current['as_of']>=interval)
-        if self.rolling_release is None and not clearance_due:
+        cleared=False
+        if (self.detour_blocker is not None and active.get('people_detour')
+                and mono-self.person_search_mono>=self.settings['person_search_interval_s']):
+            from .people import PeopleModel
+            model=PeopleModel(scene,self.planning['people'])
+            cleared=(model.status=='valid' and not model.near_path(
+                self.detour_blocker[None,:],model.as_of,model.as_of,self.geometry.radius).tracks)
+        if not cleared and self.rolling_release is None and not clearance_due:
             return None
         poses=np.asarray(active['path'])
         cursor=self._cursor(self.current)
@@ -583,7 +633,7 @@ class ReferenceRuntime:
                 stamp=float(released[:,2].max())
             else:
                 self.rolling_release=None
-        if stamp is None and not clearance_due:
+        if stamp is None and not clearance_due and not cleared:
             return None
         first=max(0,cursor-1)
         rolling=dict(route_index=index,prefix=poses[first:anchor+1].tolist(),prefix_start=first,
@@ -591,7 +641,7 @@ class ReferenceRuntime:
                 finish=poses[-1].tolist(),endpoint=active['rolling_endpoint'],
                 reaches_waypoint=active['rolling_reaches_waypoint'],old_suffix=tail.tolist(),
                 old_length_m=path_distance(tail),release_as_of=stamp,
-                trigger='released_cell' if stamp is not None else 'sustained_clearance_cost'))
+                trigger='released_cell' if stamp is not None else 'person_cleared' if cleared else 'sustained_clearance_cost'))
         return rolling,released
 
     def _update_releases(self,previous,scene):
@@ -905,11 +955,19 @@ class ReferenceRuntime:
                 self.need_replan=True
                 self.next_retry=-np.inf
                 self.reason=proposal.get('reason') or kind
+        if kind!='waiting_for_person':
+            self.person_progress.clear()
+            self.person_search_due=False
         if kind not in ('local_control_blocked','waiting_for_person','passage_unconfirmed'):
             self.blockage_key=self.control_blocked_since=self.last_blockage_stamp=None
             return observed
         stamp=observed['source_stamp_s']
         key=(observed['goal_binding'],kind)
+        if kind=='waiting_for_person':
+            conflict=proposal.get('pedestrian_conflict')
+            self.person_search_due=self._person_blockage(
+                conflict,stamp,(key,reference_binding,(conflict or {}).get('section')))
+            observed['person_search_due']=self.person_search_due
         if self.blockage_key!=key or self.last_blockage_stamp is None or (
                 stamp-self.last_blockage_stamp>self.planning['max_geometry_age_s']):
             self.blockage_key=key
@@ -976,7 +1034,11 @@ class ReferenceRuntime:
                 if reselect is not None and (self.reference is None or self.need_replan or self.start_status!='free' or
                         now-reference_validation_stamp(self.reference)>self.settings['max_age_s']):
                     raise ValueError('rolling_reselection_source_unavailable')
+                if job.get('policy_epoch', self.policy_epoch)!=self.policy_epoch:
+                    transient_input=True
+                    raise ValueError('superseded_pedestrian_policy')
                 if job.get('people_detour') and (
+                        not self.person_search_due or
                         self.blockage_key!=(goal_binding(job['request']),'waiting_for_person') or
                         self.last_blockage_stamp is None or
                         not 0<=self.latest['scene'].record['as_of']-self.last_blockage_stamp<=self.planning['max_geometry_age_s']):
@@ -1160,6 +1222,9 @@ class ReferenceRuntime:
                 self.missed_overlap=None
                 self.failed_blockage_search=None
                 if job.get('people_detour'):
+                    self.detour_blocker=(self.person_progress[-1][2] if self.person_progress else None)
+                    self.person_progress.clear()
+                    self.person_search_due=False
                     self.blockage_key=self.control_blocked_since=self.last_blockage_stamp=None
                 if splice is not None:self.path_cursor=envelope['binding'],splice_cursor
                 if rolling is not None:self.rolling_attempt=0
@@ -1310,7 +1375,13 @@ class ReferenceRuntime:
             self.blockage_key==(goal_binding(item['request']),'waiting_for_person') and
             self.last_blockage_stamp is not None and
             0<=r['as_of']-self.last_blockage_stamp<=self.planning['max_geometry_age_s'] and
-            self.last_blockage_stamp-self.control_blocked_since>=self.settings['control_blockage_confirm_s'])
+            self.person_search_due and item['request']['mode']=='mapped' and
+            item['request'].get('completion_policy','goal')=='goal' and
+            not item['request'].get('use_local_approach') and
+            not any(k in item['request'] for k in ('follow_last_evidence_binding','search_bounds',
+                                                    'route_target','route_goal_selection')) and
+            mono-self.person_search_mono>=self.settings['person_search_interval_s'] and
+            self.last_blockage_stamp-self.control_blocked_since>=self.settings['person_blockage_confirm_s']-1e-8)
         if ready and (expired or self.need_replan or new_follow_goal or rolling_due or reselect is not None
                       or waiting_for_person):
             self.sequence+=1
@@ -1347,10 +1418,11 @@ class ReferenceRuntime:
                 job['verified_reference_cursor']=dict(result_binding=self.reference['result']['result_binding'],
                                                        path_index=self.path_cursor[1])
             if reselect is None and waiting_for_person:
+                self.person_search_mono=mono
+                job['policy_epoch']=self.policy_epoch
                 prior=self.reference['result']
                 index=self.path_cursor[1] if self.path_cursor and self.path_cursor[0]==self.reference['binding'] else 0
                 job['people_detour']=dict(path=prior['path'][index:],frame_id=prior['frame_id'],
-                    wait_s=self.last_blockage_stamp-self.control_blocked_since,
                     minimum_gain_s=self.settings['rolling_reselect_gain_m']/self.motion['max_forward_mps'],
                     linear_mps=self.motion['max_forward_mps'],reverse_mps=self.motion['max_reverse_mps'],
                     angular_rps=self.motion['max_angular_rps'])
@@ -1358,6 +1430,10 @@ class ReferenceRuntime:
                 job['display_enabled']=True
             if reselect is None and (job.get('people_detour') or (rolling is not None and 'prefix' in rolling)):
                 self.inflight_blockage_search=self._blockage_search_evidence(item)
+            if reselect is not None and reselect['reselect']['trigger']=='person_cleared':
+                self.person_search_mono=mono
+                job['policy_epoch']=self.policy_epoch
+                self.detour_blocker=None
             self.worker.send(job);self.last_sent=mono;self.retry_after_observation=None
             if reselect is not None:
                 self.rolling_release=None

@@ -6,13 +6,13 @@ from unittest.mock import patch
 
 import numpy as np
 
-from navigation.control.dwa import DwaController, _single_view_track, _visibility_brake_is_better, load_config as dwa_config
-from navigation.control.people_trajectory import PeopleTrajectories, _timed_conflicts
+from navigation.control.dwa import DwaController
+from navigation.control.pedestrian_policy import PeopleTrajectories
 from navigation.control.runtime import DwaNavigationControl
 from navigation.control.shadow import DwaShadowController
 from navigation.kinematics import motion_rates
 from navigation.planning.continuity import reference_envelope
-from navigation.planning.motion import load_motion_config, twists
+from navigation.planning.motion import twists
 from navigation.planning.people import PeopleModel
 from navigation.planning.planner import Planner
 from navigation.planning.reference import ReferenceRuntime
@@ -560,10 +560,10 @@ class DwaTests(unittest.TestCase):
                 self.assertEqual(proposal['velocity'][0]>0.,should_move,proposal)
                 self.assertEqual(bool(proposal.get('yielding_to_person')),not should_move)
                 if should_move:
-                    self.assertLess(proposal['sampling']['people_risk_horizon_s'],settings['people_risk_horizon_s'])
+                    self.assertLess(proposal['sampling']['people_horizon_s'],settings['people_interaction_s'])
 
     def test_timed_offset_preserves_certifiable_prefix_and_holds_both_sides(self):
-        from navigation.control.people_trajectory import Pace, PeopleTrajectories
+        from navigation.control.pedestrian_policy import Pace, PeopleTrajectories
         from navigation.kinematics import ramp_path
 
         start=np.array([2.,2.,0.])
@@ -585,120 +585,32 @@ class DwaTests(unittest.TestCase):
         np.testing.assert_allclose(courses[0,:,1]+courses[2,:,1],4.)
         np.testing.assert_allclose(courses[1,-3:,:],np.tile(courses[1,-1,:],(3,1)))
 
-    def test_oncoming_yield_brakes_away_from_incoming_line_and_stops_in_rollout(self):
+    def test_interaction_can_pass_a_blocker_but_not_override_a_restricted_segment(self):
         start = np.array([2., 2., 0.])
-        path = np.array([start, [6., 2., 0.]])
-        profile = PeopleTrajectories(path, 0., start, np.array([.50, 0.]), 1, .8, False,
-                                     self.motion, self.controller.settings, .08, .28, 3.)
-        for sign in (-1., 1.):
-            model = PeopleModel(tracked_scene([track(5.5, 2. + sign * .05, (-.65, 0., 0.))]), self.cfg['people'])
-            pace, (v, w) = profile.meeting_candidate(model, self.geometry, 10., .12)
-            self.assertLess(v, profile.initial[0])
-            self.assertLess(w * sign, 0.)
-            self.assertLess(pace.offset_m * sign, 0.)
-            _, course, _ = profile.roll([pace], np.array([[v, w]]))
-            np.testing.assert_allclose(course[0, -2], course[0, -1])
+        path = np.array([start, [7., 2., 0.]])
+        model = PeopleModel(tracked_scene([track(3.6, 2.)]), self.cfg['people'])
+        for policy, allowed in [('interaction',True),('interaction',False),('transit',True)]:
+            profile = PeopleTrajectories(path,0.,start,np.array([.45,0.]),1,.8,False,
+                                         self.motion,self.controller.settings,.08,.28,3.)
+            self.assertTrue(profile.assess(model,self.geometry,.05,10.,policy,allowed,0))
+            paces, targets = profile.candidates(.1,np.array([[.45,0.],[0.,0.]]),32)
+            sides = {np.sign(p.offset_m) for p in paces}
+            self.assertEqual(sides, {-1,0,1} if policy=='interaction' and allowed else {0})
+            self.assertTrue((targets==0.).all(axis=1).any())
+            self.assertLessEqual(max(targets[:,0]),.45)
 
-        for tracks in ([track(4., 3., (0., -.7, 0.))], [track(4., 2., None)],
-                       [track(4., 2., (.6, 0., 0.))], [track(4., 2., (-.6, 0., 0.)), track(id='other')]):
-            model = PeopleModel(tracked_scene(tracks), self.cfg['people'])
-            self.assertIsNone(profile.meeting_candidate(model, self.geometry, 10., .12))
-
-    def test_predicted_person_does_not_restart_a_stopped_yield(self):
-        start = np.array([2., 2., -.9])
-        profile = PeopleTrajectories(np.array([[2., 2., 0.], [6., 2., 0.]]), 0., start, np.zeros(2), 1, .8,
-                                     False, self.motion, self.controller.settings, .08, .28, 3.)
-        for stamp, moving in ((10., True), (9.2, False)):
-            model = PeopleModel(tracked_scene([track(3.6, 2.05, (-.65, 0., 0.), stamp=stamp)]), self.cfg['people'])
-            _, (v, _) = profile.meeting_candidate(model, self.geometry, 10., .12, continuing=True)
-            self.assertEqual(v > 0., moving)
-
-    def test_yield_does_not_advance_on_extrapolated_range_alone(self):
-        # Identical current estimates. Only the first is measured inside
-        # the range where the chair needs to start moving out of the lane.
-        start = np.array([2., 2., -.45])
-        profile = PeopleTrajectories(np.array([[2., 2., 0.], [6., 2., 0.]]), 0., start, np.zeros(2), 1, .8,
-                                     False, self.motion, self.controller.settings, .08, .28, 3.)
-        for stamp, moving in ((10., True), (9.6, False)):
-            model = PeopleModel(tracked_scene([track(3.76, 2.05, (-.65, 0., 0.), stamp=stamp)]), self.cfg['people'])
-            _, (v, w) = profile.meeting_candidate(model, self.geometry, 10., .12, continuing=True)
-            self.assertEqual(v > 0., moving)
-            self.assertLess(w, 0.)
-
-    def test_social_pacing_does_not_offer_a_detour_into_transverse_traffic(self):
-        start=np.array([2.,2.,0.])
-        path=np.array([start,[5.,2.,0.],[7.,2.,0.]])
-        profile=PeopleTrajectories(path,0.,start,np.array([.45,0.]),1,.8,False,self.motion,
-            self.controller.settings,.08,.28,3.)
-        for y,velocity,active,offset,limit in (
-            (2.9,(0.,-.45,0.),True,False,False),
-            (2.,(0.,0.,0.),True,True,False),
-            (3.2,(0.,0.,0.),True,False,True),
-            (3.4,(0.,0.,0.),False,False,False),
-        ):
-            with self.subTest(y=y,velocity=velocity):
-                model=PeopleModel(tracked_scene([track(3.6,y,velocity)]),self.cfg['people'])
-                approaching,detour,pace=profile.interaction(model,[],self.geometry,.05,10.,.1)
-                self.assertEqual((approaching,detour),(active,offset))
-                self.assertEqual(profile.crossing,velocity[1]!=0.)
-                self.assertEqual(pace is not None,limit)
-                if pace is not None:
-                    self.assertGreater(pace,0.)
-                    self.assertLess(pace,profile.speed)
-                if not detour:
-                    self.assertIsNone(profile.detour_bounds)
-                other = track(8., 4.5, (-.6, 0., 0.), id='far')
-                mixed = PeopleModel(tracked_scene([track(3.6,y,velocity), other]), self.cfg['people'])
-                self.assertEqual(profile.interaction(mixed, [], self.geometry, .05, 10., .1),
-                                 (approaching, detour, pace))
-                self.assertEqual(profile.crossing, velocity[1] != 0.)
-        # The second person misses the centre course but can occupy a side lane.
-        adjacent = PeopleModel(tracked_scene([track(3.6, 2.), track(6., 4., (-.6, 0., 0.), id='side')]),
-                               self.cfg['people'])
-        self.assertIsNotNone(profile.interaction(adjacent, [], self.geometry, .05, 10., .1)[2])
-        self.assertIsNone(profile.detour_bounds)
-
-    def test_same_side_drift_is_mirrored_and_local(self):
-        times = np.arange(0., 3.1, .1)
-        for side in (-1., 1.):
-            poses = np.tile([2., 2., side * .5], (1, len(times), 1))
-            for x, vx, vy, expected in ((3., -.6, .7, True), (3., -.6, -.7, False),
-                                        (3., 0., .7, False), (8., -.6, .7, False)):
-                person = track(x, 2., (vx, side * vy, 0.))
-                model = PeopleModel(tracked_scene([person]), self.cfg['people'])
-                _, pressure = _timed_conflicts(poses, times, model, 10., self.geometry, .05, 1., 0., 1, .2)
-                self.assertEqual(pressure, float(expected))
-        model = PeopleModel(tracked_scene([track(3., 2., (-.6, 0., 0.))]), self.cfg['people'])
-        weights = [_timed_conflicts(poses, times, model, 10., self.geometry, .05, 1., 0., 1, lag)[1]
-                   for lag in (0., .05, .1)]
-        self.assertTrue(0. == weights[0] < weights[1] < weights[2] <= 1.)
-        for near_stamp, other_stamp, expected in ((9.9, 10., weights[2]), (10., 9.9, weights[0])):
-            tracks = [track(8., 2., (-.6, 0., 0.), id='far', stamp=other_stamp),
-                      track(3., 2., (-.6, 0., 0.), stamp=near_stamp)]
-            model = PeopleModel(tracked_scene(tracks), self.cfg['people'])
-            _, pressure = _timed_conflicts(poses, times, model, 10., self.geometry, .05, 1., 0., 1, 0.)
-            self.assertAlmostEqual(pressure, expected)
-
-    def test_lidar_view_only_counts_people_who_can_enter_the_near_field(self):
-        start = np.array([2., 2., 0.])
-        for velocity, single in ((0., True), (-1.5, False)):
-            people = [track(3.6, 2.), track(8., 2., (velocity, 0., 0.), id='other')]
-            model = PeopleModel(tracked_scene(people), self.cfg['people'])
-            selected = _single_view_track(model, start, start, np.array([.6, .3]), 1.8, 10., 3.)
-            self.assertIs(selected, model.tracks[0] if single else None)
-            self.assertEqual(len(model.tracks), 2)
-
-    def test_compact_side_offsets_require_stable_measured_motion(self):
-        start = np.array([2., 2., 0.])
-        path = np.array([start, [5., 2., 0.], [7., 2., 0.]])
-        profile = PeopleTrajectories(path, 0., start, np.array([.45, 0.]), 1, .5,
-            False, self.motion, self.controller.settings, .08, .28, 3.)
-        for velocity, compact in (((0., 0., 0.), True), ((-.5, 0., 0.), False), (None, False)):
-            with self.subTest(velocity=velocity):
-                model = PeopleModel(tracked_scene([track(3.6, 2., velocity)]), self.cfg['people'])
-                active, detour, _ = profile.interaction(model, [], self.geometry, .05, 10., .1)
-                self.assertTrue(active and detour)
-                self.assertEqual(profile.detour_bounds is not None, compact)
+    def test_policy_switch_preserves_motion_and_protection(self):
+        c = self.controller
+        memory = c._near_people
+        c.previous = np.array([.45,.23])
+        c._people_plan = object()
+        self.assertEqual(c.set_pedestrian_policy('interaction'),1)
+        self.assertEqual(c.set_pedestrian_policy('interaction'),1)
+        self.assertIs(c._near_people,memory)
+        np.testing.assert_equal(c.previous,[.45,.23])
+        self.assertIsNone(c._people_plan)
+        with self.assertRaises(ValueError):
+            c.set_pedestrian_policy('invalid')
 
     def test_retained_people_overflow_keeps_a_bounded_enclosing_circle(self):
         from navigation.planning.near_people import NearPeopleMemory, PersonSupport
@@ -868,26 +780,3 @@ class DwaTests(unittest.TestCase):
             runtime.cancel(self.req)
             self.assertFalse(runtime.update(self.req,newer,None,now=10.1));self.assertIsNone(runtime.current)
         finally:runtime.close()
-
-
-class VisibilityBrakeTests(unittest.TestCase):
-    def candidate(self, angular, offset, *, yaw=0., speed=.48, dt=.1, max_yaw=.18):
-        c, s = np.cos(yaw), np.sin(yaw)
-        person = np.array([2., 4.]) + 2.15*np.array([c, s])
-        return _visibility_brake_is_better(
-            np.array([0., angular]), np.zeros(2), np.array([2., 4., yaw]),
-            np.array([speed, 0.]), np.array([speed, 0.]), load_motion_config(), dwa_config(), .18,
-            dt, person, np.array(offset), yaw, max_yaw)
-
-    def test_mirrored_offset_selects_the_turn_with_more_lidar_range(self):
-        for yaw in (0., .08, -.08):
-            for direction in (-1., 1.):
-                with self.subTest(yaw=yaw, direction=direction):
-                    offset = [.67, direction*.33]
-                    self.assertTrue(self.candidate(direction*.2, offset, yaw=yaw))
-                    self.assertFalse(self.candidate(-direction*.2, offset, yaw=yaw))
-
-    def test_rejects_no_range_gain_or_excess_over_the_yaw_and_distance_limits(self):
-        self.assertFalse(self.candidate(.2, [0., 0.], speed=0.))
-        self.assertFalse(self.candidate(.2, [.67, .33], max_yaw=.04))
-        self.assertFalse(self.candidate(.2, [.67, .33], dt=.05))

@@ -27,6 +27,26 @@ from tests.fixtures.navigation import mapped_scan, request, shadow_inputs, surve
 
 
 class RuntimeCommandTests(unittest.TestCase):
+    def test_operator_policy_selection_is_session_scoped_and_idempotent(self):
+        safety=SimpleNamespace(command=Mock())
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            inbox=CommandInbox(root/'commands.sock',safety,session=SimpleNamespace(
+                handle=lambda kind,value:dict(accepted=True)))
+            try:
+                policy=send_request(inbox.path,'session_status',{})['pedestrian_policy']
+                request=dict(mode='interaction',session=policy['session'],epoch=policy['epoch'])
+                for change in (dict(epoch=-1),dict(session='expired'),dict(mode='auto')):
+                    self.assertFalse(send_request(inbox.path,'pedestrian_policy',dict(request,**change))['accepted'])
+                for _ in range(2):
+                    status=send_request(inbox.path,'pedestrian_policy',request)
+                    self.assertEqual(status['pedestrian_policy']['pending'],'interaction')
+                    self.assertEqual(status['pedestrian_policy']['mode'],'transit')
+                self.assertEqual(inbox.drain(),[('pedestrian_policy','interaction')])
+                safety.command.assert_not_called()
+            finally:
+                inbox.close()
+
     def test_arm_clicks_share_one_handshake_until_disarmed(self):
         from runtime.safety import _apply_command
         arm=dict(enabled=False,revision=4)

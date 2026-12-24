@@ -189,7 +189,7 @@ def longitudinal_metrics(scenario, row, geometry, radius):
     brakes = np.flatnonzero((time <= encounter) & (speed >= .10) & (speed - requested >= .08))
     idx = int(brakes[0]) if len(brakes) else None
     nominal_conflict = None
-    if scenario.initial_speed > .05 and not any(isinstance(actor, ReactivePedestrian) for actor in scenario.actors):
+    if scenario.actors and scenario.initial_speed > .05 and not any(isinstance(actor, ReactivePedestrian) for actor in scenario.actors):
         test_t = np.arange(0., 12., sim.TRUTH_DT)
         pose = sim.advance(np.asarray(scenario.start), [scenario.initial_speed, 0.], test_t)
         centres = np.stack([actor.at(test_t) for actor in scenario.actors], axis=1)
@@ -248,18 +248,16 @@ def longitudinal_metrics(scenario, row, geometry, radius):
 
 def evaluate(scenario, planning, motion, geometry, duration, *, scan_pattern=sim.DEFAULT_SCAN_PATTERN):
     fixture = asdict(scenario)
+    fixture.pop('policy')
     row = sim.run(scenario, planning, motion, geometry, duration, scan_pattern=scan_pattern)
     row.update(longitudinal_metrics(scenario, row, geometry, planning['people']['body_radius_m']))
     frames = row.pop('frames')
-    sampled = frames[::2]
-    if sampled[-1] is not frames[-1]:
-        sampled.append(frames[-1])
     times = dict(first_brake_s='开始降速', first_full_stop_s='纵向停稳', restart_s='重新前进',
                  body_contact_s='行人身体接触', wall_contact_s='墙体接触')
     for field, title in times.items():
         time = row[field]
         if time is not None:
-            frame = min(sampled, key=lambda frame: abs(frame['t'] - time))
+            frame = min(frames, key=lambda frame: abs(frame['t'] - time))
             frame['result'].setdefault('markers', []).append(f'{title} {time:.2f} s')
     source = ('合成走廊的地图导航闭环。跟踪和背景扫描各自按采集位姿判断视场和盲区，'
               '扫描模拟平地、竖直墙和人体圆柱的首个回波。场景使用截止时刻前已经交付的观测。'
@@ -272,7 +270,7 @@ def evaluate(scenario, planning, motion, geometry, duration, *, scan_pattern=sim
     if scenario.name == 'reactive_pedestrian':
         source += '行人按当前的车辆接近状态侧让，两版均使用相同响应规则。'
     return dict(id=scenario.name, title=scenario.title, kind='simulation', phase=scenario.phase,
-                source=source, fixture=fixture, audit=row, frames=sampled, footprint=sim.array(geometry.footprint),
+                source=source, fixture=fixture, audit=row, frames=frames, footprint=sim.array(geometry.footprint),
                 bounds=[.2, scenario.walls[0] - .6, 13.8, scenario.walls[1] + .6],
                 walls=[[.2, scenario.walls[0] - .6, 13.8, scenario.walls[0]],
                        [.2, scenario.walls[1], 13.8, scenario.walls[1] + .6]],

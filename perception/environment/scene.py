@@ -13,7 +13,6 @@ from .obstacle_memory import EXPIRY_LAYER
 # Dtypes for reading saved geometry from the earlier local mapper.
 HISTORY_DTYPES = dict(near_field_free=bool, near_field_free_classified_at=np.float64,
     near_field_obstacle=bool, near_field_obstacle_stamp=np.float64, near_field_obstacle_expires_at=np.float64)
-DYNAMIC_DTYPES = dict(person_background_free=bool)
 GROUND_DTYPES = dict(ground_conflict=bool)
 GRID_EVIDENCE_DTYPES = {EXPIRY_LAYER: bool, 'current_obstacle_hits': bool}
 
@@ -247,7 +246,7 @@ def snapshot_from_message(message):
         array.flags.writeable = False
         layers[name] = array
     from .navigation import NAVIGATION_DTYPES
-    extra=dict(HISTORY_DTYPES,**DYNAMIC_DTYPES,**GROUND_DTYPES,**NAVIGATION_DTYPES,**GRID_EVIDENCE_DTYPES)
+    extra=dict(HISTORY_DTYPES,**GROUND_DTYPES,**NAVIGATION_DTYPES,**GRID_EVIDENCE_DTYPES)
     for name,dtype in extra.items():
         values=getattr(message,name,())
         if not len(values):continue  # Older bags keep their original message definition.
@@ -258,8 +257,6 @@ def snapshot_from_message(message):
     if history:
         required=list(HISTORY_DTYPES) if history.get('settings',{}).get('temporary_obstacle_overlay') else list(HISTORY_DTYPES)[:2]
         if any(name not in layers for name in required):raise ValueError('Grid wire lost local history provenance')
-    if meta.get('dynamic_navigation') and 'person_background_free' not in layers:
-        raise ValueError('Grid wire lost dynamic person provenance')
     if meta.get('navigation_fusion') and any(name not in layers for name in NAVIGATION_DTYPES):
         raise ValueError('Grid wire lost navigation fusion provenance')
     evidence = getattr(message, MAP_EVIDENCE_LAYER, ())

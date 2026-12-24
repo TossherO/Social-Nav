@@ -8,10 +8,14 @@ from perception.environment.storage import StaticEnvironmentMap
 from perception.detection_tracking.inference.geometry import validate_transform
 from .backend import DEFAULT_COMFORT_CLEARANCE_M, DEFAULT_COMFORT_CLEARANCE_WEIGHT, ROOT
 from .map_keepout import SEGMENT_FIELDS, request_segments
-from .people import DEFAULT_COMFORT
 
 
 PLANNING_CONFIG_PATH = Path(__file__).with_name('configs') / 'planning.yaml'
+_PEOPLE_FIELDS = {
+    'body_radius_m', 'hard_horizon_s', 'required', 'max_tracks', 'max_observation_age_s',
+    'max_track_age_s', 'horizon_s', 'sample_s', 'comfort', 'group_cost', 'group_distance_m',
+    'decision_max_age_s',
+}
 
 
 def load_config(path=None):
@@ -65,23 +69,20 @@ def load_config(path=None):
     for key in ('max_cells', 'max_path_samples'):
         if type(cfg[key]) is not int or cfg[key] <= 0: raise ValueError('Invalid '+key)
     if cfg['max_cells'] > 4000000: raise ValueError('Native grid budget is four million cells')
-    if path is not None:
-        defaults=yaml.safe_load(PLANNING_CONFIG_PATH.read_text())
-        overrides=cfg.get('people',{})
-        if not isinstance(overrides,dict):raise ValueError('Invalid people configuration')
-        cfg['people']={key:overrides.get(key,value) for key,value in defaults['people'].items()}
-    people=cfg['people']
-    if people.get('prediction_model')!='deterministic':
-        raise ValueError('Unknown people prediction model')
-    comfort=people.setdefault('comfort',DEFAULT_COMFORT)
+    people=cfg.get('people')
+    if not isinstance(people,dict):
+        raise ValueError('Missing people configuration')
+    if people.keys()!=_PEOPLE_FIELDS:
+        raise ValueError(f'Invalid people settings (missing or unknown): {sorted(_PEOPLE_FIELDS ^ people.keys())}')
+    comfort=people['comfort']
     if type(comfort) not in (int,float) or not 0.<=comfort<=1.:
         raise ValueError('People comfort must be in [0,1]')
     if type(people['required']) is not bool or type(people['max_tracks']) is not int or not 1<=people['max_tracks']<=128:
         raise ValueError('Invalid people prediction requirement or budget')
     if any(type(v) not in (int,float) or not np.isfinite(v) or v<=0
-           for k,v in people.items() if k not in ('required','max_tracks','prediction_model','comfort')):
+           for k,v in people.items() if k not in ('required','max_tracks','comfort')):
         raise ValueError('People prediction parameters must be positive and finite')
-    if people.get('hard_horizon_s',people['horizon_s'])>people['horizon_s']:
+    if people['hard_horizon_s']>people['horizon_s']:
         raise ValueError('People hard horizon exceeds the prediction horizon')
     for key in ('native_library', 'geometry_reference'):
         value = Path(cfg[key]).expanduser()

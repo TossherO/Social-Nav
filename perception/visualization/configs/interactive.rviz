@@ -104,7 +104,7 @@ Visualization Manager:
     - Class: rviz/MarkerArray
       Name: Predicted person centres
       Enabled: false
-      Marker Topic: /social_nav_runtime_view/person_risk
+      Marker Topic: /social_nav_runtime_view/person_forecast
       Queue Size: 1
     - Class: rviz/MarkerArray
       Name: Frozen terrain paths (preview only)

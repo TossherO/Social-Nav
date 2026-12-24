@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import numpy as np
 import yaml
 
+from navigation import DEFAULT_PEDESTRIAN_POLICY, PEDESTRIAN_POLICIES
 from .transport import Connection,frame_ref
 from .metrics import Metrics
 from .config import REGION_OPTIONS, add_agent_options, resolve_agent_options, runtime_settings
@@ -47,6 +48,7 @@ def parser():
         p.add_argument(option, action='append', dest=key, help='Semantic region ID (repeatable)')
     p.add_argument('--goal-frame',default='odom');p.add_argument('--coverage');p.add_argument('--record-views',action='store_true')
     p.add_argument('--record-planning',action='store_true',help='Bounded asynchronous planning evidence: 2 Hz maps plus footprint/ground/budget failure snapshots; preserves normal map scheduling')
+    p.add_argument('--pedestrian-policy',choices=PEDESTRIAN_POLICIES,default=DEFAULT_PEDESTRIAN_POLICY)
     p.add_argument('--trace-timing',action='store_true',help='Stream timing events in background batches, without maps or images')
     p.add_argument('--replay-live-scheduling', action='store_true',
                    help='Use live detector and map scheduling on a 1x localization bag, including Agent observations')
@@ -337,6 +339,7 @@ def _run(args, resources, handles):
     shadow=shadow_config(period_s=settings['control_period_s'])
     controller=DwaShadowController(planning,motion,geometry,asset=asset,device_batch=batch,settings=shadow,
                                    execution=args.execute,commissioning=commissioning)
+    reference.set_policy_epoch(controller.controller.set_pedestrian_policy(args.pedestrian_policy))
     planning_recorder=None
     if args.record_planning:
         from .planning_record import PlanningRecorder
@@ -380,7 +383,10 @@ def _run(args, resources, handles):
             handoff_arm_token=args.handoff_arm_token)
         if display is not None and not args.live:
             display.on_review_displayed=interactive.confirm_review_display
+    if controller.controller.policy_epoch:
+        safety.command('pedestrian_policy',controller.controller.policy_epoch)
     commands = resources['commands'] = CommandInbox(output/'commands.sock',safety,session=interactive,agent_execution=args.agent_execution,
+                          pedestrian_policy=args.pedestrian_policy,policy_epoch=controller.controller.policy_epoch,
                           follow_enabled=args.agent_follow_candidates,follow_backend=args.t2_backend,asset=asset,
                           geometry=geometry,metrics=metrics)
     commands.agent_state.configure_vehicle(geometry,motion)

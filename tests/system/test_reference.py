@@ -29,15 +29,12 @@ class SearchSceneTests(unittest.TestCase):
 
         config = dict(environment_config(), window_m=6.)
         asset = surveyed_asset()
-        for expiry, person_background in ((False, False), (False, True), (True, False), (True, True)):
-            with self.subTest(expiry=expiry, person_background=person_background):
+        for expiry in (False, True):
+            with self.subTest(expiry=expiry):
                 cells = np.zeros((60,60),np.int8)
                 if expiry:
                     cells[25,25] = -1
                 fused = mapped_scan(asset,config=config,stamp=10.1,position=(3.,3.,0.),cells=cells,expiry=cells == -1)
-                if person_background:
-                    fused.layers['person_background_free'] = np.zeros(cells.shape,bool)
-                    fused.layers['person_background_free'].flags.writeable = False
                 search = assemble_scene(fused, clock_domain='synthetic', settings=config['scene'], stamp_ns=10100000000)
                 self.assertIs(search.verify().geometry, fused)
                 dates = search.geometry.layers['navigation_source_stamp']

@@ -142,12 +142,6 @@ class DeviceDwaBatch:
         layers = self.snapshot.consume()
         occupancy = layers.get('navigation_occupancy', layers['occupancy'])
         clearance = None if 'navigation_occupancy' in layers else layers.get('clearance')
-        if dynamic.get('status') == 'people_prediction_over_historical_free':
-            occupancy = torch.where(
-                layers['person_background_free'] & (occupancy == 100),
-                torch.zeros_like(occupancy), occupancy,
-            )
-            clearance = None
         if dynamic.get('fallback_circles'):
             # Exceptional stale/missing tracking packet: preserve the exact CPU
             # contact view. Normal delegated objects require no grid upload.

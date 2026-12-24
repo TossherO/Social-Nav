@@ -28,9 +28,6 @@ float64[] near_field_free_classified_at
 uint8[] near_field_obstacle
 float64[] near_field_obstacle_stamp
 float64[] near_field_obstacle_expires_at
-# Optional provenance: occupied exclusively by reliable person evidence on a
-# previously certified free background. Current occupancy remains occupied.
-uint8[] person_background_free
 # Optional derived navigation grid. Raw occupancy and measurement times stay intact.
 int8[] navigation_occupancy
 uint8[] navigation_source

@@ -353,8 +353,8 @@ class LocalSafety:
             # A delegated track still covers the extended sweep until the model stops.
             # Otherwise the configured hard horizon starts at this check's now.
             people_horizon=(float(points[-1,0]) if braking_motion is not None else
-                            age+people.config.get('hard_horizon_s',people.config['horizon_s']))
-            prediction=None if reason else people.check(points,self.geometry,self.margin+uncertainty+dynamic.get('projection_margin_m',0.),
+                            age+people.config['hard_horizon_s'])
+            prediction=None if reason else people.check(points,self.geometry,self.margin+uncertainty,
                 start_time=prediction_start,hard_until=people_horizon)
             if prediction is not None and not prediction['valid']:reason=prediction['reason']
             if not reason and retained is not None and retained.records:

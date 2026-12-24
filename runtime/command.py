@@ -13,6 +13,7 @@ import threading
 import tempfile
 import time
 from interfaces.runtime import AGENT_IMAGE_MAX_BYTES
+from navigation import DEFAULT_PEDESTRIAN_POLICY, PEDESTRIAN_POLICIES
 from navigation.planning.manual_goal import direct_rviz_goal
 from navigation.planning.map_keepout import SEGMENT_FIELDS, map_segments
 from .transport import Connection, exchange_request
@@ -20,7 +21,7 @@ from .metrics import trace_slow
 
 
 ACTIVE_FOLLOW_STATES = ('starting', 'running', 'searching', 'observing_passage')
-SESSION_COMMANDS = ('session_status', 'seating_point', 'follow_motion', 'follow_search_pose', 'playback', 'arm', 'shadow_navigation', 'save_anomaly_review',
+SESSION_COMMANDS = ('session_status', 'pedestrian_policy', 'seating_point', 'follow_motion', 'follow_search_pose', 'playback', 'arm', 'shadow_navigation', 'save_anomaly_review',
                     'commissioning_prepare', 'record_goal_evidence', 'operator_cancel', 'release_handoff_arm_inhibit')
 
 
@@ -378,7 +379,8 @@ def validate_agent_route(request, *, preview=False):
 
 class CommandInbox:
     def __init__(self,path,safety,*,session=None,agent_execution=False,follow_enabled=False,follow_backend=None,
-                 asset=None,geometry=None,metrics=None):
+                 asset=None,geometry=None,metrics=None,pedestrian_policy=DEFAULT_PEDESTRIAN_POLICY,policy_epoch=0):
+        self.policy=dict(mode=pedestrian_policy,epoch=policy_epoch,session=os.urandom(8).hex(),pending=None)
         self.metrics=metrics
         self.agent_state=AgentState()
         self.path=Path(path);self.safety=safety;self.session=session;self.pending=deque();self.lock=threading.Lock();self.done=False
@@ -1319,6 +1321,22 @@ class CommandInbox:
                 self.safety.command('cancel',{k:previous[k] for k in ('task_id','goal_revision')})
             return request
 
+    def request_policy(self, value):
+        with self.lock:
+            if (not isinstance(value,dict) or set(value)!={'mode','session','epoch'}
+                    or value['mode'] not in PEDESTRIAN_POLICIES
+                    or value['session']!=self.policy['session'] or type(value['epoch']) is not int
+                    or value['epoch']!=self.policy['epoch']):
+                raise ValueError('避让模式请求与当前会话或版本不符')
+            mode=value['mode']
+            if self.policy['pending'] not in (None,mode):
+                raise ValueError('请等待前一次避让模式切换完成')
+            if mode!=self.policy['mode'] and not self.policy['pending']:
+                if len(self.pending)>=64:raise RuntimeError('Command inbox is full')
+                self.policy['pending']=mode
+                self.pending.append(('pedestrian_policy',mode))
+            return dict(accepted=True,pedestrian_policy=dict(self.policy))
+
     def drain(self):
         with self.lock:
             epoch = self._sync_serial_link_locked()
@@ -1411,6 +1429,8 @@ class CommandInbox:
                             reply=self.session.handle('arm',request['value'],**link)
                             if reply.get('accepted') and not reply.get('unchanged') and request['value']['enabled']:
                                 self.operator_rearm_required=False
+                    elif request['kind']=='pedestrian_policy':
+                        reply=self.request_policy(request['value'])
                     elif request['kind']=='shadow_navigation':
                         with self.lock:
                             value=request['value']
@@ -1430,6 +1450,9 @@ class CommandInbox:
                         reply=dict(accepted=True, execution_feedback=False)
                     else:
                         reply=self.session.handle(request['kind'],request['value'])
+                        if request['kind']=='session_status':
+                            with self.lock:
+                                reply=dict(reply,pedestrian_policy=dict(self.policy))
                         if request['kind']=='session_status' and self.agent_execution:
                             with self.lock:
                                 reply=dict(reply,follow_search=self._search_status_locked(),

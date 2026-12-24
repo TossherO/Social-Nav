@@ -3,7 +3,7 @@
 import argparse
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import hashlib
 import json
 import os
@@ -12,6 +12,7 @@ import platform
 
 import numpy as np
 
+from navigation import DEFAULT_PEDESTRIAN_POLICY, PEDESTRIAN_POLICIES
 from navigation.control.vehicle import load_vehicle_profile
 from navigation.planning.backend import FootprintSearch, POSE_SEARCH_ABI
 from navigation.planning.inputs import load_config
@@ -19,14 +20,34 @@ from navigation.planning.motion import load_motion_config, planning_motion_const
 from perception.environment.layers import load_config as load_environment_config
 
 from .near_simulation import CASES, ONCOMING, REGRESSION, evaluate
-from .simulate import (BACKGROUND_COVERAGE, DEFAULT_SCAN_PATTERN, DENSE_SCAN_MAX_RAYS, DETECTION_COVERAGE,
+from .simulate import (Actor, Scenario, BACKGROUND_COVERAGE, DEFAULT_SCAN_PATTERN, DENSE_SCAN_MAX_RAYS, DETECTION_COVERAGE,
                        DT, FLOOR_Z, PROFILE, ROOT, SCAN_ASSOCIATION_AGE_S, SCAN_ASSOCIATION_DISTANCE_M,
                        SCAN_AZIMUTH_STEP_DEG, SCAN_PATTERNS, TRACK_TIMEOUT_S, TRUTH_DT)
 
 
 REGRESSION_NAMES = {case.name for case in REGRESSION}
-BY_NAME = {case.name: case for case in (*CASES, *ONCOMING)}
+CROSSINGS = (
+    Scenario('empty', '空走廊对照', ()),
+    Scenario('early_crossing', '行人提前穿过', (Actor(5.3, 5.6, ((0., 4., 0., -1.),)),)),
+    Scenario('stop_before', '横穿前停下', (Actor(5.6, 5.65, ((0., 2., 0., -.54),)),)),
+    Scenario('stop_after', '刚过中线停下', (Actor(5.6, 5.65, ((0., 4., 0., -.52),)),)),
+)
+BY_NAME = {case.name: case for case in (*CASES, *ONCOMING, *CROSSINGS)}
+REPRESENTATIVE = ('empty', 'early_crossing', 'moving_crossing', 'late_crossing', 'stop_before', 'stop_after',
+                  'wide_stationary_left', 'wide_slow_same_direction', 'head_on_cooperative',
+                  'head_on_uncooperative', 'moving_wait_restart', 'two_sided_through', 'dense_bidirectional')
+# Delays are explicit assumptions. Measurement-based medians do not reproduce the tail.
+TIMINGS = dict(short=(.012, .040, .013, .15, .080), measured=(.016, .054, .017, .20, .098))
 NATIVE_EXTENSIONS = ('.c', '.cc', '.cpp', '.cu', '.h', '.hpp', '.cuh')
+
+
+def configure(case, args):
+    if args.timing != 'original':
+        phase, compute, wire, drive, search = TIMINGS[args.timing]
+        case = replace(case, observation_period_s=DT, observation_latency_s=DT,
+                       background_period_s=DT, background_latency_s=DT, control_phase_s=phase,
+                       decision_s=compute, write_s=wire, actuation_latency_s=drive, planning_s=search)
+    return replace(case, policy=args.policy, switch_at_s=args.switch_at)
 
 
 def digest(path):
@@ -85,7 +106,7 @@ def run(args):
     cpuinfo = Path('/proc/cpuinfo')
     cpu = next((line.split(':', 1)[1].strip() for line in cpuinfo.read_text().splitlines()
                 if line.startswith('model name')), platform.processor()) if cpuinfo.is_file() else platform.processor()
-    metadata = dict(source_root=str(ROOT), source_sha256=starting,
+    metadata = dict(policy=args.policy, timing=args.timing, source_root=str(ROOT), source_sha256=starting,
                     fixture_source_sha256={name: value for name, value in starting.items()
                                            if name.startswith('evaluation/')},
                     native_source_sha256={name: value for name, value in starting.items()
@@ -94,7 +115,7 @@ def run(args):
                     numpy=np.__version__, cpu=cpu, workers=args.jobs, duration_s=args.duration,
                     control_dt_s=DT, truth_dt_s=TRUTH_DT, pose_library=str(library),
                     pose_library_abi=POSE_SEARCH_ABI, pose_library_sha256=digest(library),
-                    profile_sha256=digest(PROFILE), configured_comfort=planning['people'].get('comfort'),
+                    profile_sha256=digest(PROFILE), configured_comfort=planning['people']['comfort'],
                     simulated_sensors=dict(detection=asdict(DETECTION_COVERAGE),
                                            background=asdict(BACKGROUND_COVERAGE),
                                            track_timeout_s=TRACK_TIMEOUT_S,
@@ -112,10 +133,13 @@ def run(args):
                     thread_limits={name: os.environ.get(name)
                                    for name in ('OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS')})
     dataset = dict(schema_version=2, metadata=metadata, scenarios=[])
-    cases = ONCOMING if args.oncoming else CASES
-    if args.case:
+    if args.representative:
+        cases = [BY_NAME[name] for name in REPRESENTATIVE]
+    elif args.case:
         cases = [case for name, case in BY_NAME.items() if name in args.case]
-    jobs = [(case, planning, motion, geometry, args.duration, args.scan_pattern) for case in cases]
+    else:
+        cases = ONCOMING if args.oncoming else CASES
+    jobs = [(configure(case, args), planning, motion, geometry, args.duration, args.scan_pattern) for case in cases]
     if args.jobs == 1:
         dataset['scenarios'].extend(map(simulation, jobs))
     else:
@@ -136,6 +160,10 @@ def main():
     evaluate_cmd.add_argument('--pose-library', required=True, type=Path)
     evaluate_cmd.add_argument('--out', required=True, type=Path)
     selection = evaluate_cmd.add_mutually_exclusive_group()
+    selection.add_argument('--representative', action='store_true')
+    evaluate_cmd.add_argument('--policy', choices=PEDESTRIAN_POLICIES, default=DEFAULT_PEDESTRIAN_POLICY)
+    evaluate_cmd.add_argument('--switch-at', type=float, help='Switch once at the indicated simulation time (s)')
+    evaluate_cmd.add_argument('--timing', choices=(*TIMINGS, 'original'), default='short')
     selection.add_argument('--case', action='append', choices=BY_NAME)
     selection.add_argument('--oncoming', action='store_true', help='Run only head-on, mirrored and delay cases')
     evaluate_cmd.add_argument('--scan-pattern', choices=SCAN_PATTERNS, default=DEFAULT_SCAN_PATTERN)
@@ -153,6 +181,8 @@ def main():
     else:
         if args.jobs < 1 or not np.isfinite(args.duration) or args.duration < DT:
             evaluate_cmd.error('Use one or more workers and at least one 0.1 s tick')
+        if args.switch_at is not None and not 0 <= args.switch_at <= args.duration:
+            evaluate_cmd.error('Switch time must lie within the simulation')
         run(args)
 
 

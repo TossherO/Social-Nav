@@ -244,6 +244,10 @@ class SessionPanel : public rviz::Panel {
     follow_motion_->hide();
     seating_->hide();clear_t3_->hide();adopt_t3_->hide();
 
+    policy_label_=new QLabel(QString::fromUtf8("避让模式待确认"));
+    grid->addWidget(policy_label_,8,0);
+    add(grid,"通行模式","transit","transit",8,1);
+    add(grid,"交互模式","interaction","interaction",8,2);
     auto* maps=new QGridLayout();layout->addLayout(maps);
     static_button_=new QPushButton(QString::fromUtf8("静态地图"));
     local_button_=new QPushButton(QString::fromUtf8("局部地图"));
@@ -351,6 +355,10 @@ class SessionPanel : public rviz::Panel {
     }
     const auto request_id=QUuid::createUuid().toString(QUuid::WithoutBraces);
     (goal_bag ? pending_bag_request_ : pending_request_)=request_id;
+    if (QString::fromLatin1(command)=="transit" || QString::fromLatin1(command)=="interaction") {
+      request.insert("session",policy_.value("session"));
+      request.insert("epoch",policy_.value("epoch"));
+    }
     request.insert("command",QString::fromLatin1(command));
     if (QString::fromLatin1(command)=="follow_motion") {
       request.insert("call_id",follow_call_);
@@ -408,6 +416,11 @@ class SessionPanel : public rviz::Panel {
   void updateSession(const QJsonObject& object) {
     if (!object.value("controls").isObject()) return;
     controls_=object.value("controls").toObject();
+    policy_=object.value("pedestrian_policy").toObject();
+    const auto mode=policy_.value("mode").toString();
+    policy_label_->setText(mode.isEmpty() ? QString::fromUtf8("避让模式待确认") :
+        policy_.value("pending").isString() ? QString::fromUtf8("避让切换中") :
+        mode=="interaction" ? QString::fromUtf8("当前 · 交互") : QString::fromUtf8("当前 · 通行"));
     const auto search=object.value("follow_search").toString();
     search_->setText(search);
     search_->setVisible(!search.isEmpty());
@@ -721,6 +734,8 @@ class SessionPanel : public rviz::Panel {
   QButtonGroup* map_buttons_;
   QPushButton *static_button_,*local_button_,*navigation_button_;
   QLabel *status_,*playback_,*shadow_,*chassis_,*map_source_,*map_legend_,*search_;
+  QJsonObject policy_;
+  QLabel* policy_label_;
   QLabel* seating_;
   QPushButton *cancel_search_,*clear_t3_,*adopt_t3_;
   QPushButton *follow_motion_;
@@ -748,4 +763,4 @@ PLUGINLIB_EXPORT_CLASS(social_nav_rviz::ConfirmInitialPoseTool,rviz::Tool)
 PLUGINLIB_EXPORT_CLASS(social_nav_rviz::SessionPanel,rviz::Panel)
 
 // Startup checks use this symbol to detect stale RViz plugins.
-extern "C" int social_nav_rviz_session_panel_abi() { return 11; }
+extern "C" int social_nav_rviz_session_panel_abi() { return 12; }

@@ -1,8 +1,10 @@
 import unittest
+from dataclasses import replace
 from unittest.mock import patch
 
 import numpy as np
 
+from navigation.control.dwa import DwaController
 from navigation.control.vehicle import load_vehicle_profile
 from navigation.planning.inputs import load_config
 from navigation.planning.motion import load_motion_config, planning_motion_constraints, reference_start_motion
@@ -98,7 +100,8 @@ def test_delayed_reference_uses_plant_feedback_at_scan_capture():
     planning = load_config()
     planning['motion_constraints'] = planning_motion_constraints(motion)
     update = sim.ReferenceRuntime.update
-    step = sim.DwaNavigationControl.step
+    command = DwaController.command
+    case = replace(CLEARING, control_phase_s=.012, decision_s=.04, write_s=.013)
     delayed_updates = []
     control_updates = []
 
@@ -111,14 +114,18 @@ def test_delayed_reference_uses_plant_feedback_at_scan_capture():
             np.testing.assert_allclose(feedback['pose'], vehicle.pose(scene.record['localization']['world_from_lidar']))
         return update(owner, request, scene, feedback, asset, now=now)
 
-    def observe_control(control, request, scene, feedback, *, now, **kwargs):
+    def observe_control(control, request, scene, feedback, reference, *, now, **kwargs):
         control_updates.append(now)
-        assert feedback['stamp_s'] == now
-        return step(control, request, scene, feedback, now=now, **kwargs)
+        assert np.isclose(feedback['stamp_s'] + case.control_phase_s, now)
+        return command(control, request, scene, feedback, reference, now=now, **kwargs)
 
     with patch.object(sim.ReferenceRuntime, 'update', observe_reference), \
-            patch.object(sim.DwaNavigationControl, 'step', observe_control):
-        sim.run(CLEARING, planning, motion, vehicle, .5)
+            patch.object(DwaController, 'command', observe_control):
+        run = sim.run(case, planning, motion, vehicle, .5)
+    for frame in run['frames']:
+        event = frame['result']['command_timing']
+        assert np.isclose(event['checked_s'] - event['decision_s'], case.decision_s)
+        assert np.isclose(event['issued_s'] - event['checked_s'], case.write_s)
     assert any(now in control_updates for now in delayed_updates)
 
 

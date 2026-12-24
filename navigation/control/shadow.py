@@ -102,6 +102,7 @@ class DwaShadowController:
     def _output(self,request,scene,began,*,now,clock_domain,**fields):
         self.sequence+=1
         out=dict(producer_id=self.producer,sequence_id=self.sequence,stamp_s=now,clock_domain=clock_domain,
+            policy_epoch=self.controller.policy_epoch,pedestrian_policy=self.controller.pedestrian_policy,
             scene_binding=None if scene is None else scene.record['input_fingerprint'],request=copy.deepcopy(request),
             **fields,compute_ms=(time.perf_counter()-began)*1000,
             scope='shadow_recommendation_not_execution',executable=False,task_completed=False)

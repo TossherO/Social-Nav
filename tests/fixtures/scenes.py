@@ -37,8 +37,8 @@ def observation(stamp):
 def wire_grid_layers(message, layers):
     """Both regular genpy and numpy_msg accept these optional empty array values."""
     from perception.environment.navigation import NAVIGATION_DTYPES
-    from perception.environment.scene import HISTORY_DTYPES, DYNAMIC_DTYPES, GROUND_DTYPES, GRID_EVIDENCE_DTYPES
-    for name,dtype in dict(HISTORY_DTYPES,**DYNAMIC_DTYPES,**GROUND_DTYPES,**NAVIGATION_DTYPES,
+    from perception.environment.scene import HISTORY_DTYPES, GROUND_DTYPES, GRID_EVIDENCE_DTYPES
+    for name,dtype in dict(HISTORY_DTYPES,**GROUND_DTYPES,**NAVIGATION_DTYPES,
                            **GRID_EVIDENCE_DTYPES).items():
         if hasattr(message,name):setattr(message,name,b'' if dtype in (bool,np.uint8) else np.empty(0,dtype))
     for name,values in layers.items():

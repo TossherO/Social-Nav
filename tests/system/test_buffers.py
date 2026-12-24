@@ -190,9 +190,12 @@ class DeviceBoundaryTests(unittest.TestCase):
                 self.assertEqual(a['status'],b['status'])
                 self.assertEqual(a.get('trajectory_ranking'),b.get('trajectory_ranking'))
                 np.testing.assert_allclose(a['velocity'],b['velocity'],atol=1e-10)
-                np.testing.assert_allclose(
-                    [[row[key] for key in ('index','cost','without_people')] for row in a['sampling']['scores']],
-                    [[row[key] for key in ('index','cost','without_people')] for row in b['sampling']['scores']],atol=1e-10,rtol=0.)
+                self.assertEqual(a.get('pedestrian_conflict'), b.get('pedestrian_conflict'))
+                scores_a, scores_b = a['sampling']['scores'], b['sampling']['scores']
+                self.assertEqual(len(scores_a),len(scores_b))
+                for left,right in zip(scores_a,scores_b):
+                    self.assertEqual(left.keys(),right.keys())
+                    np.testing.assert_allclose(list(left.values()),[right[key] for key in left],atol=1e-10,rtol=0.)
         self.assertNotIn('h2d:dwa_risk_fields',metrics.summary()['transfer_bytes'])
         self.assertNotIn('h2d:dwa_groups',metrics.summary()['transfer_bytes'])
         self.assertGreater(metrics.summary()['transfer_bytes']['d2h:dwa_candidate_summaries'],0)

@@ -8,12 +8,12 @@ import time
 import numpy as np
 from perception.environment.context import fingerprint
 from perception.environment.layers import GridSnapshot,load_config as environment_config
+from perception.environment.person_objects import ownership_record
 from perception.environment.scene import assemble_scene
 from navigation.kinematics import DIRECTIONAL_RATE_AXES,advance,velocity_step,turning_residual
 from navigation.planning.inputs import load_config
-from navigation.planning.motion import load_motion_config, planning_motion_constraints
+from navigation.planning.motion import interpolate_se2, load_motion_config, planning_motion_constraints
 from navigation.planning.footprint import VehicleGeometry,swept_check
-from navigation.planning.motion import interpolate_se2
 from navigation.planning.continuity import reference_envelope
 from navigation.control.runtime import DwaNavigationControl
 
@@ -21,6 +21,7 @@ from navigation.control.runtime import DwaNavigationControl
 class PlanarWorld:
     """Synthetic finite 2D sensor: current occupancy within a radius, unknown outside."""
     resolution=.1
+    person_radius=.35
     def __init__(self,kind):
         self.kind=kind;self.shape=(100,140);self.origin=np.array([0.,0.])
         y,x=np.indices(self.shape);self.xy=np.stack([x+.5,y+.5],axis=-1)*self.resolution
@@ -37,7 +38,7 @@ class PlanarWorld:
     def occupancy(self,t):
         cells=self.static.copy()
         actor=self.actor_position(t)
-        if actor is not None:cells[np.linalg.norm(self.xy-actor,axis=2)<.35]=100
+        if actor is not None:cells[np.linalg.norm(self.xy-actor,axis=2)<self.person_radius]=100
         return cells
 
     def actor_position(self,t):
@@ -75,14 +76,20 @@ class PlanarWorld:
                 pose_stamp_s=10.+t,world_from_lidar=transform.tolist(),input_fingerprint=fingerprint(tracks),
                 localization_binding=dict(session_id=self.kind,generation=0,frame_id='sim_odom'),tracks=tracks,
                 covariance_order=['x','y','z','dx','dy','dz','yaw','vx','vy','vz'],velocity_semantics='world_motion',detections=[],detection_frame_id='rslidar')
-        layers=dict(occupancy=cells)
-        if people is not None:
-            # Synthetic sensor class labels, never a future free-space query.
-            # Only cells observed free in this feedback run can supply background.
-            layers['person_background_free']=self.observed_free&(cells==100)&(self.static==0)
-            m['dynamic_filter']=dict(status='valid',input_fingerprint=people['input_fingerprint'])
-            m['dynamic_navigation']=dict(policy='synthetic_person_on_past_observed_free')
-        return assemble_scene(GridSnapshot(m,layers),clock_domain='simulation',settings=environment_config()['scene'],people=people)
+            if tracks:
+                # The sensor labels only visible person cells. Keep walls and
+                # unobserved background separate from the current body circle.
+                person=(cells==100)&(self.static==0)
+                hits=self.xy[person]
+                if len(hits):
+                    record=ownership_record(hits,np.zeros(len(hits),int),np.asarray([tracks[0]['box']]),
+                        [tracks[0]['track_id']],people,10.+t,(self.kind,0),'sim_odom')
+                    # Cover the complete square cells also used for contact truth.
+                    record['objects'][0]['radius_m']=self.person_radius+self.resolution/np.sqrt(2.)
+                    m['person_objects']=record
+                    cells[person]=np.where(self.observed_free[person],0,-1)
+        return assemble_scene(GridSnapshot(m,dict(occupancy=cells)),clock_domain='simulation',
+                              settings=environment_config()['scene'],people=people)
 
 
 def run_case(kind,planning,motion,geometry,*,max_s=75.,progress=False,global_period_s=None,plant_delay_s=.1,plant_acceleration_scale=1.,feedback_noise_m=0.,feedback_noise_rad=0.):
@@ -257,7 +264,7 @@ def write_review(data,out,geometry):
         for j in np.linspace(0,len(poses)-1,6).astype(int):
             p=geometry.polygon(poses[j]);ax.plot(*np.vstack([p,p[0]]).T,color='#2178b4',alpha=.5,lw=.8)
         if case['case']=='dynamic':
-            ax.add_patch(plt.Circle((6,2),.35,color='#d64b4b',alpha=.6))
+            ax.add_patch(plt.Circle((6,2),world.person_radius,color='#d64b4b',alpha=.6))
             ax.text(4,3.5,'Blocked at 3-12s; passed after withdrawal',fontsize=7)
         label='distance held; task active' if case.get('follow_distance_held') else 'safe refusal' if case['safe_refusal'] else 'reached' if case['completed'] else 'incomplete'
         ax.set(xlim=(.5,10),ylim=(.5,8),aspect='equal',title=case['case']+' | '+label,xlabel='X (m)',ylabel='Y (m)');ax.grid(alpha=.15)
@@ -271,7 +278,8 @@ def write_review(data,out,geometry):
             actors=[world.actor_position(h['t']) for h in history],background=base64.b64encode(stream.getvalue()).decode()))
     fig.suptitle('Synthetic closed-loop feedback; assumed geometry and plant; NOT real robot execution')
     fig.savefig(Path(out)/'overview.png',dpi=140);plt.close(fig)
-    encoded=json.dumps(dict(cases=payload,footprint=geometry.footprint.tolist()),ensure_ascii=False,allow_nan=False).replace('</','<'+chr(92)+'/')
+    encoded=json.dumps(dict(cases=payload,footprint=geometry.footprint.tolist(),person_radius=PlanarWorld.person_radius),
+                       ensure_ascii=False,allow_nan=False).replace('</','<'+chr(92)+'/')
     html='''<!doctype html><html lang="zh"><meta charset="utf-8"><title>有反馈运动学仿真</title><style>body{font:16px system-ui;max-width:1200px;margin:auto;padding:20px;background:#eef3f6;color:#223540}canvas{width:100%;background:white}button,select{padding:8px}input{width:60%}pre{white-space:pre-wrap}</style>
 <h1>有反馈运动学仿真</h1><p>绿色为实际积分轨迹，蓝色为当前假设足迹，红色为当前圆形障碍。背景为合成世界；算法只接收当前半径内观测。没有使用bag扫描或驱动真实底盘。</p>
 <select id="case"></select> <button id="play">播放／暂停</button><input id="time" type="range" min="0" value="0"><canvas id="map" width="1000" height="650"></canvas><pre id="details"></pre>
@@ -281,7 +289,7 @@ D.cases.forEach((c,i)=>{const o=document.createElement('option');o.value=i;o.tex
 function draw(){const c=D.cases[Number(select.value)],h=c.history[frame];slider.max=c.history.length-1;slider.value=frame;const scale=60,xy=(x,y)=>[60+x*scale,620-y*scale];ctx.fillStyle='#e2e9ed';ctx.fillRect(0,0,1000,650);ctx.imageSmoothingEnabled=false;ctx.drawImage(images[Number(select.value)],60,20,840,600);
 function line(p,color,width){ctx.beginPath();p.forEach((q,j)=>j?ctx.lineTo(...xy(...q)):ctx.moveTo(...xy(...q)));ctx.strokeStyle=color;ctx.lineWidth=width;ctx.stroke()}
 line(c.history.slice(0,frame+1).map(h=>h.pose.slice(0,2)),'#168147',3);const p=h.pose,co=Math.cos(p[2]),si=Math.sin(p[2]);const poly=D.footprint.map(q=>[p[0]+co*q[0]-si*q[1],p[1]+si*q[0]+co*q[1]]);line([...poly,poly[0]],'#2278b5',3);line([p.slice(0,2),[p[0]+.7*co,p[1]+.7*si]],'#2278b5',3);
-ctx.beginPath();ctx.arc(...xy(...c.goal.slice(0,2)),7,0,2*Math.PI);ctx.fillStyle='#d5781e';ctx.fill();const a=c.actors[frame];if(a){ctx.beginPath();ctx.arc(...xy(...a),.35*scale,0,2*Math.PI);ctx.fillStyle='#d64b4b';ctx.fill()}
+ctx.beginPath();ctx.arc(...xy(...c.goal.slice(0,2)),7,0,2*Math.PI);ctx.fillStyle='#d5781e';ctx.fill();const a=c.actors[frame];if(a){ctx.beginPath();ctx.arc(...xy(...a),D.person_radius*scale,0,2*Math.PI);ctx.fillStyle='#d64b4b';ctx.fill()}
 if(c.goal.length===3){line([c.goal.slice(0,2),[c.goal[0]+.7*Math.cos(c.goal[2]),c.goal[1]+.7*Math.sin(c.goal[2])]],'#d5781e',3)}
 document.getElementById('details').textContent=JSON.stringify(h,null,2)}
 select.onchange=()=>{frame=0;draw()};slider.oninput=()=>{frame=Number(slider.value);draw()};document.getElementById('play').onclick=()=>{playing=!playing};

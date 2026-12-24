@@ -192,6 +192,25 @@ class ShadowTests(unittest.TestCase):
         for row in self.rows:self.safety.push_state(row)
         self.safety.push_packet(self.packet,mono=0.)
 
+    def test_policy_switch_invalidates_inflight_command_without_cancelling_goal(self):
+        engine=self.safety
+        self.assertEqual(engine.tick(10.,mono=0.)['state'],'allowed')
+        engine.command('pedestrian_policy',1)
+        self.assertIsNone(engine.packet)
+        self.assertEqual(engine.active_goal,self.req)
+        with self.assertRaisesRegex(ValueError,'superseded_pedestrian_policy'):
+            engine.push_packet(self.packet,mono=.01)
+        self.assertEqual(engine.tick(10.,mono=.01)['velocity'],[0.,0.])
+        with self.assertRaisesRegex(ValueError,'invalid_pedestrian_policy_epoch'):
+            engine.command('pedestrian_policy',0)
+        self.controller.controller.set_pedestrian_policy('interaction')
+        packet=self.controller.step(self.req,self.scene,self.rows,self.reference,
+                                    now=10.,clock_domain='synthetic',mono=.02)
+        self.assertEqual(packet['policy_epoch'],1)
+        self.assertEqual(packet['pedestrian_policy'],'interaction')
+        engine.push_packet(packet,mono=.02)
+        self.assertEqual(engine.tick(10.,mono=.02)['state'],'allowed')
+
     def test_full_shadow_chain_never_reports_execution_or_task_success(self):
         r=self.safety.tick(10.,mono=0.)
         self.assertEqual(r['state'],'allowed',r);self.assertGreater(r['velocity'][0],0.)

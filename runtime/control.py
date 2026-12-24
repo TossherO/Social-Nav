@@ -405,7 +405,17 @@ class ControlLoop:
                         if kind in ('follow_start','follow_resume'):
                             context=value.get('goal_context')
                             follow_association=GoalAssociation(context) if context else None
-                        if kind=='commissioning_prepare':
+                        if kind=='pedestrian_policy':
+                            version=self.controller.controller.set_pedestrian_policy(value)
+                            self.reference.set_policy_epoch(version)
+                            self.last_follow_pair=None
+                            self.safety.command(kind,version)
+                            stamp=self.rows[-1]['stamp_s'] if self.rows else None
+                            with self.commands.lock:
+                                self.commands.policy.update(mode=value,epoch=version,pending=None,stamp_s=stamp)
+                                event=dict(self.commands.policy)
+                            self.record('reference',dict(event=kind,**event))
+                        elif kind=='commissioning_prepare':
                             self._prepare_commissioning(value)
                         elif kind=='shadow_activate' and bag_shadow is not None and bag_shadow.status()['enabled']:
                             if self.request is not None:

@@ -30,9 +30,10 @@ dwa:
   clearance_weight: 0.03
   # 速度变化代价权重。
   change_weight: 0.1
-  # 行人软评分的共同时间轴，单位为秒。
-  people_risk_horizon_s: 3.0
-  people_risk_sample_s: 0.25
+  # 行人冲突观察窗口及通过时间余量。
+  people_transit_s: 1.5
+  people_interaction_s: 3.0
+  people_time_gap_s: 0.3
   # 参考路径允许的最大年龄，单位为秒。
   reference_max_age_s: 5.0
 
@@ -76,8 +77,6 @@ motion_estimation:
   max_initial_lateral_mps: 0.12
   # 初始估计速度相对档位上限的容许倍数。
   max_initial_profile_ratio: 2.0
-  # 在线规划接受定位结果的最长时间间隔，单位为秒。
-  max_result_age_s: 0.5
   # 运动状态估计使用的历史时间窗口，单位为秒。
   state_window_s: 0.35
   # 状态估计中最新位姿允许的最大年龄，单位为秒。

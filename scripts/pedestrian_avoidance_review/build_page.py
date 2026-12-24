@@ -97,6 +97,13 @@ def compare(before, after, out):
     cases.sort(key=lambda case: case['group'] == 'regression')
     encoded = json.dumps(cases, ensure_ascii=False, separators=(',', ':'), allow_nan=False).replace('<', r'\u003c')
     template = Path(__file__).with_name('timeline.html').read_text(encoding='utf-8')
+    labels = {'interaction': '交互模式', 'transit': '通行模式', 'baseline': '重构前'}
+    left, right = labels.get(old.get('policy')), labels.get(new.get('policy'))
+    if not left or not right or left == right:
+        left, right = '改造前', '改造后'
+    elif any(case['fixture'].get('switch_at_s') is not None for case in cases):
+        left, right = '起始为' + left, '起始为' + right
+    template = template.replace('{{LEFT}}', left).replace('{{RIGHT}}', right)
     out.mkdir(parents=True, exist_ok=True)
     (out / 'index.html').write_text(template.replace('{{REPLAY_JSON}}', encoded), encoding='utf-8')
     summary = dict(
@@ -106,7 +113,7 @@ def compare(before, after, out):
             contact='仿真以每 0.01 s 的车体与圆形行人身体、墙面的几何距离判断接触。任一接触发生即结束该例。',
             brake='当前反馈不低于 0.10 m/s 且安全指令低于反馈至少 0.08 m/s 记作首次降速。'
                   '有初始速度的场景只统计前 8 s。纵向反馈不高于 0.03 m/s 后达到 0.08 m/s 记作重新前进。',
-            timings='控制周期在逻辑时间内为 0.1 s。后台参考和安全指令按下一逻辑周期交付。'
+            timings='控制周期在逻辑时间内为 0.1 s。后台查询在模拟完成后按控制周期取回。指令按决策、写出和驱动时延生效。'
                     '候选统计分开记录有实际速度评估的周期与提前退出的周期。'
                     '耗时以 CPU 墙钟计，各阶段分位数分别统计。',
         ),

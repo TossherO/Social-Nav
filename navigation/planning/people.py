@@ -1,4 +1,4 @@
-"""Causal world-frame CV prediction and soft risk around a fixed physical body."""
+"""Causal world-frame CV prediction and time-aligned footprint clearance."""
 from copy import copy
 
 import numpy as np
@@ -6,11 +6,6 @@ from scipy.sparse.csgraph import minimum_spanning_tree
 from perception.environment.context import fingerprint
 from navigation.kinematics import sample_trajectory
 from .footprint import wrap
-
-
-DEFAULT_COMFORT = .5
-# At this support radius even the wider kernel is below 2e-9.
-_RISK_SUPPORT_SIGMA = 9.
 
 
 def stable_identity(data,track):
@@ -41,13 +36,11 @@ def footprint_distances(poses, centres, geometry):
 class PeopleModel:
     def __init__(self,scene,config):
         self.config=config;self.as_of=scene.record['as_of'];self.status='missing';self.reason='people_unavailable'
-        if config.get('prediction_model')!='deterministic':raise ValueError('Unsupported people prediction model')
-        self.comfort=config.get('comfort',DEFAULT_COMFORT)
+        self.comfort=config['comfort']
         if type(self.comfort) not in (int,float) or not 0.<=self.comfort<=1.:
             raise ValueError('People comfort must be in [0,1]')
         self.tracks=[];self.ids=[];self.origin=self.as_of;self.source=None
         self._navigation_grid=None
-        self._risk_polygons=None
         from perception.environment.person_objects import observed_objects
         self.observed_objects=observed_objects(scene.geometry)
         self.delegated=set()
@@ -85,9 +78,7 @@ class PeopleModel:
                             np.linalg.eigvalsh(covariance).min()<-1e-7):raise ValueError('invalid_person_covariance')
                 self.ids.append(key)
                 self.tracks.append(dict(identity=key,xy=box[:2],velocity=np.asarray(velocity)[:2] if known else None,
-                    radius=config['body_radius_m'],covariance=covariance,
-                    covariance_source='tracker' if track.get('covariance') is not None else 'missing',last_observed=last,
-                    state=track.get('state')))
+                    radius=config['body_radius_m'],last_observed=last,state=track.get('state')))
             if self.tracks:
                 self.xy=np.array([t['xy'] for t in self.tracks]);self.known=np.array([t['velocity'] is not None for t in self.tracks])
                 self.velocity=np.array([t['velocity'] if t['velocity'] is not None else [0.,0.] for t in self.tracks])
@@ -113,14 +104,12 @@ class PeopleModel:
         return dict(status=self.status,reason=self.reason,source=self.source,source_stamp_s=self.origin,
             as_of=self.as_of,tracks=len(self.tracks),unknown_velocities=sum(t['velocity'] is None for t in self.tracks),
             horizon_s=self.config['horizon_s'],model='deterministic_world_CV',
-            soft_risk_model='world_CV_gaussian',
-            unknown_velocity_policy='current_occupancy_hold_not_measured_motion',
-            uncertainty_applied=False,unknown_velocity_uncertainty='disabled',current_map_unchanged=True)
+            unknown_velocity_policy='current_occupancy_hold_not_measured_motion',current_map_unchanged=True)
 
     @property
     def planning_clearance_m(self):
         """Extra separation for pacing and optional reference search."""
-        return self.config['risk_fallback_position_sigma_m']*(1.+self.config['comfort'])
+        return 0.30 * self.comfort
 
     def positions(self,times):
         tau=np.atleast_1d(times)-self.origin
@@ -129,19 +118,13 @@ class PeopleModel:
         radius=np.broadcast_to(self.radii,centre.shape[:2])
         return centre,radius
 
-    def near_path(self,xy,start_time,end_time,padding,*,include_risk=False):
+    def near_path(self,xy,start_time,end_time,padding):
         """Restrict optional ranking to tracks whose swept bounds can reach a corridor."""
         if not self.tracks:
             return self
         times=[start_time,end_time]
         reach=self.radii
-        if include_risk:
-            centres,covariance,_=self.gaussians(times)
-            # Position variance is convex in nonnegative elapsed time. The
-            # endpoint maximum bounds every covariance radius in the interval.
-            reach=reach/np.cos(np.pi/12)+_RISK_SUPPORT_SIGMA*np.sqrt(np.linalg.eigvalsh(covariance)[...,1].max(axis=0))
-        else:
-            centres,_=self.positions(times)
+        centres,_=self.positions(times)
         lower=np.min(xy,axis=0)-padding-reach[:,None]
         upper=np.max(xy,axis=0)+padding+reach[:,None]
         keep=np.all((centres.min(axis=0)<=upper)&(centres.max(axis=0)>=lower),axis=1)
@@ -156,83 +139,43 @@ class PeopleModel:
         nearby.xy,nearby.known,nearby.velocity,nearby.radii=(
             values[keep] for values in (self.xy,self.known,self.velocity,self.radii))
         nearby.group_cache=None
-        nearby._risk_polygons=None
         return nearby
 
-    def gaussians(self,times):
-        """Return centres, 2D covariance and body radii at absolute source-clock times."""
-        times=np.atleast_1d(np.asarray(times,float))
-        tau=times-self.origin
-        if times.ndim!=1 or not np.isfinite(times).all():
-            raise ValueError('Invalid person risk times')
+    def clearance(self, poses, times, geometry, *, start_time, margin=0., time_gap=0.):
+        """Minimum predicted gap per time step. The hard swept check remains separate."""
+        times = np.asarray(times)
+        poses = np.asarray(poses)
         if not self.tracks:
-            return np.empty((len(times),0,2)),np.empty((len(times),0,2,2)),np.empty((len(times),0))
-        if (tau<-1e-8).any() or (tau>self.config['horizon_s']+1e-8).any():
-            raise ValueError('People risk times exceed the prediction horizon')
-        centre,radii=self.positions(times)
-        covariance=np.empty((*centre.shape[:2],2,2))
-        identity=np.eye(2)
-        cfg=self.config
-        floor=cfg['risk_sigma_min_m']**2
-        fallback_position=cfg['risk_fallback_position_sigma_m']**2
-        fallback_velocity=cfg['risk_fallback_velocity_sigma_mps']**2
-        t=tau[:,None,None]
-        process=(.5*cfg['risk_acceleration_sigma_mps2']*t*t)**2*identity
-        for j,track in enumerate(self.tracks):
-            state=track['covariance']
-            current=(fallback_position*identity if state is None else state[:2,:2])
-            if self.known[j]:
-                cross=0. if state is None else state[:2,2:]+state[2:,:2]
-                velocity=(fallback_velocity*identity if state is None else state[2:,2:])
-                covariance[:,j]=current+t*cross+t*t*velocity+process
-            else:
-                covariance[:,j]=current
-        eigenvalues,eigenvectors=np.linalg.eigh(covariance)
-        covariance=(eigenvectors*np.maximum(eigenvalues,floor)[...,None,:])@eigenvectors.swapaxes(-2,-1)
-        return centre,covariance,radii
-
-    def risk_inputs(self,times,geometry):
-        """Pack immutable scene parameters for CPU and CUDA candidate scoring."""
-        centres,covariance,radii=self.gaussians(times)
-        if not self.tracks:
-            return np.empty((len(centres),0,7)),np.empty((0,0,2))
-        inverse=np.linalg.inv(covariance)
-        cutoff=_RISK_SUPPORT_SIGMA*np.sqrt(np.linalg.eigvalsh(covariance)[...,1])
-        key=geometry.footprint.tobytes()
-        if self._risk_polygons is None or self._risk_polygons[0]!=key:
-            vertices=_expanded_footprints(geometry.footprint,radii[0])
-            self._risk_polygons=key,vertices
-        polygons=self._risk_polygons[1]
-        extent=np.linalg.norm(polygons,axis=-1).max(axis=-1)
-        comfort=np.full_like(cutoff,self.comfort)
-        fields=np.concatenate((centres,inverse[...,0,:],inverse[...,1,1,None],
-                               (cutoff+extent)[...,None],comfort[...,None]),axis=-1)
-        return fields,polygons
-
-    def risk(self,poses,times,geometry,*,start_time=None):
-        """Return peak and time-mean risk on a world-frame (x, y, yaw) trajectory."""
-        times=np.asarray(times,float)
-        start_time=self.as_of if start_time is None else start_time
-        return footprint_risk(poses,times,*self.risk_inputs(start_time+times,geometry))
+            return np.full(poses.shape[:-1], np.inf)
+        if (times.ndim != 1 or poses.shape[-2:] != (len(times), 3) or
+                start_time + times[0] < self.origin - 1e-8 or
+                start_time + times[-1] > self.origin + self.config['horizon_s'] + 1e-8):
+            raise ValueError('invalid_person_prediction_times')
+        centres, radii = self.positions(start_time + times)
+        gap = footprint_distances(poses, centres, geometry) - radii
+        # Check both crossing orders. Never move a lost track off its last
+        # measured position to grant passage. NearPeopleMemory also certifies it.
+        if time_gap and self.known.any():
+            for shift in (-time_gap, time_gap):
+                dt = np.clip(times + shift, 0., self.origin + self.config['horizon_s'] - start_time)
+                other, _ = self.positions(start_time + dt)
+                gap = np.minimum(gap, footprint_distances(poses, other, geometry) - radii)
+        return gap.min(axis=-1) - margin
 
     def navigation_grid(self,scene,*,include_confirmed_free=False):
         """Build the collision grid used alongside timed person checks.
 
         Matched person circles use their track motion when known and keep
         their current centre otherwise. Unmatched circles stay in the grid.
-        The older mask format restores background cells only when the mask
-        source matches and all selected tracks have known motion.
         """
         key = (scene.record['input_fingerprint'], include_confirmed_free)
         cached = self._navigation_grid
         if cached is not None and cached[0] == key:
             return cached[1]
         from perception.environment.context import layer_binding
-        from perception.environment.layers import GridSnapshot
         from perception.environment.navigation import navigation_geometry
-        raw=scene.geometry;mask=raw.layers.get('person_background_free')
-        status=raw.metadata.get('dynamic_filter',{})
-        report=dict(status='raw_geometry',restored_cells=0,source_scene=scene.record['input_fingerprint'],
+        raw=scene.geometry
+        report=dict(status='raw_geometry',source_scene=scene.record['input_fingerprint'],
             source_layers=scene.record['geometry']['layer_binding'],people_source=self.source)
         grid=navigation_geometry(scene,include_people=False,include_confirmed_free=include_confirmed_free)
         if grid is not raw:
@@ -247,20 +190,7 @@ class PeopleModel:
             grid=circle_view(grid,fallback)
             report.update(status='tracked_person_objects',delegated_tracks=len(self.delegated),
                 fallback_circles=fallback,scope='background_geometry_and_timed_people')
-        elif (self.status=='valid' and self.tracks and self.known.all()
-                and mask is not None and status.get('status')=='valid' and status.get('input_fingerprint')==self.source):
-            if mask.dtype!=bool or mask.shape!=raw.layers['occupancy'].shape:
-                raise ValueError('Invalid person background provenance')
-            selected=mask&(raw.layers['occupancy']==100)
-            if selected.any():
-                cells=grid.layers['occupancy'].copy();cells[selected]=0;cells.flags.writeable=False
-                grid=GridSnapshot(dict(raw.metadata,navigation_view='dynamic_person_background_not_new_observation'),dict(occupancy=cells))
-                report.update(status='people_prediction_over_historical_free',restored_cells=int(selected.sum()),
-                    projection_margin_m=raw.metadata['resolution']/np.sqrt(2),
-                    scope='collision_view_only_current_people_checked_separately')
         binding=scene.record['geometry']['layer_binding'] if grid is raw else layer_binding(grid)
-        if report['restored_cells']:
-            report['derived_layers']=binding
         result = grid, binding, report
         self._navigation_grid = key, result
         return result
@@ -290,7 +220,7 @@ class PeopleModel:
         turn=abs(wrap(np.diff(poses[:,2])))
         enclosure=(np.linalg.norm(relative,axis=-1)+geometry.radius*turn[:,None])/2
         chord=np.linalg.norm(translation,axis=1)*turn/8
-        # Body radii are constant. Prediction uncertainty affects soft risk only.
+        # Body radii are constant. Keep comfort preferences out of the hard check.
         clearance=distance-self.radii[None]-enclosure-chord[:,None]-margin
         hard=times[:-1]<cutoff-1e-9
         i,j=np.unravel_index(np.argmin(np.where(hard[:,None],clearance,np.inf)),clearance.shape)
@@ -300,18 +230,17 @@ class PeopleModel:
         conflicts=np.flatnonzero(collision&hard)
         first=None if not len(conflicts) else int(conflicts[0])
         result.update(valid=minimum>0.,reason=None if minimum>0 else 'predicted_people_collision',
-            minimum_clearance_m=minimum,minimum_nominal_clearance_m=forecast_min,
+            minimum_clearance_m=minimum,
             hard_horizon_s=cutoff,minimum_forecast_clearance_m=forecast_min,
             full_forecast_clear=forecast_min>0.,
             future_conflict_duration_s=float(np.diff(times)[(~hard)&collision].sum()),
             critical_identity=list(self.ids[j]),critical_relative_time_s=float(mid[i]),
             first_conflict_interval_s=None if first is None else [float(times[first]),float(times[first+1])],
-            critical_envelope=dict(velocity_known=bool(self.known[j]),shape_radius_m=float(self.radii[j]),
-                covariance_radius_m=0.,acceleration_radius_m=0.,unknown_velocity_radius_m=0.))
+            critical_envelope=dict(velocity_known=bool(self.known[j]),shape_radius_m=float(self.radii[j])))
         if details:
             result['diagnostic']=dict(times=times.tolist(),body_poses=poses.tolist(),person_centres=endpoints.tolist(),
                 person_radii=rad.tolist(),identities=[list(k) for k in self.ids],mid_times=mid.tolist(),
-                clearance=clearance.tolist(),nominal_clearance=clearance.tolist())
+                clearance=clearance.tolist())
         return result
 
     def group_cost(self,points,groups,*,start_time=None):
@@ -343,62 +272,6 @@ class PeopleModel:
                 a,b=minimum_spanning_tree(distance).nonzero();pairs.extend(zip(members[a],members[b]))
             self.group_cache=(key,pairs)
         return self.group_cache[1]
-
-
-def _expanded_footprints(footprint,radii):
-    # Shift the vehicle and disk support lines out by the physical radius.
-    # Twelve equally spaced disk tangents bound the maximum radial excess by
-    # radius * (sec(pi / 12) - 1). Vehicle edge normals keep its flat faces.
-    edges=np.roll(footprint,-1,axis=0)-footprint
-    sign=np.sign(np.sum(footprint[:,0]*edges[:,1]-footprint[:,1]*edges[:,0]))
-    angles=np.arctan2(-sign*edges[:,0],sign*edges[:,1])
-    disk=np.arange(12)*(2*np.pi/12)
-    angles=np.mod(np.r_[angles,disk],2*np.pi)
-    angles[np.isclose(angles,2*np.pi,rtol=0,atol=1e-10)]=0.
-    angles=np.unique(np.round(angles,10))
-    normals=np.c_[np.cos(angles),np.sin(angles)]
-    matrices=np.stack((normals,np.roll(normals,-1,axis=0)),axis=1)
-    offset=np.max(normals@footprint.T,axis=1)+radii[:,None]
-    supports=np.stack((offset,np.roll(offset,-1,axis=1)),axis=-1)
-    return np.einsum('eij,tej->tei',np.linalg.inv(matrices),supports)
-
-
-def footprint_risk(poses,times,fields,polygons):
-    """Evaluate kernel peaks on polygons and integrate the greatest risk at each time."""
-    poses=np.asarray(poses,float)
-    times=np.asarray(times,float)
-    if (times.ndim!=1 or not len(times) or poses.ndim not in (2,3) or
-            poses.shape[-2:]!=(len(times),3) or not np.isfinite(poses).all() or
-            not np.isfinite(times).all() or (np.diff(times)<=0).any()):
-        raise ValueError('Invalid timed poses for person risk')
-    single=poses.ndim==2
-    if single:poses=poses[None]
-    value=np.zeros(poses.shape[:2])
-    delta=fields[None,:,:,:2]-poses[:,:,None,:2]
-    candidate,sample,person=np.nonzero(np.sum(delta**2,axis=-1)<=fields[None,:,:,5]**2)
-    if len(candidate):
-        p=fields[sample,person]
-        yaw=poses[candidate,sample,2]
-        c,s=np.cos(yaw),np.sin(yaw)
-        rotation=np.stack((c,-s,s,c),axis=-1).reshape(-1,2,2)
-        inverse=np.stack((p[:,2],p[:,3],p[:,3],p[:,4]),axis=-1).reshape(-1,2,2)
-        local_inverse=rotation.swapaxes(1,2)@inverse@rotation
-        local_centre=(delta[candidate,sample,person,None,:]@rotation).squeeze(1)
-        vertex=polygons[person]
-        edge=np.roll(vertex,-1,axis=1)-vertex
-        rel=local_centre[:,None]-vertex
-        inside=np.all(edge[...,0]*rel[...,1]-edge[...,1]*rel[...,0]>=-1e-12,axis=-1)
-        metric_edge=edge@local_inverse
-        norm=np.einsum('ijk,ijk->ij',metric_edge,edge)
-        ratio=np.clip(np.einsum('ijk,ijk->ij',metric_edge,rel)/np.maximum(norm,1e-30),0,1)
-        residual=rel-ratio[...,None]*edge
-        squared=np.einsum('ijk,ijk->ij',residual@local_inverse,residual).min(axis=-1)
-        wide=np.exp(-.25*np.where(inside,0.,np.maximum(squared,0.)))
-        kernels=wide*((1.-p[:,6])*wide+p[:,6])
-        np.maximum.at(value,(candidate,sample),kernels)
-    peak=value.max(axis=-1)
-    mean=peak if len(times)==1 else ((value[:,:-1]+value[:,1:])@np.diff(times))*.5/(times[-1]-times[0])
-    return (float(peak[0]),float(mean[0])) if single else (peak,mean)
 
 
 def social_groups(request,scene,model):

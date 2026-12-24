@@ -441,6 +441,19 @@ class RollingReferenceTests(unittest.TestCase):
             clock_domain=self.scene.record['clock_domain'],stamp_s=self.stamp,feedback=dict(status='valid'),
             proposal=dict(reference_binding=reference['binding'],**proposal)))
 
+    def test_creeping_during_persistent_blockage_counts_only_distinct_observations(self):
+        runtime=self.reference
+        key=(('goal','waiting_for_person'),'reference',0)
+        conflict=dict(allow_detour=True,position=[2.,3.],crossing=False,oncoming=False,
+                      progress_m=0.,reference_speed_mps=.6,action='adjust_speed')
+        for stamp in (10.,10.,10.2,10.3):
+            self.assertFalse(runtime._person_blockage(conflict,stamp,key))
+        self.assertTrue(runtime._person_blockage(dict(conflict,progress_m=.04),10.4,key))
+        runtime.set_policy_epoch(1)
+        self.assertFalse(runtime._person_blockage(conflict,10.5,key))
+        self.assertFalse(runtime._person_blockage(dict(conflict,crossing=True),10.9,key))
+        self.assertFalse(runtime.person_progress)
+
     def test_repeated_failed_search_waits_for_changed_blockage_evidence(self):
         clock=SimpleNamespace(now=0.)
         with (patch('navigation.planning.reference.time',SimpleNamespace(monotonic=lambda:clock.now)),

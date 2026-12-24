@@ -249,6 +249,12 @@ class Scenario:
     background_period_s: float = .20
     background_latency_s: float = .10
     seed: int | None = None
+    policy: str = navigation.DEFAULT_PEDESTRIAN_POLICY
+    switch_at_s: float | None = None
+    control_phase_s: float = 0.
+    decision_s: float = 0.
+    write_s: float = 0.
+    planning_s: float = .1
 
     def __post_init__(self):
         periods = self.observation_period_s, self.background_period_s
@@ -256,7 +262,8 @@ class Scenario:
                for period in periods):
             raise ValueError('Sensor acquisition periods must be positive multiples of the simulation tick')
         if any(not np.isfinite(delay) or delay < 0 for delay in
-               (self.observation_latency_s, self.background_latency_s, self.actuation_latency_s)):
+               (self.observation_latency_s, self.background_latency_s, self.actuation_latency_s,
+                self.control_phase_s, self.decision_s, self.write_s, self.planning_s)):
             raise ValueError('Simulation delays must be finite and nonnegative')
 
 
@@ -465,28 +472,31 @@ class Observations:
 
 
 class InProcessWorker:
-    """Preserve one pending request and deliver the real planner result next tick."""
+    """Deliver one real query at the first control tick after its simulated completion."""
 
     def __init__(self, planning, geometry):
         self.query = ReferenceQuery(planning, geometry)
         self.ready, self.job, self.started = True, None, 0.
         self.calls = []
+        self.clock = None
 
     def send(self, job):
         if self.job is not None:
             raise AssertionError('Expected one pending reference request')
         self.job = job
+        self.available = self.clock.now + self.delay
 
     def poll(self):
         job = self.job
-        if job is None:
+        if job is None or self.clock.now + 1e-9 < self.available:
             return None
         self.job = None
         start = perf_counter()
         envelope = self.query.query(job, job['scene'], job['asset'])
         compute_s = perf_counter() - start
         result = envelope['result']
-        self.calls.append(dict(source_s=job['now'], reason=result['reason'],
+        self.calls.append(dict(source_s=job['now'], reason=result['reason'], available_s=self.available,
+                               consumed_s=self.clock.now,
                                compute_ms=compute_s * 1000.))
         self.query.release_scene()
         return job, dict(job_id=job['job_id'], result=envelope, compute_s=compute_s, error=None)
@@ -515,6 +525,8 @@ def truth(scenario, body, start_velocity, end_velocity, time, geometry, radius, 
     world_y = poses[:, 1, None] + s[:, None] * polygon[:, 0] + c[:, None] * polygon[:, 1]
     wall = np.min([world_y.min(axis=1) - scenario.walls[0], scenario.walls[1] - world_y.max(axis=1),
                    world_x.min(axis=1) - .2, 13.8 - world_x.max(axis=1)], axis=0)
+    if not scenario.actors:
+        return offsets, poses, wall, np.empty((len(offsets), 0)), np.empty((len(offsets), 0), bool)
     centres = np.stack([actor.at(time + offsets) for actor in scenario.actors], axis=1)
     delta = centres - poses[:, None, :2]
     local = np.stack([c[:, None] * delta[:, :, 0] + s[:, None] * delta[:, :, 1],
@@ -546,7 +558,7 @@ def display_people(scenario, model, time, radius, observation):
     people = []
     horizons = np.arange(0., model.config['horizon_s'] + 1e-8, .5)
     if model.tracks:
-        means, covariances, _ = model.gaussians(model.origin + horizons)
+        means, _ = model.positions(model.origin + horizons)
     for i, actor in enumerate(scenario.actors):
         key = str(i + 1)
         person = dict(id=key, xy=array(actor.at(time)), radius=radius, visible=key in observation['measured'],
@@ -557,8 +569,8 @@ def display_people(scenario, model, time, radius, observation):
             velocity = model.tracks[model_index]['velocity']
             person['velocity'] = None if velocity is None else array(velocity)
             person['forecasts'] = [
-                dict(h=round(float(horizon), 3), xy=array(xy), cov=array(cov))
-                for horizon, xy, cov in zip(horizons, means[:, model_index], covariances[:, model_index])
+                dict(h=round(float(horizon), 3), xy=array(xy))
+                for horizon, xy in zip(horizons, means[:, model_index])
             ]
             person['observation_age_s'] = round(model.as_of - model.tracks[model_index]['last_observed'], 3)
         people.append(person)
@@ -591,6 +603,9 @@ def run(scenario, planning, motion, geometry, duration, *, scan_pattern=DEFAULT_
     control.safety = LocalSafety(geometry, motion, planning['safety_margin_m'],
                                  people_settings=planning['people'], execution=True, asset=asset)
     clock = SimpleNamespace(now=0.)
+    owner.worker.clock, owner.worker.delay = clock, scenario.planning_s
+    mode = scenario.policy
+    owner.set_policy_epoch(control.controller.set_pedestrian_policy(mode))
     pose, velocity = np.asarray(scenario.start), np.array([scenario.initial_speed, 0.])
     actuation = Actuation(velocity, scenario.actuation_latency_s)
     wall_gap, person_gap = np.inf, np.full(len(scenario.actors), np.inf)
@@ -602,7 +617,7 @@ def run(scenario, planning, motion, geometry, duration, *, scan_pattern=DEFAULT_
     frames, step_times, dwa_times = [], [], []
     gates, proposals, budgets = (Counter() for _ in range(3))
     counts = Counter()
-    observed_ages, people_ages, evaluated_times = [], [], []
+    observed_ages, people_ages, evaluated_times, write_ages = [], [], [], []
     plant_feedback = {}
     reacting = [actor for actor in scenario.actors if callable(getattr(actor, 'react', None))]
     began = perf_counter()
@@ -646,14 +661,25 @@ def run(scenario, planning, motion, geometry, duration, *, scan_pattern=DEFAULT_
                                                       linear_bound_mps=0., angular_bound_rps=0.)
             plant_feedback[now] = feedback
             step_start = perf_counter()
-            # Reference planning starts at the scan pose. Control still starts
-            # from the plant's current pose and velocity.
+            # Sample once per tick. The control phase is the age of the latest
+            # localization feedback. The world continues moving until application.
+            now += scenario.control_phase_s
+            switched = (scenario.switch_at_s is not None and elapsed >= scenario.switch_at_s
+                        and mode == scenario.policy)
+            if switched:
+                mode = 'interaction' if mode == 'transit' else 'transit'
+                owner.set_policy_epoch(control.controller.set_pedestrian_policy(mode))
             if not owner.update(request, scene, plant_feedback[scene.record['as_of']], asset, now=now):
                 raise AssertionError(owner.reason)
             status = owner.tick(now=now, clock_domain=CLOCK)
-            tick = control.step(request, scene, feedback, now=now, clock_domain=CLOCK, dt=DT,
-                                result=status['result'])
-            proposal, command = tick['proposal'], tick['command']
+            proposal = control.controller.command(request, scene, feedback, status['result'], now=now,
+                        clock_domain=CLOCK, dt=DT, pending=control.safety.last_target)
+            checked = now + scenario.decision_s
+            command = control.safety.gate(proposal, request, scene, feedback, now=checked,
+                                         clock_domain=CLOCK, dt=DT)
+            goal = control.monitor.update(request, scene, feedback, now=checked, clock_domain=CLOCK,
+                                          active=command['reason'] in (None, 'planner_unavailable'))
+            tick = dict(result=control.controller.result, goal=goal)
             result = tick['result'] or {}
             candidate_count = result.get('candidate_count', proposal.get('candidate_count')) or 0
             counts['velocity_candidates'] += candidate_count
@@ -673,7 +699,11 @@ def run(scenario, planning, motion, geometry, duration, *, scan_pattern=DEFAULT_
                                     scene_binding=scene.record['input_fingerprint'], proposal=proposal))
             step_times.append((perf_counter() - step_start) * 1000.)
             gate_reason, control_reason = command.get('reason'), proposal.get('reason')
-            issued = actuation.send(elapsed, command['velocity'], gate_reason)
+            wire = checked + scenario.write_s
+            write_ages.append(wire - scene.record['as_of'])
+            issued = actuation.send(round(wire-CLOCK_OFFSET, 10), command['velocity'], gate_reason)
+            issued.update(decision_s=now-CLOCK_OFFSET, checked_s=checked-CLOCK_OFFSET,
+                          feedback_s=feedback['stamp_s']-CLOCK_OFFSET, scan_age_s=write_ages[-1])
             actuation.apply(elapsed)
             gates[gate_reason or 'allowed'] += 1
             proposals[control_reason or ('yielding_to_person' if proposal.get('yielding_to_person') else 'candidate')] += 1
@@ -695,6 +725,8 @@ def run(scenario, planning, motion, geometry, duration, *, scan_pattern=DEFAULT_
                          observation_age_s=round(age, 4),
                          people_observation_age_s=None if people_age is None else round(people_age, 4),
                          safety_reason=gate_reason,
+                         policy=mode, switched=switched, policy_epoch=control.controller.policy_epoch,
+                         conflict=proposal.get('pedestrian_conflict'), reference_state=status.get('reason'),
                          controller_near_people=proposal.get('near_people'),
                          safety_near_people=command.get('near_people'),
                          guidance=guidance_action(proposal),
@@ -712,14 +744,15 @@ def run(scenario, planning, motion, geometry, duration, *, scan_pattern=DEFAULT_
             if hit:
                 collision = elapsed + offsets[-1]
                 contact_velocity = array(velocities[-1])
-            frame['clearance'] = dict(person_m=round(float(people[0].min()), 4),
+            frame['clearance'] = dict(person_m=round(float(people[0].min()), 4) if people.size else None,
                                       wall_m=round(float(walls[0]), 4))
             wall_index = int(np.argmin(walls))
-            person_index, actor_index = np.unravel_index(people.argmin(), people.shape)
+            if people.size:
+                person_index, actor_index = np.unravel_index(people.argmin(), people.shape)
             if walls[wall_index] < wall_gap:
                 worst_wall = dict(t=round(elapsed + offsets[wall_index], 3), pose=array(poses[wall_index]),
                                   gap_m=float(walls[wall_index]), last_control=control_reason, last_guard=gate_reason)
-            if people[person_index, actor_index] < person_gap.min():
+            if people.size and people[person_index, actor_index] < person_gap.min():
                 nearest_time = elapsed + offsets[person_index]
                 worst_person = dict(t=round(nearest_time, 3), pose=array(poses[person_index]), actor=int(actor_index + 1),
                                     actor_xy=array(scenario.actors[actor_index].at(nearest_time)),
@@ -738,11 +771,11 @@ def run(scenario, planning, motion, geometry, duration, *, scan_pattern=DEFAULT_
             if collision is not None:
                 break
     return dict(
-        scenario=scenario.name, phase=scenario.phase, arrival_s=arrival, pass_s=pass_times[0],
+        scenario=scenario.name, phase=scenario.phase, arrival_s=arrival, pass_s=pass_times[0] if pass_times else None,
         per_actor_pass_s=pass_times, collision_s=collision, body_contact_s=person_contact,
         wall_contact_s=wall_contact, contact_velocity=contact_velocity, max_lateral_m=float(max_lateral),
         forward_progress_m=float(np.sign(scenario.goal[0] - scenario.start[0]) * (pose[0] - scenario.start[0])),
-        min_person_gap_m=float(person_gap.min()), per_actor_min_gap_m=person_gap.tolist(),
+        min_person_gap_m=float(person_gap.min()) if person_gap.size else None, per_actor_min_gap_m=person_gap.tolist(),
         min_wall_gap_m=float(wall_gap), worst_person=worst_person, worst_wall=worst_wall,
         stopped_s=round(stopped_s, 3),
         final_pose=array(pose),
@@ -755,6 +788,7 @@ def run(scenario, planning, motion, geometry, duration, *, scan_pattern=DEFAULT_
         control_ms=distribution(dwa_times),
         control_budget_overruns=sum(value > 1000 * control.controller.settings['max_compute_s'] for value in dwa_times),
         step_overruns=sum(value > 1000 * DT for value in step_times),
+        scan_to_write_s=distribution(write_ages),
         ref_query_ms=distribution([row['compute_ms'] for row in owner.worker.calls]),
         step_wall_ms=distribution(step_times), elapsed_wall_s=round(perf_counter() - began, 3),
         actuation=dict(configured_latency_s=scenario.actuation_latency_s, commands=actuation.issued),

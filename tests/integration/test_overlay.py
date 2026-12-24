@@ -186,20 +186,21 @@ class ReferenceOverlayTests(unittest.TestCase):
                 owner.last_sent=-np.inf
                 owner.tick(now=stamp,clock_domain='synthetic')
                 return outcome
-            for stamp,yielding in [(10.1,True),(10.3,False),(10.4,True),(10.7,True),(11.,True),(11.3,True)]:
+            for stamp,yielding in [(10.1,True),(10.3,False),(10.4,True),(10.7,True)]:
                 cycle(stamp,yielding)
                 self.assertIsNone(owner.worker.job)
                 self.assertEqual(owner.current['binding'],original)
-            outcome=cycle(11.5,True)
+            outcome=cycle(10.8,True)
             self.assertEqual(outcome['kind'],'waiting_for_person')
             job=owner.worker.job
-            self.assertGreaterEqual(job['people_detour']['wait_s'],1.)
-            failure=planner.query(goal,scene=job['scene'],asset=source,now=11.5,clock_domain='synthetic')
+            self.assertAlmostEqual(owner.last_blockage_stamp-owner.control_blocked_since,.4)
+            self.assertGreater(len(job['people_detour']['path']),0)
+            failure=planner.query(goal,scene=job['scene'],asset=source,now=10.8,clock_domain='synthetic')
             failure.update(status='no_path',reason='returned_path_no_curvature_route',path=[])
             del failure['result_binding']
             failure['result_binding']=fingerprint(failure)
             owner.worker.reply(reference_envelope(failure,goal,job['scene'],source))
-            status=owner.tick(now=11.5,clock_domain='synthetic')
+            status=owner.tick(now=10.8,clock_domain='synthetic')
             self.assertEqual(status['result']['binding'],original)
             self.assertEqual(status['planning_observation']['reason'],'waiting_for_person')
 

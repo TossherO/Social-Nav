@@ -33,7 +33,7 @@ def transform_poses(poses, transform):
 
 
 def compare_person_detour(people, geometry, start, original, alternative, settings, *, rolling_segment=False):
-    """Compare travel time and footprint exposure on the same source-clock horizon."""
+    """Compare feasible arrival times at a common route station."""
     remaining=people.config['horizon_s']-(people.as_of-people.origin)
     horizon=min(remaining,people.config['horizon_s'])
     if horizon<=0 or not people.tracks:return None
@@ -42,26 +42,27 @@ def compare_person_detour(people, geometry, start, original, alternative, settin
         # Compare progress to the same corridor station. A short rolling result
         # must not gain credit for simply omitting the rest of the old route.
         projection=project_progress(alternative[-1:,:2],original)
-        if projection is not None and projection[1][0]<=geometry.radius:
-            arc=np.r_[0.,np.cumsum(np.linalg.norm(np.diff(original[:,:2],axis=0),axis=1))]
-            station=projection[0][0]
-            index=int(np.searchsorted(arc,station,side='right'))
-            if 0<index<len(original) and station>0.:
-                pose=original[index-1].copy()
-                edge=original[index]-pose
-                edge[2]=wrap(edge[2])
-                pose+=edge*((station-arc[index-1])/(arc[index]-arc[index-1]))
-                original=np.vstack((original[:index],pose))
+        if projection is None or projection[1][0]>geometry.radius:
+            return None
+        arc=np.r_[0.,np.cumsum(np.linalg.norm(np.diff(original[:,:2],axis=0),axis=1))]
+        station=projection[0][0]
+        index=int(np.searchsorted(arc,station,side='right'))
+        if station<=0.:
+            return None
+        if 0<index<len(original):
+            pose=original[index-1].copy()
+            edge=original[index]-pose
+            edge[2]=wrap(edge[2])
+            pose+=edge*((station-arc[index-1])/(arc[index]-arc[index-1]))
+            original=np.vstack((original[:index],pose))
     times=np.linspace(0,horizon,max(2,int(np.ceil(horizon/people.config['sample_s']))+1))
-    # Elapsed blockage provides an estimate of additional waiting. Keep the
-    # exposure comparison inside the forecast even when arrival takes longer.
-    wait=settings['wait_s']
-    def cost(path,delay):
+    def schedule(path):
         poses,directions,cuts=reference_actions(path)
         if len(directions):
             edge,_,_,projected=project_action(start,poses[:cuts[1]+1],directions[0])
             poses=np.vstack((start,projected,poses[edge+1:]))
-        else:poses=np.vstack((start,poses))
+        else:
+            poses=np.vstack((start,poses))
         poses[:,2]=np.unwrap(poses[:,2])
         delta=np.diff(poses,axis=0)
         lengths=np.linalg.norm(delta[:,:2],axis=1)
@@ -69,17 +70,35 @@ def compare_person_detour(people, geometry, start, original, alternative, settin
         reverse=(delta[:,0]*np.cos(heading)+delta[:,1]*np.sin(heading))<0
         seconds=np.maximum(lengths/np.where(reverse,settings['reverse_mps'],settings['linear_mps']),
                            abs(delta[:,2])/settings['angular_rps'])
-        eta=np.r_[delay,delay+np.cumsum(seconds)]
-        samples=np.stack([np.interp(times,eta,poses[:,i]) for i in range(3)],axis=1)
-        peak,mean=people.risk(samples,times,geometry)
-        return dict(travel_s=float(eta[-1]),peak=peak,mean=mean,
-                    cost_s=float(eta[-1]+mean*horizon))
-    hold=cost(original,wait)
-    bypass=cost(alternative,0.)
-    minimum_gain=settings.get('minimum_gain_s',0.)
-    return dict(wait=hold,detour=bypass,wait_assumed_s=wait,horizon_s=horizon,
-                minimum_gain_s=minimum_gain,prefer_detour=hold['cost_s']-bypass['cost_s']>minimum_gain and
-                (bypass['peak']<hold['peak'] or bypass['mean']<hold['mean']))
+        return np.r_[0.,np.cumsum(seconds)],poses
+
+    def passage(path, allow_wait):
+        eta, poses = schedule(path)
+        def sampled(delay):
+            return np.stack([np.interp(times-delay,eta,axis) for axis in poses.T],axis=1)
+        route = sampled(0.)
+        gaps = people.clearance(route, times, geometry, start_time=people.as_of)
+        conflict = np.flatnonzero(gaps <= 0.)
+        wait = 0.
+        feasible = not len(conflict)
+        if not feasible and allow_wait:
+            first = conflict[0]
+            held = np.broadcast_to(route[first], route.shape)
+            free = people.clearance(held, times, geometry, start_time=people.as_of) > 0.
+            exits = np.flatnonzero(free & (times > times[first]))
+            if len(exits):
+                wait = float(times[exits[0]] - times[first] + people.config['sample_s'])
+                feasible = bool(wait < horizon and np.all(people.clearance(
+                    sampled(wait),times,geometry,start_time=people.as_of) > 0.))
+        return dict(travel_s=float(eta[-1]), delay_s=wait, feasible=feasible,
+                    arrival_s=float(eta[-1]+wait) if feasible else None)
+
+    hold = passage(original, True)
+    bypass = passage(alternative, False)
+    gain = settings.get('minimum_gain_s',0.)
+    prefer = bypass['feasible'] and (not hold['feasible'] or hold['arrival_s'] - bypass['arrival_s'] > gain)
+    return dict(wait=hold,detour=bypass,horizon_s=horizon,
+                minimum_gain_s=gain,prefer_detour=prefer)
 
 
 def mapped_endpoint_reason(grid, geometry, start, goal, margin):
@@ -474,7 +493,7 @@ class Planner:
         if mode=='mapped':
             local_from_map=se2(local_pose)@np.linalg.inv(se2(start))
             background=None
-            if people_detour is None and not follow_last_position:
+            if not follow_last_position:
                 from .overlay import mapped_people_background
                 background=mapped_people_background(people,contact_grid,local_grid)
             (measured_grid,grid,overlay),reused=self._mapped_reference(
@@ -495,26 +514,22 @@ class Planner:
                 clearance=people.planning_clearance_m
                 close=(projection[1]<widths+clearance if projection is not None
                        else np.zeros(len(centres),bool))
+                # Add only persistent blockers. Crossing tracks still participate
+                # in the timed comparison and every local safety check.
+                fresh=np.array([0 <= now-track['last_observed'] <= people.config['max_observation_age_s']
+                                for track in people.tracks])
+                if projection is not None:
+                    future=centres+people.config['hard_horizon_s']*(people.velocity@map_from_local[:2,:2].T)
+                    close &= project_progress(future, old_path)[1] < widths+clearance
+                close &= fresh
                 person_on_route=bool(close.any())
-                padding=clearance*close
-                if person_on_route:
-                    # Use tighter geometric guidance only when the measured motion
-                    # indicates that the person is clearing the route.
-                    horizon=min(people.config['hard_horizon_s'],
-                                people.origin+people.config['horizon_s']-now)
-                    if horizon>0.:
-                        future=centres+horizon*(people.velocity@map_from_local[:2,:2].T)
-                        clearance_gain=project_progress(future,old_path)[1]-projection[1]
-                        fresh=np.array([now-track['last_observed']<=people.config['max_observation_age_s']
-                                        for track in people.tracks])
-                        clearing=close & people.known & fresh & (clearance_gain>clearance/2.)
-                        compact=max(people.config['risk_sigma_min_m'],clearance*people.comfort)
-                        padding[clearing]=min(clearance,compact)
-                if close.all():
-                    band=self.config['pose_search']['comfort_clearance_m']
-                    person_search_clearance=min(band,max(people.config['risk_sigma_min_m'],band*people.comfort))
-                grid=circle_view(grid,[dict(xy=centre,radius_m=radius)
-                                      for centre,radius in zip(centres,radii[0]+padding)])
+                if not person_on_route:
+                    out.update(status='unavailable',reason='waiting_for_person')
+                    return
+                band=self.config['pose_search']['comfort_clearance_m']
+                person_search_clearance=min(band,max(clearance,band*.5))
+                grid=circle_view(grid,[dict(xy=centres[i],radius_m=radii[0,i]+clearance)
+                                       for i in np.flatnonzero(close)])
             out['prior_revision']=copy.deepcopy(measured_grid.metadata['prior_revision'])
             out['reference_overlay']=copy.deepcopy(overlay)
             out['reference_work_reused']=reused
@@ -839,7 +854,7 @@ class Planner:
             out.pop('reference_continuity',None)
             pose_settings=self.config
             if person_search_clearance is not None:
-                # Keep a comfort-dependent soft band around padded person circles.
+                # Keep a soft band around padded person circles.
                 pose_settings=dict(self.config,pose_search=dict(self.config['pose_search'],
                                    comfort_clearance_m=person_search_clearance))
             if rolling is not None and not (out['rolling_final'] or out['rolling_final_pending']):

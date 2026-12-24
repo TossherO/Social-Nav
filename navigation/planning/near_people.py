@@ -41,20 +41,20 @@ class NearPeopleView:
                     oldest_support_s=min(stamps,default=None),newest_support_s=max(stamps,default=None))
 
     def ranking_model(self, model):
-        """Expose geometric hypotheses for DWA soft ranking without refreshing a track."""
+        """Expose geometric hypotheses for motion selection without refreshing a track."""
         if not self.records:
             return model
         from copy import copy
 
         number = len(self.radii)
         ranking = copy(model)
-        ranking.group_cache = ranking._risk_polygons = None
+        ranking.group_cache = None
         ranking.xy = np.r_[model.xy if model.tracks else np.empty((0, 2)), self.centres]
         ranking.known = np.r_[model.known if model.tracks else np.empty(0, bool), np.zeros(number, bool)]
         ranking.velocity = np.r_[model.velocity if model.tracks else np.empty((0, 2)), np.zeros((number, 2))]
         ranking.radii = np.r_[model.radii if model.tracks else [], self.radii]
         support_stamp = min(record.stamp_s for record in self.records)
-        ranking.tracks = model.tracks + [dict(covariance=None,last_observed=support_stamp,velocity=None,geometry_only=True)
+        ranking.tracks = model.tracks + [dict(last_observed=support_stamp,velocity=None,geometry_only=True)
                                         for _ in self.radii]
         ranking.ids = model.ids + [('near_people_geometry', -1, str(i)) for i in range(number)]
         return ranking

@@ -158,6 +158,7 @@ class ShadowSafety:
             self.commissioning_window=CommissioningWindow(commissioning)
             self.commissioning_tokens.add(commissioning.token)
         self.lock=threading.RLock();self.inbox=ObservationInbox(self.settings['inbox_size']);self.rows=deque(maxlen=256)
+        self.policy_epoch=0
         self.packet=None;self.packet_received=self.grid_received=None;self.active_goal=None;self.cancelled={}
         self.renewed_request=None
         self.manual=False;self.emergency=False;self.sequence=0;self.last_packet=None;self.barrier=None
@@ -309,7 +310,13 @@ class ShadowSafety:
 
     def command(self,kind,value,*,now=None):
         with self.lock:
-            if kind=='goal':
+            if kind=='pedestrian_policy':
+                if type(value) is not int or value!=self.policy_epoch+1:
+                    raise ValueError('invalid_pedestrian_policy_epoch')
+                self.policy_epoch=value
+                self.packet=self.packet_received=self.renewed_request=None
+                self.scene_epoch+=1
+            elif kind=='goal':
                 request=goal_request(value)
                 if self.commissioning_window is not None:
                     from navigation.control.commissioning import association_identity,grid_map_status
@@ -361,6 +368,8 @@ class ShadowSafety:
             window=self.commissioning_window
             if window is not None and window.plan.reusable and packet.get('commissioning_token')!=window.plan.token:
                 return
+            if packet.get('policy_epoch',0)!=self.policy_epoch:
+                raise ValueError('superseded_pedestrian_policy')
             key=(packet['producer_id'],packet['sequence_id'])
             if self.last_packet is not None and key[0]==self.last_packet[0] and key[1]<=self.last_packet[1]:raise ValueError('late_shadow_packet')
             if self.packet is not None and packet['stamp_s']<self.packet['stamp_s']:raise ValueError('older_shadow_producer')

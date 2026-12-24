@@ -14,6 +14,7 @@ import uuid
 import numpy as np
 import yaml
 
+from navigation import DEFAULT_PEDESTRIAN_POLICY, PEDESTRIAN_POLICIES
 from .command import send_request
 from .config import REGION_OPTIONS, add_agent_options, resolve_agent_options, runtime_settings
 
@@ -335,6 +336,7 @@ def runtime_command(args, config, pose):
         command += ['--agent-execution']
     if args.handoff_arm_token is not None:
         command += ['--handoff-arm-token',args.handoff_arm_token]
+    command += ['--pedestrian-policy',getattr(args,'pedestrian_policy',DEFAULT_PEDESTRIAN_POLICY)]
     if getattr(args,'trace_timing',False):
         command += ['--trace-timing']
     if getattr(args,'roll_gravity_deg',None) is not None:
@@ -377,6 +379,7 @@ def parser():
     p.add_argument('--motion-profile')
     p.add_argument('--runtime-config', help='Same machine scheduling override inspected by runtime.preflight')
     add_agent_options(p)
+    p.add_argument('--pedestrian-policy',choices=PEDESTRIAN_POLICIES,default=DEFAULT_PEDESTRIAN_POLICY)
     p.add_argument('--trace-timing', action='store_true', help='Record bounded scalar stage timings for diagnosis')
     p.add_argument('--roll-gravity-deg', type=float, help='Fixed-map gravity correction limit in degrees (bag default: 12)')
     p.add_argument('--environment-update-hz', type=float, help='Override environment update rate (at most 10 Hz)')
@@ -592,6 +595,7 @@ def main(argv=None):
                                                           'map_quaternion_xyzw', 'child_frame_id')}
                             if localized.get('has_map_pose') and localized.get('health') == 0 else None)
             return dict(session=str(output), runtime=str(output/'run'), source='rviz',
+                        pedestrian_policy=status.get('pedestrian_policy'),
                         scope='live_execution_enabled' if args.execute else 'live_observation',
                         initial_pose=initial, initial_mapped_lidar_pose=mapped_lidar,
                         pose_reference='base_link', map=config['map'],
@@ -657,6 +661,11 @@ def main(argv=None):
         message = dict(controls=controls, playback_state=playback_state, hardware_enabled=args.execute,
                        chassis={key:chassis.get(key) for key in ('state','status_fresh') if key in chassis},
                        shadow_navigation={key:shadow[key] for key in shadow_fields if key in shadow})
+        policy=status.get('pedestrian_policy')
+        if policy and not commissioning:
+            message['pedestrian_policy']=policy
+            for mode in PEDESTRIAN_POLICIES:
+                controls[mode]=not policy['pending'] and mode!=policy['mode']
         motion=status.get('follow_motion')
         if motion:
             message.update(follow_call_id=motion['call_id'],follow_motion_paused=motion['paused'])
@@ -1012,6 +1021,10 @@ def main(argv=None):
                 response['message'] = result['message']
             panel_reply_pub.publish(String(data=json.dumps(response, ensure_ascii=False)))
 
+        if command in PEDESTRIAN_POLICIES:
+            reply(report(lambda:send('pedestrian_policy',dict(mode=command,
+                session=request.get('session'),epoch=request.get('epoch')))))
+            return
         if command=='follow_motion':
             reply(report(lambda:send(command,dict(call_id=request.get('call_id'),paused=request.get('paused')))))
             return

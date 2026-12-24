@@ -54,14 +54,12 @@ pose_search:
   comfort_clearance_weight: 3.2
   # 转向和切换动作的代价权重。
   turn_weight: 0.3
-# 行人预测和风险设置。
+# 行人运动预测与通行偏好。
 people:
-  # 行人运动预测模型。
-  prediction_model: deterministic
   # 用于规划的行人身体半径假设，单位为米。
   body_radius_m: 0.30 # Development geometry; not a measured body-size guarantee.
-  # 常规 DWA 候选和影子安全从当前时刻起检查人物硬碰撞的时长，单位为秒。
-  # 执行模式的独立安全检查到预测停车点。静态占据和未知始终按完整轨迹检查。
+  # 影子安全从当前时刻起检查活跃行人的时长，后台改道也按该时长预测占用，单位为秒。
+  # DWA 检查完整候选和制动段。执行模式的独立安全检查到预测停车点。
   hard_horizon_s: 1.0
   # 是否要求该输入有效。
   required: false
@@ -75,13 +73,7 @@ people:
   horizon_s: 6.0
   # 时间采样间隔，单位为秒。
   sample_s: 0.1
-  # 软风险椭圆的最小位置标准差及缺失协方差时的标准差。
-  risk_sigma_min_m: 0.12
-  risk_fallback_position_sigma_m: 0.20
-  risk_fallback_velocity_sigma_mps: 0.25
-  # 用于已有速度轨迹的过程噪声，单位为 m/s²。
-  risk_acceleration_sigma_mps2: 0.08
-  # 舒适偏好取值为 [0,1]。取 0 时仍计算预测风险。
+  # 额外侧向净距偏好，不改变硬碰撞轮廓。
   comfort: 0.5
   # 收到有效 T1 关系时，穿过群体连接线的代价权重。
   group_cost: 1.0
@@ -116,6 +108,9 @@ reference:
   rolling_reselect_gain_fraction: 0.15
   # 多帧持续受阻达到该时长后，才提前比较改道，单位为秒。
   control_blockage_confirm_s: 1.0
+  person_blockage_confirm_s: 0.4
+  person_progress_ratio: 0.5
+  person_search_interval_s: 0.5
   # 参考路径请求的最短重试间隔，单位为秒。
   retry_s: 1.0
   # 连续跟随请求当前目标的最短重算间隔，单位为秒。

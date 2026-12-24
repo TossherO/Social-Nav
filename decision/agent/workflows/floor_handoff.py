@@ -16,6 +16,7 @@ from decision.agent import ROOT, CONFIG_DIR
 from decision.agent.adapters.manual import ManualNavigation
 from decision.agent.adapters.runtime import LiveRuntimeClient, ManualRuntimeClient, navigation_ros_master
 from decision.agent.adapters.shadow import RuntimeLiveNavigation
+from navigation import PEDESTRIAN_POLICIES
 from runtime.transport import exchange_request
 
 
@@ -487,6 +488,14 @@ class FloorHandoff:
         enabled=self.session.navigation.value.get('local_skills') or {}
         self.follow_options=follow_runtime_options(source_socket) if enabled.get('follow') is True else []
         self.execution_options=source_execution_options(source_socket) if self.execute else []
+        if Path(source_socket).is_socket():
+            from runtime.command import send_request
+            state=send_request(source_socket,'session_status',{},timeout=1.)
+            policy=state.get('pedestrian_policy') or {}
+            if policy.get('pending'):
+                raise ValueError('请等待行人避让模式切换完成再换层')
+            if policy.get('mode') in PEDESTRIAN_POLICIES:
+                self.execution_options.extend(['--pedestrian-policy',policy['mode']])
         self.owner_pid=(observation_owner(source_socket,allow_missing=True,execute=True) if self.execute else
                         observation_owner(source_socket,allow_missing=True))
         self.process=None;self.log=None;self.status='stopping_source';self.error=None;self.wait_reason=None
