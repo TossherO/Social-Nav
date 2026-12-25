@@ -10,8 +10,10 @@ from tests.fixtures.navigation import grid
 from tests.fixtures.scenes import person
 
 
-def object_scene(tracks):
+def object_scene(tracks, *, background=0):
     initial=tracked_scene(tracks);data=people_observation(initial);raw=initial.geometry
+    if background:
+        raw = type(raw)(dict(raw.metadata), dict(occupancy=np.full_like(raw.layers['occupancy'], background)))
     raw.metadata['person_objects']=dict(method='tracked_person_circles',stamp_s=10.,
         local_identity=['test',0,'odom'],people_source=data['input_fingerprint'],objects=[
             dict(identity=[data['session_id'],data['generation'],str(t['track_id'])],xy=t['box'][:2],radius_m=.42,points=3)

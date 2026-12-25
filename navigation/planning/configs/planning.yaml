@@ -73,7 +73,7 @@ people:
   horizon_s: 6.0
   # 时间采样间隔，单位为秒。
   sample_s: 0.1
-  # 额外侧向净距偏好，不改变硬碰撞轮廓。
+  # 交互模式下留距和避让行人身前的偏好强度，0 与通行模式等价。
   comfort: 0.5
   # 收到有效 T1 关系时，穿过群体连接线的代价权重。
   group_cost: 1.0
@@ -101,11 +101,11 @@ reference:
   rolling_search_s: 0.12
   rolling_retry_s: 0.12
   rolling_crop_padding_m: 1.0
-  # 相关临时占据解除后可以重新比较。净距代价较高的路径持续有效达到此间隔时，也可尝试一次。
-  rolling_reselect_interval_s: 1.5
+  # 临时占据解除、绕路或贴墙代价较高时，后台重新比较路径的最短间隔。
+  rolling_reselect_interval_s: 0.6
   # 路径替换需同时达到等效前进距离的绝对降幅和相对降幅。
-  rolling_reselect_gain_m: 0.5
-  rolling_reselect_gain_fraction: 0.15
+  rolling_reselect_gain_m: 0.25
+  rolling_reselect_gain_fraction: 0.05
   # 多帧持续受阻达到该时长后，才提前比较改道，单位为秒。
   control_blockage_confirm_s: 1.0
   person_blockage_confirm_s: 0.4
@@ -117,8 +117,8 @@ reference:
   follow_retry_s: 0.25
   # 同一跟随对象的新旧目标允许共用已有路径的最大距离，单位为米。
   follow_goal_delta_m: 0.8
-  # 参考路径失败后的重试等待时间，单位为秒。
-  failure_retry_s: 3.0
+  # 参考路径失败后的重试等待时间，单位为秒。滚动接续的快速重试间隔另设。
+  failure_retry_s: 2.0
   # 参考路径重新验证的时间间隔，单位为秒。
   revalidate_s: 3.0
   # 操作的超时时间，单位为秒。

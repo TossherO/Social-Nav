@@ -1,5 +1,6 @@
 """Planar differential-drive model quantities, never measured chassis dynamics."""
 import numpy as np
+from numba import njit
 
 
 # Legacy profiles declared one rate per axis. The same axis bounds are used
@@ -101,35 +102,65 @@ def velocity_window(velocity, motion, dt):
     return low, high
 
 
-def velocity_step(velocity,target,motion,dt,*,acceleration_limits=None):
-    """Apply the directional rates with a common interpolation fraction.
-
-    A full stop scales both components to zero together. An optional
-    acceleration override applies only while increasing a component's speed.
-    """
-    v=np.asarray(velocity,float);target=np.broadcast_to(np.asarray(target,float),v.shape)
-    # The two signed velocity cones are not jointly convex. Brake in the
-    # current cone before accelerating in the other, including before zero.
-    target=np.where((v[...,0]*target[...,0]<0)[...,None],0.,target)
+def integration_rates(motion, acceleration_limits=None):
+    rates = tuple(map(float, motion_rates(motion)))
     directional = any(key in motion for key in DIRECTIONAL_RATE_AXES)
-    if directional:
-        angular_flip = v[..., 1] * target[..., 1] < 0.
-        target = np.stack([target[..., 0], np.where(angular_flip, 0., target[..., 1])], axis=-1)
-    delta = target - v
-    if directional:
-        forward_accel, forward_brake, reverse_accel, reverse_brake, angular_accel, angular_brake = motion_rates(motion)
-        reversing = (v[..., 0] < 0.) | ((v[..., 0] == 0.) & (target[..., 0] < 0.))
-        increasing = v * delta >= 0.
-        linear = np.where(increasing[..., 0], np.where(reversing, reverse_accel, forward_accel),
-                          np.where(reversing, reverse_brake, forward_brake))
-        limits = np.stack([linear, np.where(increasing[..., 1], angular_accel, angular_brake)], axis=-1)
-    else:
-        limits = np.array([motion['max_acceleration_mps2'], motion['max_angular_acceleration_rps2']])
+    overrides = (-1., -1.)
     if acceleration_limits is not None:
-        limits = np.where(v * delta >= 0., acceleration_limits, limits)
-    fraction=np.minimum(1.,np.min(limits*dt/np.maximum(abs(delta),1e-15),axis=-1))
-    after = v + fraction[..., None] * delta
-    return np.where(fraction[..., None] == 1., target, after) if directional else after
+        overrides = tuple(map(float, np.broadcast_to(acceleration_limits, (2,))))
+        if min(overrides) < 0. or not np.isfinite(overrides).all():
+            raise ValueError('Invalid acceleration override')
+    return rates, directional, overrides
+
+
+@njit(cache=True, inline='always')
+def next_velocity(v, w, tv, tw, dt, limits):
+    """Brake before reversing and interpolate both axes by the same fraction."""
+    rates, directional, overrides = limits
+    if v * tv < 0.:
+        tv, tw = 0., 0.
+    if directional and w * tw < 0.:
+        tw = 0.
+    dv, dw = tv - v, tw - w
+    reverse = v < 0. or (v == 0. and tv < 0.)
+    linear = rates[2] if reverse else rates[0]
+    if v * dv < 0.:
+        linear = rates[3] if reverse else rates[1]
+    elif overrides[0] >= 0.:
+        linear = overrides[0]
+    angular = rates[4] if overrides[1] < 0. else overrides[1]
+    if w * dw < 0.:
+        angular = rates[5]
+    fraction = min(1., linear * dt / max(abs(dv), 1e-15), angular * dt / max(abs(dw), 1e-15))
+    if directional and fraction == 1.:
+        return tv, tw
+    return v + fraction * dv, w + fraction * dw
+
+
+@njit(cache=True, nogil=True)
+def _velocity_steps(current, targets, dt, limits):
+    out = np.empty_like(current)
+    for i in range(len(current)):
+        out[i, 0], out[i, 1] = next_velocity(current[i, 0], current[i, 1], targets[i, 0], targets[i, 1], dt, limits)
+    return out
+
+
+def velocity_step(velocity, target, motion, dt, *, acceleration_limits=None):
+    current = np.asarray(velocity, float)
+    if current.ndim == 0 or current.shape[-1] != 2:
+        raise ValueError('Expected linear and angular velocity')
+    targets = np.broadcast_to(np.asarray(target, float), current.shape)
+    limits = integration_rates(motion, acceleration_limits)
+    return _velocity_steps(current.reshape(-1, 2).copy(), targets.reshape(-1, 2).copy(),
+                           float(dt), limits).reshape(current.shape)
+
+
+@njit(cache=True, inline='always')
+def advance_pose(x, y, yaw, v, w, dt):
+    angle = w * dt
+    heading = yaw + angle / 2
+    length = v * dt * np.sinc(angle / (2 * np.pi))
+    return x + length * np.cos(heading), y + length * np.sin(heading), yaw + angle
 
 
 def advance(pose,velocity,dt):
@@ -139,26 +170,120 @@ def advance(pose,velocity,dt):
     return pose+np.stack([length*np.cos(heading),length*np.sin(heading),angle],axis=-1)
 
 
-def sample_trajectory(points,times):
-    """Vectorized piecewise-SE(2) samples and body rates, without extrapolation."""
-    from navigation.planning.motion import twists
-    points=np.asarray(points,float);times=np.atleast_1d(times).astype(float)
-    durations=np.diff(points[:,0]);rates=twists(points[:,1:],durations)
-    clipped=np.clip(times,points[0,0],points[-1,0])
-    index=np.clip(np.searchsorted(points[:,0],clipped,side='right')-1,0,len(points)-2)
-    elapsed=clipped-points[index,0];rate=rates[index];angle=rate[:,2]*elapsed
-    A=elapsed*np.sinc(angle/np.pi);B=elapsed*angle/2*np.sinc(angle/(2*np.pi))**2
-    local=np.c_[A*rate[:,0]-B*rate[:,1],B*rate[:,0]+A*rate[:,1]]
-    pose=points[index,1:].copy();c,s=np.cos(pose[:,2]),np.sin(pose[:,2])
-    pose[:,:2]+=np.c_[c*local[:,0]-s*local[:,1],s*local[:,0]+c*local[:,1]];pose[:,2]+=angle
-    return pose,rate
+@njit(cache=True, inline='always')
+def edge_twist(a, b, dt):
+    """Body velocity on a constant-twist SE(2) interval."""
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    angle = (b[2] - a[2] + np.pi) % (2 * np.pi) - np.pi
+    c, s = np.cos(a[2]), np.sin(a[2])
+    x, y = c * dx + s * dy, -s * dx + c * dy
+    A = np.sinc(angle / np.pi)
+    B = angle / 2 * np.sinc(angle / (2 * np.pi)) ** 2
+    denom = A * A + B * B
+    return (A * x + B * y) / denom / dt, (-B * x + A * y) / denom / dt, angle / dt
 
 
-def ramp_path(pose,velocity,target,motion,duration,dt=.1,*,timed=False,acceleration_limits=None):
+@njit(cache=True, inline='always')
+def sample_edge(a, rate, elapsed):
+    theta = rate[2] * elapsed
+    A = elapsed * np.sinc(theta / np.pi)
+    B = elapsed * theta / 2 * np.sinc(theta / (2 * np.pi)) ** 2
+    x, y = A * rate[0] - B * rate[1], B * rate[0] + A * rate[1]
+    c, s = np.cos(a[2]), np.sin(a[2])
+    return a[0] + c * x - s * y, a[1] + s * x + c * y, a[2] + theta
+
+
+@njit(cache=True, nogil=True)
+def _sample_trajectory(points, times):
+    rates = np.empty((len(points) - 1, 3))
+    stamps = points[:, 0]
+    for i in range(len(rates)):
+        duration = stamps[i + 1] - stamps[i]
+        if not duration > 0.:
+            raise ValueError('Expected increasing trajectory times')
+        rates[i] = edge_twist(points[i, 1:], points[i + 1, 1:], duration)
+    poses = np.empty((len(times), 3))
+    selected = np.empty_like(poses)
+    for j, time in enumerate(times):
+        t = min(stamps[-1], max(stamps[0], time))
+        i = min(len(rates) - 1, np.searchsorted(stamps, t, side='right') - 1)
+        poses[j] = sample_edge(points[i, 1:], rates[i], t - stamps[i])
+        selected[j] = rates[i]
+    return poses, selected
+
+
+def sample_trajectory(points, times):
+    """Piecewise SE(2) samples and body rates, without extrapolation."""
+    points = np.array(points, float, order='C')
+    times = np.array(times, float, ndmin=1, order='C')
+    if points.ndim != 2 or points.shape[1] != 4 or len(points) < 2 or times.ndim != 1:
+        raise ValueError('Expected timed planar poses and sample times')
+    if not np.isfinite(times).all():
+        raise ValueError('Expected finite sample times')
+    return _sample_trajectory(points, times)
+
+
+@njit(cache=True, nogil=True)
+def _constant_targets(start, initial, targets, steps, limits):
+    poses = np.empty((len(steps) + 1, len(targets), 3))
+    rates = np.empty((len(steps) + 1, len(targets), 2))
+    travel = np.zeros(len(targets))
+    for j in range(len(targets)):
+        x, y, yaw = start
+        v, w = initial
+        poses[0, j], rates[0, j] = start, initial
+        for i, dt in enumerate(steps):
+            av, aw = next_velocity(v, w, targets[j, 0], targets[j, 1], dt, limits)
+            mean = (v + av) / 2
+            x, y, yaw = advance_pose(x, y, yaw, mean, (w + aw) / 2, dt)
+            poses[i + 1, j] = (x, y, yaw)
+            rates[i + 1, j] = (av, aw)
+            travel[j] += abs(mean) * dt
+            v, w = av, aw
+    return poses, rates, travel
+
+
+def constant_targets(start, initial, targets, steps, motion):
+    """Roll a shared initial state toward each command, including response intervals."""
+    targets = np.array(targets, float, order='C')
+    if targets.ndim != 2 or targets.shape[1] != 2:
+        raise ValueError('Expected command pairs')
+    return _constant_targets(tuple(map(float, start)), tuple(map(float, initial)), targets,
+                             np.array(steps, float), integration_rates(motion))
+
+
+@njit(cache=True, nogil=True)
+def _integrate(points, index, n, duration, v, w, tv, tw, limits):
+    t, x, y, yaw = points[index]
+    step = duration / n
+    for i in range(1, n + 1):
+        av, aw = next_velocity(v, w, tv, tw, step, limits)
+        x, y, yaw = advance_pose(x, y, yaw, (v + av) / 2, (w + aw) / 2, step)
+        points[index + i] = (t + (duration if i == n else i * step), x, y, yaw)
+        v, w = av, aw
+    return v, w
+
+
+def append_ramp(points, index, n, duration, velocity, target, limits):
+    """Append to a timed trajectory, starting at the last written sample."""
+    if points.shape[1] != 4 or index < 0 or n < 1 or index + n >= len(points):
+        raise ValueError('Invalid trajectory sample range')
+    v, w = velocity
+    tv, tw = target
+    return _integrate(points, int(index), int(n), float(duration), float(v), float(w), float(tv), float(tw), limits)
+
+
+def ramp_path(pose, velocity, target, motion, duration, dt=.1, *, timed=False, acceleration_limits=None):
     """Piecewise midpoint integration of bounded acceleration to a velocity target."""
-    poses=[np.asarray(pose,float)];velocity=np.asarray(velocity,float)
-    n=max(1,int(np.ceil(duration/dt)))
-    for step in np.full(n,duration/n):
-        after=velocity_step(velocity,target,motion,step,acceleration_limits=acceleration_limits)
-        poses.append(advance(poses[-1],(velocity+after)/2,step));velocity=after
-    return (np.c_[np.linspace(0,duration,n+1),poses] if timed else np.asarray(poses)),velocity
+    n = max(1, int(np.ceil(duration / dt)))
+    points = np.empty((n + 1, 4))
+    points[0, 0], points[0, 1:] = 0., pose
+    final = append_ramp(points, 0, n, duration, velocity, target, integration_rates(motion, acceleration_limits))
+    return (points if timed else points[:, 1:]), np.asarray(final)
+
+
+def warm_kinematics(motion):
+    sample_trajectory([[0., 0., 0., 0.], [.1, 0., 0., 0.]], [.05])
+    constant_targets((0., 0., 0.), (0., 0.), [[0., 0.]], [.1], motion)
+    ramp_path((0., 0., 0.), (0., 0.), (0., 0.), motion, .1)
+    velocity_step((0., 0.), (0., 0.), motion, .1)

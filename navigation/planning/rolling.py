@@ -131,26 +131,13 @@ def relevant_releases(points, tail, radius):
     return via <= path_distance(tail)+2*radius
 
 
-def reselection_anchor(poses, cursor, minimum):
-    """Keep a short translation ahead of the controller in the current direction."""
-    path, actions, _ = reference_actions(poses)
-    if len(path) != len(poses) or cursor >= len(actions) or abs(actions[cursor]) != 1:
-        return None
-    length = 0.
-    for index in range(cursor+1, len(actions)):
-        if actions[index] != actions[cursor]:
-            return None
-        length += np.linalg.norm(path[index,:2]-path[index-1,:2])
-        if length >= minimum:
-            return index
-    return None
-
-
 class MappedGuide:
     def __init__(self, planner):
         self.planner=planner
         self.key=None
         self.costs=None
+        self.cost_key=None
+        self.source=None
         self.path=None
 
     def _search(self, grid, costs, start, target):
@@ -172,22 +159,22 @@ class MappedGuide:
         arc=np.r_[0.,np.cumsum(np.linalg.norm(np.diff(route,axis=0),axis=1))]
         return guide_heading(route,arc,0.,lookahead)
 
-    def target(self, static_grid, live_costs, start, target, key, distance, *, detour, reselect=False):
+    def target(self, static_grid, live_costs, start, target, key, distance, *, source, cost_key, detour, reselect=False):
         from .backend import GlobalPlanner
         from .costmap import build_costmap
         if self.planner.backend is None:
             self.planner.backend=GlobalPlanner(self.planner.config['native_library'])
         reused=False
-        if reselect or detour:
-            costs=live_costs
-            if not reselect:
-                self.path=None
-        else:
-            if self.key!=key:
-                self.costs=build_costmap(static_grid,self.planner.geometry.inscribed_radius,self.planner.config)
-                self.key=key
-                self.path=None
-            costs=self.costs
+        live = reselect or detour
+        if detour and not reselect:
+            self.path = None
+        if not live:
+            if self.source is not source or self.cost_key != cost_key:
+                self.costs = build_costmap(static_grid, self.planner.geometry.inscribed_radius, self.planner.config)
+                self.source, self.cost_key = source, cost_key
+                self.path = None
+            if self.key != key:
+                self.key, self.path = key, None
         route=None
         if not reselect and self.path is not None:
             # Keep progress monotonic but abandon the cached corridor when the
@@ -199,15 +186,15 @@ class MappedGuide:
         if route is None:
             if outside(static_grid,target[:2]):
                 return None,None,False
-            candidates=(live_costs,) if costs is live_costs else (costs,live_costs)
-            for candidate_costs in candidates:
-                route=self._search(static_grid,candidate_costs,start,target)
-                if route is not None:
-                    break
+            if not live:
+                route = self._search(static_grid, self.costs, start, target)
+            static_found = route is not None
+            if not static_found:
+                route = self._search(static_grid, live_costs(), start, target)
             found=route is not None
             if not found and np.linalg.norm(start[:2]-target[:2])<=distance:
                 route=np.stack([start[:2],target[:2]])
-            if not (detour or reselect) and (not found or candidate_costs is costs):
+            if not live and (not found or static_found):
                 self.path=route
         if route is None:
             return None,None,reused
@@ -230,11 +217,6 @@ def cropped_occupancy(grid, points, padding, *, max_cells=None):
     cells=np.ascontiguousarray(grid.layers['occupancy'][window])
     metadata=dict(grid.metadata,shape=list(cells.shape),origin_xy=(origin+lower*resolution).tolist())
     return GridSnapshot(metadata,dict(occupancy=cells)),window
-
-
-def cropped_search_grid(grid, costs, clearance, points, padding):
-    snapshot,window=cropped_occupancy(grid,points,padding)
-    return snapshot,np.ascontiguousarray(costs[window]),np.ascontiguousarray(clearance[window])
 
 
 def overlap_index(poses, start_index, distance, overlap):

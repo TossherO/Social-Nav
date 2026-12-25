@@ -9,7 +9,6 @@ import numpy as np
 
 from navigation.planning.continuity import reference_envelope
 from navigation.planning.reference import ReferenceRuntime
-from navigation.planning.rolling import reselection_anchor
 from navigation.planning.runtime import ReferenceQuery
 from perception.environment.context import fingerprint
 from perception.environment.layers import load_config as environment_config
@@ -263,11 +262,8 @@ class RollingReferenceTests(unittest.TestCase):
     def advance_to_reselection(self,detour,cells=None):
         """Supply a subsequent measured pose and progress from the same reference."""
         poses=np.asarray(detour['result']['path'])
-        minimum=self.reference.settings['rolling_overlap_m']/2
-        cursor=next(i for i in range(len(poses)) if reselection_anchor(poses,i,minimum) is not None)
+        cursor=0
         pose=poses[cursor]
-        if cursor:
-            self.stamp+=1.2
         self.update(pose,cells=cells)
         record=self.scene.record
         observed=self.reference.note_control(dict(request=self.route,scene_binding=record['input_fingerprint'],
@@ -288,9 +284,9 @@ class RollingReferenceTests(unittest.TestCase):
         result=shortcut['result']
         self.assertEqual('reselection',result['rolling_stage'])
         np.testing.assert_allclose(detour['result']['path'][-1],result['path'][-1],atol=1e-6)
-        self.assertEqual(job['rolling']['prefix'],result['path'][:len(job['rolling']['prefix'])])
-        anchor=job['rolling']['prefix_start']+len(job['rolling']['prefix'])-1
-        self.assertEqual(detour['result']['path'][anchor:],job['rolling']['reselect']['old_suffix'])
+        self.assertNotIn('prefix',job['rolling'])
+        np.testing.assert_allclose(pose,result['path'][0],atol=1e-6)
+        self.assertEqual(detour['result']['path'],job['rolling']['reselect']['old_suffix'])
         scores=result['rolling_reselection_score']
         self.assertEqual(detour['result']['result_binding'],scores['source_result'])
         self.assertEqual(self.scene.record['input_fingerprint'],scores['scene_binding'])
@@ -302,6 +298,23 @@ class RollingReferenceTests(unittest.TestCase):
         self.reference.last_reselection=self.reference.last_sent=-np.inf
         self.assertEqual(shortcut,self.tick()['result'])
         self.assertIsNone(self.reference.worker.job)
+
+    def test_costly_detour_reconsidered_without_a_release_but_not_after_moving_away(self):
+        self.route['goal']=[6.3,3.,0.]
+        _,detour=self.prepare_detour()
+        self.stamp+=self.reference.settings['rolling_reselect_interval_s']
+        self.update()
+        # A track can disappear without a released occupancy cell.
+        self.reference.rolling_release=None
+        shortcut,job=self.solve()
+        self.assertEqual(job['rolling']['reselect']['trigger'],'route_cost')
+        self.assertEqual(shortcut['result']['status'],'path_found')
+        self.stamp+=.1
+        self.update((2.,3.5,0.))
+        self.assertEqual(detour,self.tick()['result'])
+        self.assertIn('rolling_reselection_start_changed',
+                      [e.get('reason') for e in self.reference.drain_events()
+                       if e['event']=='reselection_discarded'])
 
     def test_late_shortcut_is_discarded_if_the_exclusion_returns(self):
         self.route['goal']=[6.3,3.,0.]
@@ -444,15 +457,30 @@ class RollingReferenceTests(unittest.TestCase):
     def test_creeping_during_persistent_blockage_counts_only_distinct_observations(self):
         runtime=self.reference
         key=(('goal','waiting_for_person'),'reference',0)
-        conflict=dict(allow_detour=True,position=[2.,3.],crossing=False,oncoming=False,
+        conflict=dict(blocking=True,allow_detour=True,position=[2.,3.],
                       progress_m=0.,reference_speed_mps=.6,action='adjust_speed')
         for stamp in (10.,10.,10.2,10.3):
             self.assertFalse(runtime._person_blockage(conflict,stamp,key))
         self.assertTrue(runtime._person_blockage(dict(conflict,progress_m=.04),10.4,key))
         runtime.set_policy_epoch(1)
         self.assertFalse(runtime._person_blockage(conflict,10.5,key))
-        self.assertFalse(runtime._person_blockage(dict(conflict,crossing=True),10.9,key))
+        self.assertFalse(runtime._person_blockage(dict(conflict,action='wait',progress_m=.20),10.9,key))
+        self.assertFalse(runtime._person_blockage(dict(conflict,allow_detour=False),11.,key))
         self.assertFalse(runtime.person_progress)
+
+    def test_only_explicit_blockage_starts_person_progress_tracking(self):
+        self.update()
+        reference,_=self.solve()
+        self.tick()
+        conflict=dict(position=[2.,3.],section=0,progress_m=0.,reference_speed_mps=.6)
+        def observe(**fields):
+            return self.note_control(reference,status='candidate',velocity=[.2,0.],
+                                     pedestrian_conflict=dict(conflict,**fields))
+        self.assertIsNone(observe(allow_detour=True))
+        self.assertEqual(observe(blocking=False,allow_detour=False)['status'],'clear')
+        self.assertFalse(self.reference.person_progress)
+        self.assertEqual(observe(blocking=True,allow_detour=True)['kind'],'waiting_for_person')
+        self.assertEqual(len(self.reference.person_progress),1)
 
     def test_repeated_failed_search_waits_for_changed_blockage_evidence(self):
         clock=SimpleNamespace(now=0.)

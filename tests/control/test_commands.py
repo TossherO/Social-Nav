@@ -63,27 +63,28 @@ class DirectionalKinematicsTests(unittest.TestCase):
 
 
 class ControlTests(unittest.TestCase):
-    def test_delayed_weaker_braking_with_pose_noise_does_not_overshoot_into_a_loop(self):
-        from navigation.simulation import run_case
-        geometry=VehicleGeometry.historical(self.config['geometry_reference'])
-        result=run_case('straight',self.config,self.motion,geometry,max_s=20.,plant_delay_s=.2,
-            plant_acceleration_scale=.75,feedback_noise_m=.02,feedback_noise_rad=.02)
-        self.assertTrue(result['completed']);self.assertFalse(result['collision'])
-        self.assertLess(result['simulated_s'],20.)
-        self.assertLess(np.max(abs(np.array([h['pose'][2] for h in result['history']]))),.2)
-        self.assertLess(np.linalg.norm(np.array(result['final_pose'])[:2]-[8.,2.]),.12)
+    def test_delayed_weaker_braking_and_pose_noise_on_straight(self):
+        from simulation.engine import run, settings
+        from simulation.scenarios import Scenario
 
-    def test_formal_minimum_turn_command_does_not_oscillate_on_noisy_straight(self):
-        from navigation.control.vehicle import load_vehicle_profile
-        from navigation.simulation import run_case
-        geometry,motion,_=load_vehicle_profile('configs/wheelchair_vehicle.yaml',self.motion,require_execution=True)
-        result=run_case('straight',self.config,motion,geometry,max_s=20.,plant_delay_s=.2,
-            plant_acceleration_scale=.75,feedback_noise_m=.02,feedback_noise_rad=.02)
-        self.assertTrue(result['completed'])
-        self.assertFalse(result['collision'])
-        velocities=np.asarray([tick['velocity'] for tick in result['history']])
-        np.testing.assert_allclose(velocities[:,1],0.,atol=1e-9)
-        self.assertGreaterEqual(velocities[:,0].min(),0.)
+        case = Scenario('straight', 'straight', (), goal=(8., 4., 0.), feedback_noise=.02, acceleration_scale=.75)
+        planning, motion, geometry = settings()
+        historical = VehicleGeometry.historical(self.config['geometry_reference'])
+        for formal in (False, True):
+            with self.subTest(formal=formal):
+                result = run(case, planning, motion if formal else self.motion, geometry if formal else historical,
+                             20., execution_checks=formal)
+                self.assertEqual(result['outcome'], 'arrived', result['safety_reasons'])
+                self.assertLess(result['arrival_s'], 20.)
+                self.assertLess(np.max(abs(result['trace'][:, 3])), .2)
+                self.assertLess(np.linalg.norm(np.array(result['final_pose'])[:2] - [8., 4.]), .12)
+                if formal:
+                    # A measured pose offset can produce a small terminal correction.
+                    # Check actual heading and prohibit repeated left/right reversals.
+                    yaw_rate = result['trace'][:, 5]
+                    self.assertLess(abs(result['trace'][:, 3]).max(), .02)
+                    self.assertLessEqual(len(np.unique(np.sign(yaw_rate[abs(yaw_rate) > .01]))), 1)
+                    self.assertGreaterEqual(result['trace'][:, 4].min(), 0.)
 
     def setUp(self):
         self.motion=load_motion_config();self.config=load_config()

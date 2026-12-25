@@ -34,6 +34,20 @@ def footprint_distances(poses, centres, geometry):
 
 
 class PeopleModel:
+    @classmethod
+    def for_scene(cls, scene, config):
+        """Reuse parsed tracks only within a verified planning/control observation."""
+        products = getattr(scene, '_navigation_products', None)
+        if products is None:
+            return cls(scene, config)
+        key = scene.record['input_fingerprint'], fingerprint(config)
+        cached = products.get('people')
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        model = cls(scene, dict(config))
+        products['people'] = key, model
+        return model
+
     def __init__(self,scene,config):
         self.config=config;self.as_of=scene.record['as_of'];self.status='missing';self.reason='people_unavailable'
         self.comfort=config['comfort']
@@ -80,7 +94,7 @@ class PeopleModel:
                 self.tracks.append(dict(identity=key,xy=box[:2],velocity=np.asarray(velocity)[:2] if known else None,
                     radius=config['body_radius_m'],last_observed=last,state=track.get('state')))
             if self.tracks:
-                self.xy=np.array([t['xy'] for t in self.tracks]);self.known=np.array([t['velocity'] is not None for t in self.tracks])
+                self.xy=np.array([t['xy'] for t in self.tracks])
                 self.velocity=np.array([t['velocity'] if t['velocity'] is not None else [0.,0.] for t in self.tracks])
                 self.radii=np.array([t['radius'] for t in self.tracks])
                 ownership=scene.geometry.metadata.get('person_objects',{})
@@ -106,11 +120,6 @@ class PeopleModel:
             horizon_s=self.config['horizon_s'],model='deterministic_world_CV',
             unknown_velocity_policy='current_occupancy_hold_not_measured_motion',current_map_unchanged=True)
 
-    @property
-    def planning_clearance_m(self):
-        """Extra separation for pacing and optional reference search."""
-        return 0.30 * self.comfort
-
     def positions(self,times):
         tau=np.atleast_1d(times)-self.origin
         # The zero displacement for unknown motion is an occupancy proxy only.
@@ -128,20 +137,16 @@ class PeopleModel:
         lower=np.min(xy,axis=0)-padding-reach[:,None]
         upper=np.max(xy,axis=0)+padding+reach[:,None]
         keep=np.all((centres.min(axis=0)<=upper)&(centres.max(axis=0)>=lower),axis=1)
-        return self._subset(keep)
-
-    def _subset(self,keep):
         if keep.all():
             return self
         nearby=copy(self)
         nearby.ids=[key for key,selected in zip(self.ids,keep) if selected]
         nearby.tracks=[track for track,selected in zip(self.tracks,keep) if selected]
-        nearby.xy,nearby.known,nearby.velocity,nearby.radii=(
-            values[keep] for values in (self.xy,self.known,self.velocity,self.radii))
+        nearby.xy,nearby.velocity,nearby.radii=self.xy[keep],self.velocity[keep],self.radii[keep]
         nearby.group_cache=None
         return nearby
 
-    def clearance(self, poses, times, geometry, *, start_time, margin=0., time_gap=0.):
+    def clearance(self, poses, times, geometry, *, start_time):
         """Minimum predicted gap per time step. The hard swept check remains separate."""
         times = np.asarray(times)
         poses = np.asarray(poses)
@@ -153,14 +158,7 @@ class PeopleModel:
             raise ValueError('invalid_person_prediction_times')
         centres, radii = self.positions(start_time + times)
         gap = footprint_distances(poses, centres, geometry) - radii
-        # Check both crossing orders. Never move a lost track off its last
-        # measured position to grant passage. NearPeopleMemory also certifies it.
-        if time_gap and self.known.any():
-            for shift in (-time_gap, time_gap):
-                dt = np.clip(times + shift, 0., self.origin + self.config['horizon_s'] - start_time)
-                other, _ = self.positions(start_time + dt)
-                gap = np.minimum(gap, footprint_distances(poses, other, geometry) - radii)
-        return gap.min(axis=-1) - margin
+        return gap.min(axis=-1)
 
     def navigation_grid(self,scene,*,include_confirmed_free=False):
         """Build the collision grid used alongside timed person checks.
@@ -236,7 +234,7 @@ class PeopleModel:
             future_conflict_duration_s=float(np.diff(times)[(~hard)&collision].sum()),
             critical_identity=list(self.ids[j]),critical_relative_time_s=float(mid[i]),
             first_conflict_interval_s=None if first is None else [float(times[first]),float(times[first+1])],
-            critical_envelope=dict(velocity_known=bool(self.known[j]),shape_radius_m=float(self.radii[j])))
+            critical_envelope=dict(velocity_known=self.tracks[j]['velocity'] is not None,shape_radius_m=float(self.radii[j])))
         if details:
             result['diagnostic']=dict(times=times.tolist(),body_poses=poses.tolist(),person_centres=endpoints.tolist(),
                 person_radii=rad.tolist(),identities=[list(k) for k in self.ids],mid_times=mid.tolist(),

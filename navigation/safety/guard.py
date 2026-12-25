@@ -5,8 +5,9 @@ from perception.environment.context import fingerprint
 from navigation.control.commissioning import expanded_commissioning_axes
 from navigation.control.vehicle import EXECUTION_REVERSE_SPEED_FIELD
 from navigation.control.speed_zones import ramp_limit
-from navigation.kinematics import DIRECTIONAL_RATE_AXES,motion_rates,ramp_path,stopping_time,turning_residual
-from navigation.planning.motion import interpolate_se2,motion_uncertainty_margin
+from navigation.kinematics import DIRECTIONAL_RATE_AXES,motion_rates,stopping_time,turning_residual
+from navigation.kinematics import append_ramp, integration_rates, warm_kinematics
+from navigation.planning.motion import interpolate_se2,motion_uncertainty_margin,warm_interpolation
 from navigation.planning.continuity import follow_lease_extended,local_goal
 from navigation.planning.people import PeopleModel
 from navigation.planning.inputs import association_status,load_config,request_status,scene_status
@@ -50,25 +51,27 @@ def predicted_trajectory(feedback, desired, motion, settings, *, pending=None, o
             prediction_s=response_s
             desired=pending
     prediction_step=min(step,prediction_s/2)
+    aged = max(1, int(np.ceil(observation_age_s / step)))
+    future = max(1, int(np.ceil(prediction_s / prediction_step)))
+    last = aged + future
+    capacity = last + 1 if braking_motion is None else settings['max_sweep_samples']
+    if last >= capacity:
+        raise ValueError('trajectory_sampling_budget_exceeded')
+    limits = integration_rates(motion, acceleration_limits)
+    points = np.empty((capacity, 4))
+    points[0, 0], points[0, 1:] = 0., feedback['pose']
+    initial = append_ramp(points, 0, aged, observation_age_s, velocity, pending, limits)
+    final = append_ramp(points, aged, future, prediction_s, initial, desired, limits)
     if braking_motion is not None:
-        rollout_samples=1+max(1,np.ceil(observation_age_s/step))+np.ceil(prediction_s/prediction_step)
-        if rollout_samples>settings['max_sweep_samples']:
+        duration = float(stopping_time(final, braking_motion))
+        if not np.isfinite(duration) or last + np.ceil(duration / step) >= capacity:
             raise ValueError('trajectory_sampling_budget_exceeded')
-    aged,initial=ramp_path(feedback['pose'],velocity,pending,motion,observation_age_s,step,timed=True,
-                           acceleration_limits=acceleration_limits)
-    future,final_velocity=ramp_path(aged[-1,1:],initial,desired,motion,prediction_s,
-                       prediction_step,timed=True,acceleration_limits=acceleration_limits)
-    future[:,0]+=observation_age_s
-    points=np.vstack([aged,future[1:]])
-    if braking_motion is not None:
-        brake_duration=float(stopping_time(final_velocity,braking_motion))
-        if not np.isfinite(brake_duration) or len(points)+np.ceil(brake_duration/step)>settings['max_sweep_samples']:
-            raise ValueError('trajectory_sampling_budget_exceeded')
-        if brake_duration>0.:
-            braking,_=ramp_path(points[-1,1:],final_velocity,[0.,0.],braking_motion,brake_duration,step,timed=True)
-            braking[:,0]+=points[-1,0]
-            points=np.vstack([points,braking[1:]])
-    return points[np.r_[True,np.diff(points[:,0])>1e-10]]
+        if duration > 0.:
+            count = int(np.ceil(duration / step))
+            append_ramp(points, last, count, duration, final, (0., 0.), integration_rates(braking_motion))
+            last += count
+    points = points[:last + 1]
+    return points[np.r_[True, np.diff(points[:, 0]) > 1e-10]]
 
 
 class LocalSafety:
@@ -135,6 +138,8 @@ class LocalSafety:
         self._people_cache=None
         self._near_people=NearPeopleMemory(geometry,motion,self.people_settings)
         self.sweep=SweepChecker(motion.get('collision_backend','cpu'),motion.get('collision_library'))
+        warm_kinematics(self.motion)
+        warm_interpolation()
         warm_polygon_status()
         if shadow:self.sweep.warmup()
 

@@ -12,17 +12,34 @@ from navigation.planning.near_people import NearPeopleMemory
 from navigation.planning.people import PeopleModel
 from perception.environment.flat_map import CURRENT_HIT, LOCAL_FREE, STATIC_FREE
 from perception.environment.person_objects import circle_indices
-from scripts.pedestrian_avoidance_review import simulate as sim
-from scripts.pedestrian_avoidance_review.near_simulation import CASES, CLEARING, ONCOMING, dense_holdout
+from simulation import sensors as sim
+from simulation import engine
+from simulation.scenarios import CASES, MAPS, Scenario, scenario
+from simulation.records import unimpeded, evaluate
+from simulation.crowd import Crowd
+
+
+class Target:
+    """A single analytic sensor input, independent of the walker integrator."""
+
+    def __init__(self, x, y, vx=0., start=0.):
+        self.x, self.y, self.vx, self.start = x, y, vx, start
+
+    def at(self, t):
+        dx = np.maximum(np.asarray(t) - self.start, 0.) * self.vx
+        return np.stack((self.x + dx, self.y + np.zeros_like(dx)), axis=-1)
+
+
+CLEARING = Scenario('moving', 'moving', (Target(4.15, 4., .73, 4.),), walls=(3.35, 4.65))
 
 
 def geometry():
-    profile, _, _ = load_vehicle_profile(sim.PROFILE, load_motion_config(sim.PROFILE), require_execution=True)
+    profile, _, _ = load_vehicle_profile(engine.PROFILE, load_motion_config(engine.PROFILE), require_execution=True)
     return profile
 
 
 def test_blind_actor_has_no_detection_or_scan_occupancy():
-    case = next(case for case in CASES if case.name == 'blind_side_emerges')
+    case = Scenario('blind', 'blind', (Target(2.73, 4.76),))
     observations = sim.Observations(case, geometry(), .30)
     pose = np.asarray(case.start)
     assert observations.scene(0., pose) is None
@@ -36,7 +53,7 @@ def test_blind_actor_has_no_detection_or_scan_occupancy():
 
 
 def test_scan_support_is_independent_of_detection_and_bound_to_capture_pose():
-    case = sim.Scenario('independent', 'independent', (sim.Actor(3.70, 4.80),),
+    case = Scenario('independent', 'independent', (Target(3.70, 4.80),),
                         observation_period_s=.2, observation_latency_s=.27, background_latency_s=.05)
     observations = sim.Observations(case, geometry(), .30)
     assert observations.scene(0., np.array([2., 4., 0.])) is None
@@ -77,7 +94,7 @@ def test_measured_envelopes_use_sensor_bearing_and_detector_crop():
 
 
 def test_late_tracker_packet_cannot_rewrite_the_same_scan():
-    case = sim.Scenario('late', 'late', (sim.Actor(4.05, 4.8),),
+    case = Scenario('late', 'late', (Target(4.05, 4.8),),
                         observation_latency_s=.27, background_period_s=.4, background_latency_s=.05)
     observations = sim.Observations(case, geometry(), .30)
     pose = np.asarray(case.start)
@@ -94,34 +111,55 @@ def test_late_tracker_packet_cannot_rewrite_the_same_scan():
     assert first.geometry.layers['navigation_source'] is late.geometry.layers['navigation_source']
 
 
+def test_delay_and_loss_preserve_capture_time_and_an_interior_wall_occludes_both_sensors():
+    case = Scenario('wall', 'wall', (Target(6., 4.),), blocks=((4., 3., 4.2, 5.),),
+                        observation_period_s=.1, observation_latency_s=.1,
+                        background_period_s=.1, background_latency_s=.1,
+                        slow_ticks=(1,), dropped_ticks=(2,))
+    pose = np.asarray(case.start)
+    obs = sim.Observations(case, geometry(), .30)
+    assert obs.scene(0., pose) is None
+    for t, stamp in ((.1, 10.), (.2, 10.), (.3, 10.1), (.4, 10.3)):
+        scene = obs.scene(t, pose)
+        assert np.isclose(scene.record['as_of'], stamp)
+        assert scene.record['people']['data']['tracks'] == []
+        assert obs.audit['echo_count'] == 0
+    xy = pose[:2]
+    rays = np.array([[1., 0.], [0., 1.], [1., 1.], [-1., 0.]])
+    np.testing.assert_allclose(sim.wall_intersection(xy, rays, case.blocks), [2., np.inf, np.inf, np.inf])
+    _, _, wall, _ = engine.truth(case, np.array([4., 4., .2]), np.zeros(2), np.zeros(2), 0., geometry(), .30)
+    assert np.all(wall <= 0.)
+
+
 def test_delayed_reference_uses_plant_feedback_at_scan_capture():
-    vehicle, motion, _ = load_vehicle_profile(sim.PROFILE, load_motion_config(sim.PROFILE), require_execution=True)
+    vehicle, motion, _ = load_vehicle_profile(engine.PROFILE, load_motion_config(engine.PROFILE), require_execution=True)
     motion['collision_backend'] = 'cpu'
     planning = load_config()
     planning['motion_constraints'] = planning_motion_constraints(motion)
-    update = sim.ReferenceRuntime.update
+    update = engine.ReferenceRuntime.update
     command = DwaController.command
-    case = replace(CLEARING, control_phase_s=.012, decision_s=.04, write_s=.013)
+    case = replace(scenario("corridor", "crossing", 1), control_phase_s=.012, decision_s=.04, write_s=.013)
     delayed_updates = []
     control_updates = []
 
-    def observe_reference(owner, request, scene, feedback, asset, *, now):
+    def observe_reference(owner, request, scene, feedback, asset, *, now, route_index=0):
+        assert route_index == 0
         stamp = scene.record['as_of']
         if stamp < now:
             delayed_updates.append(now)
             assert feedback['stamp_s'] == stamp
             assert reference_start_motion(feedback, scene, motion) is not None
             np.testing.assert_allclose(feedback['pose'], vehicle.pose(scene.record['localization']['world_from_lidar']))
-        return update(owner, request, scene, feedback, asset, now=now)
+        return update(owner, request, scene, feedback, asset, now=now, route_index=route_index)
 
     def observe_control(control, request, scene, feedback, reference, *, now, **kwargs):
         control_updates.append(now)
         assert np.isclose(feedback['stamp_s'] + case.control_phase_s, now)
         return command(control, request, scene, feedback, reference, now=now, **kwargs)
 
-    with patch.object(sim.ReferenceRuntime, 'update', observe_reference), \
+    with patch.object(engine.ReferenceRuntime, 'update', observe_reference), \
             patch.object(DwaController, 'command', observe_control):
-        run = sim.run(case, planning, motion, vehicle, .5)
+        run = engine.run(case, planning, motion, vehicle, .5)
     for frame in run['frames']:
         event = frame['result']['command_timing']
         assert np.isclose(event['checked_s'] - event['decision_s'], case.decision_s)
@@ -130,7 +168,7 @@ def test_delayed_reference_uses_plant_feedback_at_scan_capture():
 
 
 def test_coasting_does_not_refresh_measurement_and_expired_reacquisition_gets_new_id():
-    case = sim.Scenario('coast', 'coast', (sim.Actor(4.5, 4.33, ((0., 3., .2, 0.),)),),
+    case = Scenario('coast', 'coast', (Target(4.5, 4.33, .2),),
                         observation_period_s=.2, observation_latency_s=.27)
     observations = sim.Observations(case, geometry(), .30)
     visible = observations.world_from_lidar([2., 4., 0.])
@@ -151,7 +189,7 @@ def test_coasting_does_not_refresh_measurement_and_expired_reacquisition_gets_ne
 
 
 def test_actuator_holds_previous_target_and_applies_subtick_delay():
-    actuation = sim.Actuation(np.array([.5, 0.]), .27)
+    actuation = engine.Actuation(np.array([.5, 0.]), .27)
     first = actuation.send(0., [.3, 0.], None)
     second = actuation.send(.1, [0., 0.], 'motion_sweep_occupied')
     assert first['applied_s'] is None
@@ -164,26 +202,40 @@ def test_actuator_holds_previous_target_and_applies_subtick_delay():
     assert second['applied_s'] == .37
 
 
-def test_oncoming_control_and_mirror_share_the_same_approach():
-    cases = {case.name: case for case in ONCOMING}
-    assert len(cases) == len(ONCOMING) == 16
-    late = cases['head_on_step_22']
-    assert late.actors == cases['head_on_step_22_10hz'].actors
-    times = np.arange(0., 6., .1)
-    xy = late.actors[0].at(times)
-    mirror = cases['head_on_step_22_mirror'].actors[0].at(times)
-    np.testing.assert_allclose(xy[:, 0], mirror[:, 0])
-    np.testing.assert_allclose(xy[:, 1] + mirror[:, 1], 8.)
-    np.testing.assert_allclose(xy[times <= 2.2], cases['head_on_uncooperative'].actors[0].at(times[times <= 2.2]))
+def test_paired_matrix_and_counterfactual():
+    assert len(MAPS) == 4
+    for layout in MAPS:
+        cases = [scenario(layout, name, 42) for name in CASES]
+        assert [len(c.actors) for c in cases] == [1, 1, 1, 1, 1, 2, 2, 5]
+        for case in cases:
+            Crowd(case, .3)
+        passing = scenario(layout, 'overtake', 42)
+        scene = replace(passing, actors=Crowd(passing, .3).walkers)
+        obs = sim.Observations(scene, geometry(), .3)
+        obs.scene(-.1, scene.start)
+        view = obs.scene(0., scene.start)
+        assert obs.audit['measured'] == {'1': '1'}
+        assert len(PeopleModel(view, load_config()['people']).delegated) == 1
+    case = scenario('corridor', 'head_on', 42)
+    assert case == scenario('corridor', 'head_on', 42)
+    assert case != scenario('corridor', 'head_on', 43)
+    free, _ = unimpeded(case, .3, 6.)
+    crowd = Crowd(case, .3)
+    walker, = crowd.walkers
+    for k in range(60):
+        crowd.step(.1*k, (np.array([6.5, 4.]), np.zeros(2), .33))
+    assert np.linalg.norm(walker.xy - free[-1, 0]) > .1
+    with np.testing.assert_raises(ValueError):
+        walker.at(6.1)
 
 
-def test_dense_holdout_is_reproducible_and_includes_more_than_four_people():
-    assert len(CASES) == len({case.name for case in CASES}) == 39
-    fixture = dense_holdout(4319)
-    assert fixture == dense_holdout(4319)
-    assert fixture.actors != dense_holdout(7027).actors
-    assert fixture.phase == 'held_out'
-    assert len(fixture.actors) > 4
+def test_contact_trace_ends_at_first_overlap_and_retains_censored_delays():
+    case = replace(scenario('hall', 'head_on', 42), start=(10.1, 4., 0.))
+    result = engine.run(case, *engine.settings(), .3)
+    data = evaluate(result, *unimpeded(case, .3, .3))
+    assert result['outcome'] == 'contact'
+    assert result['collision_s'] == data['time_s'][-1] == result['frames'][-1]['t']
+    assert result['walker_delay_s'] == [None]
 
 
 def capture(observations, seconds, pose, people=None):
@@ -201,7 +253,7 @@ def test_newer_complete_dense_capture_clears_only_the_departed_circle():
     settings = dict(load_config()['people'], max_track_age_s=15.)
     for pattern in sim.SCAN_PATTERNS:
         observations = sim.Observations(CLEARING, geometry(), .30, scan_pattern=pattern)
-        memory = NearPeopleMemory(observations.geometry, load_motion_config(sim.PROFILE), settings)
+        memory = NearPeopleMemory(observations.geometry, load_motion_config(engine.PROFILE), settings)
         packet, _ = observations.capture_people(0., observations.world_from_lidar(observed_pose))
         first = capture(observations, 0., observed_pose, packet)
         assert memory.observe(first, PeopleModel(first, settings), now=10.).records == ()
@@ -230,8 +282,8 @@ def test_newer_complete_dense_capture_clears_only_the_departed_circle():
 def test_filtered_first_hit_within_the_blind_zone_still_blocks_new_free_columns():
     stopped_pose = [2.212, 4., 0.]
     target_xy = CLEARING.actors[0].at(0.)
-    clear_case = sim.Scenario('free', 'free', (), walls=CLEARING.walls)
-    blocked_case = sim.Scenario('shadow', 'shadow', (sim.Actor(3.46, 4.33),), walls=CLEARING.walls)
+    clear_case = Scenario('free', 'free', (), walls=CLEARING.walls)
+    blocked_case = Scenario('shadow', 'shadow', (Target(3.46, 4.33),), walls=CLEARING.walls)
     clear = capture(sim.Observations(clear_case, geometry(), .30, scan_pattern='dense'), 14., stopped_pose)
     observations = sim.Observations(blocked_case, geometry(), .30, scan_pattern='dense')
     blocked = capture(observations, 14., stopped_pose)

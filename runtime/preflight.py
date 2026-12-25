@@ -165,7 +165,7 @@ def inspect(config_path, *, motion_path=None, motion_profile=None, vehicle_profi
         from navigation.planning.backend import POSE_SEARCH_ABI
 
         specs = {
-            'collision': (settings['collision_library'], ['sn_collision_batch_stream']),
+            'collision': (settings['collision_library'], ['sn_collision_batch_stream', 'sn_collision_device_grid']),
             'lio': ('outputs/runtime/build/localization/libsocial_nav_lio.so', ['sn_lio_create', 'sn_lio_step']),
             'roll': ('outputs/runtime/build/localization/libsocial_nav_roll.so', ['sn_roll_create', 'sn_roll_step']),
             'reference': ('outputs/runtime/build/planning/libsocial_nav_pose_search.so',

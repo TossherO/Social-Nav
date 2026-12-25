@@ -33,7 +33,8 @@ def hardware_summary(samples):
                 cpu_peak_mhz=distribution(peaks), **result)
 
 
-def map_and_goal_timings(trace, input_ready=None):
+def map_and_goal_timings(trace, input_ready=None, packet_times=None):
+    ready = {}
     first_control = {}
     control_ages, goal_ages = [], []
     warmup_start = warmup_ms = None
@@ -71,7 +72,11 @@ def map_and_goal_timings(trace, input_ready=None):
             if stamp in queued:
                 waits.append(1000 * (row['monotonic_s'] - queued.pop(stamp)))
             map_starts[stamp] = row['monotonic_s']
-        elif event == 'map_ready' and stamp in map_starts:
+        elif event == 'map_ready':
+            if row.get('scene_binding'):
+                ready[row['scene_binding']] = row['monotonic_s']
+            if stamp not in map_starts:
+                continue
             stages['map_wall_ms'].append(1000*(row['monotonic_s']-map_starts.pop(stamp)))
             if 'map_thread_cpu_ms' in row:
                 stages['map_thread_cpu_ms'].append(row['map_thread_cpu_ms'])
@@ -89,6 +94,10 @@ def map_and_goal_timings(trace, input_ready=None):
         elif event == 't2_result_applied' and row.get('accepted') and stamp is not None:
             applied_ms.append(1000 * (row['apply_stamp_s'] - stamp))
         elif event == 'control_cycle':
+            if row.get('reference_updated_mono') is not None:
+                stages['reference_update_ms'].append(1000 * (row['reference_updated_mono'] - row['goal_checked_mono']))
+            if packet_times is not None and row.get('packet_binding'):
+                packet_times[row['packet_binding']] = row['control_started_mono'], row['controller_ended_mono']
             if row.get('proposal_reason') == 'certification_time_budget_exceeded':
                 timeouts.append(row)
             for field in ('controller_wall_ms','controller_thread_cpu_ms'):
@@ -97,6 +106,8 @@ def map_and_goal_timings(trace, input_ready=None):
             scene = row.get('scene_binding')
             if scene is not None and stamp is not None:
                 age = 1000 * (row['now'] - stamp)
+                if scene in ready and scene not in first_control and 'goal_checked_mono' in row:
+                    stages['map_ready_to_first_control_ms'].append(1000 * (row['goal_checked_mono'] - ready.pop(scene)))
                 first_control.setdefault(scene, age)
                 control_ages.append(age)
                 if row.get('goal_key') is not None:
@@ -159,22 +170,33 @@ def summarize(directory):
         elif row['event']=='localization_done' and stamp in input_ready:
             localization_wall.append(1000*(row['monotonic_s']-input_ready[stamp]))
             if 'thread_cpu_ms' in row:localization_cpu.append(row['thread_cpu_ms'])
-    report = map_and_goal_timings(rows(directory, 'timing'), input_ready)
+    packet_times = {}
+    report = map_and_goal_timings(rows(directory, 'timing'), input_ready, packet_times)
     report['localization_wall_ms']=distribution(localization_wall)
     report['localization_thread_cpu_ms']=distribution(localization_cpu)
     safety_uses = {}
     gate_times = []
     safety_cpu=[]
+    allowed, sent = {}, {}
     telemetry_dropped = 0
     for row in rows(directory, 'safety'):
         telemetry_dropped = max(telemetry_dropped, row.get('telemetry_dropped', 0))
         for use in row.get('grid_uses', ()):
             key = (use['measurement_stamp_s'], use['snapshot_id'])
             safety_uses.setdefault(key, 1000 * (use['source_clock_s'] - use['measurement_stamp_s']))
+        key = row.get('proposal_binding')
+        if key in packet_times and row.get('state') == 'allowed':
+            start, end = packet_times[key]
+            if 'decision_complete_mono' in row:
+                allowed.setdefault(key, 1000 * (row['decision_complete_mono'] - end))
+            if 'authorization_sent_mono' in row:
+                sent.setdefault(key, 1000 * (row['authorization_sent_mono'] - start))
         if row.get('current_observation_revalidated') and 'total' in row['timing_ms']:
             gate_times.append(row['timing_ms']['total'])
             if 'decision_thread_cpu_ms' in row:safety_cpu.append(row['decision_thread_cpu_ms'])
-    report.update(map_source_to_first_safety_check_ms=distribution(list(safety_uses.values())),
+    report.update(controller_result_to_first_allowed_ms=distribution(list(allowed.values())),
+                  control_start_to_first_authorization_sent_ms=distribution(list(sent.values())),
+                  map_source_to_first_safety_check_ms=distribution(list(safety_uses.values())),
                   active_safety_wall_ms=distribution(gate_times), safety_telemetry_dropped=telemetry_dropped)
     report['active_safety_decision_thread_cpu_ms']=distribution(safety_cpu)
     dwa = []

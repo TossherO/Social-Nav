@@ -409,27 +409,26 @@ class FollowRunnerTests(unittest.TestCase):
         from navigation.planning.motion import load_motion_config
         from navigation.planning.planner import Planner
         from navigation.planning.reference import planning_config
-        from navigation.simulation import PlanarWorld
         cfg=planning_config(load_config());motion=load_motion_config();motion['collision_backend']='cpu'
-        geometry=self.runner.geometry;world=PlanarWorld('follow');pose=np.array([2.,2.,0.]);velocity=np.zeros(2)
-        first=world.scene(.2,pose,geometry);ref=reference(first);ref.update(task_revision=1,goal_id='g')
+        geometry=self.runner.geometry;pose=np.array([2.,2.,0.]);velocity=np.zeros(2)
+        first=scene(10.2, x=5.05, velocity=(.25,0.,0.));ref=reference(first);ref.update(task_revision=1,goal_id='g')
         ref['reference_id']=fingerprint({k:v for k,v in ref.items() if k!='reference_id'})
         runner=FollowRunner(cfg,geometry);runner.observe(first)
         planner=Planner(cfg,geometry,require_actual_start=True)
         controller=DwaNavigationControl(cfg,motion,geometry,simulation=True)
         previous=None;envelope=None;allowed=0
         for i in range(15):
-            t=round(.2+i*.1,3);now=10.+t;current=world.scene(t,pose,geometry)
+            t=round(.2+i*.1,3);now=10.+t;current=scene(now, x=5.+.25*t, velocity=(.25,0.,0.))
             if i:runner.observe(current);action=runner.update(current,now=now)
             else:action=runner.start(self.handle,ref,current,now=now)
             self.assertEqual(action['operation'],'plan')
             request=action['request'];binding=goal_binding(request)
             if binding!=previous or i%10==0:
-                result=planner.query(request,scene=current,now=now,clock_domain='simulation')
+                result=planner.query(request,scene=current,now=now,clock_domain='synthetic')
                 envelope=reference_envelope(result,request,current,None);previous=binding
             feedback=dict(status='valid',source='synthetic_differential_drive_plant',pose=pose.tolist(),
-                velocity=velocity.tolist(),stamp_s=now,clock_domain='simulation',local_identity=['follow',0,'sim_odom'])
-            packet=controller.step(request,current,feedback,now=now,clock_domain='simulation',dt=.1,result=envelope)
+                velocity=velocity.tolist(),stamp_s=now,clock_domain='synthetic',local_identity=['test',0,'odom'])
+            packet=controller.step(request,current,feedback,now=now,clock_domain='synthetic',dt=.1,result=envelope)
             allowed+=packet['command']['state']=='allowed'
             after=velocity_step(velocity,np.asarray(packet['command']['velocity']),motion,.1)
             pose=advance(pose,(velocity+after)/2,.1);velocity=after

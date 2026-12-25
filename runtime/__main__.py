@@ -339,6 +339,7 @@ def _run(args, resources, handles):
     shadow=shadow_config(period_s=settings['control_period_s'])
     controller=DwaShadowController(planning,motion,geometry,asset=asset,device_batch=batch,settings=shadow,
                                    execution=args.execute,commissioning=commissioning)
+    reference.profile_search = args.trace_timing
     reference.set_policy_epoch(controller.controller.set_pedestrian_policy(args.pedestrian_policy))
     planning_recorder=None
     if args.record_planning:

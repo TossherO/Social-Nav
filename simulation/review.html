@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>轮椅导航 · 行人交会对照</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#eff3f7;color:#152e46;font:15px system-ui,sans-serif;font-variant-numeric:tabular-nums}main{max-width:clamp(1000px,calc((100vh - 295px)*1.8),1500px);margin:auto;padding:14px 22px}
+header,nav,.legend,.title,.stats,.tools{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header,.title,.stats{justify-content:space-between}
+h1{margin:0;font-size:23px}button,select{font:inherit;border:1px solid #c6d3de;background:white;color:inherit;border-radius:6px;padding:6px 10px;cursor:pointer}button:hover,select:hover{border-color:#21937d}
+#play{background:#12395c;color:white;width:75px}nav,.legend{margin:10px 0}#time{flex:1;min-width:140px;accent-color:#117d74}
+#grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}article{background:white;border-radius:10px;overflow:hidden;border:1px solid #dce4ec}
+.title,.stats{padding:7px 13px}.title strong{font-size:17px}canvas{display:block;width:100%;height:auto}.stats,.legend,small{color:#475f75;font-size:13px}
+.stats{background:#fafcfe}.alert{color:#bd392b;font-weight:650}label{cursor:pointer}input{vertical-align:middle;accent-color:#117d74}
+#totals{margin:10px 0;font-size:13px}span{white-space:nowrap}.hint{flex:1;text-align:right}
+@media(max-width:820px){#grid{grid-template-columns:1fr}main{padding:10px}.hint{display:none}}
+</style>
+<main>
+<header><h1>行人交会对照</h1><div class="tools"><select id="scene"></select><span id="count"></span>
+<label><input type="checkbox" id="failed">仅看有失败的场景</label></div></header>
+<div class="legend"><span>每格 1 米</span><span style="color:#b64a39">● 行人真值</span>
+<span>白环表示已交付观测中检出</span><span>灰线为参考路径</span><span style="color:#ad7510">金框为局部轨迹终点</span>
+<label><input type="checkbox" id="free" checked>无车轨迹</label><label><input type="checkbox" id="forecast">匀速外推</label>
+<span class="hint">空格播放　← → 单步</span></div>
+<nav><button id="play">播放</button><button id="reset">回起点</button><input type="range" id="time" min="0" step=".01" value="0"><span id="clock"></span>
+<select id="rate"><option>0.5</option><option selected>1</option><option>2</option><option>4</option></select>倍速</nav>
+<div id="grid"></div>
+<div id="totals"></div>
+<small>按同一仿真时间比较。行人会响应轮椅，所以不同算法下的行人轨迹可以不同。到达、接触或超时后画面定格。匀速外推取自控制器收到的跟踪记录，仅表示观测模型，不能据此判断每个时刻是否参与了评分。</small>
+</main>
+<script>
+const experiment=/*EXPERIMENT*/null;
+const $=id=>document.getElementById(id), names={baseline:'基础 DWA',prediction:'短窗口 DWA + 预测',transit:'通行模式',interaction:'交互模式'},
+colors={baseline:'#176ab7',prediction:'#8250b1',transit:'#00836d',interaction:'#bc5818'},
+labels={hall:'大厅',corridor:'直走廊',junction:'十字路口',chicane:'错位窄口',standing:'静止行人',head_on:'迎面',crossing:'横穿',merge:'斜向汇入',overtake:'同向超越',two_way:'双向交会',two_crossing:'交错横穿',crowd:'五人混行'},
+status={contact:'接触',arrived:'到达',timeout:'超时'};
+let t=0,end=0,playing=false,last=0,active,panels=[];
+function toggle(v){playing=v; $('play').textContent=v?'暂停':'播放';last=performance.now()}
+function list(){
+ const s=$('scene'), previous=s.value; s.replaceChildren();
+ experiment.cases.forEach((item,i)=>{
+  const sc=item.scene, c=sc.case, issue=item.runs.some(r=>r.outcome!=='arrived');
+  if(!$('failed').checked||issue)s.add(new Option(labels[sc.map]+' · '+labels[c.title]+' · 种子 '+c.seed+(issue?'  △':''),i));
+ });
+ if(!s.options.length){$('failed').checked=false;return list()}
+ if([...s.options].some(o=>o.value===previous))s.value=previous;
+ select()
+}
+function select(){
+ toggle(false); active=experiment.cases[+$('scene').value];$('grid').replaceChildren();
+ $('count').textContent=active.scene.case.actors.length+' 人';end=Math.max(...active.runs.map(r=>r.frames.at(-1).t));$('time').max=end;
+ panels=active.runs.map(r=>{
+  const el=document.createElement('article');el.innerHTML='<div class="title"><strong></strong><span></span><button>最近交会</button></div><canvas width="1120" height="624"></canvas><div class="stats"><span></span><span></span></div>';
+  const title=el.querySelector('strong');title.textContent=names[r.method];title.style.color=colors[r.method];
+  el.querySelector('button').onclick=()=>{toggle(false);seek(r.worst)};
+  $('grid').append(el);
+  return {el,r,ctx:el.querySelector('canvas').getContext('2d')}
+ });seek(0)
+}
+function draw({el,r,ctx:c}){
+ const spec=active.scene.case,frames=r.frames,color=colors[r.method], done=t>=frames.at(-1).t-1e-5;
+ const i=done?frames.length-1:Math.min(frames.length-1,Math.floor(t*10+1e-5)),f=frames[i];
+ const x=a=>14+78*a,y=b=>624-78*b;
+ const line=(a,col,w=3,dash=[])=>{if(!a?.length)return;c.setLineDash(dash);c.strokeStyle=col;c.lineWidth=w;c.beginPath();a.forEach(p=>c.lineTo(x(p[0]),y(p[1])));c.stroke();c.setLineDash([])};
+ const disk=(p,r,color)=>{c.fillStyle=color;c.beginPath();c.arc(x(p[0]),y(p[1]),r,0,7);c.fill()};
+ const box=(p,color)=>{c.fillStyle=color;c.fillRect(x(p[0]),y(p[3]),78*(p[2]-p[0]),78*(p[3]-p[1]))};
+ const [a,b]=spec.walls;c.fillStyle='#dfe7ef';c.fillRect(0,0,1120,624);box([.2,a,spec.length-.2,b],'#fafcfe');
+ for(let u=1;u<14;u++)line([[u,a],[u,b]],'#e6ecf2',1.5);
+ for(let v=Math.ceil(a);v<b;v++)line([[.2,v],[13.8,v]],'#e6ecf2',1.5);
+ spec.blocks.forEach(p=>box(p,'#dfe7ef'));disk(spec.goal,14,'#526882');disk(spec.goal,9,'white');disk(spec.goal,4,'#526882');
+ const past=frames.slice(0,i+1);
+ line(f.r,'#97a8b9',5);line(past.map(s=>s.p),color,6);line(f.a,'#e79f0f',4);
+ if(f.e?.length&&!done)line([...f.e,f.e[0]],'#e79f0f',4);
+ f.h.forEach((p,j)=>{
+  if($('free').checked)line(past.map(s=>s.n[j]),'#7191a4',4,[4,8]);
+  line(past.map(s=>s.h[j]),'#e99181',4);
+  if($('forecast').checked)line(f.f[j].map(v=>v.xy),'#e45340',3,[7,7]);
+ });
+ f.h.forEach((p,j)=>{
+  disk(p,78*active.scene.radius_m,'#d65743');
+  if(f.seen[j]){c.strokeStyle='white';c.lineWidth=3;c.stroke()}
+  c.fillStyle='white';c.font='bold 21px sans-serif';c.textAlign='center';c.fillText(j+1,x(p[0]),y(p[1])+7)
+ });
+ line([...f.b,f.b[0]],color,1);c.fillStyle=color;c.fill();c.save();c.translate(x(f.p[0]),y(f.p[1]));c.rotate(-f.p[2]);c.strokeStyle='white';c.lineWidth=5;c.beginPath();c.moveTo(-3,0);c.lineTo(43,0);c.lineTo(29,11);c.moveTo(43,0);c.lineTo(29,-11);c.stroke();c.restore();
+ const [headline,event,detail]=el.querySelectorAll('span');
+ headline.textContent=f.t.toFixed(2)+' s   ·   '+f.v[0].toFixed(2)+' m/s   ·   净距 '+Math.max(0,f.g).toFixed(2)+' m';
+ event.textContent=done?status[r.outcome]:f.safety==='planner_unavailable'?'等待可用轨迹':f.safety?'指令未通过复核':f.reason?'控制器等待':(Math.abs(f.v[0])>.03?'行进':'等待');
+ event.title=[f.safety,f.reason].filter(Boolean).join(' · ');
+ event.className=(done&&r.outcome!=='arrived')||(!done&&f.safety&&f.safety!=='planner_unavailable')?'alert':'';
+ detail.textContent='全程最小净距 '+Math.max(0,r.gap).toFixed(2)+' m　路程 '+r.path.toFixed(1)+' m　停稳 '+r.stops.toFixed(1)+' s'
+}
+function seek(value){
+ t=Math.max(0,Math.min(value,end));$('time').value=t;$('clock').textContent=t.toFixed(2)+' / '+end.toFixed(2)+' s';
+ panels.forEach(draw);if(t>=end)toggle(false)
+}
+function tick(now){if(playing&&now-last>=32){const dt=(now-last)/1000;last=now;seek(t+dt*Number($('rate').value))}requestAnimationFrame(tick)}
+$('time').oninput=e=>{toggle(false);seek(+e.target.value)};$('play').onclick=()=>{if(t>=end)seek(0);toggle(!playing)};
+$('reset').onclick=()=>{toggle(false);seek(0)};$('scene').onchange=select;$('failed').onchange=list;
+$('free').onchange=$('forecast').onchange=()=>seek(t);
+document.onkeydown=e=>{if(e.target.tagName==='SELECT')return;if(e.code==='Space'){e.preventDefault();$('play').click()}if(e.key==='ArrowRight'||e.key==='ArrowLeft'){e.preventDefault();toggle(false);seek(t+(e.key==='ArrowRight'?.1:-.1))}};
+const rate=String(experiment.speed);if(![...$('rate').options].some(o=>o.value===rate))$('rate').add(new Option(rate,rate));$('rate').value=rate;
+$('totals').textContent='全部记录（到达 / 接触 / 超时）　'+experiment.cases[0].runs.map(r=>names[r.method]+'  '+['arrived','contact','timeout'].map(s=>experiment.cases.filter(k=>k.runs.some(v=>v.method===r.method&&v.outcome===s)).length).join(' / ')).join('　　');
+list();
+const locationArgs=new URLSearchParams(location.hash.slice(1)), match=experiment.cases.findIndex(k=>k.scene.case.name===locationArgs.get('case'));
+if(match>=0){$('scene').value=match;select()}
+const start=Number(locationArgs.get('t'));if(Number.isFinite(start))seek(start);
+requestAnimationFrame(tick);
+</script></html>

@@ -135,22 +135,25 @@ def _project_progress(xy, origins, delta, lengths, arc):
     distance = np.empty(len(xy))
     squared_lengths = lengths * lengths
     for i in range(len(xy)):
-        nearest = np.inf
-        along = 0.
-        for j in range(len(lengths)):
-            x = xy[i, 0] - origins[j, 0]
-            y = xy[i, 1] - origins[j, 1]
-            dx, dy = delta[j, 0], delta[j, 1]
-            fraction = min(1., max(0., (x * dx + y * dy) / squared_lengths[j]))
-            x -= fraction * dx
-            y -= fraction * dy
-            separation = np.sqrt(x * x + y * y)
-            if separation < nearest:
-                nearest = separation
-                along = arc[j] + fraction * lengths[j]
-        progress[i] = along
-        distance[i] = nearest
+        progress[i], distance[i] = project_point(xy[i, 0], xy[i, 1], origins, delta, lengths, arc, squared_lengths)
     return progress, distance
+
+
+@njit(cache=True, inline='always')
+def project_point(px, py, origins, delta, lengths, arc, squared_lengths):
+    nearest = np.inf
+    along = 0.
+    for j in range(len(lengths)):
+        x, y = px - origins[j, 0], py - origins[j, 1]
+        dx, dy = delta[j, 0], delta[j, 1]
+        fraction = min(1., max(0., (x * dx + y * dy) / squared_lengths[j]))
+        x -= fraction * dx
+        y -= fraction * dy
+        separation = np.sqrt(x * x + y * y)
+        if separation < nearest:
+            nearest = separation
+            along = arc[j] + fraction * lengths[j]
+    return along, nearest
 
 
 def warm_progress_projection():

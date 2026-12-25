@@ -57,9 +57,7 @@ class SweepChecker:
         if self.backend!='cuda' or not tensor.is_cuda or tensor.dtype!=torch.int8 or not tensor.is_contiguous() or tuple(tensor.shape)!=tuple(snapshot.metadata['shape']):
             raise ValueError('Invalid resident collision map')
         self.warmup()
-        if not hasattr(self.lib,'sn_collision_device_grid'):raise RuntimeError('Build resident collision C ABI')
-        method=self.lib.sn_collision_device_grid;method.argtypes=[C.c_void_p,C.c_void_p,C.c_int,C.c_int]
-        if method(self.ptr,C.c_void_p(tensor.data_ptr()),*tensor.shape)<0:raise RuntimeError(self.lib.sn_collision_error().decode())
+        if self.lib.sn_collision_device_grid(self.ptr,C.c_void_p(tensor.data_ptr()),*tensor.shape)<0:raise RuntimeError(self.lib.sn_collision_error().decode())
         self.snapshot,self.binding,self.device_grid=snapshot,binding,tensor
         self.device_stream=torch.cuda.current_stream(tensor.device).cuda_stream
 
@@ -70,6 +68,9 @@ class SweepChecker:
         lib.sn_collision_error.restype=C.c_char_p
         lib.sn_collision_destroy.argtypes=[C.c_void_p]
         lib.sn_collision_grid.argtypes=[C.c_void_p,C.c_void_p,C.c_int,C.c_int]
+        if not hasattr(lib, 'sn_collision_device_grid'):
+            raise RuntimeError('Build resident collision C ABI')
+        lib.sn_collision_device_grid.argtypes = lib.sn_collision_grid.argtypes
         lib.sn_collision_batch.argtypes=[C.c_void_p,C.c_void_p,C.c_void_p,C.c_int,C.c_int,C.c_double,C.c_double,C.c_double,C.c_void_p]
         if hasattr(lib,'sn_collision_batch_stream'):lib.sn_collision_batch_stream.argtypes=lib.sn_collision_batch.argtypes+[C.c_void_p]
         self.ptr=lib.sn_collision_create()

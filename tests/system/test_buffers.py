@@ -112,7 +112,7 @@ class DeviceBoundaryTests(unittest.TestCase):
         self.assertEqual(current.geometry.layers['occupancy'][40,40],0)
         self.assertGreater(metrics.summary()['transfer_bytes']['h2d:dwa_person_fallback_grid'],0)
 
-    def test_flat_navigation_keeps_raw_device_evidence_and_matches_cpu_control(self):
+    def test_flat_navigation_keeps_raw_host_evidence_and_matches_cpu_control(self):
         import torch
         if not torch.cuda.is_available(): self.skipTest('CUDA unavailable')
         from perception.environment.device import DeviceGridSnapshot
@@ -123,9 +123,8 @@ class DeviceBoundaryTests(unittest.TestCase):
         config=dict(load_config(),window_m=6.)
         host=mapped_scan(prior,config=config,cells=cells)
         current=assemble_scene(host,clock_domain='synthetic',settings=config['scene'])
-        derived=DeviceGridSnapshot.seal(host.metadata,{k:torch.tensor(host.layers[k],device='cuda')
-            for k in ('occupancy','navigation_occupancy')})
-        self.assertEqual(derived.consume()['occupancy'][30,30].item(),-1)
+        derived = DeviceGridSnapshot.upload(host, 'cuda', Metrics())
+        self.assertEqual(host.layers['occupancy'][30,30], -1)
         self.assertEqual(derived.consume()['navigation_occupancy'][30,30].item(),0)
         result=Planner(fixture.cfg,fixture.geometry).query(fixture.req,scene=current,asset=prior,now=10.,clock_domain='synthetic')
         reference=reference_envelope(result,fixture.req,current,prior)
@@ -149,7 +148,16 @@ class DeviceBoundaryTests(unittest.TestCase):
         from navigation.planning.people import PeopleModel
         from perception.environment.context import fingerprint
         batch=DeviceDwaBatch(metrics=metrics)
-        for velocity in ([0.,0.],[.4,.2],[.95,0.]):
+        # Both policies score translation on the host. A turn in place
+        # exercises the CUDA short-window scorer and the shared sweep.
+        turn=dict(fixture.req,goal=[2.,2.,1.])
+        path=Planner(fixture.cfg,fixture.geometry).query(turn,scene=fixture.scene,now=10.,clock_domain='synthetic')
+        turn_ref=reference_envelope(path,turn,fixture.scene,None)
+        for policy,velocity,request,ref in (
+                ('transit',[0.,0.],fixture.req,fixture.reference),
+                ('transit',[.4,.2],fixture.req,fixture.reference),
+                ('transit',[.95,0.],fixture.req,fixture.reference),
+                ('interaction',[0.,0.],turn,turn_ref)):
             feedback=dict(fixture.feedback,velocity=velocity)
             snapshot=DeviceGridSnapshot.seal(fixture.scene.geometry.metadata,
                 {k:torch.tensor(v,device='cuda') for k,v in fixture.scene.geometry.layers.items()})
@@ -157,9 +165,11 @@ class DeviceBoundaryTests(unittest.TestCase):
             cpu=DwaController(fixture.cfg,fixture.motion,fixture.geometry)
             motion=dict(fixture.motion,collision_backend='cuda',collision_library=str(CUDA_COLLISION_LIBRARY))
             gpu=DwaController(fixture.cfg,motion,fixture.geometry,device_batch=batch)
-            a=cpu.command(fixture.req,fixture.scene,feedback,fixture.reference,now=10.,clock_domain='synthetic')
+            cpu.set_pedestrian_policy(policy)
+            gpu.set_pedestrian_policy(policy)
+            a=cpu.command(request,fixture.scene,feedback,ref,now=10.,clock_domain='synthetic')
             with torch.cuda.stream(torch.cuda.Stream(priority=-1)):
-                b=gpu.command(fixture.req,fixture.scene,feedback,fixture.reference,now=10.,clock_domain='synthetic')
+                b=gpu.command(request,fixture.scene,feedback,ref,now=10.,clock_domain='synthetic')
             self.assertEqual(b['status'],a['status'],b)
             np.testing.assert_allclose(b['velocity'],a['velocity'],atol=1e-10)
             if a['status']=='candidate':
@@ -182,20 +192,21 @@ class DeviceBoundaryTests(unittest.TestCase):
                 cfg=dict(fixture.cfg,people=dict(fixture.cfg['people'],comfort=comfort))
                 cpu=DwaController(cfg,fixture.motion,fixture.geometry)
                 gpu=DwaController(cfg,motion,fixture.geometry,device_batch=batch)
+                cpu.set_pedestrian_policy('interaction')
+                gpu.set_pedestrian_policy('interaction')
                 cpu.diagnostics=gpu.diagnostics=True
                 a=cpu.command(request,scene,feedback,reference,now=10.03,clock_domain='synthetic')
                 self.assertEqual(a['status'],'candidate',a)
                 with torch.cuda.stream(torch.cuda.Stream(priority=-1)):
                     b=gpu.command(request,scene,feedback,reference,now=10.03,clock_domain='synthetic')
                 self.assertEqual(a['status'],b['status'])
-                self.assertEqual(a.get('trajectory_ranking'),b.get('trajectory_ranking'))
+                self.assertEqual(a['trajectory_ranking'],'interaction')
+                self.assertEqual(a['trajectory_ranking'],b['trajectory_ranking'])
                 np.testing.assert_allclose(a['velocity'],b['velocity'],atol=1e-10)
                 self.assertEqual(a.get('pedestrian_conflict'), b.get('pedestrian_conflict'))
                 scores_a, scores_b = a['sampling']['scores'], b['sampling']['scores']
-                self.assertEqual(len(scores_a),len(scores_b))
-                for left,right in zip(scores_a,scores_b):
-                    self.assertEqual(left.keys(),right.keys())
-                    np.testing.assert_allclose(list(left.values()),[right[key] for key in left],atol=1e-10,rtol=0.)
+                self.assertEqual(scores_a,scores_b)
+                self.assertEqual(any(s['interaction_cost'] > 0 for s in scores_a),comfort > 0.)
         self.assertNotIn('h2d:dwa_risk_fields',metrics.summary()['transfer_bytes'])
         self.assertNotIn('h2d:dwa_groups',metrics.summary()['transfer_bytes'])
         self.assertGreater(metrics.summary()['transfer_bytes']['d2h:dwa_candidate_summaries'],0)
@@ -210,7 +221,7 @@ class DeviceBoundaryTests(unittest.TestCase):
         with torch.cuda.stream(torch.cuda.Stream()):
             device=DeviceGridSnapshot.upload(host,'cuda',metrics)
         layers=device.consume()
-        self.assertEqual(set(layers),{'occupancy','navigation_occupancy'})
+        self.assertEqual(set(layers),{'navigation_occupancy'})
         for name, values in layers.items():
             np.testing.assert_array_equal(values.cpu().numpy(),host.layers[name])
             self.assertFalse(host.layers[name].flags.writeable)
@@ -276,13 +287,17 @@ class BufferTests(unittest.TestCase):
             dict(event='t2_yolo_warmup_start', monotonic_s=1.),
             dict(event='control_cycle', now=2., measurement_stamp_s=1., scene_binding='a', goal_key=None),
             dict(event='t2_yolo_warmup_done', monotonic_s=2.5),
+            dict(event='map_ready', scene_binding='b', monotonic_s=2.96),
             dict(event='control_cycle', now=3., measurement_stamp_s=2.875, scene_binding='b',
-                 goal_key=['task', 'follow', 1], reference_epoch=0, goal_checked_mono=3.),
+                 goal_key=['task', 'follow', 1], reference_epoch=0, goal_checked_mono=3., reference_updated_mono=3.006),
             dict(event='t2_reid_stable_skipped'),
             dict(event='t2_reid_done', elapsed_s=.012),
             dict(event='t2_result_applied', accepted=True, measurement_stamp_s=2., apply_stamp_s=2.25)])
         self.assertEqual(report['t2_reid_stable_skipped'], 1)
         self.assertEqual(report['t2_warmup_ms'], 1500.)
+        stages = report['host_stage_timings_ms']
+        self.assertAlmostEqual(stages['map_ready_to_first_control_ms']['p50'], 40.)
+        self.assertAlmostEqual(stages['reference_update_ms']['p50'], 6.)
         self.assertEqual(report['control_map_age_with_goal_ms']['maximum'], 125.)
         self.assertEqual(report['control_map_age_ms']['maximum'], 1000.)
         self.assertEqual(report['t2_reid_worker_ms']['p50'], 12.)

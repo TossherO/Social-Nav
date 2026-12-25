@@ -50,7 +50,6 @@ class NearPeopleView:
         ranking = copy(model)
         ranking.group_cache = None
         ranking.xy = np.r_[model.xy if model.tracks else np.empty((0, 2)), self.centres]
-        ranking.known = np.r_[model.known if model.tracks else np.empty(0, bool), np.zeros(number, bool)]
         ranking.velocity = np.r_[model.velocity if model.tracks else np.empty((0, 2)), np.zeros((number, 2))]
         ranking.radii = np.r_[model.radii if model.tracks else [], self.radii]
         support_stamp = min(record.stamp_s for record in self.records)

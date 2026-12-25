@@ -203,16 +203,17 @@ class PreflightTests(unittest.TestCase):
                 return 'outside this test'
 
             with patch.object(preflight, 'probe', side_effect=probe), patch.object(preflight.shutil, 'which', return_value=None):
-                for symbol, status in (('sn_collision_batch','error'),('sn_collision_batch_stream','ok')):
-                    with self.subTest(symbol=symbol):
-                        source = 'void '+symbol+'(void) {}'
+                required = ('sn_collision_batch_stream', 'sn_collision_device_grid')
+                for missing in (*required, None):
+                    with self.subTest(missing=missing):
+                        source = '\n'.join('void '+symbol+'(void) {}' for symbol in required if symbol != missing)
                         subprocess.run(['gcc', '-x', 'c', '-', '-shared', '-fPIC', '-o', str(library)],
                                        input=source, text=True, check=True)
                         report = preflight.inspect(root/'absent.yaml', runtime_path=config)
                         check = next(c for c in report['checks'] if c['name'] == 'library_abi:'+library.name)
-                        self.assertEqual(check['status'], status)
-                        if status == 'error':
-                            self.assertIn('sn_collision_batch_stream', check['detail'])
+                        self.assertEqual(check['status'], 'error' if missing else 'ok')
+                        if missing:
+                            self.assertIn(missing, check['detail'])
 
     def test_execution_preflight_rejects_commissioning_snapshots(self):
         profile = yaml.safe_load(Path('configs/wheelchair_vehicle.yaml').read_text())

@@ -189,6 +189,32 @@ def polygon_cells(polygon, centres, half_size):
     return np.array([_overlaps_cell(x, y, axes) for x, y in centres])
 
 
+@njit(cache=True, nogil=True)
+def _empty_intervals(cells, poses, x0, y0, resolution, radius, margin):
+    """Cover even the enlarged midpoint test used by the first subdivision."""
+    clear = np.zeros(len(poses) - 1, np.bool_)
+    for i in range(len(clear)):
+        x, y, yaw = poses[i]
+        dx, dy = poses[i + 1, 0] - x, poses[i + 1, 1] - y
+        turn = abs((poses[i + 1, 2] - yaw + np.pi) % (2 * np.pi) - np.pi)
+        extent = radius + margin + (np.hypot(dx, dy) + radius * turn) / 2 + 1e-8
+        x, y = x + dx / 2 - x0, y + dy / 2 - y0
+        left, right = int(np.floor((x - extent) / resolution)), int(np.floor((x + extent) / resolution))
+        low, high = int(np.floor((y - extent) / resolution)), int(np.floor((y + extent) / resolution))
+        if not (0 <= left <= right < cells.shape[1] and 0 <= low <= high < cells.shape[0]):
+            continue
+        free = True
+        for row in range(low, high + 1):
+            for col in range(left, right + 1):
+                if cells[row, col] != 0:
+                    free = False
+                    break
+            if not free:
+                break
+        clear[i] = free
+    return clear
+
+
 def warm_polygon_status():
     """Warm exact checks and footprint diagnostics before live queries."""
     polygon = types.Array(types.float64, 2, 'C')
@@ -197,6 +223,9 @@ def warm_polygon_status():
         signature = (grid, polygon, *(types.float64,)*4)
         if signature not in _polygon_grid_status.signatures:
             _polygon_grid_status.compile(signature)
+        sweep_signature = (grid, polygon, *(types.float64,)*5)
+        if sweep_signature not in _empty_intervals.signatures:
+            _empty_intervals.compile(sweep_signature)
     signature = (polygon, polygon, types.float64)
     if signature not in polygon_cells.signatures:
         polygon_cells.compile(signature)
@@ -306,6 +335,13 @@ def swept_check(snapshot, geometry, poses, margin, max_samples, *, prefix=True, 
     if status!='free':return dict(status=status,checked_samples=checked,valid_distance_m=0.,failed_segment=0,
                                   failed_pose=poses[0].tolist(),last_valid_pose=None)
     last=poses[0].tolist()
+    empty = None
+    if (polygon_check is polygon_status and certified is None and budget is None and
+            isinstance(geometry, VehicleGeometry) and 2 < len(poses) <= max_samples):
+        cells = snapshot.layers['occupancy'].view()
+        cells.flags.writeable = False
+        empty = _empty_intervals(cells, poses.copy(), *map(float, snapshot.metadata['origin_xy']),
+                                 float(snapshot.metadata['resolution']), float(geometry.radius), float(margin))
     for index, (a, b) in enumerate(zip(poses[:-1], poses[1:])):
         delta = b-a
         delta[2] = wrap(delta[2])
@@ -317,6 +353,11 @@ def swept_check(snapshot, geometry, poses, margin, max_samples, *, prefix=True, 
             return dict(status='budget_exceeded',checked_samples=checked,valid_distance_m=distance,last_valid_pose=last)
         if certified is not None and certified[index+1]:
             distance+=length;last=b.tolist();continue
+        if empty is not None and empty[index] and checked < max_samples:
+            checked += 1
+            last = (a + delta).tolist()
+            distance += length
+            continue
         pending=[(0.,1.)]
         verified_t=0.;known_failure=None
         while pending:

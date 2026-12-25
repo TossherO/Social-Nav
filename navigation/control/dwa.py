@@ -8,12 +8,12 @@ import hashlib
 from pathlib import Path
 import time
 import numpy as np
+from numba import njit
 from perception.environment.context import fingerprint
 from perception.environment.footprint_evidence import prepare_footprint_evidence
-from perception.environment.navigation import navigation_geometry
 from navigation import DEFAULT_PEDESTRIAN_POLICY, PEDESTRIAN_POLICIES
 from navigation.kinematics import (advance,bound_target,minimum_turning_radius,motion_rates,velocity_step,
-    turning_residual,ramp_path,stopping_time,stopping_travel,velocity_window)
+    turning_residual,ramp_path,stopping_time,stopping_travel,velocity_window,constant_targets,warm_kinematics)
 from navigation.planning.continuity import check_reference,local_goal,context_binding
 from navigation.planning.collision import SweepChecker,CertificationBudget
 from navigation.planning.curvature import motion_valid,reconnect_paths
@@ -21,7 +21,7 @@ from navigation.planning.footprint import footprint_status,swept_check,wrap,goal
 from navigation.planning.inputs import scene_status,request_status,validate_grid
 from navigation.planning.map_keepout import local_segments,sweep_hits_segments
 from navigation.planning.mapped_footprint import FootprintView
-from navigation.planning.motion import interpolate_courses,interpolate_se2,motion_uncertainty_margin
+from navigation.planning.motion import interpolate_courses,interpolate_se2,motion_uncertainty_margin,warm_interpolation
 from navigation.planning.near_people import NearPeopleMemory
 from navigation.safety.guard import predicted_trajectory
 from navigation.planning.people import PeopleModel,social_groups
@@ -29,14 +29,15 @@ from navigation.planning.rollout import (distinct_reference_indices,project_acti
     segments,project_progress,shared_suffix,warm_progress_projection)
 from navigation.planning.planner import se2,transform_poses
 from .config import load_control_section
-from .pedestrian_policy import PeopleTrajectories
+from .transit import Transit, warm_transit
 from .speed_zones import ramp_limit
 from .tracking import feedback_valid, fixed_follow_stop, goal_tolerances, load_config as tracking_config
 
 
 def _validate_settings(settings, shared):
-    fields = {'people_transit_s', 'people_interaction_s', 'people_time_gap_s'}
-    actual = {key for key in settings if key.startswith('people_')}
+    fields = {'motion_horizon_s', 'people_risk_horizon_s',
+              'transit_scale_m', 'transit_decay_s', 'transit_risk_weight'}
+    actual = {key for key in settings if key.startswith(('motion_', 'people_', 'transit_'))}
     if actual != fields:
         raise ValueError(f'Invalid DWA pedestrian settings (missing or unknown): {sorted(fields ^ actual)}')
     for name in ('prediction_s','sample_s'):
@@ -51,8 +52,9 @@ def _validate_settings(settings, shared):
         raise ValueError('DWA candidate budget exceeded')
     if settings['certification_budget_s']>settings['max_compute_s']:
         raise ValueError('Certification budget exceeds the whole control computation budget')
-    if not shared['prediction_s'] <= settings['people_transit_s'] <= settings['people_interaction_s'] <= 6.:
-        raise ValueError('Invalid pedestrian lookahead')
+    if any(not shared['prediction_s'] <= settings[key] <= 6.
+           for key in ('motion_horizon_s', 'people_risk_horizon_s')):
+        raise ValueError('DWA motion and pedestrian risk horizons must be between prediction_s and 6 s')
     return settings
 
 
@@ -146,7 +148,7 @@ def _turn_entry(arc, curvature, progress, speed, initial_yaw, motion, horizon, d
 
 
 def _turn_entry_cost(start, initial, choices, motion, path, prepared, curvature,
-                     progress, transition, cruise_speed, minimum_speed, gear, settings):
+                     progress, transition, cruise_speed, minimum_speed, gear, settings, *, exit_state=None):
     """Price continued tracking through the bend after the command prediction."""
     _, cap, entry, span, build_time = transition
     origins, deltas, lengths, arc = prepared
@@ -163,13 +165,16 @@ def _turn_entry_cost(start, initial, choices, motion, path, prepared, curvature,
     last = min(len(lengths), np.searchsorted(arc, progress + speed * (count + steps) * step + settings['lookahead_m']))
     local_segments = (origins[first:last], deltas[first:last], lengths[first:last], arc[first:last + 1])
     yaw = np.unwrap(path[:, 2])
-    pose = np.broadcast_to(start, (len(choices), 3)).copy()
-    rates = np.broadcast_to(initial, choices.shape)
-    # Hold each command for the near horizon, then compare how it tracks the bend.
-    for _ in range(count):
-        after = velocity_step(rates, choices, motion, step)
-        pose = advance(pose, (rates + after) / 2., step)
-        rates = after
+    if exit_state is None:
+        # Device ranking keeps the prefix on the GPU.
+        pose = np.broadcast_to(start, (len(choices), 3))
+        rates = np.broadcast_to(initial, choices.shape)
+        for _ in range(count):
+            after = velocity_step(rates, choices, motion, step)
+            pose = advance(pose, (rates + after) / 2., step)
+            rates = after
+    else:
+        pose, rates = exit_state
     distance, _, _ = project_progress(pose[:, :2], path, local_segments)
     preview_start = distance
     ref_yaw = np.interp(distance, arc, yaw)
@@ -198,14 +203,7 @@ def _terminal_rollout(start, velocity, targets, motion, duration, sample, respon
     if response:
         response_count=int(np.ceil(response/sample))
         steps=np.r_[steps,np.full(response_count,response/response_count)]
-    poses=np.empty((len(steps)+1,len(targets),3));poses[0]=start
-    rates=np.empty((len(steps)+1,*targets.shape));rates[0]=velocity
-    travel=np.zeros(len(targets))
-    for i,step in enumerate(steps):
-        rates[i+1]=velocity_step(rates[i],targets,motion,step)
-        average=(rates[i]+rates[i+1])/2
-        poses[i+1]=advance(poses[i],average,step)
-        travel+=abs(average[:,0])*step
+    poses, rates, travel = constant_targets(start, velocity, targets, steps, motion)
     brake=stopping_time(rates[-1],motion)
     stop_poses=advance(poses[-1],rates[-1],brake/2)
     return stop_poses,travel+abs(rates[-1,:,0])*brake/2,poses,rates,np.r_[0.,np.cumsum(steps)]
@@ -273,6 +271,21 @@ def _rotation_continuation_cost(choices, error, tolerance, initial, motion, sett
     return -settings['heading_weight'] * np.where(accelerating, gain, 0.)
 
 
+@njit(cache=True, nogil=True)
+def _probe_grid(poses, probes, x0, y0, resolution, cells, c, s):
+    rows, cols = cells.shape
+    mask = np.ones(len(poses), np.bool_)
+    for i in range(len(poses)):
+        for j in range(len(probes)):
+            x, y = probes[j, 0], probes[j, 1]
+            u = int(np.floor((poses[i, 0] + c[i] * x - s[i] * y - x0) / resolution))
+            v = int(np.floor((poses[i, 1] + s[i] * x + c[i] * y - y0) / resolution))
+            if not (0 <= u < cols and 0 <= v < rows) or cells[v, u] != 0:
+                mask[i] = False
+                break
+    return mask
+
+
 class DwaController:
     def __init__(self,planning,motion,geometry,*,asset=None,settings=None,device_batch=None):
         self.device_batch=device_batch
@@ -289,13 +302,14 @@ class DwaController:
         self.sweep=SweepChecker(motion.get('collision_backend','cpu'),motion.get('collision_library'))
         self.sweep.metrics=None if device_batch is None else device_batch.metrics
         sources=[Path(__file__),Path(__file__).with_name('speed_zones.py'),
-            Path(__file__).with_name('pedestrian_policy.py'),
+            Path(__file__).with_name('transit.py'),
             Path(__file__).parents[1]/'kinematics.py',Path(__file__).parents[1]/'safety/guard.py',
             Path(__file__).parents[1]/'planning/map_keepout.py',
             Path(__file__).parents[1]/'planning/collision.py',Path(__file__).parents[1]/'planning/footprint.py',
             Path(__file__).parents[1]/'planning/mapped_footprint.py',
             Path(__file__).parents[2]/'perception/environment/footprint_evidence.py',
             Path(__file__).parents[1]/'planning/curvature.py',Path(__file__).parents[1]/'planning/rollout.py',
+            Path(__file__).parents[1]/'planning/motion.py',
             Path(__file__).parents[1]/'planning/people.py',
             Path(__file__).parents[1]/'planning/near_people.py',
             Path(__file__).parents[1]/'planning/rolling.py']
@@ -308,10 +322,17 @@ class DwaController:
             geometry.footprint.tolist(),geometry.base_from_lidar.tolist(),self.backend_binding,
             [np.asarray(p).tolist() for p in getattr(asset,'ramp_polygons',())]])
         self._near_people=NearPeopleMemory(geometry,motion,self.planning['people'])
+        self._probe_key = None
+        warm_kinematics(self.motion)
+        warm_interpolation()
+        warm_transit(self.motion, self.settings)
+        for cells in (np.zeros((2, 2), np.int8), np.zeros((2, 4), np.int8)[:, ::2]):
+            cells.flags.writeable = False
+            _probe_grid(np.zeros((1, 3)), np.zeros((1, 2)), 0., 0., .1, cells, np.ones(1), np.zeros(1))
         self.sweep.warmup();warm_progress_projection();self.clear()
 
     def clear(self,*,keep_progress=False):
-        self.previous=None;self.result=None;self._scene=None;self._scene_binding=None;self._people=None
+        self.previous=None;self.result=None
         if not keep_progress:
             self._path_key=None;self._route=None;self._route_pose=None;self._progress=0.;self._section=0
             self._section_prefix=0.
@@ -428,10 +449,19 @@ class DwaController:
 
         failure='no_short_connection'
         projection_limit=tolerance if terminal else .25
-        if continuing and not terminal and abs(action)==1 and initial[0]*action>0:
+        if continuing and abs(action)==1 and initial[0]*action>0:
             # Keep an established translation across a small lateral excursion
             # within the existing heading cone. Always sweep the full gap.
-            projection_limit=max(projection_limit,min(.35,self.settings['lookahead_m']*np.sin(.4)))
+            lookahead=self.settings['lookahead_m']
+            moving_limit=max(.25,min(.35,lookahead*np.sin(.4)))
+            # Tighten over the outer half of the terminal section. A hard
+            # step here can create a one-tick, high-curvature connector.
+            if terminal:
+                remaining=np.linalg.norm(path[-1,:2]-target[:2])
+                blend=np.clip(remaining/lookahead-1.,0.,1.)
+                projection_limit=tolerance+blend*(moving_limit-tolerance)
+            else:
+                projection_limit=moving_limit
         if abs(action)==1 and distance<=projection_limit and angle<=.4:
             # A nearby reference remains guidance for trajectories integrated
             # from the measured pose and velocity. Certify the projection gap
@@ -494,34 +524,41 @@ class DwaController:
         raise ValueError('reference_join_'+failure)
 
     def _model(self,scene):
-        binding=scene.record['input_fingerprint']
-        if self._scene is not scene or self._scene_binding!=binding:
-            self._scene,self._scene_binding,self._people=scene,binding,PeopleModel(scene,self.planning['people'])
-        return self._people
+        return PeopleModel.for_scene(scene, self.planning['people'])
 
     def observe_people(self,scene,*,now,clock_domain):
-        reason=scene_status(scene,now,clock_domain,self.planning)
+        reason=scene_status(scene,now,clock_domain,self.planning,check_navigation=False)
         if reason:raise ValueError(reason)
-        scene.verify();validate_grid(scene.geometry)
+        contact = scene.verify_navigation(now=now, asset=self.asset, check_asset=True)
+        validate_grid(scene.geometry)
         model=self._model(scene)
         if model.status=='invalid' or model.status=='missing' and model.config['required']:raise ValueError(model.reason)
-        return model,self._near_people.observe(scene,model,now=now)
+        return model, self._near_people.observe(scene,model,now=now), contact
 
     def _coarse_free_poses(self,poses,grid,footprint=None):
         """Screen one or more courses; free probes still need a full sweep."""
-        x,y,yaw=np.moveaxis(poses,-1,0)
-        c,s=np.cos(yaw[...,None]),np.sin(yaw[...,None])
-        fp=self.geometry.footprint if footprint is None else footprint
-        origin_x,origin_y=grid.metadata['origin_xy']
-        resolution=grid.metadata['resolution']
-        col=np.floor((x[...,None]+c*fp[:,0]-s*fp[:,1]-origin_x)/resolution).astype(int)
-        row=np.floor((y[...,None]+s*fp[:,0]+c*fp[:,1]-origin_y)/resolution).astype(int)
-        cells=grid.layers['occupancy']
-        rows,cols=cells.shape
-        in_grid=(col>=0)&(col<cols)&(row>=0)&(row<rows)
-        free=np.zeros_like(in_grid)
-        free[in_grid]=cells[row[in_grid],col[in_grid]]==0
-        return free.all(axis=-1)
+        p = np.ascontiguousarray(poses, dtype=float).reshape(-1, 3)
+        fp = self.geometry.footprint if footprint is None else footprint
+        cells = grid.layers['occupancy'].view()
+        cells.flags.writeable = False
+        mask = _probe_grid(p, fp.copy(), *map(float, grid.metadata['origin_xy']),
+                           float(grid.metadata['resolution']), cells, np.cos(p[:, 2]), np.sin(p[:, 2]))
+        return mask.reshape(poses.shape[:-1])
+
+    def _course_probes(self, footprint, resolution, margin):
+        key = footprint.tobytes(), resolution, margin
+        if key != self._probe_key:
+            edge = np.roll(footprint, -1, axis=0) - footprint
+            length = np.linalg.norm(edge, axis=1)
+            divisions = max(1, int(np.ceil(max(length) / resolution)))
+            boundary = footprint[:, None, :] + edge[:, None, :] * np.linspace(0., 1., divisions, endpoint=False)[None, :, None]
+            probes = np.vstack((boundary.reshape(-1, 2), np.mean(footprint, axis=0)))
+            orientation = np.sign(np.sum(footprint[:, 0] * edge[:, 1] - footprint[:, 1] * edge[:, 0]))
+            normal = orientation * np.c_[edge[:, 1], -edge[:, 0]] / length[:, None]
+            border = (boundary + margin * normal[:, None, :]).reshape(-1, 2)
+            self._probes = probes, border
+            self._probe_key = key
+        return self._probes
 
     def _terminal_approach_targets(self,start,initial,choices,goal,gear,distance,response,pos_tol,yaw_tol):
         """Pair existing linear targets with a heading correction reachable by the prediction."""
@@ -706,7 +743,7 @@ class _ControlStep:
     def prepare(self):
         if not 0 < self.dt <= 0.2:
             raise ValueError('invalid_control_period')
-        self.model, self.near_people = self.controller.observe_people(self.scene, now=self.now, clock_domain=self.clock_domain)
+        self.model, self.near_people, contact_grid = self.controller.observe_people(self.scene, now=self.now, clock_domain=self.clock_domain)
         self.pedestrians = self.near_people.ranking_model(self.model)
         if self.near_people.records:
             self.out['near_people'] = self.near_people.summary()
@@ -751,7 +788,6 @@ class _ControlStep:
             or min(turning_residual(measured, self.motion), turning_residual(self.velocity, self.motion)) < -1e-7
         ):
             raise ValueError('feedback_outside_motion_model')
-        contact_grid = navigation_geometry(self.scene, now=self.now, asset=self.controller.asset, check_asset=True)
         self.out['navigation_geometry'] = self.scene.geometry.metadata.get('navigation_fusion')
         evidence = prepare_footprint_evidence(self.scene, self.controller.asset)
         contact = FootprintView(contact_grid, self.scene.geometry, evidence, self.model.observed_objects if evidence else ())
@@ -985,10 +1021,9 @@ class _ControlStep:
         self.bypassing = (
             last is not None and last[0] == self.people_key and not self.advanced
             and self.adoption != 'new_route' and self.action == 1
-            and 0. <= self.now - last[3] <= 2. * self.dt + 1e-9
-            and self.heading < np.pi / 2 and self.separation <= last[2] + self.pos_tol
+            and 0. <= self.now - last[2] <= 2. * self.dt + 1e-9
+            and self.heading < np.pi / 2 and self.separation <= last[1] + self.pos_tol
         )
-        self.prior_side = last[1] if self.bypassing else 0
         self.joined = 'on_reference'
         self.drive_action = self.action
         terminal_join = False
@@ -1061,8 +1096,7 @@ class _ControlStep:
             if self.terminal_yaw:
                 terminal_pivot(turn, 'recertified_terminal_rotation')
             else:
-                # Recheck a small terminal deviation as guidance. Beyond
-                # the arrival radius, require a feasible same-gear connector.
+                # Recheck the projection gap as the terminal tolerance tightens.
                 terminal_join = self.separation > self.pos_tol * 2 / 3 and terminal_distance <= 2 * self.settings['lookahead_m']
         else:
             self.terminal_yaw = False
@@ -1528,8 +1562,11 @@ class _ControlStep:
             steps = max(2, int(np.ceil(self.horizon / self.settings['sample_s'])))
             # Keep looking into the next bend while a stop is still
             # beyond this rollout and its physical braking distance.
+            # At rest a nonzero command still launches at the minimum setpoint.
+            # Do not extrapolate an extra cruising bend past the stop.
             preview_distance = (
-                self.pos_tol + float(np.max(self.gear * self.stop_travel[:, 0])) + abs(self.initial[0]) * self.horizon
+                self.pos_tol + float(np.max(self.gear * self.stop_travel[:, 0]))
+                + max(abs(self.initial[0]), self.minimum_speed) * self.horizon
             )
             if len(self.curve) == len(self.length) and not (
                 (self.stop or self.cusp_stop) and self.distance_left <= preview_distance
@@ -1629,23 +1666,39 @@ class _ControlStep:
                     if abs(correction[1]) >= minimum_w and abs(correction[1] - turn) > 1e-9:
                         self.prediction_targets.insert(0, np.round(correction, 12))
 
-    def limit_rolling_yaw(self):
+    def limit_rolling_yaw(self, start=0):
         """Bound setpoint buildup before rollout. Braking to zero remains available."""
-        moving = (self.choices[:, 0] != 0.) & (self.choices[:, 1] != 0.)
+        targets = self.choices[start:]
+        moving = (targets[:, 0] != 0.) & (targets[:, 1] != 0.)
         if not np.any(moving):
             return
         accel = motion_rates(self.motion)[-2]
         floor = self.minimum['angular_rps'] if self.minimum else 0.
-        sign = np.sign(self.choices[moving, 1])
+        sign = np.sign(targets[moving, 1])
         actual = np.maximum(0., sign * self.initial[1])
         # The live controller sees its last proposal, not the serial target.
         # Use it only for continuity, never in place of measured motion.
         previous = self.actual_pending if self.pending is not None else self.controller.previous
         lead = actual if previous is None else np.maximum(actual, sign * previous[1])
         limit = np.maximum(floor, np.minimum(lead + accel * self.dt, actual + accel * self.horizon))
-        self.choices[moving, 1] = sign * np.minimum(abs(self.choices[moving, 1]), np.round(limit, 12))
+        targets[moving, 1] = sign * np.minimum(abs(targets[moving, 1]), np.round(limit, 12))
         if self.timed is None:
             self.choices = np.unique(self.choices, axis=0)
+
+    def allows_offset(self):
+        if (self.gear != 1 or self.cusp_stop or self.ramp_active or self.terminal_section
+                or self.distance_left <= self.settings['lookahead_m']
+                or self.request.get('completion_policy', 'goal') != 'goal'
+                or self.request.get('use_local_approach', False)
+                or any(key in self.request for key in
+                       ('follow_last_evidence_binding', 'search_bounds', 'route_target', 'route_goal_selection'))):
+            return False
+        indices = self.controller._route_indices
+        if self.waypoint is not None and indices[self.lo] <= self.waypoint <= indices[self.hi]:
+            end = int(np.searchsorted(indices, self.waypoint, side='right')) - self.lo
+            distance = _action_length(self.section_path[:end], self.action) - self.base_projection[2]
+            return distance > self.geometry.radius + self.settings['lookahead_m']
+        return True
 
     def filter_targets(self):
         self.choices = np.unique(np.round(self.choices, 12), axis=0)
@@ -1657,8 +1710,20 @@ class _ControlStep:
         if self.round_turn_to_zero:
             self.choices = self.choices[np.abs(self.choices[:, 1]) < 1e-9]
         self.choices = self.choices[np.asarray(turning_residual(self.choices, self.motion)) >= -1e-9]
-        for target in self.tangent_targets + self.turn_targets + self.prediction_targets:
-            if len(self.choices) >= self.settings['max_candidates']:
+        self.can_offset = self.allows_offset()
+        extra = self.tangent_targets + self.turn_targets + self.prediction_targets
+        maximum = self.settings['max_candidates']
+        if self.can_offset:
+            # Reserve a pair per offset. Only thin the uniform yaw grid, before
+            # adding the dedicated bend, tangent and prediction targets.
+            maximum -= 2 * (self.settings['angular_samples'] // 2)
+            if len(self.choices) + len(extra) > maximum:
+                v, w = self.choices.T
+                interior = ((v[:-2] == v[1:-1]) & (v[1:-1] == v[2:]) & (w[:-2] * w[2:] > 0.)
+                            & (abs(np.diff(w, n=2)) < 1e-10))
+                self.choices = np.delete(self.choices, np.flatnonzero(interior) + 1, axis=0)
+        for target in extra:
+            if len(self.choices) >= maximum:
                 break
             self.choices = np.unique(np.vstack([self.choices, target]), axis=0)
         self.at_goal = (
@@ -1707,74 +1772,62 @@ class _ControlStep:
                 self.choices = self.choices[(forward <= 1e-9) | (forward >= self.ramp_start - 1e-9)]
 
     def add_people_candidates(self):
-        duration = None
-        if self.terminal_section and not self.rotation_mode and self.speed > 0.0:
-            distance = max(0.0, self.distance_left - self.pos_tol / 2.0)
-            acceleration_lag = max(0.0, self.speed - self.gear * self.initial[0]) / (2.0 * self.accel_rate)
-            duration = (
-                distance / self.speed + acceleration_lag + self.braking_lookahead + self.speed / self.brake_rate
-            )
+        yaw_limited = 0
         policy = self.controller.pedestrian_policy
         self.out.update(pedestrian_policy=policy, policy_epoch=self.controller.policy_epoch)
-        self.people_horizon = self.settings['people_interaction_s']
-        if duration is not None:
-            self.people_horizon = min(self.people_horizon, max(self.horizon, duration))
         self.timed = None
-        allow_deviation = (
-            not self.cusp_stop
-            and not self.ramp_active
-            and self.request.get('completion_policy', 'goal') == 'goal'
-            and not self.request.get('use_local_approach', False)
-            and not any(
-                key in self.request
-                for key in ('follow_last_evidence_binding', 'search_bounds', 'route_target', 'route_goal_selection')
-            )
-        )
-        can_offset = (allow_deviation and self.gear == 1 and not self.terminal_section
-                      and self.distance_left > self.settings['lookahead_m'])
-        if (
-            can_offset and self.waypoint is not None
-            and self.controller._route_indices[self.lo] <= self.waypoint <= self.controller._route_indices[self.hi]
-        ):
-            prefix_end = int(np.searchsorted(self.controller._route_indices, self.waypoint, side='right')) - self.lo
-            waypoint_distance = _action_length(self.section_path[:prefix_end], self.action) - self.base_projection[2]
-            can_offset = waypoint_distance > self.geometry.radius + self.settings['lookahead_m']
         if (
             self.gear
             and not (self.direction_blocked or self.approach_brake or self.at_goal)
-            and self.speed > 0.0
-            and self.pedestrians.tracks
+            and abs(self.action) != 2
+            and self.reference['result'].get('rolling_stage') != 'stopping_prefix'
+            and self.speed > 0.
             and np.any(self.choices[:, 0] * self.gear > 0.0)
         ):
-            remaining = self.pedestrians.config['horizon_s'] - (self.now - self.pedestrians.origin)
-            self.people_horizon = min(self.people_horizon, remaining)
-            if self.people_horizon >= self.horizon:
-                profile = PeopleTrajectories(
+            # Do not project progress past a pass-through waypoint.
+            duration = min(self.settings['motion_horizon_s'], max(self.horizon, self.distance_left / self.speed))
+            if self.pedestrians.tracks:
+                remaining = self.pedestrians.config['horizon_s'] - (self.now - self.pedestrians.origin)
+                duration = min(duration, remaining)
+            if duration >= self.horizon:
+                profile = Transit(
                     self.path, self.progress, self.start, self.initial, self.gear,
                     self.speed, self.stop or self.cusp_stop, self.motion, self.settings,
-                    self.pos_tol, self.braking_lookahead, self.people_horizon,
+                    self.pos_tol, self.braking_lookahead, duration,
                 )
-                active = profile.assess(
-                    self.pedestrians, self.geometry, self.join_margin, self.now, policy,
-                    can_offset, self.prior_side,
-                )
-                if active:
-                    self.timed = profile
-                    self.paces, self.choices = profile.candidates(
-                        self.minimum_speed, self.choices, self.settings['max_candidates'])
-                    self.out['trajectory_ranking'] = 'pedestrian_passage'
-                    profile.conflict.update(progress_m=float(self.progress), section=int(self.section),
-                                            allow_detour=bool(can_offset))
+                # Count equal reachable turns once before allocating offsets.
+                if self.can_offset:
+                    self.limit_rolling_yaw()
+                    yaw_limited = len(self.choices)
+                if self.transition is not None:
+                    profile.cruise_limit = max(self.minimum_speed, self.transition[1])
+                profile.prepare(self.pedestrians, self.geometry, self.join_margin, self.now,
+                                self.can_offset, self.controller.previous, interaction=policy == 'interaction')
+                self.timed = profile
+                self.paces, self.choices = profile.candidates(
+                    self.minimum_speed, self.choices, self.settings['max_candidates'])
+                self.out['trajectory_ranking'] = policy
+                if profile.conflict is not None:
+                    profile.conflict.update(progress_m=float(self.progress), section=int(self.section))
                     self.out['pedestrian_conflict'] = profile.conflict
+        self.finish_sampling(yaw_limited)
+
+    def finish_sampling(self, yaw_limited):
+        lookahead = self.settings['lookahead_m']
+        self.position_stop = (self.timed is not None and self.terminal_section
+                              and len(self.goal) == 2 and self.distance_left <= lookahead)
+        if self.terminal_pose or self.position_stop:
+            self.goal_weight = np.clip((lookahead - self.distance_left) / max(lookahead - self.pos_tol, 1e-9), 0., 1.)
         if self.gear and not self.approach_brake:
-            self.limit_rolling_yaw()
+            self.limit_rolling_yaw(yaw_limited)
         if self.controller.diagnostics:
             self.out['sampling'] = dict(
                 initial=self.initial.tolist(),
                 observation_velocity=self.velocity.tolist(),
                 dt=self.dt,
                 speed_limits=self.speed_limits,
-                people_horizon_s=float(self.people_horizon),
+                motion_horizon_s=float(self.timed.time[-1]) if self.timed is not None else self.horizon,
+                people_risk_horizon_s=float(self.timed.risk_time[-1]) if self.timed is not None else None,
                 speed=float(self.speed),
                 low=self.low.tolist(),
                 high=self.high.tolist(),
@@ -1798,7 +1851,7 @@ class _ControlStep:
     def rollout(self):
         candidate_speed = max(abs(self.initial[0]), np.max(abs(self.choices[:, 0]), initial=0.0))
         reach = max(candidate_speed, self.speed if self.timed is not None else 0.0) * (
-            self.people_horizon if self.timed is not None else self.settings['prediction_s']
+            self.timed.time[-1] if self.timed is not None else self.horizon
         )
         screening_grid = self.prediction_view.coarse_grid(self.start[:2], self.geometry.radius + reach)
         batch = self.controller.device_batch
@@ -1837,11 +1890,8 @@ class _ControlStep:
         nearby_clear = self.controller._coarse_free_poses(courses[:, : near], screening_grid, self.geometry.footprint).all(axis=1)
         nearby_candidates = np.flatnonzero(nearby_clear).tolist()
         resolution = self.grid.metadata['resolution']
-        footprint = self.geometry.footprint
-        edge = np.roll(footprint, -1, axis=0) - footprint
-        divisions = max(1, int(np.ceil(max(np.linalg.norm(edge, axis=1)) / resolution)))
-        boundary = footprint[:, None, :] + edge[:, None, :] * np.linspace(0.0, 1.0, divisions, endpoint=False)[None, :, None]
-        probes = np.vstack((boundary.reshape(-1, 2), np.mean(footprint, axis=0)))
+        margin = max(self.join_margin, resolution) + resolution
+        probes, border = self.controller._course_probes(self.geometry.footprint, resolution, margin)
         wall_cost = np.zeros(len(courses))
         if nearby_candidates:
             dense, offsets, errors = interpolate_courses(
@@ -1855,12 +1905,6 @@ class _ControlStep:
                     )
             self.continuation_clear[nearby_candidates] = clear
         if self.timed.lanes and self.continuation_clear.any():
-            # Probe a narrow margin outside each oriented body edge, using
-            # the existing occupancy map instead of deriving a distance map.
-            orientation = np.sign(np.sum(footprint[:, 0] * edge[:, 1] - footprint[:, 1] * edge[:, 0]))
-            normal = orientation * np.c_[edge[:, 1], -edge[:, 0]] / np.linalg.norm(edge, axis=1)[:, None]
-            margin = max(self.join_margin, resolution) + resolution
-            border = (boundary + margin * normal[:, None, :]).reshape(-1, 2)
             clear = self.controller._coarse_free_poses(courses[self.continuation_clear], screening_grid, border)
             wall_cost[self.continuation_clear] = self.settings['clearance_weight'] / margin * (1.0 - clear.mean(axis=1))
         rejected = len(courses) - len(nearby_candidates)
@@ -1872,27 +1916,23 @@ class _ControlStep:
             if self.groups:
                 group[:] = [self.model.group_cost(np.c_[self.timed.time, p], self.groups, start_time=self.now)
                             for p in feasible]
-            priorities, gaps = self.timed.priority(
-                feasible, [self.paces[j] for j in selected], self.choices[selected],
-                self.continuation_clear[selected], wall_cost[selected], group)
-            self.gaps = dict(zip(nearby_candidates, gaps))
+            args = self.choices[selected], self.continuation_clear[selected], wall_cost[selected], group
+            tangent_weight = 1.
+            if self.position_stop:
+                remaining = max(0., self.distance_left - self.pos_tol)
+                tangent_weight = min(1., remaining / (self.speed * self.horizon))
+            costs, gaps = self.timed.scores(feasible, selected, *args, tangent_weight=tangent_weight)
+            self.gaps = dict(zip(nearby_candidates, gaps)) if gaps is not None else {}
             trajectories = _timed_points(self.timed.time[:near], feasible[:, :near])
-            for rank, i in enumerate(sorted(range(len(selected)), key=priorities.__getitem__)):
-                self.results.append((float(rank), nearby_candidates[i], trajectories[i]))
+            self.results = [(float(costs[i]), nearby_candidates[i], trajectories[i]) for i in range(len(selected))]
 
     def _rank_short_courses(self, screening_grid):
         """Rank constant command targets with optional short-range social cost."""
         # Shared current-state propagation; candidate arrays remain bounded.
         n = max(2, int(np.ceil(self.settings['prediction_s'] / self.settings['sample_s'])))
         step = self.settings['prediction_s'] / n
-        poses = np.empty((n + 1, len(self.choices), 3))
-        poses[0] = self.start
-        current = np.broadcast_to(self.initial, (len(self.choices), 2)).copy()
-        for i in range(n):
-            after = velocity_step(current, self.choices, self.motion, step)
-            poses[i + 1] = advance(poses[i], (current + after) / 2, step)
-            current = after
-        self.exit_poses, self.exit_rates = poses[-1], current
+        poses, rates, _ = constant_targets(self.start, self.initial, self.choices, np.full(n, step), self.motion)
+        self.exit_poses, self.exit_rates = poses[-1], rates[-1]
         times = np.linspace(0.0, self.settings['prediction_s'], n + 1)
         self.rejects = {}
         clearance = screening_grid.layers.get('clearance')
@@ -1950,8 +1990,7 @@ class _ControlStep:
             )
         self.turn_cost = None
         if (
-            self.timed is None
-            and self.transition is not None
+            self.transition is not None
             and not (self.at_goal or self.approach_brake)
             and len(self.choices) > 1
         ):
@@ -1969,11 +2008,12 @@ class _ControlStep:
                 self.minimum_speed,
                 self.gear,
                 self.settings,
+                exit_state=(self.exit_poses, self.exit_rates) if self.exit_rates is not None else None,
             )
             extra_cost += self.turn_cost
         self.steering_cost = None
         self.unwind_cost = None
-        if (self.gear and self.timed is None and not self.terminal_pose
+        if (self.gear and not self.terminal_pose
                 and abs(self.initial[1]) > self.goal_settings['stopped_angular_rps']):
             # Compare the heading after unwinding with the tangent where
             # the vehicle will be then, not the tangent under it now.
@@ -1994,7 +2034,6 @@ class _ControlStep:
         if (
             self.gear != 0
             and self.unwind_cost is None
-            and (self.timed is None or self.transition is not None)
             and self.controller.previous is not None
             and self.gear * self.controller.previous[0] > 0.0
             and self.controller.previous[1] != 0.0
@@ -2003,7 +2042,7 @@ class _ControlStep:
                 self.choices, self.controller.previous, self.curvature, self.dt, self.settings
             )
             extra_cost += self.steering_cost
-        if self.terminal_pose and len(self.choices) > 1:
+        if (self.terminal_pose or self.position_stop) and len(self.choices) > 1:
             if self.terminal_heading_error is None:
                 if self.exit_rates is not None:
                     ends = advance(self.exit_poses, self.exit_rates, stopping_time(self.exit_rates, self.motion) / 2)
@@ -2017,15 +2056,15 @@ class _ControlStep:
                         self.settings['sample_s'],
                     )
                     self.exit_rates = rates[-1]
-                self.terminal_heading_error = abs(wrap(ends[:, 2] - self.goal[2]))
-            lookahead = self.settings['lookahead_m']
-            weight = np.clip((lookahead - self.distance_left) / max(lookahead - self.pos_tol, 1e-9), 0.0, 1.0)
-            extra_cost += self.settings['heading_weight'] * weight * self.terminal_heading_error
-            if self.timed is None and not self.approach_brake:
+                if self.terminal_pose:
+                    self.terminal_heading_error = abs(wrap(ends[:, 2] - self.goal[2]))
+            if self.terminal_pose:
+                extra_cost += self.settings['heading_weight'] * self.goal_weight * self.terminal_heading_error
+            if not self.approach_brake:
                 # Score actual progress towards the requested pose, not just its
                 # projection on a short bend. Do not reward crossing the stop radius.
                 remaining = np.maximum(0., np.linalg.norm(ends[:, :2] - self.goal[:2], axis=1) - self.pos_tol)
-                extra_cost += weight * self.progress_weight * (remaining - remaining.min())
+                extra_cost += self.goal_weight * self.progress_weight * (remaining - remaining.min())
         self.restart_cost = None
         if (
             self.timed is None
@@ -2058,6 +2097,7 @@ class _ControlStep:
                 extra_cost += self.restart_cost
         self.results = [(score + float(extra_cost[j]), j, points) for score, j, points in self.results]
         if self.timed is not None:
+            self.results.sort(key=lambda item: item[0])
             best = {}
             for item in self.results:
                 best.setdefault(tuple(self.choices[item[1]]), item)
@@ -2097,6 +2137,7 @@ class _ControlStep:
                 dict(
                     index=int(j),
                     cost=float(score),
+                    **(self.timed.score_details(j, score) if self.timed is not None else {}),
                     steering_continuity_cost=float(self.steering_cost[j]) if self.steering_cost is not None else 0.0,
                     unwind_cost=float(self.unwind_cost[j]) if self.unwind_cost is not None else 0.0,
                     turn_entry_cost=float(self.turn_cost[j]) if self.turn_cost is not None else 0.0,
@@ -2202,19 +2243,23 @@ class _ControlStep:
                 if self.results and self.rejects.get(person_reason) == len(self.results):
                     reason = person_reason
             raise ValueError(reason)
-        _, j, points, self.prediction = chosen
+        score, j, points, self.prediction = chosen
+        if self.timed is not None and self.out.get('pedestrian_conflict'):
+            self.out['pedestrian_conflict'].update(self.timed.score_details(j, score))
         self.desired = self.choices[j]
-        self.yielded = bool((person_rejected_motion or self.timed is not None) and not np.any(self.desired))
+        conflict = self.out.get('pedestrian_conflict')
+        self.person_blocking = bool(person_rejected_motion or (conflict and conflict['blocking']))
+        self.yielded = self.person_blocking and not np.any(self.desired)
         return j, points
 
     def commit(self, j, points):
         # Replan a temporary connector that keeps ranking a stop first.
         # For translation with usable moving candidates, start the search
-        # during deceleration if there is no active pedestrian scoring.
+        # during deceleration unless a person actually blocks motion.
         same_action = self.adoption != 'new_route' and not self.advanced
         replan_during_braking = (
             self.joined == 'translation_connection'
-            and self.timed is None
+            and not self.person_blocking
             and bool(np.any(self.choices[:, 0]))
         )
         if (
@@ -2287,12 +2332,12 @@ class _ControlStep:
             self.out['progress_before_bounded_drift'] = self.bounded_drift
         if self.yielded:
             result['yielding_to_person'] = True
-        if self.timed is not None:
+        if self.out.get('pedestrian_conflict'):
             pace = self.paces[j]
             self.out['pedestrian_conflict'].update(
                 action=('offset' if pace.offset_m else 'adjust_speed' if self.desired[0]
                         else 'realign' if self.desired[1] else 'wait'),
-                offset_m=pace.offset_m, speed_mps=pace.speed_mps,
+                offset_m=float(pace.offset_m), speed_mps=float(abs(self.desired[0])),
                 gap_m=float(self.gaps[j]), continuation_clear=bool(self.continuation_clear[j]),
             )
             result['pedestrian_conflict'] = dict(self.out['pedestrian_conflict'])
@@ -2312,10 +2357,9 @@ class _ControlStep:
         previous = self.controller._people_plan
         self.controller._people_plan = None
         if self.timed is not None and self.paces[j].offset_m:
-            self.controller._people_plan = (self.people_key, np.sign(self.paces[j].offset_m),
-                                            self.timed.MAX_OFFSET_FACTOR * self.timed.detour_span, self.now)
-        elif self.bypassing and self.timed is not None and self.timed.turn_back and self.desired[1]:
-            self.controller._people_plan = (*previous[:3], self.now)
+            self.controller._people_plan = (self.people_key, self.timed.max_offset_m, self.now)
+        elif self.bypassing and self.timed is not None and (self.heading > self.yaw_tol or self.separation > self.pos_tol):
+            self.controller._people_plan = (*previous[:2], self.now)
         if self.section_handoff:
             self.out['section_handoff']['status'] = 'joined'
         self.controller.result = result

@@ -8,12 +8,42 @@ from .. import ROOT
 from ..core.route import record_route_visit, reference_crosses_blockage
 
 
+class AgentRoom:
+    """Empty room for local Agent command tests with an 8 m observation radius."""
+
+    resolution = .1
+
+    def __init__(self):
+        self.static = np.zeros((100, 140), np.int8)
+        self.static[:2] = self.static[-2:] = 100
+        self.static[:, :2] = self.static[:, -2:] = 100
+        y, x = np.indices(self.static.shape)
+        self.xy = (np.stack([x, y], axis=-1) + .5) * self.resolution
+
+    def scene(self, t, pose, geometry):
+        from perception.environment.layers import GridSnapshot, load_config
+        from perception.environment.scene import assemble_scene
+
+        cells = self.static.copy()
+        cells[np.linalg.norm(self.xy - pose[:2], axis=2) > 8.] = -1
+        c, s = np.cos(pose[2]), np.sin(pose[2])
+        transform = np.eye(4)
+        transform[:2, :2] = [[c, -s], [s, c]]
+        transform[:2, 3] = pose[:2]
+        meta = dict(shape=list(cells.shape), resolution=self.resolution, origin_xy=[0., 0.], frame_id='sim_odom',
+                    snapshot_id=f'synthetic:agent:{t}', stamp_s=10. + t, session_id='agent', generation=0,
+                    geometry_status='OBSERVED', world_from_lidar=(transform @ geometry.base_from_lidar).tolist(),
+                    sensor_frame='rslidar', localization_source='synthetic_differential_plant',
+                    association=dict(valid=False), source='synthetic_2d_radius_sensor_no_occlusion_model_not_bag_replay')
+        return assemble_scene(GridSnapshot(meta, dict(occupancy=cells)), clock_domain='simulation',
+                              settings=load_config()['scene'])
+
+
 class SimulationNavigation:
     scope = 'simulation'
     clock_domain = 'simulation'
 
     def __init__(self):
-        from navigation.simulation import PlanarWorld
         from navigation.planning.inputs import load_config
         from navigation.planning.motion import load_motion_config
         from navigation.planning.reference import planning_config
@@ -32,7 +62,7 @@ class SimulationNavigation:
         # This never modifies the online planning configuration.
         self.planning['pose_search']['max_search_s'] = 2.0
         self.geometry = VehicleGeometry.historical(self.planning['geometry_reference'])
-        self.world = PlanarWorld('agent')
+        self.world = AgentRoom()
         self.planner = Planner(self.planning, self.geometry, require_actual_start=True)
         self.control = DwaNavigationControl(self.planning, self.motion, self.geometry, simulation=True)
         self.pose = np.array([4., 4., 0.])
@@ -196,7 +226,7 @@ class SimulationNavigation:
         previous = self.pose.copy()
         self.pose = advance(self.pose, (self.velocity+after)/2, self.dt)
         self.velocity = after
-        truth = GridSnapshot(scene.geometry.metadata, dict(occupancy=self.world.occupancy(self.t)))
+        truth = GridSnapshot(scene.geometry.metadata, dict(occupancy=self.world.static.copy()))
         dense, error = interpolate_se2(np.array([previous, self.pose]), self.world.resolution, 2000)
         self.collision |= swept_check(truth, self.geometry, dense, error, 2000, prefix=False)['status'] != 'free'
         self.t = round(self.t+self.dt, 8)

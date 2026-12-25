@@ -64,6 +64,7 @@ class ReferenceQuery:
             self.planner.reset();self.epoch=job['epoch']
         elif job.get('fresh_route'):
             self.planner._previous_reference=None
+        self.planner.profile_search = bool(job.get('profile_search'))
         captured=[]
         def capture(grid,local_from_map):
             captured.append((grid,local_from_map))
@@ -128,6 +129,8 @@ def _worker(connection,handle,owner,slots,slot_bytes,planning,geometry,initial_a
             from .costmap import build_costmap
             from .footprint import warm_polygon_status
             from .rollout import warm_progress_projection
+            from .motion import warm_interpolation
+            warm_interpolation()
             warm_polygon_status()
             warm_progress_projection()
             asset=_load_asset(initial_asset)

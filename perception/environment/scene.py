@@ -49,6 +49,8 @@ class SceneInputs:
     rgb: object
     prior_geometry: object = None
     _navigation_checks: dict = field(default_factory=dict, compare=False, repr=False)
+    # Process-local products, one entry per consumer type. Never published as scene data.
+    _navigation_products: dict = field(default_factory=dict, init=False, compare=False, repr=False)
 
     def _verify_geometry_binding(self):
         record = self.record
@@ -77,16 +79,17 @@ class SceneInputs:
         self._checked_navigation(include_people=False)
         return self
 
-    def verify_navigation(self, *, now=None, asset=None, check_asset=False):
+    def verify_navigation(self, *, now=None, asset=None, check_asset=False, include_confirmed_free=False):
         """Verify bound scene inputs and return the checked contact grid."""
-        return self._checked_navigation(include_people=True,now=now,asset=asset,check_asset=check_asset)
+        return self._checked_navigation(include_people=True, now=now, asset=asset, check_asset=check_asset,
+                                        include_confirmed_free=include_confirmed_free)
 
-    def _checked_navigation(self, *, include_people, now=None, asset=None, check_asset=False):
+    def _checked_navigation(self, *, include_people, now=None, asset=None, check_asset=False, include_confirmed_free=False):
         record = self.record
         binding = self._verify_geometry_binding()
         from .navigation import navigation_geometry
         grid = navigation_geometry(self, now=now, asset=asset, check_asset=check_asset, _layer_binding=binding,
-                                   include_people=include_people)
+                                   include_people=include_people, include_confirmed_free=include_confirmed_free)
         prior = record.get('prior_geometry',{})
         if prior.get('status') == 'valid':
             if self.prior_geometry is None or layer_binding(self.prior_geometry) != prior['layer_binding']:

@@ -663,15 +663,19 @@ class ControlLoop:
                     self.manual_preview_key=preview_key
                     status=None
                     tracing=self.metrics.trace_path is not None
-                    if tracing:query_mono=time.monotonic()
+                    if tracing:
+                        query_mono=time.monotonic()
+                        reference_updated=None
                     # A commissioning pulse has a fixed body velocity. Independent safety still
                     # certifies it against the current scene; no reference path is needed.
                     if (planning_request is not None and self.scene is not None and route_fault is None and
                             getattr(self.controller,'commissioning',None) is None):
-                        self.reference.update(planning_request,self.scene,None,self.asset,now=now,
-                            clock_rate=self.clock['clock_rate'],follow_key=follow_key,motion_source=self._reference_motion,
-                            locked_follow_goal=planning_request.get('allow_follow_goal_adjustment') is False,
-                            route_index=route_index)
+                        with self.metrics.span('reference_update'):
+                            self.reference.update(planning_request,self.scene,None,self.asset,now=now,
+                                clock_rate=self.clock['clock_rate'],follow_key=follow_key,motion_source=self._reference_motion,
+                                locked_follow_goal=planning_request.get('allow_follow_goal_adjustment') is False,
+                                route_index=route_index)
+                        if tracing:reference_updated=time.monotonic()
                         with self.metrics.span('reference_tick'):status=self.reference.tick(now=now,clock_domain=self.clock_domain)
                         self.record('reference',dict(event='status',as_of=now,reason=status['reason'],blocked=self.reference.blocked,
                             waiting=status['waiting'],start_evidence=status['start_evidence'],
@@ -751,6 +755,7 @@ class ControlLoop:
                         r=None if self.scene is None else self.scene.record
                         self.metrics.trace('control_cycle',sequence_id=packet['sequence_id'],now=now,
                             control_started_mono=mono,scene_offered_mono=offered_mono,
+                            packet_binding=packet.get('packet_binding'),reference_updated_mono=reference_updated,
                             controller_started_mono=control_begin,controller_ended_mono=control_compute_end,
                             controller_wall_ms=1000*(control_compute_end-control_begin),
                             controller_thread_cpu_ms=control_cpu_ms,

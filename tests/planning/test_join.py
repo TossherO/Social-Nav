@@ -45,6 +45,18 @@ class ReferenceJoinTests(unittest.TestCase):
         self.assertEqual(blocked['velocity'],[0.,0.])
         self.assertTrue(self.controller.sweep.check.called)
 
+    def test_moving_projection_tightens_gradually_near_stop(self):
+        for remaining,offset,project in ((1.59,.081,True),(1.2,.16,True),(1.2,.22,False),(.79,.081,False)):
+            with self.subTest(remaining=remaining,offset=offset):
+                self.controller.clear()
+                self.req=dict(self.req,goal=[2.06+remaining,2.,0.])
+                reference=self.reference([[2.,2.,0.],self.req['goal']])
+                self.step(reference,[2.,2.,0.],[.4,0.])
+                result=self.step(reference,[2.06,2.+offset,0.],[.4,0.])
+                self.assertEqual(result.get('reference_join')=='recertified_projection',project)
+                if project:
+                    self.assertGreater(result['velocity'][0],.3)
+
     def test_blocked_handoff_does_not_consume_route_section(self):
         self.req=dict(self.req,goal=[2.,4.,np.pi/2])
         reference=self.reference([[2.4,2.,0.],[2.,2.,0.],[2.,2.,np.pi/2],self.req['goal']])

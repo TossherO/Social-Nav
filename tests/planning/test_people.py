@@ -35,7 +35,9 @@ class PredictionTests(unittest.TestCase):
         moving=PeopleModel(tracked_scene([track(2.5,3.,(0.,-2.,0.))]),self.cfg)
         stopped=PeopleModel(tracked_scene([track(2.5,3.)]),self.cfg)
         path=np.array([[0.,2.,2.,0.],[1.,3.,2.,0.]])
-        self.assertEqual(moving.check(path,self.geometry)['reason'],'predicted_people_collision')
+        result=moving.check(path,self.geometry)
+        self.assertEqual(result['reason'],'predicted_people_collision')
+        self.assertTrue(result['critical_envelope']['velocity_known'])
         self.assertTrue(stopped.check(path,self.geometry)['valid'])
 
     def test_unknown_velocity_keeps_an_occupancy_proxy_without_claiming_stationarity(self):
@@ -43,18 +45,17 @@ class PredictionTests(unittest.TestCase):
         centre,radius=model.positions([10.,11.])
         np.testing.assert_allclose(centre[0],centre[1]);np.testing.assert_array_equal(radius[0],radius[1])
         self.assertIsNone(model.tracks[0]['velocity'])
+        path=np.array([[0.,2.,2.,0.],[1.,3.,2.,0.]])
+        self.assertFalse(model.check(path,self.geometry)['critical_envelope']['velocity_known'])
         self.assertEqual(model.summary()['unknown_velocities'],1)
         self.assertEqual(model.summary()['unknown_velocity_policy'],'current_occupancy_hold_not_measured_motion')
 
-    def test_passage_uses_observation_age_and_checks_both_crossing_orders(self):
+    def test_passage_uses_observation_age(self):
         model = PeopleModel(tracked_scene([track(3.,2.,(0.,1.,0.))]), self.cfg)
         poses = np.array([[3., 2., 0.], [3., 2., 0.]])
         gaps = model.clearance(poses, [0., 1.], self.geometry, start_time=10.4)
         self.assertLess(gaps[0],0.)
         self.assertGreater(gaps[1],0.)
-        delayed = model.clearance([poses,poses], [0.,1.], self.geometry, start_time=10.4, time_gap=.3)
-        self.assertLess(delayed[0,1],gaps[1])
-        np.testing.assert_allclose(delayed[0],delayed[1])
 
     def test_detour_compares_predicted_passage_to_the_same_route_station(self):
         model = PeopleModel(tracked_scene([track(3.,2.,(0.,1.,0.))]), self.cfg)
@@ -74,16 +75,14 @@ class PredictionTests(unittest.TestCase):
         scene=tracked_scene([track()]);scene.record['people']['data']['covariance_order']=[]
         self.assertEqual(PeopleModel(scene,self.cfg).reason,'unknown_person_covariance_order')
 
-    def test_people_comfort_only_changes_preferred_separation(self):
+    def test_comfort_does_not_change_collision_check(self):
         scene=tracked_scene([track(3.,2.,None)])
-        values=[];checks=[]
+        checks=[]
         poses=[[2.3,2.,0.],[2.3,2.,0.]]
         points=[[0.,*poses[0]],[1.,*poses[1]]]
         for comfort in (0.,.5,1.):
             model=PeopleModel(scene,dict(self.cfg,comfort=comfort))
-            values.append(model.planning_clearance_m)
             checks.append(model.check(points,self.geometry))
-        np.testing.assert_allclose(values,[0.,.15,.30])
         self.assertTrue(checks[0]['valid'])
         self.assertEqual(checks[0],checks[1])
         self.assertEqual(checks[0],checks[2])
@@ -168,18 +167,14 @@ class PredictionTests(unittest.TestCase):
         self.assertGreater(near['future_conflict_duration_s'],0.)
         self.assertFalse(model.check(path,self.geometry)['valid'])
 
-    def test_simulation_preserves_unknown_background_and_checks_current_contact(self):
-        from navigation.simulation import PlanarWorld
+    def test_tracked_circle_does_not_overwrite_background(self):
         from perception.environment.navigation import navigation_geometry
-        world=PlanarWorld('crossing')
-        for t,row,background in ((0.,50,-1),(5.,20,0)):
-            scene=world.scene(t,[2.,2.,0.],self.geometry).verify()
-            self.assertEqual(scene.geometry.layers['occupancy'][row,50],background)
-            self.assertEqual(navigation_geometry(scene).layers['occupancy'][row,50],100)
-            if t>0:
-                grid,_,report=PeopleModel(scene,self.cfg).navigation_grid(scene)
-                self.assertEqual(report['delegated_tracks'],1)
-                self.assertEqual(grid.layers['occupancy'][row,50],0)
+        for background in (-1, 0):
+            scene = object_scene([track(3., 2.)], background=background)
+            self.assertEqual(navigation_geometry(scene).layers['occupancy'][20, 30], 100)
+            grid, _, report = PeopleModel(scene, self.cfg).navigation_grid(scene)
+            self.assertEqual(report['delegated_tracks'], 1)
+            self.assertEqual(grid.layers['occupancy'][20, 30], background)
 
     def test_stopping_check_delegates_tracked_circle_and_checks_current_contact(self):
         scene=object_scene([track(3.,2.,(0.,1.,0.))])
@@ -221,6 +216,12 @@ class PredictionTests(unittest.TestCase):
         snapshot=grid(cells);conditional=np.zeros_like(cells,bool);conditional[45,30]=True
         snapshot.layers['conditional_obstacle']=conditional
         costs,distance=build_costmap(snapshot,.2,self.config,return_clearance=True)
+        # A clipped true border, open space with a distant wall and a
+        # conditional obstacle just beyond the requested rectangle.
+        for window in (np.s_[0:20, 0:20], np.s_[23:30, 24:36], np.s_[38:46, 32:50]):
+            local, gaps = build_costmap(snapshot, .2, self.config, return_clearance=True, window=window)
+            np.testing.assert_array_equal(local, costs[window])
+            np.testing.assert_array_equal(gaps, distance[window])
         field=distance_transform_edt(np.pad(cells==0,1))[1:-1,1:-1]*.1
         np.testing.assert_allclose(distance,field,rtol=1e-7)
         free=(cells==0)&(field-np.sqrt(2)*.1-.2-self.config['safety_margin_m']>1e-8)

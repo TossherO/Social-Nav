@@ -4,11 +4,12 @@ import json
 import math
 import numpy as np
 import yaml
+from numba import njit
 from perception.environment.context import fingerprint
 from perception.environment.storage import content_hash
-from navigation.kinematics import DIRECTIONAL_RATE_AXES, minimum_turning_radius, stopping_travel, validate_directional_rates
+from navigation.kinematics import (DIRECTIONAL_RATE_AXES, edge_twist, minimum_turning_radius,
+                                   sample_edge, stopping_travel, validate_directional_rates)
 from .backend import ROOT
-from .footprint import wrap
 
 
 DEFAULT_MOTION_CONFIG = ROOT / 'configs' / 'wheelchair_vehicle.yaml'
@@ -503,49 +504,72 @@ def motion_uncertainty_margin(state,geometry,horizon_s):
         horizon_s*(evidence['linear_bound_mps']+geometry.radius*evidence['angular_bound_rps']))
 
 
-def twists(poses,dt):
-    """SE(2) logarithm: body-frame vx, vy, omega on each constant-twist interval."""
-    poses=np.asarray(poses)
-    return _edge_twists(poses[:-1],poses[1:],dt)
+@njit(cache=True, nogil=True)
+def _twists(poses, dt):
+    rates = np.empty((len(dt), 3))
+    for i in range(len(dt)):
+        rates[i] = edge_twist(poses[i], poses[i + 1], dt[i])
+    return rates
 
 
-def _edge_twists(a,b,dt):
-    d=b[:,:2]-a[:,:2];angle=wrap(b[:,2]-a[:,2])
-    c,s=np.cos(a[:,2]),np.sin(a[:,2]);x=c*d[:,0]+s*d[:,1];y=-s*d[:,0]+c*d[:,1]
-    A=np.sinc(angle/np.pi);B=angle/2*np.sinc(angle/(2*np.pi))**2
-    denom=A*A+B*B
-    return np.c_[(A*x+B*y)/denom/dt,(-B*x+A*y)/denom/dt,angle/dt]
+def twists(poses, dt):
+    """SE(2) logarithm for each constant-twist interval."""
+    poses = np.array(poses, float, order='C')
+    if poses.ndim != 2 or poses.shape[1] != 3 or not len(poses):
+        raise ValueError('Expected a planar path')
+    return _twists(poses, np.broadcast_to(np.asarray(dt, float), (len(poses) - 1,)).copy())
 
 
-def interpolate_se2(poses,resolution,limit):
+def interpolate_se2(poses, resolution, limit):
     """Fine exponential interpolation and a bound on each chord's translation error."""
-    poses=np.asarray(poses)
-    if len(poses)==1:return poses.copy(),0.
-    dense,_,errors=interpolate_courses(poses[None],resolution,limit)
-    return dense,float(errors[0])
+    dense, _, errors = interpolate_courses(np.asarray(poses)[None], resolution, limit)
+    return dense, float(errors[0])
 
 
-def interpolate_courses(courses,resolution,limit):
-    """Pack independently interpolated courses. Offsets delimit each one, including its first pose."""
-    n,steps,_=courses.shape
-    if steps==1:
-        return courses[:,0].copy(),np.arange(n+1),np.zeros(n)
-    starts=courses[:,:-1].reshape(-1,3)
-    rates=_edge_twists(starts,courses[:,1:].reshape(-1,3),1.)
-    turn=rates[:,2];length=np.linalg.norm(rates[:,:2],axis=1)
-    counts=np.maximum(1,np.ceil(np.maximum(length/(resolution/2),abs(turn)/.05)).astype(int))
-    sizes=counts.reshape(n,steps-1).sum(axis=1)+1
-    if np.any(sizes>limit):raise ValueError('trajectory_sampling_budget_exceeded')
-    offsets=np.r_[0,np.cumsum(sizes)]
-    total=offsets[-1]-n
-    index=np.repeat(np.arange(len(counts)),counts)
-    u=(np.arange(total)-np.repeat(np.cumsum(counts)-counts,counts)+1)/counts[index]
-    theta=turn[index]*u;rate=rates[index];a=starts[index]
-    A=u*np.sinc(theta/np.pi);B=u*theta/2*np.sinc(theta/(2*np.pi))**2
-    x=A*rate[:,0]-B*rate[:,1];y=B*rate[:,0]+A*rate[:,1]
-    c,s=np.cos(a[:,2]),np.sin(a[:,2]);out=np.empty((offsets[-1],3))
-    out[offsets[:-1]]=courses[:,0]
-    rows=slice(1,None) if n==1 else np.arange(total)+1+index//(steps-1)
-    out[rows,0]=a[:,0]+c*x-s*y;out[rows,1]=a[:,1]+s*x+c*y;out[rows,2]=a[:,2]+theta
-    errors=(length/counts*abs(turn/counts)/8).reshape(n,steps-1).max(axis=1)
-    return out,offsets,errors
+def interpolate_courses(courses, resolution, limit):
+    """Pack independently interpolated courses, including each starting pose."""
+    courses = np.array(courses, float, order='C')
+    if courses.ndim != 3 or courses.shape[2] != 3 or not courses.shape[1] or not resolution > 0.:
+        raise ValueError('Invalid interpolation input')
+    return _pack_courses(courses, float(resolution), int(limit))
+
+
+@njit(cache=True, nogil=True)
+def _pack_courses(courses, resolution, limit):
+    n, steps, _ = courses.shape
+    counts = np.empty((n, steps - 1), np.int64)
+    rates = np.empty((n, steps - 1, 3))
+    errors = np.zeros(n)
+    offsets = np.zeros(n + 1, np.int64)
+    for j in range(n):
+        size = 1
+        for i in range(steps - 1):
+            vx, vy, turn = edge_twist(courses[j, i], courses[j, i + 1], 1.)
+            length = np.sqrt(vx * vx + vy * vy)
+            samples = max(length / (resolution / 2), abs(turn) / .05)
+            if not np.isfinite(samples) or samples > limit:
+                raise ValueError('trajectory_sampling_budget_exceeded')
+            count = max(1, int(np.ceil(samples)))
+            rates[j, i] = (vx, vy, turn)
+            counts[j, i] = count
+            size += count
+            errors[j] = max(errors[j], length / count * abs(turn / count) / 8)
+        if size > limit:
+            raise ValueError('trajectory_sampling_budget_exceeded')
+        offsets[j + 1] = offsets[j] + size
+    out = np.empty((offsets[-1], 3))
+    for j in range(n):
+        row = offsets[j]
+        out[row] = courses[j, 0]
+        for i in range(steps - 1):
+            count = counts[j, i]
+            for k in range(1, count + 1):
+                row += 1
+                out[row] = sample_edge(courses[j, i], rates[j, i], k / count)
+    return out, offsets, errors
+
+
+def warm_interpolation():
+    poses = np.zeros((2, 3))
+    twists(poses, .1)
+    interpolate_se2(poses, .1, 2)

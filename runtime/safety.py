@@ -281,6 +281,8 @@ def _run(control,pose_fd,output_fd,buffer_fd,owner,slots,slot_bytes,scene_overru
                     except (BrokenPipeError,ConnectionResetError,ConnectionRefusedError) as error:
                         raise RuntimeError('Chassis authorization channel disconnected') from error
                     else:
+                        if trace_timing and packet['allowed'] and result is not None:
+                            result['authorization_sent_mono'] = time.monotonic()
                         if window is not None and packet['allowed']:
                             engine.commissioning_last_wire=packet
             if result is not None:

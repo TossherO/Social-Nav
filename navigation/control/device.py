@@ -140,13 +140,13 @@ class DeviceDwaBatch:
                 self.snapshot.metadata['snapshot_id'] != scene.geometry.metadata['snapshot_id']):
             raise ValueError('Device DWA needs the same sealed observation as its host safety capsule')
         layers = self.snapshot.consume()
-        occupancy = layers.get('navigation_occupancy', layers['occupancy'])
+        occupancy = layers['navigation_occupancy'] if 'navigation_occupancy' in layers else layers['occupancy']
         clearance = None if 'navigation_occupancy' in layers else layers.get('clearance')
         if dynamic.get('fallback_circles'):
             # Exceptional stale/missing tracking packet: preserve the exact CPU
             # contact view. Normal delegated objects require no grid upload.
             values=np.array(grid.layers['occupancy'],copy=True)
-            occupancy=torch.from_numpy(values).to(layers['occupancy'].device)
+            occupancy=torch.from_numpy(values).to(occupancy.device)
             clearance=None
             if self.metrics is not None:self.metrics.transfer('h2d',values.nbytes,'dwa_person_fallback_grid')
         self.navigation_occupancy = occupancy

@@ -121,6 +121,23 @@ class DwaForwardTargetTests(unittest.TestCase):
                         self.assertGreater(sign * w, rate)
                         self.assertLessEqual(sign * w, max(.2, rate + .04) + 1e-9)
 
+    def test_turning_window_leaves_room_to_unwind_and_steer_either_way(self):
+        self.fixture.req['goal_behavior'] = 'pass_through'
+        for sign in (-1., 1.):
+            with self.subTest(sign=sign):
+                self.controller.clear()
+                path = [np.array([2., 2., 0.]), np.array([2.03, 2., 0.])]
+                for _ in range(10):
+                    path.append(advance(path[-1], [1., sign * .87], .06))
+                path.append(advance(path[-1], [1., 0.], 1.5))
+                self.use_path(np.asarray(path).tolist())
+                result = self.command([.3, sign * .36], forward_motion_evidence=True)
+                choices = np.asarray(result['sampling']['choices'])
+                moving = choices[choices[:, 0] > 0.]
+                self.assertEqual(set(np.sign(moving[:, 1])), {-1., 0., 1.})
+                self.assertTrue(np.any((moving[:, 0] < .3) & (moving[:, 1] == 0.)))
+                self.assertTrue(np.any((moving[:, 0] > .3) & (sign * moving[:, 1] > 0.)))
+
     def test_bend_preview_prefers_rolling_brake_over_full_stop(self):
         motion = dict(self.controller.motion, allow_in_place_rotation=True,
                       max_forward_mps=.80, max_reverse_mps=.30, max_reverse_acceleration_mps2=.15,
@@ -190,7 +207,10 @@ class DwaForwardTargetTests(unittest.TestCase):
             result = self.command([.06, 0.], forward_motion_evidence=True)
         self.assertIn([.21, 0.], result['sampling']['choices'])
         self.assertEqual(result['velocity'], [.12, 0.])
-        self.assertEqual(result['rejections'], {'sweep_occupied': 1})
+        # The velocity grid now includes intermediate speeds above .12.
+        self.assertEqual(set(result['rejections']), {'sweep_occupied'})
+        self.assertEqual(result['rejections']['sweep_occupied'], result['certification_attempts'] - 1)
+        self.assertGreaterEqual(result['rejections']['sweep_occupied'], 1)
 
     def test_stationary_micro_negative_start_preserves_minimum_curve_target(self):
         angles = np.linspace(0., 1.2, 12)

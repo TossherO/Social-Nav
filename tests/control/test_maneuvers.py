@@ -202,11 +202,14 @@ class RotationTests(unittest.TestCase):
         self.assertEqual(check['status'],'unknown',check)
 
     def test_delayed_feedback_simulation_reaches_yaw_then_stops(self):
-        from navigation.simulation import run_case
-        result=run_case('rotation',self.cfg,self.motion,self.geometry,max_s=15.,plant_delay_s=.2,plant_acceleration_scale=.75)
-        self.assertTrue(result['completed'],result['safety_counts'])
-        self.assertFalse(result['collision'])
-        np.testing.assert_allclose(result['final_pose'][:2],[2.,2.],atol=1e-10)
+        from simulation.engine import run, settings
+        from simulation.scenarios import Scenario
+
+        planning, _, _ = settings()
+        case = Scenario('rotation', 'rotation', (), goal=(2., 4., np.pi/2), acceleration_scale=.75)
+        result = run(case, planning, self.motion, self.geometry, 15., execution_checks=False)
+        self.assertEqual(result['outcome'], 'arrived', result['safety_reasons'])
+        np.testing.assert_allclose(result['final_pose'][:2], [2., 4.], atol=1e-10)
 
     def test_gpu_rotation_matches_cpu_decision_and_trajectory(self):
         import torch

@@ -181,6 +181,13 @@ def prepare_footprint_evidence(scene, asset):
     sx, sy = getattr(asset, 'navigation_window', (0,0))[:2]
     region = np.s_[y0-sy:y1-sy, x0-sx:x1-sx]
     model, live = asset.flat_prior, raw.layers[MAP_EVIDENCE_LAYER]
+    # Both the scene and the static asset have just been checked. The flat prior
+    # is immutable and scoped to this navigation window.
+    products = scene._navigation_products
+    key = binding, scene.record['input_fingerprint'], window, sx, sy
+    cached = products.get('footprint')
+    if cached is not None and cached[0] == key and cached[1] is model:
+        return cached[2]
     measured, manual = model.measured[region], model.manual[region]
     floor = model.floor[region]
     if not proof['replay_fixed_map']:
@@ -201,7 +208,9 @@ def prepare_footprint_evidence(scene, asset):
     linear, offset = _floor_projection(transform, altitude)
     offset -= model.origin + np.array([x0-sx, y0-sy])*model.resolution
     config = _verification_settings()
-    return FootprintEvidence((raw.layers['navigation_occupancy'], np.asarray(meta['origin_xy']),
+    evidence = FootprintEvidence((raw.layers['navigation_occupancy'], np.asarray(meta['origin_xy']),
         float(meta['resolution']), linear, offset, collision_up_xy(meta, transform),
         transform[:2,2]/transform[2,2], altitude,
         config['min_obstacle_height_m'], config['max_height_m'], model.resolution, state, floor))
+    products['footprint'] = key, model, evidence
+    return evidence

@@ -30,10 +30,13 @@ dwa:
   clearance_weight: 0.03
   # 速度变化代价权重。
   change_weight: 0.1
-  # 行人冲突观察窗口及通过时间余量。
-  people_transit_s: 1.5
-  people_interaction_s: 3.0
-  people_time_gap_s: 0.3
+  # 两种模式的运动推演与行人风险评分上限，单位为秒。独立制动检查另按安全配置执行。
+  motion_horizon_s: 2.0
+  people_risk_horizon_s: 1.5
+  # 两种模式共用的净距尺度、时间衰减和风险权重。
+  transit_scale_m: 0.12
+  transit_decay_s: 2.0
+  transit_risk_weight: 5.0
   # 参考路径允许的最大年龄，单位为秒。
   reference_max_age_s: 5.0
 
