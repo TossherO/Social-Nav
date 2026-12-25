@@ -144,6 +144,12 @@ class RuntimeCommandTests(unittest.TestCase):
 
 
 class MappedCommissioningTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Match runtime.safety startup before any command deadline starts.
+        from perception.environment.flat_map import warm_projection
+        warm_projection()
+
     def setUp(self):
         self.fixture = fixture = shadow_inputs()
         fixture.geometry.assumed = False

@@ -44,27 +44,23 @@ class TightArcTests(unittest.TestCase):
         self.assertEqual(result['status'],'candidate',result)
         return result
 
-    def test_tight_arc_candidates_and_speed_recovery(self):
-        for velocity,recovering in zip(self.velocities,(False,True)):
+    def test_tight_arc_keeps_independent_speed_windows(self):
+        for velocity in self.velocities:
             with self.subTest(velocity=velocity):
                 controller=DwaController(self.cfg,self.motion,self.geometry);controller.diagnostics=True
                 result=self.command(controller,velocity)
                 sampling=result['sampling']
-                self.assertEqual(sampling['empty_window'],recovering)
-                self.assertLess(sampling['speed_limits']['pursuit'],self.motion['max_angular_rps']*1.05)
+                self.assertFalse(sampling['empty_window'])
+                self.assertEqual(sampling['speed'],self.motion['max_forward_mps'])
                 choices=np.asarray(sampling['choices'])
                 moving=choices[(choices[:,0]>0.)&(choices[:,1]>0.)]
                 self.assertGreater(len(moving),0)
-                self.assertTrue(np.all(moving[:,0]<1.05*moving[:,1]))
                 self.assertLessEqual(abs(choices[:,1]).max(),self.motion['max_angular_rps']+1e-9)
-                if recovering:
-                    np.testing.assert_allclose(moving,[[sampling['speed'],velocity[1]]],atol=1e-12)
-                else:
-                    forward_accel,forward_brake,_,_,angular_accel,angular_brake=motion_rates(self.motion)
-                    np.testing.assert_allclose(sampling['low'],[max(0.,velocity[0]-forward_brake*.1),
-                        max(0.,velocity[1]-angular_brake*.1)])
-                    np.testing.assert_allclose(sampling['high'],[velocity[0]+forward_accel*.1,
-                        velocity[1]+angular_accel*.1])
+                forward_accel,forward_brake,_,_,angular_accel,angular_brake=motion_rates(self.motion)
+                np.testing.assert_allclose(sampling['low'],[max(0.,velocity[0]-forward_brake*.1),
+                    max(0.,velocity[1]-angular_brake*.1)])
+                np.testing.assert_allclose(sampling['high'],[velocity[0]+forward_accel*.1,
+                    velocity[1]+angular_accel*.1])
                 points=np.asarray(controller.result['trajectory']['points'])
                 times=np.diff(points[:,0]);rates=twists(points[:,1:],times)[:,2]
                 change=np.diff(np.r_[velocity[1],rates])

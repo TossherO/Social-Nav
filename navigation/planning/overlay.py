@@ -248,7 +248,7 @@ def reference_overlay(prior, local, raw, local_from_map, scene, *, people_contac
         persistent=False,hard_static_occupied_preserved=True,
         free_source='raw_local_free_and_verified_navigation_free')
     association=np.asarray(scene.record['prior']['map_from_local'])
-    if not planar_projection_allowed(association, asset, scene.geometry.metadata.get('world_from_lidar')):
+    if not planar_projection_allowed(association):
         return prior,dict(report,status='unavailable',reason='map_local_tilt_exceeds_planar_limit')
     native=native_reference_overlay_cells(prior,local,scene.geometry,transform,
                                           people_contact=people_contact)

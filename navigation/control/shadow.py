@@ -55,7 +55,7 @@ def observed_feedback(rows,scene,geometry,motion,*,now,continuation_evidence=Fal
     if estimate['status']!='valid':return dict(out,reason=estimate.get('reason','motion_unavailable'))
     if abs(estimate['velocity'][1])>motion['max_initial_lateral_mps']:
         return dict(out,reason='lateral_motion_outside_model')
-    pose=geometry.measured_pose(latest)
+    pose=geometry.base.measured_pose(latest)
     result=dict(out,status='valid',reason=None,stamp_s=stamp,pose=pose.tolist(),
         velocity=[estimate['velocity'][0],estimate['velocity'][2]],source_binding=estimate['input_fingerprint'])
     if 'lateral_excess_m' in estimate:

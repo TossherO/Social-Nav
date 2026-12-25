@@ -5,7 +5,7 @@ families. Free final heading is sampled; mixed forward/reverse words are not
 enumerated. Collision and motion limits are checked by each consumer.
 """
 import numpy as np
-from navigation.kinematics import minimum_turning_radius,turning_residual
+from navigation.kinematics import minimum_turning_radius,motion_rates,turning_residual
 from .motion import twists
 from .footprint import wrap,compact_poses
 from .rollout import project_action,reference_actions
@@ -35,7 +35,7 @@ def _sample_connection(start,goal,heading,segments,step,offset):
     return poses
 
 
-def terminal_arc(start, goal, position_tol, yaw_tol):
+def terminal_arc(start, goal, position_tol, yaw_tol, policy):
     """Project the goal onto a single signed chord, reserving tracking tolerance."""
     start=np.asarray(start,float)
     delta=np.asarray(goal[:2])-start[:2]
@@ -50,11 +50,69 @@ def terminal_arc(start, goal, position_tol, yaw_tol):
     chord=delta@axis
     if abs(chord)<1e-6 or np.linalg.norm(delta-chord*axis)>.9*position_tol:return None
     travel=chord/np.sinc(turn/(2*np.pi))
+    # This shortcut assumes continuous travel. Reject it if even the slowest
+    # effective translation would need more yaw rate than the drive can send.
+    floors=policy.get('minimum_command_speeds', {})
+    floor=floors.get('forward_mps' if travel>0 else 'reverse_mps',0.)
+    if floor and abs(turn)*floor>abs(travel)*policy['max_angular_rps']:
+        return None
     fraction=np.linspace(0.,1.,1+max(1,int(np.ceil(max(abs(travel)/.1,abs(turn)/.1)))))
     angle=fraction*turn
     length=travel*fraction*np.sinc(angle/(2*np.pi))
     yaw=start[2]+angle/2
     return start+np.c_[length*np.cos(yaw),length*np.sin(yaw),angle]
+
+
+def docking_time(path, policy):
+    """Compare stop-to-stop maneuvers, independent of path sampling density."""
+    poses, action, _ = reference_actions(path)
+    if not len(action):
+        return 0.
+    rates = motion_rates(policy)
+    def duration(distance, speed, accel, brake):
+        ramp = .5 * (1. / accel + 1. / brake)
+        if distance <= ramp * speed**2:
+            return 2. * np.sqrt(distance * ramp)
+        return distance / speed + ramp * speed
+
+    angle = abs(wrap(np.diff(poses[:, 2])))
+    travel = np.linalg.norm(np.diff(poses[:, :2], axis=0), axis=1) / np.sinc(angle / (2 * np.pi))
+    # A continuous pivot may span several controller sections. Only a real
+    # change of action requires braking and restarting.
+    cuts = np.r_[0, np.flatnonzero(np.diff(action)) + 1, len(action)]
+    total = 0.
+    for lo, hi in zip(cuts, cuts[1:]):
+        reverse = action[lo] == -1
+        speed = policy['max_reverse_mps' if reverse else 'max_forward_mps']
+        linear = duration(travel[lo:hi].sum(), speed, *(rates[2:4] if reverse else rates[:2]))
+        angular = duration(angle[lo:hi].sum(), policy['max_angular_rps'], *rates[4:])
+        # Coupled translation and steering share time, but tight arcs rarely
+        # sustain both axis limits. This is a ranking estimate, not a limit.
+        total += np.hypot(linear, angular)
+    return total
+
+
+def docking_paths(start, goal, policy):
+    """Reach the exact XY along a tangent arc or a straight, then face the goal."""
+    start, goal = np.asarray(start, float), np.asarray(goal, float)
+    delta = goal[:2] - start[:2]
+    distance = np.linalg.norm(delta)
+    if distance < 1e-6:
+        return
+    bearing = np.arctan2(delta[1], delta[0])
+    for gear in ((1, -1) if policy['allow_reverse'] else (1,)):
+        heading = bearing if gear == 1 else bearing + np.pi
+        turn = wrap(heading - start[2])
+        if abs(turn) < np.pi / 4:
+            # A circular arc turns twice the angle to the chord.
+            angle = 2. * turn
+            travel = distance / np.sinc(angle / (2 * np.pi))
+            offset = np.pi if gear < 0 else 0.
+            path = _sample_connection(start + [0., 0., offset], goal, start[2] + offset + angle,
+                                      [(angle / travel, travel)], .1, offset)
+            yield compact_poses(np.vstack((path, goal)))
+        if abs(turn) > 1e-6:
+            yield compact_poses([start, [*start[:2], heading], [*goal[:2], heading], goal])
 
 
 def connections(start,goal,radius,step=.15,*,reverse=False):

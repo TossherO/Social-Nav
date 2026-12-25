@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import numpy as np
-from .footprint import VehicleGeometry
+from .footprint import VehicleGeometry, base_path
 from .inputs import load_config, load_input, navigation_grid
 from .planner import se2, transform_poses
 from .replay import resolve
@@ -30,6 +30,8 @@ def messages(row, geometry, scan=None):
                   if scene is not None and scene.record['localization']['status'] == 'valid' else None)
     has_global = asset is not None and 'start' in result and result['request']['mode'] in ('static', 'mapped')
     reference = result.get('start', local_pose)
+    if result.get('start') is not None:
+        reference = base_path(result, 'start')
     base_from_reference = np.linalg.inv(se2(reference)) if reference is not None else np.eye(3)
     base_from_local = np.linalg.inv(se2(local_pose)) if local_pose is not None else None
     stamp = rospy.Time.from_sec(scene.record['as_of'] if scene else 0.)
@@ -49,8 +51,8 @@ def messages(row, geometry, scan=None):
         return message
 
     path = RosPath(); path.header.frame_id = FRAME; path.header.stamp = stamp
-    poses = result.get('path', [])
-    if poses:
+    poses = base_path(result)
+    if len(poses):
         for x, y, yaw in transform_poses(poses, base_from_reference):
             pose = PoseStamped(); pose.header = path.header
             pose.pose.position.x, pose.pose.position.y = x, y
@@ -72,6 +74,7 @@ def messages(row, geometry, scan=None):
         markers.markers.append(route)
     prefix=result.get('current_local_path',{}).get('poses',[])
     if prefix and base_from_local is not None:
+        prefix = base_path(result, poses=prefix)
         local=Marker();local.header=path.header;local.ns='verified_local_reference';local.id=4
         local.type=Marker.LINE_STRIP;local.pose.orientation.w=1.;local.scale.x=.07;local.color.g=.8;local.color.a=1.
         local.points=[Point(x=float(x),y=float(y),z=.15) for x,y,yaw in transform_poses(prefix,base_from_local)]

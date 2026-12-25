@@ -193,6 +193,7 @@ class RuntimeShadowNavigation:
         vehicle = self.value.get('vehicle_context')
         if vehicle is not None:
             self.geometry = VehicleGeometry(vehicle['footprint'],vehicle['base_from_lidar'],
+                motion_center_xy_m=vehicle.get('motion_center_xy_m',(0.,0.)),
                 source=vehicle['source'],assumed=vehicle['assumed'])
             self.motion = copy.deepcopy(vehicle['motion'])
         else:

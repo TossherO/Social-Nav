@@ -88,6 +88,20 @@ class FlatEnvironmentTest(unittest.TestCase):
             np.testing.assert_array_equal(
                 adjust_heights(step, xy, labels.copy(), self.config, [], np.zeros(2)), step)
 
+    def test_tilted_scan_recovers_distant_floor_without_flattening_a_drop(self):
+        from perception.environment.ground_adjustment import adjust_heights
+        x, y = np.meshgrid(np.arange(0., 7., .2), np.arange(-2., 2., .2))
+        xy = np.c_[x.ravel(), y.ravel()]
+        height = -.09 * xy[:, 0]
+        pit = (xy[:, 0] > 4.) & (xy[:, 0] < 4.6) & (abs(xy[:, 1]) < .4)
+        height[pit] -= .23
+        height[2] += .18
+        adjusted = adjust_heights(height, xy, np.ones(len(xy), int), self.config, [], np.zeros(2))
+        self.assertLess(height[-1], -.55)
+        self.assertAlmostEqual(adjusted[-1], 0.)
+        self.assertTrue((adjusted[pit] < -.20).all())
+        self.assertGreater(adjusted[2], self.config['min_obstacle_height_m'])
+
     def test_lower_surface_fit_preserves_vehicle_returns_and_real_drop(self):
         from perception.environment.ground_adjustment import adjust_heights
         x, y = np.meshgrid(np.arange(0., 8., .25), np.arange(-2., 2., .25))
@@ -201,6 +215,54 @@ class FlatEnvironmentTest(unittest.TestCase):
         engine.reset()
         check(update(engine, 2.0), 100, 0, 'occupied')
         self.assertEqual(asset.snapshot.layers['occupancy'][20, 26], 100)
+
+    def test_parking_accepts_either_order_but_never_clears_under_a_table(self):
+        def parked(layers):
+            layers['occupancy'][20, 26] = 100
+            for key, z in [('obstacle_min_z', .68), ('obstacle_max_z', .72)]:
+                layers[key] = np.full(layers['occupancy'].shape, z, np.float32)
+
+        asset = flat_asset(edit=parked)
+        mask = np.zeros(asset.flat_prior.occupancy.shape, bool)
+        mask[20, 26] = True
+        asset.parking_mask, asset.parking_binding = mask, 'approved-parking'
+        engine = FlatMapEnvironment(asset, self.config)
+        ground = [[.64, .05, -1.], [.66, .05, -1.]]
+        update(engine, 2., ground)
+        for stamp, height in [(2.2, .62), (3., .65), (3.5, .76)]:
+            grid = self.scan_heights(engine, stamp, crossings=(height,))
+            self.assertEqual(cell(grid,.65), -1)
+        cleared = self.scan_heights(engine, 4., crossings=(.71,))
+        self.assertEqual(cell(cleared,.65), 0)
+        self.assertEqual(cell(cleared,.65,field='navigation_source_stamp'), 2.)
+        self.scan_heights(engine, 4.1, hits=(.7,))
+        self.assertEqual(cell(self.scan_heights(engine, 5., crossings=(.7,)),.65), -1)
+        self.assertEqual(cell(update(engine, 6., ground),.65), 0)
+        self.assertEqual(cell(update(engine, 6.1, ground),.55), 100)
+
+    def test_long_clearance_requires_fresh_ground_and_separate_height_groups(self):
+        engine = self.locked_heights()
+        self.scan_heights(engine, 4.2, crossings=(.6,))
+        self.scan_heights(engine, 6.5, crossings=(1.2,))
+        self.assertEqual(cell(update(engine, 6.6),.65,field='navigation_source'), PENDING)
+        ground = [[.64,.05,-1.], [.66,.05,-1.]]
+        self.assertEqual(cell(update(engine, 7., ground),.65), 0)
+        engine = self.locked_heights()
+        update(engine, 4.3, ground)
+        self.scan_heights(engine, 4.5, crossings=(.6,))
+        self.scan_heights(engine, 4.6, hits=(1.2,))
+        self.scan_heights(engine, 5., crossings=(1.2,))
+        self.assertEqual(cell(update(engine, 7., ground),.65,field='navigation_source'), PENDING)
+        self.assertEqual(cell(self.scan_heights(engine, 7.2, crossings=(.6,)),.65), 0)
+
+    def test_continuous_long_obstacle_uses_three_ranges_across_expiry(self):
+        engine = FlatMapEnvironment(flat_asset(), self.config)
+        for stamp in np.linspace(2., 4., 11):
+            self.scan_heights(engine,stamp,hits=np.linspace(.24, 1.44, 25))
+        self.scan_heights(engine,4.2,crossings=(.35,1.32))
+        grid = update(engine,6.5,[[.64,.05,-1.], [.66,.05,-1.]])
+        self.assertEqual(cell(grid,.65,field='navigation_source'), PENDING)
+        self.assertEqual(cell(self.scan_heights(engine,7.,crossings=(.88,)),.65), 0)
 
     def test_native_evidence_uses_full_asset_indices_and_survives_scene_recording(self):
         static = flat_asset(width=44).snapshot
@@ -540,30 +602,13 @@ class FlatEnvironmentTest(unittest.TestCase):
         self.assertEqual(cell(reacquired,.65), 0)
         self.assertFalse(reacquired.layers['map_evidence'].any())
 
-    def test_extended_planar_tilt_requires_sensor_on_registered_ramp(self):
+    def test_planar_projection_tilt_limit(self):
         from perception.environment.navigation import planar_projection_allowed
-        from perception.mapping_localization.surveyed_slope import _gravity_region
-        asset = flat_asset()
-        asset.ramp_polygons = (np.array([[1.,1.],[3.,1.],[3.,5.],[1.,5.]]),)
         transform = np.eye(4)
-        transform[:2,3] = [2.,2.]
-        sensor = np.eye(4)
-        for angle, expected in ((8.,True),(9.2,True),(11.,False)):
-            c,s = np.cos(np.deg2rad(angle)),np.sin(np.deg2rad(angle))
+        for angle, expected in ((9.2, True), (15., True), (15.01, False), (-16., False)):
+            c, s = np.cos(np.deg2rad(angle)), np.sin(np.deg2rad(angle))
             transform[1:3,1:3] = [[c,-s],[s,c]]
-            self.assertEqual(planar_projection_allowed(transform,asset,sensor),expected)
-            outside = sensor.copy()
-            outside[0,3] = 3.
-            self.assertEqual(planar_projection_allowed(transform,asset,outside),angle==8.)
-        rotation = np.array([[.8, -.6], [.6, .8]])
-        ramp = asset.ramp_polygons[0] @ rotation
-        asset.surveyed_slopes = (dict(polygon_xy=ramp.tolist(),
-                                      gravity_polygon_xy=_gravity_region(ramp).tolist()),)
-        transform[1:3,1:3] = [[np.cos(.16), -np.sin(.16)], [np.sin(.16), np.cos(.16)]]
-        for x, y, allowed in ((.51, .01, True), (3.49, 5.99, True),
-                              (.49, 3., False), (2., 6.01, False)):
-            transform[:2,3] = np.array([x,y]) @ rotation
-            self.assertEqual(planar_projection_allowed(transform,asset,sensor), allowed)
+            self.assertEqual(planar_projection_allowed(transform), expected)
 
     def test_drop_requires_new_ground_to_clear(self):
         engine = FlatMapEnvironment(flat_asset(ramp=True),self.config)

@@ -14,7 +14,7 @@ from .map_keepout import SEGMENT_FIELDS, map_segments, request_segments, segment
 from perception.environment.footprint_evidence import prepare_footprint_evidence
 from .inputs import (association_status, scene_status, cell_of, validate_grid, request_status,
                      validate_map_keepout_circle, navigation_grid, navigation_binding, outside)
-from .curvature import motion_valid,reference_tails,terminal_arc
+from .curvature import docking_paths,docking_time,motion_valid,reference_tails,terminal_arc
 from .rollout import distinct_reference_indices,project_action,project_progress,reference_actions,shared_suffix,verified_translation_tail
 from .rolling import (MappedGuide, cropped_occupancy, eligible, guide_heading,
                       next_target, required_score_gain, splice_matches, through_corner)
@@ -203,8 +203,8 @@ def follow_goal_alternatives(grid,geometry,start,goal,margin,*,barriers=(),face_
 
 class Planner:
     def __init__(self, config, geometry, backend=None, *, require_actual_start=False,retain_reference_prefix=False):
-        self.config, self.geometry = copy.deepcopy(config), geometry
-        self._base_geometry = geometry
+        self.config, self.geometry = copy.deepcopy(config), geometry.motion_frame
+        self._base_geometry = self.geometry
         self.backend = backend
         self.require_actual_start = require_actual_start
         self.retain_reference_prefix=retain_reference_prefix
@@ -325,6 +325,8 @@ class Planner:
             request=request, request_binding=fingerprint(request), path=[], frame_id=request.get('frame_id'),
             geometry_assumed=self.geometry.assumed, geometry_source=self.geometry.source,
             reference_point='base_link', generated_at_unix_s=time.time(), timing_ms={})
+        if geometry.base is not geometry:
+            result.update(reference_point='motion_center',motion_center_xy_m=geometry.base.motion_center_xy_m.tolist())
         binding = dict(scene=None if scene is None else scene.record['input_fingerprint'],
             static_map=None if asset is None else dict(snapshot_id=asset.manifest['snapshot_id'],
                  layers_sha256=asset.manifest['layers_sha256']))
@@ -408,6 +410,7 @@ class Planner:
             grid = work_grid = navigation_grid(asset)
             start = np.asarray(r['start'], dtype=float)
             if start.shape != (3,) or not np.isfinite(start).all(): raise ValueError('Static start must be [x,y,yaw]')
+            start = self.geometry.from_base(start)
             out['start_source'] = 'explicit_static_diagnostic'
         else:
             if scene is None: raise ValueError('Local/mapped query needs a complete scene')
@@ -450,6 +453,11 @@ class Planner:
                     mode='mapped'
             else:
                 grid = local_grid; start = local_pose
+        # Requests and map annotations refer to base_link. A rolling prefix
+        # and its replacement suffix already use the integration origin.
+        goal = self.geometry.goal_from_base(goal, start[2])
+        if rolling is not None:
+            semantic_goal = self.geometry.goal_from_base(semantic_goal, start[2])
         if not local_approach and r['frame_id'] != (scene.record['frame_id'] if mapped_local else grid.metadata['frame_id']):
             raise ValueError('Goal frame does not match planning frame')
         if mode in ('static', 'mapped') and not mapped_local and r.get('map_snapshot_id') != asset.manifest['snapshot_id']:
@@ -457,7 +465,7 @@ class Planner:
         has_work_extent=work_grid is not None and getattr(asset,'navigation_window',None) is not None
         if has_work_extent:
             reason=mapped_endpoint_reason(work_grid,self.geometry,global_start if local_approach else start,
-                np.asarray(r['goal'],float) if local_approach else goal,self.config['safety_margin_m'])
+                self.geometry.from_base(np.asarray(r['goal'],float)) if local_approach else goal,self.config['safety_margin_m'])
             if reason:
                 display_start=global_start if local_approach else local_pose if mapped_local else start
                 out.update(status='no_path',reason=reason,grid_snapshot_id=work_grid.metadata['snapshot_id'],
@@ -907,26 +915,57 @@ class Planner:
                 if not alternatives or check['status']=='free':break
                 poses=None
             quality=None
-            # Only simplify the final docking maneuver, never a waypoint,
-            # a constrained passage, a splice or an obstacle detour.
-            if (check['status']=='free' and prefix is None and people_detour is None and
+            # Compare only final stop poses, keeping the verified prefix and
+            # any mandatory waypoint or detour intact.
+            policy=self.config['motion_constraints']
+            docking=(check['status']=='free' and people_detour is None and
                     mode=='mapped' and len(goal)==3 and r.get('goal_behavior')=='stop'
                     and (r.get('manual_follow_search') or (rolling is not None and out['rolling_final']
-                         and 'route_waypoints' not in r and 'route_target' not in r))
-                    and np.linalg.norm(np.subtract(goal[:2],start[:2]))<=self.geometry.radius):
+                         and 'route_waypoints' not in r and 'route_target' not in r)))
+            compare_pivots=(docking and len(r['goal'])==3 and policy.get('allow_in_place_rotation') and
+                            'max_acceleration_mps2' in policy and 'max_angular_acceleration_rps2' in policy)
+
+            def score_path(path):
+                detail=self._pose_grid.score_detail(path,**score_inputs)
+                if compare_pivots:
+                    # Use the same time model when comparing a replacement with
+                    # the active suffix, or a later reselect can undo the choice.
+                    seconds=float(docking_time(path,policy))
+                    detail['path_score_m']+=policy['max_forward_mps']*(seconds-detail['motion_time_s'])
+                    detail['motion_time_s']=seconds
+                return detail
+
+            if docking and prefix is None and np.linalg.norm(np.subtract(goal[:2],start[:2]))<=self.geometry.radius:
                 from navigation.control.tracking import load_config as tracking_config,goal_tolerances
                 if self._terminal_settings is None:self._terminal_settings=tracking_config()
                 tolerances=goal_tolerances(r,self._terminal_settings)
-                arc=terminal_arc(start,goal,*tolerances)
+                arc=terminal_arc(start,goal,*tolerances,policy)
+                if (compare_pivots and np.linalg.norm(goal[:2]-start[:2]) <= .9*tolerances[0]
+                        and abs(wrap(goal[2]-start[2])) > tolerances[1]):
+                    # Rotating about the measured center already reaches the
+                    # requested position. Avoid a tiny translation between spins.
+                    arc=np.array([start,[*start[:2],goal[2]]])
                 if arc is not None and motion_valid(arc,self.config['motion_constraints']):
-                    quality=self._pose_grid.score_detail(poses,**score_inputs)
-                    arc_quality=self._pose_grid.score_detail(arc,**score_inputs)
+                    quality=score_path(poses)
+                    arc_quality=score_path(arc)
                     if arc_quality['path_score_m']<quality['path_score_m']-1e-6:
                         audit=swept_check(grid,self.geometry,arc,self.config['safety_margin_m'],
                                           self.config['max_path_samples'],prefix=False)
                         if audit['status']=='free':
                             poses,check,quality=arc,audit,arc_quality
                             out['terminal_arc']=True
+            if (compare_pivots and not out.get('terminal_arc') and
+                    (abs(wrap(goal[2]-start[2]))>np.pi/2 or len(reference_actions(poses)[2])>2)):
+                quality=quality or score_path(poses)
+                for path in docking_paths(start,goal,policy):
+                    if prefix is not None and not splice_matches(prefix,path):continue
+                    if len(path)>self.config['max_path_samples'] or not motion_valid(path,policy):continue
+                    detail=score_path(path)
+                    if detail['path_score_m']>=quality['path_score_m']-1e-6:continue
+                    audit=swept_check(grid,self.geometry,path,self.config['safety_margin_m'],
+                                      self.config['max_path_samples'],prefix=False)
+                    if audit['status']=='free':
+                        poses,check,quality=path,audit,detail
             out['search_backend']='bounded_curvature_hybrid_astar'
         out['search_attempts']=attempts
         out['footprint_check'] = check
@@ -935,11 +974,11 @@ class Planner:
             out.update(status='unavailable' if uncertain else 'no_path',
                        reason='returned_path_'+check['status']); return
         if rolling is not None and out['search_backend']=='bounded_curvature_hybrid_astar':
-            out['path_quality']=quality or self._pose_grid.score_detail(poses,**score_inputs)
+            out['path_quality']=quality or score_path(poses)
             if old_suffix is not None:
                 out['rolling_reselection_score']=dict(source_result=rolling['source_result'],
                     scene_binding=scene.record['input_fingerprint'],
-                    old=self._pose_grid.score_detail(old_suffix,**score_inputs),new=out['path_quality'])
+                    old=score_path(old_suffix),new=out['path_quality'])
         if prefix is not None:
             if not splice_matches(prefix,poses,waypoint=plan_index!=rolling['route_index']):
                 out.update(status='unavailable',reason='rolling_splice_motion_mismatch');return
@@ -1043,8 +1082,9 @@ class Planner:
                     total_length=float(np.linalg.norm(np.diff(local_poses[:,:2],axis=0),axis=1).sum())
                     # A reference heading is a hint, not a requested terminal
                     # orientation. Preserve hard yaw only at the actual goal.
-                    child_goal=(np.r_[target[:2],local_poses[-1,2]].tolist()
-                                if len(r['goal'])==3 and travel>=total_length-1e-8 else target[:2].tolist())
+                    target_base=self.geometry.to_base(target)
+                    child_goal=(self.geometry.to_base(np.r_[target[:2],local_poses[-1,2]]).tolist()
+                                if len(r['goal'])==3 and travel>=total_length-1e-8 else target_base[:2].tolist())
                     child=dict(request_id=r['request_id']+':local-reference',
                         task_id=r['task_id']+':local-reference:'+scene.record['observation_id'],goal_revision=0,
                         mode='local',frame_id=scene.record['frame_id'],target_reference='base_link',goal=child_goal,

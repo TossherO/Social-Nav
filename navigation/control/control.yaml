@@ -33,6 +33,8 @@ dwa:
   # 两种模式的运动推演与行人风险评分上限，单位为秒。独立制动检查另按安全配置执行。
   motion_horizon_s: 2.0
   people_risk_horizon_s: 1.5
+  # 前进直行时，启动转向相对同速直行所需的最小代价降幅。行人避让、入弯和终点调整除外。
+  transit_turn_min_gain: 0.002
   # 两种模式共用的净距尺度、时间衰减和风险权重。
   transit_scale_m: 0.12
   transit_decay_s: 2.0

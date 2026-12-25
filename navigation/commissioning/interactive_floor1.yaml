@@ -5,5 +5,5 @@ catalog: outputs/decision/agent/floor1_outdoors/floor1_catalog.json
 ramp_regions: [a-03]
 ground_adjustment_regions: [platform, a-03, parking]
 parking_regions: [parking, seating]
-no_long_obstacle_regions: [a-03, a-06-1, a-01]
+no_long_obstacle_regions: [a-03, a-06-1, a-01, platform]
 initial_pose_hint: outputs/perception/floor1_outdoors/official/initial_pose_hint.json

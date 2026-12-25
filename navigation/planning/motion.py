@@ -147,8 +147,11 @@ def load_motion_config(path=None, *, profile=None, live=False):
 def planning_motion_constraints(motion):
     constraints = dict(allow_reverse=motion['allow_reverse'],
                        allow_in_place_rotation=motion.get('allow_in_place_rotation', False))
-    for key in ('max_forward_mps', 'max_reverse_mps', 'max_angular_rps'):
-        constraints[key] = motion[key]
+    for key in (*MOTION_LIMIT_FIELDS, *DIRECTIONAL_RATE_AXES):
+        if key in motion:
+            constraints[key] = motion[key]
+    if motion.get('minimum_command_speeds'):
+        constraints['minimum_command_speeds'] = dict(motion['minimum_command_speeds'])
     radius = minimum_turning_radius(motion)
     if radius is not None:
         constraints['min_turning_radius_m'] = radius
@@ -425,6 +428,7 @@ def _lateral_check(rows, boundary, selected, rates, dt, geometry, config, noise)
 
 def estimate_motion(rows,scene,geometry,config,*,continuation_evidence=False,follow_restart_reverse_span_m=0.):
     """Past-only median interval twists; an invalid boundary ends the usable history."""
+    geometry=geometry.motion_frame
     cutoff=scene.record['as_of'];key=identity(scene);selected=[];reason='insufficient_pose_history'
     boundary = len(rows)
     for index in range(len(rows) - 1, -1, -1):

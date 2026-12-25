@@ -24,7 +24,7 @@ MAX_ASSOCIATION_AGE_S = .6
 GROUND_DROP = 8
 PARKING_UNKNOWN, PARKING_FREE = 9, 10
 REMEMBERED_FREE = 11
-PARKING_PROBE_OFFSET_M = .03
+CLEARANCE_RADIUS_M = .10
 # Extra vertical half-extent of the projected collision column, in metres.
 COLLISION_COLUMN_PAD_M = .12
 # Maximum span between the ray observations used to release one obstacle cell.
@@ -83,6 +83,17 @@ def confirmed_local_free(evidence):
     return (evidence == LOCAL_FREE) | (evidence == REMEMBERED_FREE) | (evidence == PARKING_FREE)
 
 
+def obstacle_intervals(layers, cells, config):
+    """Absolute survey heights for the ray kernel, invalid rows use full-column review."""
+    low, high = (layers[name][cells] for name in ('obstacle_min_z', 'obstacle_max_z'))
+    floor = layers['ground_z'][cells]
+    valid = ((low >= config['min_obstacle_height_m']) & (high <= config['max_height_m'])
+             & (low <= high) & np.isfinite(floor))
+    heights = np.column_stack((floor + low, floor + high)).astype(np.float32)
+    heights[~valid] = np.nan
+    return heights
+
+
 def _navigation_changes(navigation, previous, dx, dy):
     aligned = shift_array(previous, dx, dy, -128) if dx or dy else previous
     changed = navigation != aligned
@@ -98,7 +109,7 @@ def _navigation_changes(navigation, previous, dx, dy):
 class _HitBands:
     """Sparse measured height intervals on the fixed floor lattice."""
 
-    dtype = np.dtype([('key', np.int64), ('height', np.float32, 2), ('crossed_at', np.float64, 2)])
+    dtype = np.dtype([('key', np.int64), ('height', np.float32, 2), ('crossed_at', np.float64, 4)])
 
     def __init__(self, width, bins):
         self.width = width
@@ -207,15 +218,32 @@ def _update_obstacle_memory(times, hit, transient, retire, long_hits, free, occu
     return state, observed
 
 
+@njit(inline='always')
+def _probe_interval(crossed, row, low_z, high_z, bottom, top):
+    """Probe up to three heights without accepting a pass above or below a thin surface."""
+    radius = CLEARANCE_RADIUS_M
+    mid = (bottom + top) * .5
+    if top-bottom <= 2*radius:
+        if low_z <= top+1e-6 and high_z >= bottom-1e-6:
+            crossed[row, 0] = True
+            crossed[row, 1] = True
+            crossed[row, 2] = True
+    else:
+        edge = min(2*radius, (top-bottom)/3)
+        crossed[row, 0] |= low_z <= bottom+edge and high_z >= bottom-1e-6
+        crossed[row, 1] |= high_z >= top-edge and low_z <= top+1e-6
+        crossed[row, 2] |= low_z <= mid+edge*.5 and high_z >= mid-edge*.5
+
+
 @njit(nogil=True, cache=True)
 def _ray_columns(endpoints, origins, selected, floor, origin, resolution, lower, upper, layers,
                  offsets, hit_heights, parking_index, parking_heights, targets):
-    """Measure column coverage, live hit-band boundaries and parking probe heights."""
+    """Measure column coverage and probe old obstacles during the same ray traversal."""
     height, width = floor.shape
     coverage = np.zeros((height, width), np.uint64)
     layer_scale = layers/(upper-lower)
-    crossed = np.zeros(hit_heights.shape, np.bool_)
-    parking_crossed = np.zeros(len(parking_heights), np.bool_)
+    crossed = np.zeros((len(hit_heights), 3), np.bool_)
+    parking_crossed = np.zeros((len(parking_heights), 3), np.bool_)
     for index in selected:
         end = endpoints[index]
         start = origins[0 if len(origins) == 1 else index]
@@ -244,17 +272,15 @@ def _ray_columns(endpoints, origins, selected, floor, origin, resolution, lower,
                     cell = iy * width + ix
                     for row in range(offsets[cell], offsets[cell+1]):
                         bottom, top = hit_heights[row, 0], hit_heights[row, 1]
-                        # Equivalent transformed float32 heights can differ by an ULP.
-                        if low_z-1e-6 <= bottom <= high_z+1e-6:
-                            crossed[row, 0] = True
-                        if low_z-1e-6 <= top <= high_z+1e-6:
-                            crossed[row, 1] = True
+                        if targets[iy, ix] & 8:
+                            _probe_interval(crossed, row, low_z, high_z, bottom, top)
+                        else:
+                            crossed[row, 0] |= low_z-1e-6 <= bottom <= high_z+1e-6
+                            crossed[row, 1] |= low_z-1e-6 <= top <= high_z+1e-6
                     if targets[iy, ix] & 4:
                         row = parking_index[iy, ix]
-                        if row >= 0:
-                            level = parking_heights[row]
-                            if low_z-1e-6 <= level <= high_z+1e-6:
-                                parking_crossed[row] = True
+                        _probe_interval(parking_crossed, row, low_z, high_z,
+                                        parking_heights[row, 0], parking_heights[row, 1])
                     if targets[iy, ix] & 1:
                         first = min(layers-1, max(0, math.floor((lo-lower)*layer_scale)))
                         last = min(layers-1, math.floor((hi-lower)*layer_scale))
@@ -554,12 +580,7 @@ class FlatMapEnvironment:
         if self.parking_cells is not None:
             layers = getattr(asset, 'navigation_snapshot', asset.snapshot).layers
             if 'obstacle_min_z' in layers and 'obstacle_max_z' in layers:
-                low, high = (layers[name][parking] for name in ('obstacle_min_z', 'obstacle_max_z'))
-                inside = ((low >= config['min_obstacle_height_m']) & (high <= config['max_height_m'])
-                          & (low <= high))
-                floor = self.model.floor[parking]
-                probe = floor+low+np.minimum(PARKING_PROBE_OFFSET_M, (high-low)/2)
-                self.parking_probe_heights = np.where(inside, probe, np.nan).astype(np.float32)
+                self.parking_probe_heights = obstacle_intervals(layers, parking, config)
         self.parking_last_stamp = None
         self.no_long_obstacle = getattr(asset, 'no_long_obstacle_mask', None)
         self.ground_labels = getattr(asset, 'ground_adjustment_labels', None)
@@ -576,7 +597,8 @@ class FlatMapEnvironment:
         self.partial_clearance = []
         self.bands = None
         self.parking_ray_at = None
-        self.parking_probe_at = None
+        self.parking_probe_at = (np.full((len(self.parking_cells[0]), 4), -np.inf)
+                                 if self.parking_cells is not None else None)
         self.previous_view = None
 
     close = reset
@@ -624,32 +646,33 @@ class FlatMapEnvironment:
             history.append((t, gy[keep], gx[keep], bits[keep], ground[keep]))
         self.partial_clearance = history
 
+    @staticmethod
+    def _review_clearance(dates, crossed, grounded, blocked, stamp):
+        """Accumulate source times without imposing an order on floor and ray observations."""
+        if crossed is not None and len(crossed):
+            np.copyto(dates[:, :3], stamp, where=crossed)
+        dates[grounded, 3] = stamp
+        dates[blocked] = -np.inf
+        return dates.min(axis=1)
+
     def _parking_free(self, coverage, y, x, rows, historical, crossed, grounded, blocked, stamp):
-        if self.parking_ray_at is None:
-            self.parking_ray_at = np.full((self.ray_height_layers, len(self.parking_cells[0])), -np.inf)
-        dates = self.parking_ray_at
+        dates = self.parking_probe_at[rows]
         blocked_cells = blocked[y, x]
-        dates[:, rows[blocked_cells]] = -np.inf
-        if self.parking_probe_at is not None:
-            self.parking_probe_at[rows[blocked_cells]] = -np.inf
-        free_at = np.full(len(rows), -np.inf)
-        if coverage is not None:
-            visible = grounded[y, x] & ~blocked_cells
-            rays = coverage[y, x]
-            row, column = np.nonzero(
-                ((rays[None, :] >> np.arange(self.ray_height_layers, dtype=np.uint64)[:, None]) & 1)
-                & visible & ~historical)
-            dates[row, rows[column]] = stamp
-            oldest = dates[:, rows].min(axis=0)
-            current = rays != 0
-            clear = visible & current & ~historical & np.isfinite(oldest)
-            free_at[clear] = oldest[clear]
-        if self.parking_probe_at is not None:
-            if crossed is not None:
-                self.parking_probe_at[rows[crossed & historical & ~blocked_cells]] = stamp
-            probe_at = self.parking_probe_at[rows]
-            clear_probe = historical & grounded[y, x] & ~blocked_cells & np.isfinite(probe_at)
-            free_at[clear_probe] = probe_at[clear_probe]
+        free_at = self._review_clearance(dates, crossed, grounded[y, x], blocked_cells, stamp)
+        self.parking_probe_at[rows] = dates
+        # Without measured heights retain the full-column requirement.
+        missing = ~historical
+        if missing.any():
+            if self.parking_ray_at is None:
+                self.parking_ray_at = np.full((len(self.parking_cells[0]), self.ray_height_layers), -np.inf)
+            rays = self.parking_ray_at[rows[missing]]
+            if coverage is not None:
+                bits = coverage[y[missing], x[missing]]
+                layers = np.arange(self.ray_height_layers, dtype=np.uint64)
+                rays[((bits[:, None] >> layers) & 1) != 0] = stamp
+            rays[blocked_cells[missing]] = -np.inf
+            self.parking_ray_at[rows[missing]] = rays
+            free_at[missing] = np.minimum(dates[missing, 3], rays.min(axis=1))
         return free_at
 
     def _grounded(self, observed, model):
@@ -801,31 +824,27 @@ class FlatMapEnvironment:
                 transient_count = len(residual)
         return occluded, transient_hit, mask_points, owners, transient_count
 
-    def _clear_bands(self, crossed, rows, band_y, band_x, long_obstacle, supported,
-                     obscured, latest, cutoff, stamp):
-        bands = self.bands
-        # Keep separate source stamps for both measured edges of each
-        # hit band. A pass exclusively above or below an edge cannot clear it.
-        band_index, edge = np.nonzero(crossed)
-        yy, xx = band_y[band_index], band_x[band_index]
-        clear_edge = ~obscured[yy, xx] & (~long_obstacle[yy, xx] | supported[yy, xx])
-        bands.records['crossed_at'][rows[band_index[clear_edge]], edge[clear_edge]] = stamp
-        times_crossed = bands.records['crossed_at'][rows]
+    def _clear_bands(self, crossed, rows, band_y, band_x, long_obstacle, grounded, obscured, hit, stamp):
+        records = self.bands.records
+        dates = records['crossed_at'][rows]
         long_band = long_obstacle[band_y, band_x]
-        deadline = np.maximum(latest, cutoff)[band_y, band_x]
-        pending_band = ((times_crossed < stamp-OBSTACLE_CLEAR_WINDOW_S)
-                        | (long_band[:, None] & (times_crossed <= deadline[:, None]))).any(axis=1)
-        clear = np.zeros(obscured.shape, bool)
+        invalid = obscured[band_y, band_x] | (long_band & hit[band_y, band_x])
+        complete = self._review_clearance(dates, crossed, grounded[band_y, band_x], invalid, stamp)
+        records['crossed_at'][rows] = dates
+        # Short-lived hits still require exact, recent crossings of both edges.
+        recent = np.all(dates[:, :2] >= stamp-OBSTACLE_CLEAR_WINDOW_S, axis=1)
+        pending = ~np.where(long_band, np.isfinite(complete), recent)
+        clear = np.zeros(hit.shape, bool)
         clear[band_y, band_x] = True
-        clear[band_y[pending_band], band_x[pending_band]] = False
-        return clear & (~long_obstacle | supported)
+        clear[band_y[pending], band_x[pending]] = False
+        return clear & ~hit
 
     def _update_cells(self, points, origins, lidar, stamp, crop, window, measured, transform, boxes, predicted, moving):
         config, model = self.config, crop
         occupancy, floor = model.occupancy, _available_floor(model,stamp,self.fixed)
         shape = floor.shape
         times = self.history[(slice(None), *window)]
-        latest, cutoff, drop_time, free_time = times[0], times[5], times[6], times[8]
+        drop_time, free_time = times[6], times[8]
         timing = self.obstacle_timing
         ttl = config['obstacle_ttl_s']
         short_ttl = min(ttl, config.get('dynamic', {}).get('transient_ttl_s', .2))
@@ -846,13 +865,13 @@ class FlatMapEnvironment:
         rows, band_y, band_x = bands.in_window(window)
         obscured = occluded | transient_hit | np.isfinite(drop_time)
         clear_column = ~(hit | obscured)
-        bands.records['crossed_at'][rows[obscured[band_y, band_x]]] = -np.inf
+        crossed = None
         unknown = None
         if self.asset is not None:
             unknown = (occupancy == -1) & ~np.isfinite(free_time) & clear_column & ~pending_review
         coverage = None
         parking_index = np.empty((0, 0), np.int32)
-        parking_heights = np.empty(0, np.float32)
+        parking_heights = np.empty((0, 2), np.float32)
         parking_crossed = None
         if parking is not None:
             gy, gx = self.parking_cells
@@ -862,13 +881,11 @@ class FlatMapEnvironment:
             historical = np.zeros(len(parking_rows), bool)
             if self.parking_probe_heights is not None and len(parking_rows):
                 parking_heights = self.parking_probe_heights[parking_rows]
-                historical = np.isfinite(parking_heights)
+                historical = np.isfinite(parking_heights[:, 0])
                 if not self.fixed:
                     historical &= model.dates[py, px] <= stamp
                 parking_index = np.full(shape, -1, np.int32)
                 parking_index[py[historical], px[historical]] = np.flatnonzero(historical)
-                if self.parking_probe_at is None:
-                    self.parking_probe_at = np.full(self.parking_probe_heights.shape, -np.inf)
         if origins is not None and len(endpoints):
             if len(origins) != 1:
                 origins = origins[candidate]
@@ -878,20 +895,29 @@ class FlatMapEnvironment:
             offsets[0] = 0
             n = np.bincount(band_y*shape[1]+band_x, minlength=floor.size)
             np.cumsum(n, out=offsets[1:])
-            supported = model.trusted | grounded
             targets = (grounded & clear_column).astype(np.uint8)
             if unknown is not None:
                 targets |= unknown
             targets[band_y, band_x] |= 2
-            if parking_index.size:
+            targets[long_obstacle] |= 8
+            if parking is not None:
                 targets[py[historical], px[historical]] |= 4
+                targets[py[~historical], px[~historical]] |= 1
+            heights = bands.records['height'][rows]
+            # Collapse adjacent long-hit bins without bridging missing height bins.
+            if len(rows) and long_obstacle.any():
+                keys = bands.records['key'][rows]
+                groups = np.flatnonzero(np.r_[True, (np.diff(keys) != 1) |
+                    (np.diff(keys // bands.bins) != 0) | ~long_obstacle[band_y[1:], band_x[1:]]])
+                heights = np.repeat(np.column_stack((np.minimum.reduceat(heights[:, 0], groups),
+                    np.maximum.reduceat(heights[:, 1], groups))), np.diff(np.r_[groups, len(rows)]), axis=0)
             coverage, crossed, parking_crossed = _ray_columns(endpoints, origins, selected, floor, model.origin,
                                             model.resolution, lower, upper, self.ray_height_layers,
-                                            offsets, bands.records['height'][rows], parking_index,
-                                            parking_heights, targets)
-            if len(rows):
-                retire |= clear_column & self._clear_bands(
-                    crossed, rows, band_y, band_x, long_obstacle, supported, obscured, latest, cutoff, stamp)
+                                            offsets, heights, parking_index, parking_heights, targets)
+        if len(rows):
+            review_ground = grounded if self.asset is not None else grounded & (model.dates == stamp)
+            retire |= self._clear_bands(crossed, rows, band_y, band_x, long_obstacle,
+                                        review_ground, obscured, hit, stamp)
         band = np.clip(np.floor((relative-lower)/model.resolution).astype(np.int64), 0, bands.bins-1)
         cell = (y.astype(np.int64)+window[0].start)*bands.width + x + window[1].start
         hit_keys = cell*bands.bins+band
@@ -911,14 +937,15 @@ class FlatMapEnvironment:
         if parking is not None:
             revoked = self.parking_revoked[window]
             occupied = (state == CURRENT_HIT) | (state == RETAINED) | (state == GROUND_DROP)
-            blocked = occupied | occluded | pending_review
+            blocked = occupied | occluded | (pending_review & ~retire)
             revoked |= parking & grounded & ~blocked
             # Revoking a static prior does not certify clearance. Current
             # obstacles and their memory still take precedence.
             cleared = revoked & ~occupied
             state[cleared] = PARKING_UNKNOWN
             free_at = self._parking_free(coverage, py, px, parking_rows, historical,
-                                         parking_crossed, grounded, blocked, stamp)
+                                         parking_crossed, grounded, ~clear_column, stamp)
+            revoked[py, px] |= np.isfinite(free_at) & ~blocked[py, px]
             # Keep confirmed clearance across scans. A new obstacle or floor
             # drop invalidates it, while temporary masking only hides it.
             confirmed_at = np.maximum(self.parking_confirmed_at[parking_rows], free_at)
@@ -1235,7 +1262,7 @@ def _warm_rays():
     f32, f64, i64 = types.float32, types.float64, types.int64
     _ray_columns.compile((_readonly(f32,2),_readonly(f32,2),_readonly(i64,1),_readonly(f32,2),
                           _readonly(f64,1),f64,f64,f64,i64,_readonly(types.int32,1),_readonly(f32,2),
-                          _readonly(types.int32,2),_readonly(f32,1),_readonly(types.uint8,2)))
+                          _readonly(types.int32,2),_readonly(f32,2),_readonly(types.uint8,2)))
     _ray_columns.disable_compile()
 
 

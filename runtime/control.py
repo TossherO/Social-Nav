@@ -158,7 +158,8 @@ def manual_preview_path(reference, request):
     path=result.get('path')
     if not isinstance(path,list) or not 2<=len(path)<=1024:return None
     try:
-        points=[[float(p[0]),float(p[1])] for p in path]
+        from navigation.planning.footprint import base_path
+        points=base_path(result)[:,:2].tolist()
         if not all(math.isfinite(x) and math.isfinite(y) for x,y in points):return None
         return points
     except (TypeError,ValueError,IndexError,KeyError):return None
@@ -1087,7 +1088,7 @@ class ControlLoop:
         record=scene.record
         local=np.asarray(record['localization']['world_from_lidar'],dtype=float)
         transform=np.asarray(record['prior']['map_from_local'],dtype=float)
-        geometry=self.controller.controller.geometry
+        geometry=self.controller.controller.geometry.base
         return dict(stamp_s=record['as_of'],clock_domain=record['clock_domain'],scene=scene,
             geometry=geometry,global_grid=navigation_grid(self.asset),local_pose=geometry.pose(local),
             pose=geometry.pose(transform@local))

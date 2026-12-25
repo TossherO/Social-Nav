@@ -33,7 +33,8 @@ def parking_margin_grid(snapshot, geometry, body, request, local_goal, raw):
         goal = np.asarray(request['goal'])
         yaw = local_goal[2] - goal[2]
         c, s = np.cos(yaw), np.sin(yaw)
-        xy = (np.asarray(contacts)-goal[:2]) @ np.array([[c,s],[-s,c]]) + local_goal[:2]
+        # Contact coordinates are relative to the requested base_link pose.
+        xy = (np.asarray(contacts)-goal[:2]) @ np.array([[c,s],[-s,c]]) + geometry.to_base(local_goal)[:2]
         ij = np.floor((xy-origin)/r).astype(int)
         ij = ij[((ij >= lo) & (ij < hi)).all(axis=1)]
         allowed = (cells[y,x] == 100) & np.isin(flat, ij[:,1]*cells.shape[1]+ij[:,0])

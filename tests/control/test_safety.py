@@ -200,7 +200,12 @@ class MotionSafetyTests(unittest.TestCase):
                     self.assertAlmostEqual(end[1],2.+linear*(horizon+duration/2))
                 else:
                     radius=linear/angular
-                    np.testing.assert_allclose(end[1:3],[2.+radius*np.sin(end[3]),2.+radius*(1.-np.cos(end[3]))])
+                    x,y=self.geometry.motion_center_xy_m
+                    c,s=np.cos(end[3]),np.sin(end[3])
+                    # The reported trace follows base_link while the drive
+                    # center follows the commanded circular arc.
+                    np.testing.assert_allclose(end[1:3],[2.+(radius+y)*s+x*(1.-c),
+                                                        2.+(radius+y)*(1.-c)-x*s])
         speed=self.motion['max_forward_mps']
         self.feedback['velocity']=[speed,0.]
         cells[20,33]=100  # Beyond the command phase, within the braking sweep.

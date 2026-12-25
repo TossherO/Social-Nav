@@ -1,6 +1,7 @@
 """Terrain projection for frozen previews; planning outputs remain unchanged."""
 import numpy as np
 
+from navigation.planning.footprint import base_path
 from navigation.planning.inputs import navigation_grid
 
 from .surface import (DisplaySurface,SearchMapSurface,annotation_height,
@@ -35,7 +36,7 @@ def preview_geometry(preview,grid,asset,settings):
 
     curves={}
     for name,result,poses,lift in (
-        ('reference',reference,reference.get('path',[]),0.),
+        ('reference',reference,base_path(reference),0.),
         ('trajectory',trajectory,[p[1:] for p in trajectory.get('points',[])],.02)):
         frame=result.get('frame_id',grid.metadata['frame_id'])
         mapped=name=='reference' and static is not None and frame==static.metadata['frame_id']
@@ -58,7 +59,7 @@ def preview_geometry(preview,grid,asset,settings):
             approximate_count=int(approximate.sum()))
 
     frame=reference.get('frame_id',grid.metadata['frame_id'])
-    start=reference.get('start')
+    start=base_path(reference,'start') if reference.get('start') is not None else None
     if start is None:
         # Failed references may not contain a start. Anchor status at the measured
         # LiDAR in its real local frame instead of assuming map coordinates.

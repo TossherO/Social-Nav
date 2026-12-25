@@ -139,8 +139,8 @@ def planning_config(planning,settings=None):
 
 class ReferenceRuntime:
     def __init__(self,planning,motion,geometry,settings=None,*,worker_factory=Worker):
-        self.motion=motion;self.geometry=geometry;self.settings=copy.deepcopy(settings) if settings is not None else load_config()
-        self._base_geometry=geometry
+        self.motion=motion;self.geometry=geometry.motion_frame;self.settings=copy.deepcopy(settings) if settings is not None else load_config()
+        self._base_geometry=self.geometry
         self.policy_epoch=0
         self.planning=planning_config(planning,self.settings)
         self.worker=worker_factory(self.planning,geometry)
@@ -331,8 +331,7 @@ class ReferenceRuntime:
             grid=navigation_geometry(scene,now=now,asset=asset,check_asset=True,include_confirmed_free=True)
         mapped=frame!=scene.record['frame_id']
         if mapped and (association_status(scene,asset,self.planning) or
-                       not planar_projection_allowed(np.asarray(scene.record['prior']['map_from_local']),
-                                                     asset, scene.geometry.metadata.get('world_from_lidar'))):
+                       not planar_projection_allowed(np.asarray(scene.record['prior']['map_from_local']))):
             return 'reference_unconfirmed_by_new_observation'
         poses=self._remaining_path(envelope,scene,frame) if poses is None else poses
         # Recheck local-frame paths against the fixed lines after a new association.
@@ -579,6 +578,8 @@ class ReferenceRuntime:
         # still overlaps the old path, but that would preserve a stale turn.
         tail=poses[cursor:]
         length=path_distance(tail)
+        if length <= self.settings['rolling_overlap_m']:
+            return None
         extra=length-np.linalg.norm(tail[-1,:2]-tail[0,:2])
         clearance_cost=(active.get('path_quality') or {}).get('clearance_cost_m',0.)
         # Ignore map churn along a route that is already straight and open.
@@ -587,12 +588,22 @@ class ReferenceRuntime:
         pivots=np.linalg.norm(edges[:,:2],axis=1)<1e-7
         turn_time=abs(wrap(edges[pivots,2])).sum()/self.motion['max_angular_rps']
         overhead=extra+turn_time*self.motion['max_forward_mps']
-        if overhead+clearance_cost<self.settings['rolling_reselect_gain_m']:
+        gain=required_score_gain(self.settings,length)
+        if overhead+clearance_cost<gain:
             return None
         # A track can leave without causing any occupied-to-free transition.
-        geometry_due=(self.rolling_cost_attempt!=active['result_binding'] and
+        attempted=self.rolling_cost_attempt==active['result_binding']
+        # Coalesce successive releases on an already compared path. A
+        # genuinely new route, blockage or continuation need not wait.
+        if attempted and mono-self.last_reselection<2*interval:
+            return None
+        geometry_due=(not attempted and
             scene.record['as_of']-self.current['as_of']>=interval and
-            (overhead>=required_score_gain(self.settings,length) or allow_clearance))
+            (overhead>=gain or allow_clearance))
+        if not geometry_due and self.rolling_release is None:
+            return None
+        if not self._overlap_confirmed(poses,cursor,scene):
+            return None
         stamp=None
         released=None
         if self.rolling_release is not None:
@@ -915,6 +926,8 @@ class ReferenceRuntime:
         if self.reference and proposal.get('reference_binding')==self.reference['binding']:
             index=proposal.get('verified_path_index')
             if type(index) is int and 0<=index<len(self.reference['result']['path']):
+                if proposal.get('reference_join')=='timed_people_detour':
+                    index=max(index,self._cursor(self.reference))
                 self.path_cursor=self.reference['binding'],index
         kind=observed['kind']
         if kind=='reference_join_failed':
@@ -1342,9 +1355,9 @@ class ReferenceRuntime:
                         # Wait for another usable join when the remaining path
                         # still provides room to move. Genuine blockage can replan.
                         rolling_due=False
-            if (ready and not expired and not self.need_replan and
+            if (ready and not rolling_due and not expired and not self.need_replan and
                     self.force_new_route_after is None and 'target_index' not in rolling):
-                opportunity=self._reselection(item,mono,allow_clearance=not rolling_due and self.blockage_key is None)
+                opportunity=self._reselection(item,mono,allow_clearance=self.blockage_key is None)
                 if opportunity is not None:
                     reselect,released=opportunity
         waiting_for_person=(self.reference is not None and

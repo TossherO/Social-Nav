@@ -116,7 +116,8 @@ def array(value):
 
 def truth(scenario, body, start_velocity, end_velocity, time, geometry, radius, duration=DT):
     offsets = np.linspace(0., duration, max(1, int(np.ceil(duration / TRUTH_DT - 1e-9))) + 1)
-    poses = advance(body, (start_velocity + end_velocity) / 2., offsets)
+    frame = geometry.motion_frame
+    poses = frame.to_base(advance(frame.from_base(body), (start_velocity + end_velocity) / 2., offsets))
     c, s = np.cos(poses[:, 2]), np.sin(poses[:, 2])
     polygon = geometry.footprint
     world_x = poses[:, 0, None] + c[:, None] * polygon[:, 0] - s[:, None] * polygon[:, 1]
@@ -251,7 +252,8 @@ def run(scenario, planning, motion, geometry, duration, *, algorithm='transit', 
         for index in range(history, 0):
             elapsed = clock.now = round(index * DT, 10)
             now = round(CLOCK_OFFSET + elapsed, 10)
-            previous_pose = advance(pose, velocity, [elapsed])[0]
+            frame = geometry.motion_frame
+            previous_pose = frame.to_base(advance(frame.from_base(pose), velocity, [elapsed]))[0]
             plant_feedback[now] = dict(status='valid', source='synthetic_approach_prehistory',
                 pose=previous_pose.tolist(), velocity=velocity.tolist(), stamp_s=now,
                 local_identity=[scenario.name, 0, ODOM], clock_domain=CLOCK,
@@ -329,7 +331,7 @@ def run(scenario, planning, motion, geometry, duration, *, algorithm='transit', 
             reference_path = reference['result']['path'] if reference is not None else []
             trajectory = (tick['result'] or {}).get('trajectory', {}).get('points', [])
             frame = dict(pose=array(pose), footprint_world=array(geometry.polygon(pose)),
-                         reference=array(np.asarray(reference_path)[:, :2]) if len(reference_path) else [],
+                         reference=array(geometry.motion_frame.to_base(np.asarray(reference_path))[:, :2]) if len(reference_path) else [],
                          proposal=array(np.asarray(trajectory)[:, 1:3]) if len(trajectory) else [],
                          endpoint=array(geometry.polygon(trajectory[-1][1:4])) if len(trajectory) else [],
                          reason=control_reason, velocity=array(velocity), command=command['velocity'],

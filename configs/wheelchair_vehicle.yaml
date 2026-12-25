@@ -10,6 +10,8 @@ verification:
   protocol_confirmed: true
 
 geometry:
+  # 车体坐标系中的等效运动中心，分别向前、向左为正。雷达外参和目标仍使用 base_link。
+  motion_center_xy_m: [-0.083, 0.030]
   # 足迹顶点和雷达到车体变换的平移量均以米计。
   footprint: [[-0.28, -0.33], [0.82, -0.33], [0.82, 0.33], [-0.28, 0.33]]
   base_from_lidar:

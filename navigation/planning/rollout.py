@@ -43,7 +43,10 @@ def project_action(pose,path,direction,*,lower=0.,upper=np.inf):
     if abs(direction)==2:
         length=abs(turns)
         arc=np.r_[0.,np.cumsum(length)]
-        progress=np.clip(np.sign(direction)*wrap(pose[2]-path[0,2]),0.,arc[-1])
+        angle=np.sign(direction)*wrap(pose[2]-path[0,2])
+        # Unwrap around the confirmed progress, including a small overshoot
+        # of a single 180-degree edge. A fresh turn still starts at zero.
+        progress=np.clip(lower+wrap(angle-lower),0.,arc[-1]) if lower else np.clip(angle,0.,arc[-1])
         i=min(int(np.searchsorted(arc,progress,side='right')-1),len(length)-1)
         fraction=(progress-arc[i])/length[i]
     else:

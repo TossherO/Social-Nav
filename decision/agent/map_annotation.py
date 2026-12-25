@@ -190,7 +190,7 @@ def make_figure(annotation, output, geometry=None):
         cmap=ListedColormap(['#9ca9b7','#fafafa','#242c36']),vmin=0,vmax=2,
         extent=[origin[0],origin[0]+width*res,origin[1],origin[1]+height*res])
     ax.set_aspect('equal',adjustable='datalim');ax.set_xlabel('地图 X（米）');ax.set_ylabel('地图 Y（米）')
-    ax.set_title('左键放点并可拖动朝向；区域按 Enter 完成，滚轮缩放，右键平移')
+    ax.set_title('左键放点并可拖动朝向；区域按 Enter 完成，滚轮缩放，中键或右键平移')
     dock=QtWidgets.QDockWidget('标注',window);dock.setObjectName('semantic_annotation')
     panel=QtWidgets.QWidget();layout=QtWidgets.QVBoxLayout(panel)
     mode=QtWidgets.QComboBox();mode.addItems(list(KINDS));layout.addWidget(mode)
@@ -207,7 +207,7 @@ def make_figure(annotation, output, geometry=None):
     clear=QtWidgets.QPushButton('新建');save=QtWidgets.QPushButton('保存');actions.addWidget(clear);actions.addWidget(save)
     status=QtWidgets.QLabel('坐标可直接编辑；导航点可填写 [x,y,yaw]，区域用多边形。');status.setWordWrap(True);layout.addWidget(status)
     dock.setWidget(panel);window.addDockWidget(QtCore.Qt.RightDockWidgetArea,dock)
-    selected=[None];vertices=[];artists=[];pan=[None];point_drag=[None];saved=[None]
+    selected=[None];vertices=[];artists=[];point_drag=[None];saved=[None]
 
     def redraw():
         for artist in artists:artist.remove()
@@ -270,10 +270,51 @@ def make_figure(annotation, output, geometry=None):
             saved[0]=annotation.save(output,saved[0]);status.setText('已保存：'+str(output))
         except (OSError,ValueError,KeyError) as error:status.setText('保存失败：'+str(error))
 
+    class MapPan(QtCore.QObject):
+        """Handle drags even when Qt delivers motion only to the native window."""
+        drag = None
+
+        def eventFilter(self, obj, event):
+            kind = event.type()
+            if kind in (QtCore.QEvent.WindowDeactivate, QtCore.QEvent.FocusOut, QtCore.QEvent.Wheel):
+                self.drag = None
+                point_drag[0] = None
+                return False
+            if kind in (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseButtonDblClick):
+                if obj is not fig.canvas or event.button() not in (QtCore.Qt.MiddleButton, QtCore.Qt.RightButton):
+                    return False
+                point_drag[0] = None
+                self.drag = event.button(), event.localPos(), ax.get_xlim(), ax.get_ylim()
+                return True
+            if self.drag is None or kind not in (QtCore.QEvent.MouseMove, QtCore.QEvent.MouseButtonRelease):
+                return False
+            button, start, xlim, ylim = self.drag
+            if kind == QtCore.QEvent.MouseButtonRelease:
+                if event.button() != button:
+                    return False
+                self.drag = None
+            elif not event.buttons() & button:
+                self.drag = None
+                return False
+            pos = event.localPos()
+            if obj is not fig.canvas:
+                pos -= fig.canvas.mapTo(window, QtCore.QPoint())
+            # Qt reports logical pixels. Older Matplotlib lacks device_pixel_ratio.
+            delta = (pos - start) * (fig.bbox.width / max(1, fig.canvas.width()))
+            dx = delta.x() * (xlim[1] - xlim[0]) / ax.bbox.width
+            dy = delta.y() * (ylim[1] - ylim[0]) / ax.bbox.height
+            ax.set_xlim(xlim[0] - dx, xlim[1] - dx)
+            ax.set_ylim(ylim[0] + dy, ylim[1] + dy)
+            fig.canvas.draw_idle()
+            return obj is fig.canvas
+
+    fig.canvas.map_pan = MapPan(fig.canvas)
+    fig.canvas.installEventFilter(fig.canvas.map_pan)
+    window.winId()
+    window.windowHandle().installEventFilter(fig.canvas.map_pan)
+
     def click(event):
-        if event.inaxes is not ax or event.xdata is None:return
-        if event.button in (2,3):pan[0]=(event.button,event.x,event.y,ax.get_xlim(),ax.get_ylim());return
-        if event.button!=1:return
+        if event.button!=1 or event.inaxes is not ax or event.xdata is None:return
         point=[float(event.xdata),float(event.ydata)]
         if mode.currentText()=='区域':vertices.append(point);redraw()
         else:
@@ -281,17 +322,12 @@ def make_figure(annotation, output, geometry=None):
             status.setText('位置已选；点可拖动设置朝向，填写属性后点击应用。')
 
     def motion(event):
-        if pan[0] is None:
-            if point_drag[0] is not None and event.inaxes is ax and event.xdata is not None:
-                x,y=point_drag[0];dx,dy=event.xdata-x,event.ydata-y
-                if np.hypot(dx,dy)>.1:coords.setText(json.dumps([x,y,float(np.arctan2(dy,dx))]))
-            return
-        _,x,y,xlim,ylim=pan[0];dx=(event.x-x)*(xlim[1]-xlim[0])/ax.bbox.width;dy=(event.y-y)*(ylim[1]-ylim[0])/ax.bbox.height
-        ax.set_xlim(xlim[0]-dx,xlim[1]-dx);ax.set_ylim(ylim[0]-dy,ylim[1]-dy);fig.canvas.draw_idle()
+        if point_drag[0] is not None and event.inaxes is ax and event.xdata is not None:
+            x,y=point_drag[0];dx,dy=event.xdata-x,event.ydata-y
+            if np.hypot(dx,dy)>.1:coords.setText(json.dumps([x,y,float(np.arctan2(dy,dx))]))
 
     def release(event):
         if event.button==1:point_drag[0]=None
-        if pan[0] and event.button==pan[0][0]:pan[0]=None
 
     def scroll(event):
         if event.inaxes is not ax or event.xdata is None or not event.step:return

@@ -92,8 +92,6 @@ def _asset_packet(asset):
     from .map_keepout import asset_segment_records
     return None if asset is None else dict(directory=str(asset.directory),manifest=asset.manifest,
                                             navigation_window=asset.navigation_window,
-                                            ramp_polygons=tuple(np.asarray(p).tolist() for p in getattr(asset,'ramp_polygons',())),
-                                            surveyed_slopes=getattr(asset,'surveyed_slopes',()),
                                             passage_keepout_segments=asset_segment_records(asset),
                                             parking_polygons=getattr(asset,'parking_polygons',()))
 
@@ -110,9 +108,6 @@ def _load_asset(packet,asset=None):
         asset=StaticEnvironmentMap(packet['directory'],navigation_window=packet['navigation_window'])
         asset.passage_keepout_segments=tuple(validate_segment(segment) for segment in segments)
         asset.parking_polygons=parking
-    # The raster alone does not contain the registered or surveyed tilt regions.
-    asset.ramp_polygons=packet['ramp_polygons']
-    asset.surveyed_slopes=packet['surveyed_slopes']
     if asset.manifest!=packet['manifest']:raise ValueError('Static asset metadata changed')
     return asset
 

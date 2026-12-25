@@ -35,7 +35,7 @@ from .tracking import feedback_valid, fixed_follow_stop, goal_tolerances, load_c
 
 
 def _validate_settings(settings, shared):
-    fields = {'motion_horizon_s', 'people_risk_horizon_s',
+    fields = {'motion_horizon_s', 'people_risk_horizon_s', 'transit_turn_min_gain',
               'transit_scale_m', 'transit_decay_s', 'transit_risk_weight'}
     actual = {key for key in settings if key.startswith(('motion_', 'people_', 'transit_'))}
     if actual != fields:
@@ -288,6 +288,7 @@ def _probe_grid(poses, probes, x0, y0, resolution, cells, c, s):
 
 class DwaController:
     def __init__(self,planning,motion,geometry,*,asset=None,settings=None,device_batch=None):
+        geometry=geometry.motion_frame
         self.device_batch=device_batch
         self.diagnostics=False
         self.planning=copy.deepcopy(planning);self.motion=copy.deepcopy(motion);self.geometry=geometry;self.asset=asset
@@ -352,7 +353,10 @@ class DwaController:
         return self.policy_epoch
 
     def _adopt_route(self,reference):
-        result=reference['result'];path,direction,cuts=reference_actions(result['path'])
+        result=reference['result']
+        if not np.array_equal(result.get('motion_center_xy_m',[0.,0.]), self.geometry.base.motion_center_xy_m):
+            raise ValueError('reference_motion_center_mismatch')
+        path,direction,cuts=reference_actions(result['path'])
         if not len(direction):raise ValueError('empty_reference')
         if np.any(abs(direction)==2) and not self.motion.get('allow_in_place_rotation',False):
             raise ValueError('reference_requires_rotation')
@@ -431,7 +435,9 @@ class DwaController:
         if abs(action)==2 and distance<=rotation_distance and angle<=rotation_angle:
             if distance<1e-6:return path,action,'on_reference'
             shifted=path.copy();shifted[:,:2]=start[:2]
-            remaining=np.vstack([start,shifted[i+1:]])
+            # Include the projected heading so a small entry error cannot
+            # reverse the certified sweep across the +/- pi boundary.
+            remaining=np.vstack([start,[*start[:2],target[2]],shifted[i+1:]])
             state=certify(remaining)
             if state=='free':return shifted,action,'recertified_rotation'
             raise ValueError('reference_join_rotation_'+state)
@@ -612,8 +618,9 @@ class DwaController:
             # Steering during a stop cannot consume the longitudinal deceleration.
             linear=abs(history[:,:,0])
             allowed &= np.all(linear<=linear[:,:1]+1e-9,axis=0)
+        base_goal=self.geometry.to_base(goal)
         for stopped_poses in (ends,raw_ends):
-            position_error=np.linalg.norm(stopped_poses[:,:2]-goal[:2],axis=1)
+            position_error=np.linalg.norm(self.geometry.to_base(stopped_poses)[:,:2]-base_goal[:2],axis=1)
             allowed &= position_error<=max(pos_tol,position_error[0])+1e-9
         allowed &= steering_error<steering_error[0]-1e-9
         accepted=np.r_[0,np.flatnonzero(allowed)]
@@ -756,6 +763,9 @@ class _ControlStep:
             raise ValueError('reverse_or_unknown_intent_not_supported')
         if not feedback_valid(self.feedback, self.scene, self.now, self.clock_domain, self.goal_settings['feedback_max_age_s']):
             raise ValueError('feedback_invalid')
+        if self.geometry.base is not self.geometry:
+            self.feedback = dict(self.feedback, pose=self.geometry.from_base(self.feedback['pose']).tolist(),
+                                 source_binding=self.feedback.get('source_binding') or fingerprint(self.feedback))
         if self.reference is None:
             raise ValueError('waiting_for_background_reference')
         check_reference(self.reference, self.request, self.scene, self.controller.asset, self.settings['reference_max_age_s'])
@@ -849,6 +859,9 @@ class _ControlStep:
         self.terminal = self.path[-1, :terminal_axes].copy() if self.adjusted or not self.final_section else None
         self.goal = (self.terminal if self.terminal is not None else
                      local_goal(self.request, self.scene, self.geometry, self.controller.asset, self.planning))
+        self.base_goal = self.geometry.to_base(self.goal if len(self.goal) == 3 else
+                                               np.r_[self.goal, self.start[2]])[:len(self.goal)]
+        self.base_distance = np.linalg.norm(self.geometry.to_base(self.start)[:2] - self.base_goal[:2])
         self.section, self.section_progress, self.section_prefix = (
             self.controller._section,
             self.controller._progress,
@@ -907,7 +920,14 @@ class _ControlStep:
         )
         self.braking_lookahead = self.safety_settings['braking_response_s'] + self.dt
         self.stop_travel = stopping_travel([self.initial, self.raw_velocity], self.motion, self.braking_lookahead)
+        # A zero-linear command brakes residual translation during the turn.
+        # Bound that travel separately from the stricter gear-change stop.
+        self.pivot_ready = (
+            (self.pending is None or self.actual_pending[0] == 0.)
+            and np.max(abs(self.stop_travel[:, 0])) <= self.pos_tol
+        )
         next_projection = None
+        align_outgoing = False
         self.section_handoff = False
         self.waypoint = self.reference['result'].get('rolling_prefetched_waypoint_index')
         if self.hi < len(self.direction) and not continuous_rotation:
@@ -921,16 +941,30 @@ class _ControlStep:
             strict_anchor = strict_waypoint or (next_rotation and not np.any(np.abs(self.direction[next_end:]) == 1))
             handoff_span = self.pos_tol if strict_anchor else 0.25  # Same local corridor used to rejoin a translation.
             stop_distance = abs(self.stop_travel[0, 0])
+            # A rolling splice may trim most of the incoming action. Measure
+            # its midpoint on the original action, not on the remaining stub.
+            midpoint = max(0., (action_length - self.section_prefix) / 2.)
             if cusp_distance <= handoff_span + stop_distance and self.projection[2] >= max(
-                action_length / 2.0, action_length - handoff_span - stop_distance
+                midpoint, action_length - handoff_span - stop_distance
             ):
                 ready = self.settled and (self.pending is None or self.actual_pending[1] == 0.0)
                 handoff_pose = self.start if ready else advance(self.start, self.stop_travel[0], 1.0)
                 outgoing = self.path[self.hi : next_end + 1]
                 next_projection = project_action(handoff_pose, outgoing, self.direction[self.hi], upper=handoff_span)
                 join_distance = np.linalg.norm(handoff_pose[:2] - next_projection[3][:2])
+                # A stopped gear change can rejoin the outgoing tangent here.
+                # Don't commit to a tiny translation connector across a large
+                # heading gap, or drive back to an arbitrary turning point.
+                if (not strict_anchor and not next_rotation and abs(self.action) == 1
+                        and self.pivot_ready and cusp_distance <= handoff_span
+                        and join_distance <= handoff_span and self.motion.get('allow_in_place_rotation', False)):
+                    outgoing_turn = wrap(next_projection[3][2] - self.start[2])
+                    align_outgoing = abs(outgoing_turn) > .4 or (self.controller._cusp_yaw and not ready)
+                    if align_outgoing:
+                        self.cusp_turn = outgoing_turn
                 self.section_handoff = (
                     ready
+                    and not align_outgoing
                     and cusp_distance <= handoff_span
                     and (not strict_anchor or self.at_cusp and cusp_yaw_ready)
                     and join_distance <= handoff_span
@@ -942,19 +976,27 @@ class _ControlStep:
                     join_distance_m=float(join_distance),
                 )
         needs_cusp_yaw = abs(self.cusp_turn) > self.yaw_tol
-        enter_alignment = self.at_cusp and cusp_linear_ready and needs_cusp_yaw
+        entering_rotation = self.at_cusp and abs(self.action) == 1 and abs(self.direction[self.hi]) == 2
+        enter_alignment = self.at_cusp and (self.pivot_ready if entering_rotation else cusp_linear_ready) and needs_cusp_yaw
         keep_alignment = self.controller._cusp_yaw and cusp_distance <= 1.25 * self.pos_tol and (self.at_cusp or needs_cusp_yaw)
         self.align_cusp = (
             self.hi < len(self.direction)
             and abs(self.action) == 1
             and self.motion.get('allow_in_place_rotation', False)
-            and (enter_alignment or keep_alignment)
+            and (align_outgoing or enter_alignment or keep_alignment)
         )
-        self.advanced = self.section_handoff or (
-            self.at_cusp
-            and cusp_linear_ready
-            and ((cusp_yaw_ready and self.stopped) or (continuous_rotation and abs(self.cusp_turn) <= self.yaw_tol))
-        )
+        self.advanced = self.section_handoff
+        if self.at_cusp and abs(self.cusp_turn) <= self.yaw_tol:
+            if continuous_rotation or entering_rotation:
+                self.advanced |= self.pivot_ready
+            elif abs(self.action) == 2 and abs(self.direction[self.hi]) == 1:
+                # Start the next translation while yaw settles only if braking
+                # still leaves the chair aligned with the outgoing tangent.
+                self.advanced |= cusp_linear_ready and (
+                    self.pending is None or self.actual_pending[1] == 0.
+                ) and np.max(abs(self.cusp_turn - self.stop_travel[:, 1])) <= self.yaw_tol
+            else:
+                self.advanced |= cusp_linear_ready and cusp_yaw_ready and self.stopped
         if self.advanced:
             self.section += 1
             self.section_progress = self.section_prefix = 0.0
@@ -983,6 +1025,7 @@ class _ControlStep:
         self.terminal_yaw = self.controller._terminal_yaw
         self.rotation_continuation = 0.0
         if abs(self.action) == 2:
+            self.rotation_remaining = action_length - self.projection[2]
             end = self.hi
             while end < len(self.direction) and self.direction[end] == self.action:
                 end += 1
@@ -1049,16 +1092,27 @@ class _ControlStep:
         inside_stop = False
         if follow_stop:
             limits = goal_tolerances(self.request, self.goal_settings)
-            inside_stop = np.linalg.norm(self.start[:2] - self.goal[:2]) <= limits[0]
+            inside_stop = self.base_distance <= limits[0]
             # Intermediate gear changes retain their own precise stop constraints.
             if inside_stop or not self.cusp_stop:
                 self.pos_tol, self.yaw_tol = limits
-        if inside_stop:
+        # Once the final translation has reached its anchor, its tangent is
+        # no longer a goal. Check the turn from the measured pose directly.
+        final_pivot = (
+            self.final_section and self.align_cusp and self.pivot_ready
+            and len(self.goal) == 3 and self.request.get('goal_behavior') == 'stop'
+            and self.waypoint is None and not self.adjusted
+            and np.all(abs(self.direction[self.hi:]) == 2)
+            and (self.at_cusp or self.terminal_yaw)
+            and np.linalg.norm(self.start[:2] - self.goal[:2]) <= self.pos_tol * (1.25 if self.terminal_yaw else 1.)
+        )
+        if inside_stop or final_pivot:
             self.cusp_stop = False
             self.rotation_continuation = 0.
             goal = self.goal
             turn = wrap(goal[2] - self.start[2]) if len(goal) == 3 else 0.
-            terminal_pivot(0. if abs(turn) <= self.yaw_tol else turn, 'follow_stop_rotation')
+            terminal_pivot(0. if abs(turn) <= self.yaw_tol else turn,
+                           'follow_stop_rotation' if inside_stop else 'recertified_terminal_rotation')
         elif self.align_cusp:
             pivot = np.vstack([self.start, [*self.start[:2], self.start[2] + self.cusp_turn]])
             status = certify_join(pivot)
@@ -1068,7 +1122,7 @@ class _ControlStep:
             self.drive_action = 2 if self.cusp_turn > 0 else -2
             self.joined = 'recertified_cusp_rotation'
         self.terminal_section = (
-            not inside_stop and self.projection is self.base_projection
+            not (inside_stop or final_pivot) and self.projection is self.base_projection
             and self.final_section
             and abs(self.action) == 1
             and not self.cusp_stop
@@ -1084,13 +1138,13 @@ class _ControlStep:
             keep_pivot = (
                 self.terminal_yaw
                 and terminal_distance <= 1.25 * self.pos_tol
-                and (abs(turn) > self.yaw_tol / 2 or terminal_distance <= self.pos_tol)
+                and (abs(turn) > self.yaw_tol or self.base_distance <= self.pos_tol)
             )
             enter_pivot = (
                 len(self.request['goal']) == 3
                 and terminal_distance <= self.pos_tol
                 and abs(turn) > self.yaw_tol
-                and self.linear_stopped
+                and self.pivot_ready
             )
             self.terminal_yaw = keep_pivot or enter_pivot
             if self.terminal_yaw:
@@ -1099,7 +1153,7 @@ class _ControlStep:
                 # Recheck the projection gap as the terminal tolerance tightens.
                 terminal_join = self.separation > self.pos_tol * 2 / 3 and terminal_distance <= 2 * self.settings['lookahead_m']
         else:
-            self.terminal_yaw = False
+            self.terminal_yaw = final_pivot
         if (
             self.joined == 'on_reference'
             and self.bypassing
@@ -1137,7 +1191,7 @@ class _ControlStep:
         self.gear = 0 if self.rotation_mode else int(self.drive_action)
         self.cusp_stop = self.cusp_stop or self.joined == 'rotation_anchor_connection'
         self.verified_index = self.lo
-        if abs(self.action) == 1 and self.joined in ('on_reference', 'recertified_projection'):
+        if abs(self.action) == 1 and self.joined in ('on_reference', 'recertified_projection', 'timed_people_detour'):
             measured_pose = self.feedback['pose']
             edge, _, _, foot = (
                 self.base_projection
@@ -1152,6 +1206,9 @@ class _ControlStep:
             )
             if np.linalg.norm(foot[:2] - measured_pose[:2]) <= 0.25 and abs(wrap(foot[2] - measured_pose[2])) <= 0.4:
                 self.verified_index += edge
+            elif self.joined == 'timed_people_detour':
+                # Outside the projection corridor keep the last verified edge.
+                self.verified_index = None
         if self.joined != 'rotation_anchor_connection':
             self.section_progress = max(self.section_progress, self.base_projection[2])
         self.out['reference_join'] = self.joined
@@ -1189,13 +1246,17 @@ class _ControlStep:
             self.speed = 0.0
             error = wrap(self.path[-1, 2] - self.start[2])
             if abs(self.action) == 2 and abs(self.drive_action) == 2:
-                error += np.sign(self.action) * self.rotation_continuation
-                if self.rotation_continuation:
+                # Follow the certified direction even if the entry yaw error
+                # pushes the full turn slightly beyond pi.
+                error = wrap(self.projected[2] - self.start[2]) + np.sign(self.action) * (
+                    self.rotation_remaining + self.rotation_continuation
+                )
+                if self.rotation_continuation or abs(error) > np.pi / 2:
                     # Rank toward a heading beyond the projection boundary,
                     # while keeping the signed distance to the real stop.
                     self.scoring_path = self.path.copy()
                     self.scoring_path[-1, 2] = self.start[2] + np.clip(error, -np.pi / 2, np.pi / 2)
-            tolerance = self.cusp_tolerance if self.cusp_stop and abs(self.action) == 2 else self.yaw_tol
+            tolerance = self.cusp_tolerance if self.cusp_stop and abs(self.action) == 2 and not self.rotation_continuation else self.yaw_tol
             if self.joined in ('recertified_terminal_rotation', 'recertified_cusp_rotation'):
                 tolerance /= 2
             self.stopped_angular = self.goal_settings['stopped_angular_rps']
@@ -1209,23 +1270,16 @@ class _ControlStep:
                 stopped_angular=self.stopped_angular,
             )
             self.rotation_scoring = (error, tolerance) if angular_targets else None
-            self.approach_brake = abs(error) <= tolerance + np.max(np.sign(error) * self.stop_travel[:, 1])
+            # The speed envelope aims at the near edge of the yaw tolerance.
+            # Track its decreasing setpoint before braking to a full stop.
+            stopping_angle = np.max(np.sign(error) * self.stop_travel[:, 1])
+            self.approach_brake = abs(error) <= max(tolerance, tolerance / 2 + stopping_angle)
             target_w = np.sign(error) * limit
             self.low = np.array([0.0, max(-limit, self.reachable_low[1])])
             self.high = np.array([0.0, min(limit, self.reachable_high[1])])
             self.choices = [np.zeros(2)]
             self.speed_limits = dict(angular_approach=float(limit))
-            # Starting a pivot still requires translation to stop. During
-            # an established pivot, bounded longitudinal drift can retain
-            # zero-linear targets; the rollout includes that measured drift.
-            translation_pending = self.pending is not None and self.actual_pending[0] != 0.0
-            continuing_pivot = (
-                self.controller.previous is not None
-                and self.controller.previous[0] == 0.0
-                and self.controller.previous[1] * error > 0.0
-                and np.sign(error) * self.initial[1] > self.stopped_angular
-            )
-            if self.linear_stopped and not translation_pending and (not self.observed_translation or continuing_pivot):
+            if self.pivot_ready:
                 if self.high[1] >= self.low[1]:
                     self.choices.extend(
                         np.array([0.0, w]) for w in np.linspace(self.low[1], self.high[1], self.settings['angular_samples'])
@@ -1275,13 +1329,17 @@ class _ControlStep:
             speed_limit = min(speed_limit, self.ramp[1])
         travel = np.diff(self.path[:, :2], axis=0)
         self.signed_curve = wrap(np.diff(self.path[:, 2])) / np.maximum(np.linalg.norm(travel, axis=1), 1e-9)
-        self.curve = abs(self.signed_curve)
-        self.speed = min(speed_limit, self.motion['max_angular_rps'] / max(abs(self.curvature), 1e-9))
-        self.speed_limits = dict(pursuit=float(self.speed))
+        self.speed = speed_limit
+        self.speed_limits = dict(translation=float(self.speed))
         self.distance_left = max(self.arc[-1] - self.progress, np.linalg.norm(self.start[:2] - self.path[-1, :2]))
-        if self.reference['result'].get('terminal_arc') and not self.cusp_stop:
-            # The reference may finish off-centre. Never apply arrival tolerance twice.
-            self.distance_left = max(self.distance_left, np.linalg.norm(self.start[:2] - self.goal[:2]))
+        if self.final_section and self.stop and not self.cusp_stop:
+            # When aligned, arrival and braking must use the same physical point.
+            # Before a final pivot keep targeting its anchor in the motion frame.
+            aligned = len(self.goal) == 2 or abs(wrap(self.start[2] - self.goal[2])) <= self.yaw_tol
+            if aligned:
+                self.distance_left = max(self.arc[-1] - self.progress, self.base_distance)
+            elif self.reference['result'].get('terminal_arc'):
+                self.distance_left = max(self.distance_left, np.linalg.norm(self.start[:2] - self.goal[:2]))
         forward_rate, forward_brake, reverse_rate, reverse_brake, _, angular_brake = motion_rates(self.motion)
         self.accel_rate, self.brake_rate = (forward_rate, forward_brake) if self.gear > 0 else (reverse_rate, reverse_brake)
         if self.stop or self.cusp_stop:
@@ -1333,19 +1391,9 @@ class _ControlStep:
         else:
             self.linear_brake_key = None
         self.curved_reference = False
-        if len(self.curve) == len(self.length):
-            curve_speed = np.minimum(speed_limit, self.motion['max_angular_rps'] * 0.8 / np.maximum(self.curve, 1e-9))
+        if len(self.signed_curve) == len(self.length):
             near = (self.arc[1:] >= self.progress) & (self.arc[:-1] <= self.progress + self.settings['lookahead_m'])
-            response = self.brake_rate * self.braking_lookahead
-            distance_to_curve = np.maximum(0.0, self.arc[:-1] - self.progress)
-            # Allow the current speed to fall to each turn's cap before
-            # entry, including travel while braking has yet to take effect.
-            approach_speed = np.maximum(
-                curve_speed, np.sqrt(response**2 + curve_speed**2 + 2.0 * self.brake_rate * distance_to_curve) - response
-            )
-            self.speed = min(self.speed, float(np.min(np.where(near, approach_speed, np.inf))))
-            self.speed_limits['path_curvature'] = float(self.speed)
-            self.curved_reference = bool(np.any(self.curve[near] >= 1e-7))
+            self.curved_reference = bool(np.any(abs(self.signed_curve[near]) >= 1e-7))
             # Below the actuator's minimum speed, keep the paired
             # launch correction while the vehicle is still ramping up.
             below_start_speed = abs(self.initial[0]) < self.minimum_speed
@@ -1356,16 +1404,6 @@ class _ControlStep:
                 if self.minimum and self.heading <= self.yaw_tol:
                     tracking_speed = max(abs(self.initial[0]), min(self.speed, self.minimum_speed))
                     self.round_turn_to_zero |= abs(tracking_speed * self.curvature) < self.minimum['angular_rps'] / 2
-        if (
-            self.stop
-            and self.final_section
-            and not self.cusp_stop
-            and not self.approach_brake
-            and self.distance_left > self.pos_tol
-            and 0.0 < self.speed < self.minimum_speed <= speed_limit
-        ):
-            self.speed = self.minimum_speed
-            self.speed_limits['terminal_minimum_command'] = float(self.speed)
         self.ramp_start = self.safety_settings['ramp_start_forward_mps'] if self.ramp is not None else 0.0
         if (
             self.ramp is not None
@@ -1568,7 +1606,7 @@ class _ControlStep:
                 self.pos_tol + float(np.max(self.gear * self.stop_travel[:, 0]))
                 + max(abs(self.initial[0]), self.minimum_speed) * self.horizon
             )
-            if len(self.curve) == len(self.length) and not (
+            if len(self.signed_curve) == len(self.length) and not (
                 (self.stop or self.cusp_stop) and self.distance_left <= preview_distance
             ):
                 self.transition = _turn_entry(
@@ -1731,7 +1769,7 @@ class _ControlStep:
             and not self.cusp_stop
             and self.joined != 'recertified_terminal_rotation'
             and (self.rotation_mode or self.arc[-1] - self.progress <= self.pos_tol)
-            and np.linalg.norm(self.start[:2] - self.goal[:2]) <= self.pos_tol
+            and self.base_distance <= self.pos_tol
             and (len(self.goal) == 2 or abs(wrap(self.start[2] - self.goal[2])) <= self.yaw_tol)
         )
         if self.at_goal or self.approach_brake:
@@ -2063,7 +2101,7 @@ class _ControlStep:
             if not self.approach_brake:
                 # Score actual progress towards the requested pose, not just its
                 # projection on a short bend. Do not reward crossing the stop radius.
-                remaining = np.maximum(0., np.linalg.norm(ends[:, :2] - self.goal[:2], axis=1) - self.pos_tol)
+                remaining = np.maximum(0., np.linalg.norm(self.geometry.to_base(ends)[:, :2] - self.base_goal[:2], axis=1) - self.pos_tol)
                 extra_cost += self.goal_weight * self.progress_weight * (remaining - remaining.min())
         self.restart_cost = None
         if (
@@ -2102,6 +2140,28 @@ class _ControlStep:
             for item in self.results:
                 best.setdefault(tuple(self.choices[item[1]]), item)
             self.results = list(best.values())
+            self._prefer_straight()
+
+    def _prefer_straight(self):
+        """Break near ties before starting a turn. Keep every alternative for certification."""
+        if (len(self.results) < 2 or self.timed.centres is not None or self.groups
+                or self.transition is not None or self.terminal_pose or self.position_stop
+                or self.initial[0] <= 0. or abs(self.initial[1]) > self.goal_settings['stopped_angular_rps']
+                or (self.controller.previous is not None and self.controller.previous[1] != 0.)
+                or (self.pending is not None and self.actual_pending[1] != 0.)):
+            return
+        best_cost, best, _ = self.results[0]
+        speed, turn = self.choices[best]
+        if speed <= 0. or turn == 0.:
+            return
+        for i in range(1, len(self.results)):
+            cost, j, _ = self.results[i]
+            if cost - best_cost >= self.settings['transit_turn_min_gain']:
+                break
+            v, w = self.choices[j]
+            if w == 0. and abs(v - speed) <= 1e-6 and self.continuation_clear[j]:
+                self.results.insert(0, self.results.pop(i))
+                break
 
     def braking_clearance(self, target):
         """Check the execution stop on this scene before committing to a velocity."""
@@ -2262,8 +2322,12 @@ class _ControlStep:
             and not self.person_blocking
             and bool(np.any(self.choices[:, 0]))
         )
+        terminal_stall = (
+            self.terminal_pose and self.settled and not self.person_blocking
+            and self.distance_left > self.pos_tol and np.any(self.choices[:, 0])
+        )
         if (
-            self.joined in ('translation_connection', 'rotation_anchor_connection')
+            (self.joined in ('translation_connection', 'rotation_anchor_connection') or terminal_stall)
             and same_action
             and (self.stopped or replan_during_braking)
             and not (self.at_goal or self.approach_brake or self.yielded or self.rejects)
@@ -2272,8 +2336,21 @@ class _ControlStep:
             and not np.any(self.controller.previous)
         ):
             raise ValueError('reference_join_stalled_at_rest')
+        # A projection can reach the end of its line with lateral error
+        # still outside the stop radius. Rejoin from the measured pose.
+        missed_anchor = (
+            self.gear != 0 and (self.stop or self.cusp_stop)
+            and self.arc[-1] - self.progress <= self.pos_tol < self.distance_left
+        )
+        missed_after_turn = (
+            self.rotation_mode and self.final_section and self.stop and not self.cusp_stop
+            and len(self.goal) == 3 and abs(wrap(self.start[2] - self.goal[2])) <= self.yaw_tol
+            and self.base_distance > self.pos_tol and not self.person_blocking
+        )
         cusp_needs_motion = (
-            (self.short_cusp and not self.at_cusp)
+            missed_anchor or missed_after_turn
+            or (self.cusp_stop and self.out.get('minimum_command_blocked') and not self.at_cusp)
+            or (self.short_cusp and not self.at_cusp)
             or (self.at_cusp and abs(self.cusp_turn) > self.yaw_tol)
             or (self.cusp_stop and self.out.get('section_handoff', {}).get('status') == 'preparing')
         )
@@ -2290,6 +2367,7 @@ class _ControlStep:
         self.controller.previous = self.desired.copy()
         # Prediction starts now; input_binding separately retains both source times.
         points[:, 0] += self.age
+        points[:, 1:4] = self.geometry.to_base(points[:, 1:4])
         result = dict(
             status='control_ready',
             reason=None,
@@ -2307,7 +2385,7 @@ class _ControlStep:
                 feedback_source_binding=self.feedback['source_binding'] if 'source_binding' in self.feedback else fingerprint(self.feedback),
             ),
             local_goal=dict(
-                pose=self.goal.tolist(),
+                pose=self.base_goal.tolist(),
                 actual_goal=self.final_section and not self.adjusted,
                 goal_behavior=self.request.get('goal_behavior', 'pass_through'),
             ),
@@ -2376,4 +2454,5 @@ class _ControlStep:
         )
         if self.yielded:
             self.out['yielding_to_person'] = True
-        self.out['verified_path_index'] = int(self.controller._route_indices[self.verified_index])
+        if self.verified_index is not None:
+            self.out['verified_path_index'] = int(self.controller._route_indices[self.verified_index])

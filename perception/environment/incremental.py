@@ -140,25 +140,27 @@ def _refine_weak_ground(layers, ground, masks, config):
 
 
 def _crossed_obstacles(item, origin, layers, targets, config):
-    """Check repeated visible ray crossings at the old obstacle's low probe."""
-    from .flat_map import _ray_columns, PARKING_PROBE_OFFSET_M
+    """Require independent observations of every surveyed height range."""
+    from .flat_map import _ray_columns, obstacle_intervals
     from .fusion import _scan_geometry
     from .scans import read_scans
 
-    floor = layers['ground_z']
-    low, high = layers['obstacle_min_z'], layers['obstacle_max_z']
-    rows = np.where(targets & (low >= config['min_obstacle_height_m']) &
-                    (high <= config['max_height_m']) & (low <= high))
+    floor = np.asarray(layers['ground_z'], dtype=np.float32)
+    origin = np.asarray(origin, dtype=np.float64)
+    rows = np.nonzero(targets)
+    heights = obstacle_intervals(layers, rows, config)
+    valid = np.isfinite(heights[:, 0])
+    rows = tuple(axis[valid] for axis in rows)
+    heights = heights[valid]
     result = np.zeros_like(targets)
     if not len(rows[0]):
         return result
-    probe = floor[rows]+low[rows]+np.minimum(PARKING_PROBE_OFFSET_M, (high[rows]-low[rows])/2)
     index = np.full(floor.shape,-1,np.int32)
-    index[rows] = np.arange(len(probe))
+    index[rows] = np.arange(len(heights))
     flags = np.where(index >= 0, 4, 0).astype(np.uint8)
     offsets = np.zeros(floor.size+1,np.int32)
-    last = np.full(len(probe),-np.inf)
-    votes = np.zeros(len(probe),np.int32)
+    last = np.full((len(heights), 3), -np.inf)
+    votes = np.zeros(last.shape, np.int32)
     margin = config['static']['ray_end_margin_m']
     for record, data in read_scans(item['path']):
         scan = _scan_geometry(record,data,item['timeline'])
@@ -173,13 +175,13 @@ def _crossed_obstacles(item, origin, layers, targets, config):
         reach = np.minimum(length,config['max_range_m'])-margin
         selected = np.flatnonzero(reach>0)
         ends = origins + delta*(reach/np.maximum(length,1.e-6))[:,None]
-        _, _, crossed = _ray_columns(ends, origins, selected, floor, origin, config['resolution'],
-            config['min_obstacle_height_m'], config['max_height_m'], 1, offsets, np.empty((0,2)),
-            index, probe, flags)
+        _, _, crossed = _ray_columns(ends.astype(np.float32), origins.astype(np.float32), selected,
+            floor, origin, config['resolution'], config['min_obstacle_height_m'], config['max_height_m'],
+            1, offsets, np.empty((0, 2), np.float32), index, heights, flags)
         accepted = crossed & (stamp-last >= config['dynamic']['static_observation_interval_s'])
         votes[accepted] += 1
         last[accepted] = stamp
-    result[rows] = votes >= config['static']['free_min_observations']
+    result[rows] = np.all(votes >= config['static']['free_min_observations'], axis=1)
     return result
 
 
@@ -204,8 +206,7 @@ def merge_survey_evidence(layers, survey, ground, masks, config, *, survey_start
     # endpoints veto a clear column, or infer free space from absence alone.
     movable = replace & valid & (old_cells == 100)
     direct = masks['ground_compatible'] & ground['ground_scan_column_observed']
-    lower_free = masks.get('probe_crossed', np.zeros_like(manual)) & direct
-    partial = movable & (new_cells == -1) & lower_free
+    partial = movable & (new_cells == -1) & direct & masks.get('probe_crossed', False)
     clear |= movable & ((free & masks['ground_compatible']) | partial)
     changed = (hit & ((old_cells != 100) | replace)) | (free & ((old_cells == -1) | assumed)) | clear
     for name in _MEASUREMENT_LAYERS:

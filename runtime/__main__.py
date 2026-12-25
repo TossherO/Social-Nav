@@ -348,7 +348,8 @@ def _run(args, resources, handles):
         reference.diagnostics=controller.controller.diagnostics=True
         (output/'planning/config.json').write_text(json.dumps(dict(planning=reference.planning,motion=motion,
             reference=reference.settings,dwa=controller.controller.settings,safety=controller.controller.safety_settings,
-            geometry=dict(footprint=geometry.footprint.tolist(),base_from_lidar=geometry.base_from_lidar.tolist(),source=geometry.source),
+            geometry=dict(footprint=geometry.footprint.tolist(),base_from_lidar=geometry.base_from_lidar.tolist(),
+                          motion_center_xy_m=geometry.motion_center_xy_m.tolist(),source=geometry.source),
             static_map=args.static_map,catalog=args.catalog,
             navigation_window=None if asset is None else asset.navigation_window),allow_nan=False,indent=2)+'\n')
     if args.display:

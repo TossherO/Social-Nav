@@ -314,7 +314,8 @@ def attach_planning(data,source):
             ref=json.loads((directory/'references'/(binding+'.json')).read_text())
             if fingerprint({k:v for k,v in ref.items() if k!='binding'})!=binding or not content_valid(ref['result']):
                 raise ValueError('Recorded reference changed')
-            references[binding]=dict(path=ref['result']['path'],frame_id=ref['result']['frame_id'],as_of=ref['as_of'])
+            from .footprint import base_path
+            references[binding]=dict(path=base_path(ref['result']).tolist(),frame_id=ref['result']['frame_id'],as_of=ref['as_of'])
         name=row['scene_binding']
         if name and name not in maps and (directory/'scenes'/name/'scene.json').exists():
             scene=SceneInputs.load(directory/'scenes'/name)

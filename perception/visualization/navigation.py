@@ -98,7 +98,8 @@ class NavigationView:
                 validation_stamp=reference_validation_stamp(reference)
                 if not 0<=now-validation_stamp<=self.reference_max_age_s:raise ValueError('reference_future_or_stale')
                 result_frame=reference['result']['frame_id']
-                data=dict(points=np.asarray(reference['result']['path'],float),frame_id=result_frame,
+                from navigation.planning.footprint import base_path
+                data=dict(points=base_path(reference['result']),frame_id=result_frame,
                           stamp_s=reference['as_of'],display_stamp_s=reference['as_of'])
                 if request['mode']=='mapped':
                     # Use the planner's planar transform only to sample local terrain.
@@ -121,7 +122,7 @@ class NavigationView:
             elif (out['reference'] is not None and
                     snapshot['reference_binding']==reference['binding']):
                 out['search_map']=snapshot
-                path=np.asarray(reference['result']['path'],float)
+                path=out['reference']['points']
                 if reference['result']['frame_id']!=snapshot['frame_id']:
                     path=transform_poses(path,np.linalg.inv(snapshot['local_from_map']))
                 out['reference']['search_xy']=sample_poses(path,snapshot['resolution'])[:,:2]

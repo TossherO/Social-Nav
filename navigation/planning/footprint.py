@@ -17,8 +17,29 @@ def _measured_transform(position, quaternion):
     return transform
 
 
+def shift_origin(poses, offset):
+    """Translate the pose origin by a body-fixed XY offset, preserving yaw."""
+    p = np.asarray(poses, dtype=float)
+    x, y = offset
+    if not (x or y):
+        return p
+    result = p.copy()
+    c, s = np.cos(p[..., 2]), np.sin(p[..., 2])
+    result[..., 0] += x*c - y*s
+    result[..., 1] += x*s + y*c
+    return result
+
+
+def base_path(result, field='path', *, poses=None):
+    """Recover public base_link poses for display, including pre-calibration logs."""
+    path = np.asarray(result.get(field, []) if poses is None else poses, float)
+    if len(path) and result.get('reference_point') == 'motion_center':
+        return shift_origin(path, -np.asarray(result['motion_center_xy_m']))
+    return path
+
+
 class VehicleGeometry:
-    def __init__(self, footprint, base_from_lidar, *, source, assumed=True):
+    def __init__(self, footprint, base_from_lidar, *, source, assumed=True, motion_center_xy_m=(0., 0.)):
         self.footprint = np.array(footprint, dtype=float, copy=True)
         self.base_from_lidar = validate_transform(base_from_lidar).copy()
         p = self.footprint
@@ -38,6 +59,34 @@ class VehicleGeometry:
         self.base_from_lidar.flags.writeable=False
         self.lidar_from_base=np.linalg.inv(self.base_from_lidar)
         self.lidar_from_base.flags.writeable=False
+        offset = np.array(motion_center_xy_m, float)
+        if offset.shape != (2,) or not np.isfinite(offset).all() or np.linalg.norm(offset) >= self.inscribed_radius:
+            raise ValueError('Motion center must be inside the inscribed footprint disk')
+        offset.flags.writeable = False
+        self.motion_center_xy_m = offset
+        self.base = self
+        self.motion_frame = self
+        if np.any(offset):
+            # The rigid body stays in the same place. Only its integration
+            # origin changes. All differential-drive kernels use this view.
+            transform = self.base_from_lidar.copy()
+            transform[:2, 3] -= offset
+            view = VehicleGeometry(p-offset, transform, source=source, assumed=assumed)
+            view.base = self
+            self.motion_frame = view
+
+    def from_base(self, poses):
+        return poses if self.base is self else shift_origin(poses, self.base.motion_center_xy_m)
+
+    def to_base(self, poses):
+        return poses if self.base is self else shift_origin(poses, -self.base.motion_center_xy_m)
+
+    def goal_from_base(self, goal, yaw):
+        if self.base is self:
+            return goal
+        if len(goal) == 3:
+            return self.from_base(goal)
+        return self.from_base([*goal, yaw])[:2]
 
     @classmethod
     def historical(cls, path=ROOT/'docs/archive/wheelchair_geometry_reference.json'):
@@ -60,6 +109,8 @@ class VehicleGeometry:
         return self._base_pose(transform)
 
     def _base_pose(self, world_from_lidar):
+        if self.base is not self:
+            return self.from_base(self.base._base_pose(world_from_lidar))
         transform = world_from_lidar @ self.lidar_from_base
         return np.array([*transform[:2, 3], np.arctan2(transform[1, 0], transform[0, 0])])
 
@@ -72,6 +123,8 @@ class VehicleGeometry:
 @lru_cache(maxsize=8)
 def parking_geometry(geometry):
     """Measured low body of this chair at the tested tables, same base and sensors."""
+    if geometry.base is not geometry:
+        return parking_geometry(geometry.base).motion_frame
     if (geometry.assumed or not isinstance(geometry.source, dict)
             or geometry.source.get('vehicle_id') != 'wheelchair_tl_local'
             or geometry.axis_aligned_box != (-.28, -.33, .82, .33)
@@ -79,7 +132,8 @@ def parking_geometry(geometry):
         return geometry
     body = geometry.footprint.copy()
     body[body[:, 0] == .82, 0] = .62
-    return VehicleGeometry(body, geometry.base_from_lidar, source=geometry.source, assumed=False)
+    return VehicleGeometry(body, geometry.base_from_lidar, source=geometry.source, assumed=False,
+                           motion_center_xy_m=geometry.motion_center_xy_m)
 
 
 def goal_geometry(geometry, request):

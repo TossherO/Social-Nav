@@ -8,7 +8,10 @@ from unittest.mock import patch
 import numpy as np
 
 from navigation.planning.continuity import reference_envelope
+from navigation.planning.curvature import terminal_arc
+from navigation.planning.footprint import VehicleGeometry, base_path
 from navigation.planning.reference import ReferenceRuntime
+from navigation.planning.rollout import reference_actions
 from navigation.planning.runtime import ReferenceQuery
 from perception.environment.context import fingerprint
 from perception.environment.layers import load_config as environment_config
@@ -30,6 +33,29 @@ def observation(pose, stamp, cells, generation=0):
             measurement_stamp_s=stamp-.05,map_from_local=np.eye(4).tolist(),
             association_session='association',association_generation=0))
     return assemble_scene(snapshot,clock_domain='simulation',settings=environment_config()['scene'])
+
+
+class MotionCenterTests(unittest.TestCase):
+    def test_shift_preserves_body_and_display_during_pivot(self):
+        body=VehicleGeometry([[-.3,-.3],[.8,-.3],[.8,.3],[-.3,.3]],np.eye(4),
+                             source='test',motion_center_xy_m=(-.08,.03))
+        frame=body.motion_frame
+        path=np.array([[1.,2.,angle] for angle in (0.,np.pi/2,-np.pi/2,np.pi)])
+        public=base_path(dict(path=path,reference_point='motion_center',
+                              motion_center_xy_m=body.motion_center_xy_m))
+        np.testing.assert_allclose(frame.from_base(public),path)
+        for center,base in zip(path,public):
+            np.testing.assert_allclose(body.polygon(base),frame.polygon(center))
+        self.assertAlmostEqual(np.linalg.norm(public[-1,:2]-public[0,:2]),2*np.hypot(.08,.03))
+
+    def test_terminal_arc_requires_reachable_command_in_both_gears(self):
+        limits=dict(max_angular_rps=.8,minimum_command_speeds=dict(forward_mps=.1,reverse_mps=.1))
+        for gear in (-1,1):
+            def arc(radius):
+                goal=[gear*radius*np.sin(1.4),gear*radius*(1-np.cos(1.4)),1.4]
+                return terminal_arc([0.,0.,0.],goal,.08,.12,limits)
+            self.assertIsNone(arc(.07))
+            self.assertIsNotNone(arc(.2))
 
 
 class RollingReferenceTests(unittest.TestCase):
@@ -61,6 +87,16 @@ class RollingReferenceTests(unittest.TestCase):
         envelope=self.query.query(job,job['scene'],job['asset'])
         self.reference.worker.reply(envelope)
         return envelope,job
+
+    def test_reversed_goal_heading_uses_a_final_pivot_in_open_space(self):
+        self.route=request('mapped',goal=[5.,3.,np.pi-.1],goal_behavior='stop')
+        self.update()
+        envelope,_=self.solve()
+        path,actions,_=reference_actions(envelope['result']['path'])
+        self.assertEqual(actions[0],1)
+        self.assertEqual(actions[-1],2)
+        self.assertNotIn(-1,actions)
+        np.testing.assert_allclose(path[-1],self.route['goal'],atol=1e-6)
 
     def replace_worker_result(self,envelope,**changes):
         result=dict(envelope['result'],**changes)
@@ -205,6 +241,14 @@ class RollingReferenceTests(unittest.TestCase):
         self.assertEqual(tail,self.tick()['result'])
         self.assertEqual(self.route['goal'],tail['result']['request']['goal'])
 
+    def test_continuation_has_priority_over_optional_shortcut(self):
+        self.update()
+        near,_=self.solve()
+        self.reference.last_sent=-np.inf
+        with patch.object(self.reference,'_reselection',side_effect=AssertionError('shortcut preempted splice')):
+            self.assertEqual(near,self.tick()['result'])
+        self.assertIn('prefix',self.reference.worker.job['rolling'])
+
     def test_free_corner_uses_visit_radius(self):
         self.route.update(route_waypoints=[[1.,3.],[5.,3.],[5.,6.],[19.,3.]])
         self.update(index=1)
@@ -347,6 +391,18 @@ class RollingReferenceTests(unittest.TestCase):
         self.reference.last_reselection=-np.inf
         self.assertEqual(detour,self.tick()['result'])
         self.assertIsNone(self.reference.worker.job)
+
+    def test_release_churn_is_coalesced_without_losing_the_shortcut(self):
+        self.route['goal']=[6.3,3.,0.]
+        _,detour=self.prepare_detour()
+        self.advance_to_reselection(detour)
+        runtime=self.reference
+        runtime.rolling_cost_attempt=detour['result']['result_binding']
+        runtime.last_reselection=1.
+        interval=runtime.settings['rolling_reselect_interval_s']
+        attempt=lambda elapsed: runtime._reselection(runtime.latest,1.+elapsed,allow_clearance=True)
+        self.assertIsNone(attempt(1.5*interval))
+        self.assertIsNotNone(attempt(2.1*interval))
 
     def test_side_pass_off_stopping_prefix_replans_from_measured_pose(self):
         self.update()

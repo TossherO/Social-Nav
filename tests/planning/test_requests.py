@@ -209,7 +209,7 @@ class PlanningTests(unittest.TestCase):
         def tilted_scene(cells):
             # Rotate about the start so only the global occupancy overlay is gated.
             snapshot=bundle(cells).geometry
-            cos,sin=np.cos(.2),np.sin(.2)
+            cos,sin=np.cos(.3),np.sin(.3)
             snapshot.metadata['association']['map_from_local']=[
                 [1,0,0,0],[0,cos,-sin,2*(1-cos)],[0,sin,cos,-2*sin],[0,0,0,1]]
             return assemble_scene(snapshot,clock_domain='synthetic',settings=environment_config()['scene'])
@@ -303,20 +303,8 @@ class NavigationRequestTests(unittest.TestCase):
                 load_input(static_map=raster)
             (root/'scene.yaml').write_text(yaml.safe_dump(dict(static_map=str(raster),catalog=str(catalog))))
             _, source = load_input(static_map=raster)
-            source.ramp_polygons = (np.array([[1.,16.],[2.,16.],[2.,20.],[1.,20.]]),)
-            source.surveyed_slopes = (dict(polygon_xy=source.ramp_polygons[0].tolist(),
-                gravity_polygon_xy=[[.5,15.],[2.5,15.],[2.5,21.],[.5,21.]]),)
             worker = _load_asset(_asset_packet(source))
-            from perception.environment.navigation import planar_projection_allowed
-            tilt = np.eye(4)
-            tilt[:2,3] = [1.5, 15.5]
-            tilt[1:3,1:3] = [[np.cos(.16), -np.sin(.16)], [np.sin(.16), np.cos(.16)]]
-            self.assertTrue(planar_projection_allowed(tilt, worker, np.eye(4)))
-            source.surveyed_slopes = ()
-            worker = _load_asset(_asset_packet(source), worker)
-            self.assertFalse(planar_projection_allowed(tilt, worker, np.eye(4)))
-            tilt[1,3] = 17.
-            self.assertTrue(planar_projection_allowed(tilt, worker, np.eye(4)))
+            self.assertIs(_load_asset(_asset_packet(source), worker), worker)
             expected = [[list(point) for point in NORTH_DOOR_SEGMENT], [[7.,18.2],[10.,18.2]]]
             np.testing.assert_allclose(asset_segment_records(source),expected)
             np.testing.assert_allclose(asset_segment_records(worker),expected)

@@ -40,6 +40,57 @@ class DwaForwardTargetTests(unittest.TestCase):
         result['result_binding'] = fingerprint(result)
         fixture.reference = reference_envelope(result, fixture.req, fixture.scene, None)
 
+    def test_aligned_stop_uses_body_position_outside_motion_center_tolerance(self):
+        from navigation.planning.footprint import VehicleGeometry
+        f = self.fixture
+        body = VehicleGeometry(f.geometry.footprint, np.eye(4), source='fixture', motion_center_xy_m=(-.083, .03))
+        self.controller = DwaController(f.cfg, self.controller.motion, body)
+        goal = [2.082, 2., .10]
+        path = body.motion_frame.from_base([[1.9, 2., 0.], goal])
+        self.assertLess(np.linalg.norm(path[-1,:2] - body.motion_frame.from_base(f.feedback['pose'])[:2]), .08)
+        f.req.update(goal=goal)
+        result = dict(status='path_found', request=f.req, path=path.tolist(), frame_id=f.req['frame_id'],
+                      reference_point='motion_center', motion_center_xy_m=body.motion_center_xy_m.tolist(),
+                      input_binding=dict(as_of=10., clock_domain='synthetic'))
+        result['result_binding'] = fingerprint(result)
+        f.reference = reference_envelope(result, f.req, f.scene, None)
+        proposal = self.command([0., 0.])
+        self.assertFalse(proposal['approach_brake'])
+        self.assertGreater(proposal['velocity'][0], 0.)
+
+    def test_rotation_tracks_decreasing_speed_before_stopping(self):
+        self.controller.motion['max_angular_deceleration_rps2'] = 1.
+        self.use_path([[2., 2., 0.], [2., 2., .49]])
+        proposal = self.command([0., .635])
+        self.assertFalse(proposal['approach_brake'])
+        self.assertGreater(proposal['velocity'][1], 0.)
+        self.assertLess(proposal['velocity'][1], .635)
+
+    def test_half_turn_respects_planned_side_with_entry_error(self):
+        self.use_path([[2., 2., -.06], [2., 2., -3.19]])
+        self.assertLess(self.command([0., 0.])['velocity'][1], 0.)
+
+    def test_gear_change_aligns_before_committing_to_outgoing_translation(self):
+        self.use_path([[2.2, 2., 0.], [2., 2., 0.], [3., 2., 0.]])
+        self.fixture.feedback['pose'] = [2.03, 2., .49]
+        turn = self.command([0., 0.])
+        self.assertEqual(turn['reference_motion']['section'], 0)
+        self.assertLess(turn['velocity'][1], 0.)
+        self.fixture.feedback['pose'] = [2.03, 2., .05]
+        drive = self.command([0., 0.])
+        self.assertEqual(drive['reference_motion']['section'], 1)
+        self.assertGreater(drive['velocity'][0], 0.)
+
+    def test_detour_projects_on_active_translation_and_preserves_progress_outside_corridor(self):
+        self.use_path([[x, 2., 0.] for x in (1.8, 1.9, 2., 2.5, 3., 4.)])
+        self.command([.3, 0.])
+        for y in (2.13, 2.32):
+            self.controller._people_plan = ((self.fixture.reference['context_binding'], 0), .45, 10.)
+            self.fixture.feedback['pose'] = [2.25, y, 0.]
+            proposal = self.command([.3, 0.])
+            self.assertEqual(proposal['reference_join'], 'timed_people_detour')
+            self.assertEqual(proposal.get('verified_path_index'), 2 if y < 2.25 else None)
+
     def test_measured_forward_motion_adds_bounded_target_and_keeps_ramp(self):
         result = self.command([.06, 0.], forward_motion_evidence=True)
         sampling = result['sampling']
@@ -212,6 +263,22 @@ class DwaForwardTargetTests(unittest.TestCase):
         self.assertEqual(result['rejections']['sweep_occupied'], result['certification_attempts'] - 1)
         self.assertGreaterEqual(result['rejections']['sweep_occupied'], 1)
 
+    def test_near_tie_checks_straight_first_but_keeps_turn_if_braking_is_blocked(self):
+        self.use_path([[2., 2., 0.], [5., 2., 0.]])
+        gain = self.controller.settings['transit_turn_min_gain']
+
+        def scores(poses, indices, commands, *args, **kwargs):
+            v, w = commands.T
+            costs = np.where(np.isclose(v, .35), np.where(w > 0., 0., gain / 2), 1.)
+            return costs, None
+
+        with patch('navigation.control.dwa.Transit.scores', side_effect=scores), \
+                patch('navigation.control.dwa._ControlStep.braking_clearance', side_effect=['occupied', 'free']) as brake:
+            result = self.command([.45, 0.], forward_motion_evidence=True)
+        np.testing.assert_allclose(brake.call_args_list[0].args[0], [.35, 0.])
+        np.testing.assert_allclose(result['velocity'], [.35, .20])
+        self.assertEqual(result['rejections']['braking_sweep_occupied'], 1)
+
     def test_stationary_micro_negative_start_preserves_minimum_curve_target(self):
         angles = np.linspace(0., 1.2, 12)
         path = np.c_[2. + np.sin(angles), 2. + 1. - np.cos(angles), angles]
@@ -328,7 +395,7 @@ class DwaForwardTargetTests(unittest.TestCase):
                     self.assertEqual(result['sampling']['choices'], [[0., 0.]])
                     self.assertEqual(result['velocity'], [0., 0.])
 
-    def test_confirmed_translation_holds_cusp_and_pivot_in_both_directions(self):
+    def test_confirmed_translation_holds_gear_change_but_allows_bounded_pivot(self):
         for gear in (1, -1):
             with self.subTest(gear=gear):
                 confirmed = {'forward_motion_evidence' if gear > 0 else 'reverse_motion_evidence': True}
@@ -342,7 +409,7 @@ class DwaForwardTargetTests(unittest.TestCase):
                 self.use_path([[2., 2., 0.], [2., 2., .5], [3., 2.5, .5]])
                 moving = self.command([.003 * gear, 0.], **confirmed)
                 self.assertTrue(moving['reference_motion']['rotation'])
-                self.assertEqual(moving['sampling']['choices'], [[0., 0.]])
+                self.assertIn([0., .20], moving['sampling']['choices'])
                 pending = self.command([0., 0.], pending=[.10 * gear, 0.])
                 self.assertEqual(pending['sampling']['choices'], [[0., 0.]])
                 stopped = self.command([0., 0.], recent_longitudinal_direction=gear)
@@ -402,11 +469,21 @@ class DwaForwardTargetTests(unittest.TestCase):
         fixture.scene = clear_scene
         self.assertEqual(self.command([0., 0.])['velocity'], [0., .20])
 
-    def test_reverse_evidence_brakes_before_pivot(self):
+    def test_offset_before_final_pivot_keeps_translation_available(self):
+        self.use_path([[1.8, 2.15, 0.], [2.10, 2.15, 0.], [2.10, 2.15, 2.8]])
+        result = self.command([0., 0.])
+        self.assertTrue(result['reference_motion']['stop_at_cusp'])
+        self.assertFalse(result['minimum_command_blocked'])
+        self.assertTrue(any(v >= .10 for v, _ in result['sampling']['choices']))
+
+    def test_pivot_bounds_residual_travel_instead_of_requiring_zero_drift(self):
         self.use_path([[2., 2., 0.], [2., 2., .5], [3., 2.5, .5]])
-        braking = self.command([0., 0.], velocity_raw=[-.008, 0.], reverse_motion_evidence=True)
+        braking = self.command([-.30, 0.], reverse_motion_evidence=True)
         self.assertTrue(braking['reference_motion']['rotation'])
         self.assertEqual(braking['sampling']['choices'], [[0., 0.]])
+        turning = self.command([-.084, .35], reverse_motion_evidence=True)
+        self.assertGreater(turning['velocity'][1], 0.)
+        self.assertEqual(turning['velocity'][0], 0.)
         ambiguous = self.command([0., 0.], velocity_raw=[-.008, 0.], stationary_evidence=STATIONARY_NOISE)
         self.assertIn([0., .20], ambiguous['sampling']['choices'])
         ready = self.command([0., 0.], velocity_raw=[-.002, 0.], stationary_evidence=STATIONARY_NOISE)

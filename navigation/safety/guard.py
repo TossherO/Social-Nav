@@ -95,6 +95,7 @@ class LocalSafety:
         self.commissioning=commissioning
         navigation_execution = execution and commissioning is None
         self.expanded_axes=expanded_commissioning_axes(motion,None if commissioning is None else commissioning.target)
+        geometry=geometry.motion_frame
         self.geometry=geometry;self.motion=motion;self.margin=margin
         speed_profile=motion.get('commissioning_baseline',motion) if commissioning is not None else motion
         ratio=motion.get('max_initial_profile_ratio',1.)
@@ -185,6 +186,8 @@ class LocalSafety:
         if invalid:
             self.last_target=np.zeros(2)
             return dict(result,reason='feedback_invalid',state='stop_request')
+        if self.geometry.base is not self.geometry:
+            feedback=dict(feedback,pose=self.geometry.from_base(feedback['pose']).tolist())
         velocity=np.asarray(feedback['velocity'])
         tolerance=1e-9 if self.commissioning is not None else 0.
         low,high,angular=self.model_speed_bounds
@@ -328,7 +331,9 @@ class LocalSafety:
             self.last_target=np.zeros(2)
             return dict(result,state='stop_request',reason=str(error))
         for prediction_model,points in paths:
-            result['motion_sweep']=dict(points=points.tolist(),frame_id=r['frame_id'],prediction_start_s=float(prediction_start),
+            display_points=points.copy()
+            display_points[:,1:]=self.geometry.to_base(points[:,1:])
+            result['motion_sweep']=dict(points=display_points.tolist(),frame_id=r['frame_id'],prediction_start_s=float(prediction_start),
                 feedback_stamp_s=feedback['stamp_s'],scope='hypothetical_not_executed',prediction_model=prediction_model)
             try:
                 uncertainty=motion_uncertainty_margin(feedback,self.geometry,float(points[-1,0]))

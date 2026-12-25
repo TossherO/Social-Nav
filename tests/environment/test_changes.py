@@ -189,6 +189,26 @@ def _layers(cells, height):
 
 
 class IncrementalEnvironmentTests(unittest.TestCase):
+    def test_resurvey_requires_repeated_crossings_in_each_height_range(self):
+        from unittest.mock import patch
+        from perception.environment.flat_map import _warm_rays
+        from perception.environment.incremental import _crossed_obstacles
+
+        config = load_config()
+        targets = np.array([[False, True, False]])
+        layers = dict(ground_z=np.zeros((1, 3), np.float32),
+                      obstacle_min_z=np.full((1, 3), .2, np.float32),
+                      obstacle_max_z=np.full((1, 3), 1.4, np.float32))
+        _warm_rays()
+        for heights, expected in [([.3, .8, 1.3]*2 + [.3, .8], False), ([.3, .8, 1.3]*3, True)]:
+            scans = [({'rays_used': True}, (float(i), None, None, None,
+                      np.array([[1., .05, h]]), np.array([[.05, .05, h]])))
+                     for i, h in enumerate(heights)]
+            with patch('perception.environment.scans.read_scans', return_value=scans), \
+                 patch('perception.environment.fusion._scan_geometry', side_effect=lambda _, data, timeline: data):
+                result = _crossed_obstacles(dict(path='', timeline=None), np.zeros(2), layers, targets, config)
+            self.assertEqual(result[0, 1], expected)
+
     def test_regional_replacement_needs_fresh_free_evidence_and_respects_bounds(self):
         from perception.mapping_localization.update_map import survey_masks
         policy = dict(bounds_xy=[0, 0, 5, 1], replacement_polygons={

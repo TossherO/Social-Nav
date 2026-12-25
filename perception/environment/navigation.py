@@ -12,20 +12,12 @@ NAVIGATION_DTYPES = dict(navigation_occupancy=np.int8, navigation_source=np.uint
 STATIC_GROUND_TOLERANCE_M = .20
 
 
-def planar_projection_allowed(transform, asset, world_from_lidar):
-    """Use the same ramp transition geometry as the localization gravity gate."""
-    cosine = transform[2, 2]
-    if cosine >= np.cos(.15):
-        return True
-    patches = getattr(asset, 'surveyed_slopes', ())
-    ramps = (tuple(patch.get('gravity_polygon_xy', patch['polygon_xy']) for patch in patches)
-             if patches else getattr(asset, 'ramp_polygons', ()))
-    if not ramps or world_from_lidar is None or not cosine >= np.cos(np.deg2rad(10.)):
-        return False
-    import cv2
-    sensor = transform @ np.asarray(world_from_lidar, dtype=float)
-    xy = tuple(map(float, sensor[:2, 3]))
-    return any(cv2.pointPolygonTest(np.asarray(region, np.float32), xy, False) >= 0 for region in ramps)
+MIN_MAP_LOCAL_UP_COSINE = np.cos(np.deg2rad(15.))
+
+
+def planar_projection_allowed(transform):
+    """Bound the relative tilt of map and odometry frames for planar projection."""
+    return bool(transform[2, 2] >= MIN_MAP_LOCAL_UP_COSINE)
 
 
 def transform_plane(plane, transform):
@@ -86,7 +78,7 @@ def association_reason(snapshot, asset, max_age, *, now=None):
     try:
         transform = validate_transform(a['map_from_local'])
     except (KeyError, ValueError): return 'association_transform_invalid'
-    if not planar_projection_allowed(transform, asset, m.get('world_from_lidar')):
+    if not planar_projection_allowed(transform):
         return 'map_local_tilt_exceeds_planar_limit'
     return None
 

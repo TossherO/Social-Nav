@@ -34,6 +34,14 @@ class ReferenceJoinTests(unittest.TestCase):
         return self.controller.command(self.req if request is None else request,
             self.scene,feedback,reference,now=now,clock_domain='synthetic')
 
+    def test_final_pivot_turns_to_goal_instead_of_realigning_translation(self):
+        self.req=dict(self.req,goal=[2.2,2.,1.5],goal_behavior='stop')
+        reference=self.reference([[2.,2.,0.],[2.2,2.,0.],self.req['goal']])
+        output=self.step(reference,[2.16,2.,.3])
+        self.assertEqual(output.get('reference_join'),'recertified_terminal_rotation',output)
+        self.assertEqual(output['velocity'][0],0.)
+        self.assertGreater(output['velocity'][1],0.)
+
     def test_moving_projection_rechecks_full_gap(self):
         self.req=dict(self.req,goal=[5.,2.,0.])
         reference=self.reference([[2.,2.,0.],self.req['goal']])

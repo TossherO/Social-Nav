@@ -2,7 +2,8 @@
 import numpy as np
 
 RADIUS_M = 12.
-MAX_GRADE = np.tan(np.deg2rad(3.))
+MAX_GRADE = np.tan(np.deg2rad(7.))
+MAX_DOWNWARD_BIAS_M = .65
 
 
 def clearance_change(history, stamp, clearance):
@@ -25,7 +26,7 @@ def clearance_change(history, stamp, clearance):
     return shift
 
 
-def _fit(xy, height, minimum, tolerance, *, shift=None):
+def _fit(xy, height, minimum, tolerance, *, shift=None, lower_only=False):
     # A low return per 20 cm patch prevents dense nearby rings and upright
     # objects from dominating the fit. Use the original surveyed relief.
     bins = np.floor(xy / .2).astype(np.int32)
@@ -57,7 +58,7 @@ def _fit(xy, height, minimum, tolerance, *, shift=None):
         return None
     # Two flat terraces can fit a shallow tilt. Require tight residuals
     # and continuous height support from near-zero bias to either extreme.
-    tight = np.abs(z - design @ plane) <= (.045 if shift is not None else .03)
+    tight = np.abs(z - design @ plane) <= (.045 if shift is not None or lower_only else .03)
     if tight.sum() < max(minimum, .75 * len(rows)):
         return None
     levels = np.sort(z[tight])
@@ -87,7 +88,9 @@ def adjust_heights(relative, xy, labels, config, people, sensor, *, platform=Non
         if not label:
             continue
         rows = np.flatnonzero(labels == label)
-        samples = rows[np.abs(relative[rows]) <= .35]
+        # A tilted scan can place distant floor returns well below the survey.
+        # Keep the upper bound tight so vehicle bodies cannot seed the fit.
+        samples = rows[(relative[rows] >= -MAX_DOWNWARD_BIAS_M) & (relative[rows] <= .35)]
         if len(samples) < minimum:
             continue
         fit = _fit(xy[samples], relative[samples], minimum, tolerance)
@@ -101,16 +104,18 @@ def adjust_heights(relative, xy, labels, config, people, sensor, *, platform=Non
             samples = samples[relative[samples] <= tolerance]
             if len(samples) < minimum:
                 continue
-            fit = _fit(xy[samples], relative[samples], minimum, tolerance)
+            fit = _fit(xy[samples], relative[samples], minimum, tolerance, lower_only=True)
         if fit is None:
             continue
         plane, support = fit
         # Interpolate near inliers only. Do not extend a fit across a gap.
         distance, _ = cKDTree(support).query(xy[rows], k=[3], distance_upper_bound=.65)
         delta = xy[rows] @ plane[:2] + plane[2]
-        use = np.isfinite(distance[:, 0]) & (np.abs(delta) <= .30)
-        if lower_only:
-            use &= np.abs(relative[rows] - delta) <= tolerance
+        # Large downward corrections and lower-only fits must explain the
+        # individual return as ground. Leave discontinuities untouched.
+        on_floor = np.abs(relative[rows] - delta) <= tolerance
+        use = np.isfinite(distance[:, 0]) & (delta >= -MAX_DOWNWARD_BIAS_M) & (delta <= .30)
+        use &= on_floor if lower_only else (on_floor | (delta >= -.30))
         adjusted[rows[use]] -= delta[use]
     if platform is not None and shift is not None and .05 <= abs(shift) <= .30:
         _correct_excursion(adjusted, relative, xy, labels, platform, shift, minimum, tolerance, config)

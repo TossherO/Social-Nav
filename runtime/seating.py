@@ -670,7 +670,7 @@ class SeatingWorker:
         elif not route.get('current_path_valid'):
             raise ValueError('seating_local_path_'+route.get('local_check', {}).get('status', 'unavailable'))
         if parking:
-            audit = swept_check(padding, self.geometry, transform_poses(route['path'], current_from_map),
+            audit = swept_check(padding, self.geometry.motion_frame, transform_poses(route['path'], current_from_map),
                                 margin, self.planning['max_path_samples'], prefix=False)
             if audit['status'] != 'free':
                 raise ValueError('seating_local_path_'+audit['status'])
@@ -704,7 +704,7 @@ class SeatingWorker:
         raw = scene.geometry
         path = transform_poses(route['path'], local_from_map)
         if flat_navigation(raw) and raw.metadata.get('person_objects'):
-            if footprint_status(current, self.geometry, path[-1], self.planning['safety_margin_m']) == 'occupied':
+            if footprint_status(current, self.geometry.motion_frame, path[-1], self.planning['safety_margin_m']) == 'occupied':
                 raise ValueError('seating_view_current_path_occupied')
             people = PeopleModel(scene, self.planning['people'])
             background, _, _ = people.navigation_grid(scene, include_confirmed_free=True)
@@ -715,7 +715,7 @@ class SeatingWorker:
         if 'ground_conflict' in raw.layers:
             blocked |= raw.layers['ground_conflict']
         obstacle_grid = GridSnapshot(raw.metadata, dict(occupancy=np.where(blocked, 100, 0).astype(np.int8)))
-        audit = swept_check(obstacle_grid, self.geometry, path, self.planning['safety_margin_m'],
+        audit = swept_check(obstacle_grid, self.geometry.motion_frame, path, self.planning['safety_margin_m'],
                             self.planning['max_path_samples'], prefix=False)
         if audit['status'] != 'free':
             raise ValueError('seating_view_current_path_'+audit['status'])

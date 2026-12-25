@@ -57,6 +57,7 @@ class AgentState:
                 'max_angular_rps','max_acceleration_mps2','max_angular_acceleration_rps2',*DIRECTIONAL_RATE_AXES,'parameters_assumed')
         with self.lock:
             self.vehicle_context = dict(footprint=geometry.footprint.tolist(),base_from_lidar=geometry.base_from_lidar.tolist(),
+                motion_center_xy_m=geometry.motion_center_xy_m.tolist(),
                 source=copy.deepcopy(geometry.source),assumed=geometry.assumed,
                 motion={k:copy.deepcopy(motion[k]) for k in keys if k in motion})
 

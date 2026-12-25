@@ -4,6 +4,7 @@ import numpy as np
 import cv2
 
 from .context import fingerprint
+from .navigation import planar_projection_allowed
 from .layers import GridSnapshot, finish_evidence
 from .geometry import MAX_OVERLAP_CELLS, distance_to_zero, square_overlaps
 
@@ -69,12 +70,9 @@ class PriorRevisions:
             if bounds.shape!=(4,) or not np.isfinite(bounds).all() or (bounds[2:]<=bounds[:2]).any():
                 raise ValueError('Revision bounds must be finite ordered XY limits')
         transform = validate_transform(association['map_from_local'])
-        # Navigation is planar. Reject a transform outside that approximation
-        # rather than clearing walls using a strongly tilted projection.
-        tilt = np.arccos(np.clip(transform[2, 2], -1., 1.))
         required={'occupancy','observed','last_observed','coverage','ground_z','ground_support',
                   'obstacle_min_z','obstacle_max_z'}
-        reason=('map_local_tilt_exceeds_planar_limit' if tilt>.15 else
+        reason=('map_local_tilt_exceeds_planar_limit' if not planar_projection_allowed(transform) else
                 'evidence_layers_unavailable' if not required.issubset(prior.layers) or
                 not {'ground_support','coverage','last_observed'}.issubset(local.layers) else None)
         if reason:

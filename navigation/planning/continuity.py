@@ -11,6 +11,11 @@ def local_goal(request,scene,geometry,asset=None,config=None):
     goal=np.asarray(request['goal'],float)
     if goal.shape not in ((2,),(3,)) or not np.isfinite(goal).all():raise ValueError('invalid_goal')
     r=scene.record
+    if geometry is not None and geometry.base is not geometry:
+        world=np.asarray(r['localization']['world_from_lidar'])
+        if request['mode']=='mapped' and r.get('prior') and r['prior'].get('map_from_local') is not None:
+            world=np.asarray(r['prior']['map_from_local'])@world
+        goal=geometry.goal_from_base(goal,geometry.pose(world)[2])
     if request['mode']=='local':
         if request['frame_id']!=r['frame_id']:raise ValueError('goal_frame_mismatch')
         if (request.get('completion_policy')=='continuous' and getattr(asset,'navigation_window',None) is not None and
