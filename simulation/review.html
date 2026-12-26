@@ -31,6 +31,14 @@ const $=id=>document.getElementById(id), names={baseline:'基础 DWA',prediction
 colors={baseline:'#176ab7',prediction:'#8250b1',transit:'#00836d',interaction:'#bc5818'},
 labels={hall:'大厅',corridor:'直走廊',junction:'十字路口',chicane:'错位窄口',standing:'静止行人',head_on:'迎面',crossing:'横穿',merge:'斜向汇入',overtake:'同向超越',two_way:'双向交会',two_crossing:'交错横穿',crowd:'五人混行'},
 status={contact:'接触',arrived:'到达',timeout:'超时'};
+Object.assign(labels,{door:'窄门',cross_early:'提前横穿',cross_sync:'同时到达',cross_late:'较晚横穿',cross_fast:'快速横穿',
+ pause_short:'横穿短停',pause_long:'横穿长停',pause_restart:'停留再启动',meet_center:'正面交会',meet_offset:'错位交会',
+ tight_junction:'窄路口',pause_hold:'持续占道',pause_resume:'停步后继续',pause_return:'停步后折返',
+ pause_offset:'越过中线停步',pause_narrow:'窄路口停步',pause_narrow_early:'提前进入窄路口',
+ meet_yield:'行人主动侧让',meet_same_side:'行人尝试同侧避让',door_early:'行人先到窄门',door_late:'轮椅先到窄门',
+ narrow:'窄通道',follow_narrow:'窄道慢行',follow_open:'宽道慢行',cross_yield:'行人停步让行',
+ cross_gap_short:'两人紧接横穿',cross_gap_open:'两人间隔横穿'});
+const strategy={pass:'正常通行',yield:'减速让行',left:'左侧通过',right:'右侧通过',wait:'停车等待'};
 let t=0,end=0,playing=false,last=0,active,panels=[];
 function toggle(v){playing=v; $('play').textContent=v?'暂停':'播放';last=performance.now()}
 function list(){
@@ -82,6 +90,7 @@ function draw({el,r,ctx:c}){
  const [headline,event,detail]=el.querySelectorAll('span');
  headline.textContent=f.t.toFixed(2)+' s   ·   '+f.v[0].toFixed(2)+' m/s   ·   净距 '+Math.max(0,f.g).toFixed(2)+' m';
  event.textContent=done?status[r.outcome]:f.safety==='planner_unavailable'?'等待可用轨迹':f.safety?'指令未通过复核':f.reason?'控制器等待':(Math.abs(f.v[0])>.03?'行进':'等待');
+ if(!done&&!f.safety&&!f.reason&&f.policy)event.textContent=strategy[f.policy]||f.policy;
  event.title=[f.safety,f.reason].filter(Boolean).join(' · ');
  event.className=(done&&r.outcome!=='arrived')||(!done&&f.safety&&f.safety!=='planner_unavailable')?'alert':'';
  detail.textContent='全程最小净距 '+Math.max(0,r.gap).toFixed(2)+' m　路程 '+r.path.toFixed(1)+' m　停稳 '+r.stops.toFixed(1)+' s'

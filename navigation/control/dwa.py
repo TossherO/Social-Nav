@@ -4,6 +4,7 @@ Uses the dynamic-window formulation of Fox/Burgard/Thrun (1997) and ROS Noetic
 sampling/early rejection semantics; no ROS plugin, optimizer or second tracker.
 """
 import copy
+from dataclasses import replace
 import hashlib
 from pathlib import Path
 import time
@@ -303,7 +304,7 @@ class DwaController:
         self.sweep=SweepChecker(motion.get('collision_backend','cpu'),motion.get('collision_library'))
         self.sweep.metrics=None if device_batch is None else device_batch.metrics
         sources=[Path(__file__),Path(__file__).with_name('speed_zones.py'),
-            Path(__file__).with_name('transit.py'),
+            Path(__file__).with_name('transit.py'),Path(__file__).with_name('interaction.py'),
             Path(__file__).parents[1]/'kinematics.py',Path(__file__).parents[1]/'safety/guard.py',
             Path(__file__).parents[1]/'planning/map_keepout.py',
             Path(__file__).parents[1]/'planning/collision.py',Path(__file__).parents[1]/'planning/footprint.py',
@@ -342,6 +343,7 @@ class DwaController:
         self._cusp_yaw=False
         self._cusp_stalled=False
         self._people_plan=None
+        self._encounter=None
 
     def set_pedestrian_policy(self, mode):
         if mode not in PEDESTRIAN_POLICIES:
@@ -350,6 +352,7 @@ class DwaController:
             self.pedestrian_policy = mode
             self.policy_epoch += 1
             self._people_plan = None
+            self._encounter = None
         return self.policy_epoch
 
     def _adopt_route(self,reference):
@@ -685,6 +688,7 @@ class _ControlStep:
             self.out.update(reason=str(error), velocity=[0.0, 0.0], valid_candidates=0)
             self.controller.previous = None
             self.controller._people_plan = None
+            self.controller._encounter = None
             self.controller._cusp_stalled = False
             if self.join_budget_failed or str(error).startswith('reference_join_'):
                 self.out.update(reference_replan_required=True, reference_binding=self.reference['binding'])
@@ -1839,8 +1843,16 @@ class _ControlStep:
                     yaw_limited = len(self.choices)
                 if self.transition is not None:
                     profile.cruise_limit = max(self.minimum_speed, self.transition[1])
+                prior = self.controller._encounter
                 profile.prepare(self.pedestrians, self.geometry, self.join_margin, self.now,
-                                self.can_offset, self.controller.previous, interaction=policy == 'interaction')
+                                self.can_offset, self.controller.previous, interaction=policy == 'interaction',
+                                encounter=prior[1] if prior and prior[0] == self.people_key
+                                and self.adoption != 'new_route' and not self.advanced else None)
+                plan = profile.encounter
+                if plan and plan.stop_confirmed:
+                    profile.encounter = self._stopped_crossing(profile, plan)
+                elif plan and plan.oncoming and self._passing_side_narrows(profile, plan):
+                    profile.encounter = None
                 self.timed = profile
                 self.paces, self.choices = profile.candidates(
                     self.minimum_speed, self.choices, self.settings['max_candidates'])
@@ -1849,6 +1861,34 @@ class _ControlStep:
                     profile.conflict.update(progress_m=float(self.progress), section=int(self.section))
                     self.out['pedestrian_conflict'] = profile.conflict
         self.finish_sampling(yaw_limited)
+
+    def _stopped_crossing(self, profile, plan):
+        # Probe both shoulders beside the pedestrian before preferring a turn.
+        # Even an open shoulder still needs the full trajectory and brake checks.
+        pose = profile._route(profile.progress + plan.along)
+        lateral = np.array([plan.side, -plan.side]) * (plan.spacing - profile.radius) + plan.lateral
+        poses = np.tile(pose, (2, 1))
+        poses[:, :2] += lateral[:, None] * [-np.sin(pose[2]), np.cos(pose[2])]
+        behind, ahead = self.controller._coarse_free_poses(poses, self.grid)
+        if behind:
+            return plan
+        if ahead:
+            return replace(plan, side=-plan.side)
+        return replace(plan, pace=0., clear=self.horizon + profile.response)
+
+    def _passing_side_narrows(self, profile, plan):
+        # Defer the lateral approach to a meeting beyond a narrow opening
+        # until the front will enter it under actuator lag. These probes
+        # inform preference only. All courses still require a full check.
+        front = self.geometry.footprint[:, 0].max() + self.braking_lookahead * max(0., self.initial[0])
+        meeting = plan.arrival * self.speed
+        if meeting <= front:
+            return False
+        steps = int(np.ceil((meeting - front) / self.grid.metadata['resolution']))
+        samples = profile._route(profile.progress + np.linspace(front, meeting, steps + 1))
+        probes = np.array([[0., plan.side * plan.spacing]])
+        free = self.controller._coarse_free_poses(samples, self.grid, probes)
+        return free[0] and free[-1] and not free.all()
 
     def finish_sampling(self, yaw_limited):
         lookahead = self.settings['lookahead_m']
@@ -2412,6 +2452,32 @@ class _ControlStep:
             result['yielding_to_person'] = True
         if self.out.get('pedestrian_conflict'):
             pace = self.paces[j]
+            plan = self.timed.encounter
+            if plan:
+                conflict = self.out['pedestrian_conflict']
+                if not self.desired[0]:
+                    strategy = 'wait'
+                elif plan.clear > 0. and abs(pace.offset_m) < self.pos_tol:
+                    strategy = 'yield'
+                elif abs(pace.offset_m) > self.pos_tol:
+                    strategy = 'left' if pace.offset_m > 0. else 'right'
+                else:
+                    strategy = 'pass'
+                conflict['strategy'] = strategy
+                if plan.stop_confirmed:
+                    # A turn from rest advances the nose before the path cursor.
+                    # Keep the background search available if local motion stalls.
+                    v, w = self.initial
+                    angle = self.start[2] - self.projected[2]
+                    nose = v * np.sin(angle) + self.geometry.footprint[:, 0].max() * w * np.cos(angle)
+                    if self.desired[0] > 0. and plan.side * nose > 0.:
+                        conflict['allow_detour'] = False
+                elif strategy in ('yield', 'wait') and plan.clear > 0.:
+                    conflict['allow_detour'] = False
+                    # A lost detection can briefly turn the same crossing into
+                    # a grid obstruction. Never extend this on coasting alone.
+                    conflict['yield_until_s'] = float(min(self.now + plan.clear,
+                                                           plan.observed + self.timed.time[-1] + self.timed.response))
             self.out['pedestrian_conflict'].update(
                 action=('offset' if pace.offset_m else 'adjust_speed' if self.desired[0]
                         else 'realign' if self.desired[1] else 'wait'),
@@ -2433,6 +2499,8 @@ class _ControlStep:
         # Keep the route tangent through a verified realignment. Dropping
         # it here would turn the next local join into a new approach heading.
         previous = self.controller._people_plan
+        self.controller._encounter = ((self.people_key, self.timed.encounter)
+                                      if self.timed is not None and self.timed.encounter else None)
         self.controller._people_plan = None
         if self.timed is not None and self.paces[j].offset_m:
             self.controller._people_plan = (self.people_key, self.timed.max_offset_m, self.now)

@@ -5,7 +5,7 @@ from heapq import heappush, heappop
 
 import numpy as np
 
-from .scenarios import DT
+from .scenarios import DT, WALK_ACCEL
 from .sensors import wall_intersection
 
 
@@ -28,6 +28,10 @@ class Pedestrian:
         self.velocity = np.zeros(2)
         self.time = self.distance = 0.
         self.arrival = None
+        self.via = spec.via
+        self.resume = None
+        self.reaction = None
+        self.events = []
         self.path = []
 
     def at(self, t):
@@ -42,7 +46,7 @@ class Pedestrian:
         self.before, self.xy = self.xy, xy
         self.velocity = (xy - self.before) / DT
         self.distance += norm(xy - self.before)
-        if self.spec.speed and self.arrival is None and norm(xy - self.spec.goal) < .12:
+        if self.spec.speed and not self.via and self.arrival is None and norm(xy - self.spec.goal) < .12:
             self.arrival = round(self.time, 6)
 
 
@@ -71,7 +75,9 @@ class Crowd:
                 raise ValueError(f'Walker {i} intersects the map at start or goal')
             if any(norm(w.xy - other.xy) <= 2*radius for other in self.walkers[:i]):
                 raise ValueError('Overlapping walker starts')
-            w.path = self.route(w.xy, np.array(w.spec.goal))
+            if w.via and not self.free(np.asarray(w.via)):
+                raise ValueError('Invalid intermediate goal')
+            w.path = self.route(w.xy, np.array(w.via or w.spec.goal))
 
     def free(self, p):
         return (np.all(p >= self.low) and np.all(p <= self.high)
@@ -102,7 +108,16 @@ class Crowd:
         spec, p = w.spec, w.xy
         if t < spec.release_s or not spec.speed or w.arrival is not None:
             return p
-        goal = np.asarray(spec.goal)
+        stopping = bool(w.via and norm(p - w.via) < .12 and spec.pause_s)
+        if w.via and w.resume is None and norm(p - w.via) < .12 and (not stopping or norm(w.velocity) < 1e-6):
+            w.resume = t + spec.pause_s
+            w.events.append(dict(t=t, action='pause' if spec.pause_s else 'turn'))
+        if w.via and w.resume is not None and t >= w.resume - 1e-8:
+            w.via = ()
+            w.path = self.route(p, np.asarray(spec.goal))
+            if spec.pause_s:
+                w.events.append(dict(t=t, action='resume'))
+        goal = np.asarray(w.via or spec.goal)
         while len(w.path) > 1 and self.clear(p, w.path[1]):
             w.path.pop(0)
         if not self.clear(p, w.path[0]):
@@ -111,6 +126,7 @@ class Crowd:
         left = np.array([-forward[1], forward[0]])
         speed = min(spec.speed, norm(goal - p) / .35)
         preferred = speed * forward
+        waiting = bool(w.via and (stopping or w.resume is not None))
         response = np.zeros(2)
         lag = min(len(self.history) - 1, round(spec.reaction_s / DT))
         past = self.history[-1 - lag]
@@ -123,6 +139,22 @@ class Crowd:
                 continue
             if len(self.blocks) and wall_intersection(p, delta[None], self.blocks)[0] <= 1.:
                 continue
+            if j == len(self.walkers) and spec.response:
+                # A one-off reaction to the observed chair, never to its future commands.
+                if w.reaction is None and v[0] > .1 and delta[0] < 0.:
+                    if spec.response == 'yield' and 1.1 < abs(delta[1]) <= 1.55 and delta @ forward > 0.:
+                        w.reaction = (t + 5., 0.)
+                    elif spec.response == 'step_aside':
+                        w.reaction = (t + 1.4, spec.side)
+                    elif spec.response == 'mirror' and abs(v[1]) > .04:
+                        w.reaction = (t + .8, np.sign(v @ left))
+                    if w.reaction:
+                        w.events.append(dict(t=t, action=spec.response))
+                if w.reaction and t < w.reaction[0]:
+                    if spec.response == 'yield':
+                        waiting = delta[0] < .6
+                    else:
+                        preferred = speed * unit(forward + w.reaction[1] * left)
             rel = preferred - v
             eta = np.clip(delta @ rel / max(rel @ rel, .01), 0., 2.)
             miss = delta - eta * rel
@@ -135,15 +167,15 @@ class Crowd:
             # Even a less cooperative walker brakes before stepping into an
             # obstacle. Use the observed closing speed, never the next command.
             closing = max(0., (w.velocity - v) @ unit(delta))
-            stop = closing * DT + closing**2 / (2. * 1.65)
+            stop = closing * DT + closing**2 / (2. * WALK_ACCEL)
             response -= 2. * max(0., .3 + stop - gap) * unit(delta)
         # Soft wall repulsion. Preserve motion along the obstacle.
         response += 2. * (np.maximum(self.low + .14 - p, 0.) - np.maximum(p + .14 - self.high, 0.))
         for block in self.blocks:
             offset = p - np.clip(p, block[:2], block[2:])
             response += 2. * max(0., self.radius + .14 - norm(offset)) * unit(offset)
-        desired = limit(preferred + response, 1.15 * spec.speed)
-        velocity = w.velocity + limit(desired - w.velocity, 1.65 * DT)
+        desired = np.zeros(2) if waiting else limit(preferred + response, 1.15 * spec.speed)
+        velocity = w.velocity + limit(desired - w.velocity, WALK_ACCEL * DT)
         q = p + velocity * DT
         for trial in (q, np.array([q[0], p[1]]), np.array([p[0], q[1]])):
             if self.free(trial) and self.clear(p, trial):

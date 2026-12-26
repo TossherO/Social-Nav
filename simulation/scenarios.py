@@ -6,6 +6,7 @@ import numpy as np
 
 DT = .1
 TRUTH_DT = .01
+WALK_ACCEL = 1.65  # m/s²
 
 
 @dataclass(frozen=True)
@@ -17,6 +18,9 @@ class Walker:
     reaction_s: float
     cooperation: float
     side: int
+    via: tuple = ()
+    pause_s: float = 0.
+    response: str = ''
 
 
 @dataclass(frozen=True)
@@ -70,8 +74,92 @@ MAPS = {
 CASES = ('standing', 'head_on', 'crossing', 'overtake', 'merge',
          'two_crossing', 'two_way', 'crowd')
 
+SPECIAL_MAPS = {
+    'door': ((1., 7.), ((6., 1., 6.4, 3.2), (6., 4.8, 6.4, 7.))),
+    'narrow': ((3.15, 4.85), ()),
+    'tight_junction': ((.5, 7.5), ((.2, .5, 5.8, 3.2), (.2, 4.8, 5.8, 7.5),
+                                    (6.8, .5, 13.8, 3.2), (6.8, 4.8, 13.8, 7.5))),
+}
+PAUSES = {'pause_short': .7, 'pause_restart': 2.5, 'pause_long': 7., 'pause_hold': 60.,
+          'pause_resume': 4., 'pause_return': 4., 'pause_offset': 7.,
+          'pause_narrow': 7., 'pause_narrow_early': 7.}
+SPECIAL = {
+    'cross_early': 'junction', 'cross_sync': 'junction', 'cross_late': 'junction', 'cross_fast': 'junction',
+    'cross_yield': 'junction',
+    **{name: 'tight_junction' if name.startswith('pause_narrow') else 'junction' for name in PAUSES},
+    'meet_center': 'corridor', 'meet_offset': 'corridor', 'meet_yield': 'hall',
+    'meet_same_side': 'hall', 'door_early': 'door', 'door_late': 'door',
+    'follow_narrow': 'narrow', 'follow_open': 'hall',
+    'cross_gap_short': 'junction', 'cross_gap_open': 'junction',
+}
+
+
+def pairs(suite, layouts=None, cases=None):
+    experiments = []
+    if suite in ('basic', 'all'):
+        experiments.extend((m, c) for m in MAPS for c in CASES)
+    if suite in ('interaction', 'all'):
+        experiments.extend((m, c) for c, m in SPECIAL.items())
+    selected = [(m, c) for m, c in experiments if (layouts is None or m in layouts)
+                and (cases is None or c in cases)]
+    if (not selected or set(layouts or ()) - {m for m, _ in selected}
+            or set(cases or ()) - {c for _, c in selected}):
+        raise ValueError('Map or scenario outside the selected suite')
+    return selected
+
+
+def special(case, seed):
+    layout = SPECIAL[case]
+    walls, blocks = SPECIAL_MAPS[layout] if layout in SPECIAL_MAPS else MAPS[layout]
+    # Common random numbers within each contrast, independent of suite order.
+    rng = np.random.default_rng([seed, 100])
+    sign = int(rng.choice([-1, 1]))
+
+    def walker(start, goal, speed=1., *, arrival=None, cooperation=.2, **kw):
+        speed = round(speed * rng.uniform(.94, 1.06), 3)
+        release = 0.
+        if arrival:
+            distance, eta = arrival
+            # Approximate unimpeded travel from rest, including acceleration.
+            release = max(0., eta + rng.uniform(-.1, .1) - distance / speed - speed / (2 * WALK_ACCEL))
+        return Walker(start, goal, speed, round(release, 3),
+                      float(rng.choice([.2, .3, .4])), cooperation, int(rng.choice([-1, 1])), **kw)
+
+    def cross(eta, x=6.3, direction=sign, speed=1., **kw):
+        return walker((x, 4. + direction*2.7), (x, 4. - direction*2.7), speed, arrival=(2.7, eta), **kw)
+
+    if case in PAUSES:
+        # Keep the pre-stop intentions identical for the two restart directions.
+        end = 2.7 if case == 'pause_return' else -2.7
+        via = 4. - sign * (.3 if case == 'pause_offset' else 0.)
+        eta = 3.8 if case == 'pause_narrow_early' else 4.8
+        actors = walker((6.3, 4. + 2.7*sign), (6.3, 4. + end*sign), arrival=(2.7, eta),
+                        via=(6.3, via), pause_s=PAUSES[case]),
+    elif case.startswith('cross_gap_'):
+        gap = 2.5 if case == 'cross_gap_short' else 7.5
+        actors = cross(5.4, 5.8), cross(5.4 + gap, 7., -sign)
+    elif case.startswith('cross_'):
+        eta = {'cross_early': 4.4, 'cross_late': 9.2}.get(case, 6.4)
+        actors = cross(eta, speed=1.6 if case == 'cross_fast' else 1.,
+                       response='yield' if case == 'cross_yield' else ''),
+    elif case.startswith('follow_'):
+        actors = walker((4.2, 4. + sign*.1), (12., 4. + sign*.1), .32),
+    elif case.startswith('door_'):
+        actors = walker((11., 4.), (1., 4.), arrival=(4.8, 5.1 if case == 'door_early' else 9.5)),
+    else:
+        offset = sign * .55 if case == 'meet_offset' else 0.
+        response = {'meet_yield': 'step_aside', 'meet_same_side': 'mirror'}.get(case, '')
+        actors = walker((11., 4. + offset), (1., 4. + offset), cooperation=.3, response=response),
+    return Scenario(f'{layout}-{case}-{seed}', case, actors, walls, blocks, seed=seed, detection_noise_m=.01)
+
 
 def scenario(layout, case, seed):
+    if case in SPECIAL:
+        if SPECIAL[case] != layout:
+            raise ValueError('Unexpected interaction layout')
+        return special(case, seed)
+    if case not in CASES:
+        raise ValueError('Unknown scenario')
     walls, blocks = MAPS[layout]
     rng = np.random.default_rng([seed, CASES.index(case)])
     side = int(rng.choice([-1, 1]))

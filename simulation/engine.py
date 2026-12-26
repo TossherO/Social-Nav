@@ -98,6 +98,7 @@ class InProcessWorker:
         compute_s = perf_counter() - start
         result = envelope['result']
         self.calls.append(dict(source_s=job['now'] - CLOCK_OFFSET, reason=result['reason'], available_s=self.available,
+                               people_detour=bool(job.get('people_detour')),
                                consumed_s=self.clock.now,
                                compute_ms=compute_s * 1000.))
         self.query.release_scene()
@@ -427,6 +428,7 @@ def run(scenario, planning, motion, geometry, duration, *, algorithm='transit', 
         step_wall_ms=distribution(step_times), elapsed_wall_s=round(perf_counter() - began, 3),
         actuation=dict(configured_latency_s=scenario.actuation_latency_s, commands=actuation.issued),
         per_actor_first_evidence=observations.first_evidence,
+        walker_events=[w.events for w in crowd.walkers],
         walker_holds=crowd.holds, walker_arrivals_s=[w.arrival if w.arrival is not None and w.arrival <= final_time + 1e-8
                                                    else None for w in crowd.walkers],
         trace=trace,

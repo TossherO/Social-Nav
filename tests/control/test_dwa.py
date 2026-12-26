@@ -597,37 +597,84 @@ class DwaTests(unittest.TestCase):
         poses = np.tile(path[0], (3, len(profile.time), 1))
         poses[1, len(profile.risk_time):, 0] = 3.35
         poses[2, len(profile.risk_time)-1:, 0] = 3.35
-        risk, gap, _ = profile._risk(poses, np.full(3, len(profile.time)-1))
+        risk, gap = profile._risk(poses)
         self.assertEqual(risk[0], risk[1])
         self.assertEqual(gap[0], gap[1])
         self.assertGreater(risk[2], risk[1])
         self.assertLess(gap[2], gap[1])
 
-    def test_interaction_cost_uses_expected_front_and_only_the_usable_course(self):
+    def test_interaction_timed_crossing_and_passing_memory(self):
         path = np.array([[2., 2., 0.], [8., 2., 0.]])
-        speed = self.motion['max_forward_mps']
-        people = [track(2., 2., (0., speed, 0.), id=name) for name in ('a', 'b')]
-        model = PeopleModel(tracked_scene(people), dict(self.cfg['people'], comfort=.5, body_radius_m=.3))
-        profile = Transit(path, 0., path[0], np.zeros(2), 1, .8, False, self.motion,
-                          self.controller.settings, .08, .2, 3.)
-        profile.prepare(model, self.geometry, .05, 10., True, None, interaction=True)
-        # Equal net gaps of .15 m ahead and behind, two identical tracks.
-        poses = np.zeros((4, len(profile.time), 3))
-        poses[:, :, 0] = 2.
-        poses[:, :, 1] = 2. + speed * (profile.time + profile.response)
-        poses[0, :, 1] += .7
-        poses[1, :, 1] -= .7
-        poses[2:, :profile.near_steps + 1, 1] += 2.
-        end = np.full(4, len(profile.time) - 1)
-        end[2] = profile.near_steps
-        _, _, extra = profile._risk(poses, end)
-        decay = np.exp(-profile.time[1] / profile.settings['transit_decay_s'])
-        np.testing.assert_allclose(extra[:3, 0], [.15 * decay, .075 * decay, 0.])
-        self.assertGreater(extra[3, 0], 0.)
-        self.assertEqual(extra[0, 2], 1)
-        self.assertLessEqual(extra[:, 0].max(), .3)
+        def prepare(person, last=None, now=10.):
+            model = PeopleModel(tracked_scene([person], stamp=now), self.cfg['people'])
+            p = Transit(path, 0., path[0], np.array([.8, 0.]), 1, .8, False, self.motion,
+                        self.controller.settings, .08, .2, 2.)
+            p.prepare(model, self.geometry, .05, now, True, None, interaction=True, encounter=last)
+            return p
 
-    def test_interaction_only_adds_preference_to_shared_courses(self):
+        p = prepare(track(3.7, .3, (0., 1., 0.)))
+        self.assertGreater(p.encounter.clear, 0.)
+        self.assertLess(p.encounter.pace, p.speed)
+        courses, targets = p.candidates(.1, np.array([[.8, 0.], [0., 0.]]), 32)
+        self.assertLessEqual(len(targets), 32)
+        slow = next(i for i,c in enumerate(courses) if c.hold_s > 0. and c.speed_mps == 0.)
+        self.assertEqual(courses[0].hold_s, courses[slow].hold_s)
+        _, poses, _ = p.roll(courses, targets)
+        self.assertLess(poses[slow, -1, 0], poses[0, -1, 0])
+        crossing = prepare(track(3.2, 1.9, (0., 1., 0.))).encounter
+        self.assertGreater(crossing.clear, 0.)
+        # A slow diagonal in the route frame need not be a new crossing.
+        # The same motion can still be a slowing, already observed crosser.
+        diagonal = track(3.2, 1.9, (.2, .22, 0.), stamp=10.3)
+        self.assertEqual(prepare(diagonal, None, 10.3).encounter.clear, 0.)
+        self.assertGreater(prepare(diagonal, crossing, 10.3).encounter.clear, 0.)
+        paused = prepare(track(3.2, 2., stamp=10.3), crossing, 10.3).encounter
+        self.assertGreater(paused.clear, 0.)
+        # Only measurements of the same stopped crosser advance confirmation.
+        self.assertEqual(prepare(track(3.2, 2.)).encounter.clear, 0.)
+        for stamp in (10.7, 11.):
+            paused = prepare(track(3.2, 2., stamp=stamp), paused, stamp).encounter
+            self.assertGreater(paused.clear, 0.)
+        coasting = prepare(track(3.2, 2., stamp=11.), paused, 11.4).encounter
+        self.assertFalse(coasting.stop_confirmed)
+        bypass = prepare(track(3.2, 2., stamp=11.4), paused, 11.4)
+        self.assertTrue(bypass.encounter.stop_confirmed)
+        self.assertEqual(bypass.encounter.clear, 0.)
+        self.assertEqual(bypass.encounter.side, -1)
+        self.assertTrue(bypass.conflict['allow_detour'])
+        self.assertGreater(bypass.encounter.pace, 0.)
+        resumed = prepare(track(3.2, 2., (0., -1., 0.), stamp=11.5), bypass.encounter, 11.5).encounter
+        self.assertGreater(resumed.clear, 0.)
+        self.assertIsNone(resumed.stopped_since)
+        self.assertEqual(resumed.side, 1)
+        changed = prepare(track(3.2, 2., id='b', stamp=11.4), paused, 11.4).encounter
+        self.assertFalse(changed.stop_confirmed)
+        self.assertEqual(changed.clear, 0.)
+        self.assertIsNone(prepare(track(3.2, 2., stamp=10.), paused, 10.7).encounter)
+        self.assertIsNone(prepare(track(3.7, 3., (0., 1., 0.))).encounter)
+        self.assertIsNone(prepare(track(3.7, 2., None)).encounter)
+        first = prepare(track(5., 1.6, (-1., 0., 0.))).encounter
+        self.assertEqual(first.side, 1)
+        same = track(5., 2.03, (-1., 0., 0.))
+        self.assertEqual(prepare(same, first).encounter.side, 1)
+        other = track(5., 2.03, (-1., 0., 0.), id='other')
+        self.assertEqual(prepare(other, first).encounter.side, -1)
+        # Equal centre offsets can hide opposite front-end clearance.
+        profile = prepare(same, first)
+        poses = np.tile(path[0], (2, len(profile.time), 1))
+        poses[:, 1:, 2] = np.array([.2, -.2])[:, None]
+        end = np.full(2, len(profile.time) - 1)
+        cost = profile.encounter.score(profile, poses, np.zeros((2, end[0])), end,
+                                       np.zeros((2, 2)), np.zeros(2))
+        self.assertLess(cost[0], cost[1])
+        # Nearby traffic on the preferred side calls for a two-sided
+        # comparison. A distant bystander should not change the choice.
+        for x, single in ((4., False), (18., True)):
+            model = PeopleModel(tracked_scene([same, track(x, 2.6, id='second')]), self.cfg['people'])
+            profile.prepare(model, self.geometry, .05, 10., True, None, interaction=True)
+            self.assertEqual(profile.encounter.oncoming, single)
+
+    def test_interaction_can_be_disabled_and_ignores_distant_tracks(self):
         scene = tracked_scene([track(19., 10., None, id='far'), track(3.35, 1., (0., 1., 0.), id='near')])
         req = dict(self.req, goal=[6., 2., 0.], goal_behavior='pass_through')
         result = dict(status='path_found', request=req, path=[[2., 2., 0.], req['goal']],
@@ -642,23 +689,20 @@ class DwaTests(unittest.TestCase):
             packet = controller.command(req, scene, dict(self.feedback, velocity=[.45, 0.]),
                                         reference, now=10., clock_domain='synthetic')
             self.assertEqual(packet['status'], 'candidate', packet)
+            controller.set_pedestrian_policy('transit')
+            self.assertIsNone(controller._encounter)
             return packet
 
         baseline = run('transit', .5)
         zero = run('interaction', 0.)
         for key in ('velocity', 'sampling', 'pedestrian_conflict', 'rejections'):
             self.assertEqual(baseline[key], zero[key])
-        active = run('interaction', .5)['sampling']
-        self.assertEqual(active['choices'], baseline['sampling']['choices'])
-        costs = {s['index']: s['cost'] for s in baseline['sampling']['scores']}
-        self.assertEqual(set(costs), {s['index'] for s in active['scores']})
-        self.assertTrue(any(s['interaction_cost'] > 0. for s in active['scores']))
-        for score in active['scores']:
-            self.assertAlmostEqual(costs[score['index']], score['base_cost'])
+        active = run('interaction', .5)
+        self.assertIn('strategy', active['pedestrian_conflict'])
+        self.assertTrue(any(s['interaction_cost'] > 0. for s in active['sampling']['scores']))
+        for score in active['sampling']['scores']:
             self.assertAlmostEqual(score['cost'], score['base_cost'] + score['interaction_cost'])
-            if score['interaction_cost'] > 0.:
-                self.assertEqual(score['interaction_identity'][-1], 'near')
-                self.assertGreater(score['interaction_time_s'], 0.)
+            self.assertEqual(score['interaction_identity'][-1], 'near')
 
     def test_offsets_require_an_unrestricted_segment_in_both_modes(self):
         start = np.array([2., 2., 0.])

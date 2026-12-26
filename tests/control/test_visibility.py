@@ -14,8 +14,8 @@ from perception.environment.flat_map import CURRENT_HIT, LOCAL_FREE, STATIC_FREE
 from perception.environment.person_objects import circle_indices
 from simulation import sensors as sim
 from simulation import engine
-from simulation.scenarios import CASES, MAPS, Scenario, scenario
-from simulation.records import unimpeded, evaluate
+from simulation.scenarios import CASES, MAPS, Scenario, scenario, pairs
+from simulation.records import unimpeded, evaluate, interaction_metrics
 from simulation.crowd import Crowd
 
 
@@ -236,6 +236,49 @@ def test_contact_trace_ends_at_first_overlap_and_retains_censored_delays():
     assert result['outcome'] == 'contact'
     assert result['collision_s'] == data['time_s'][-1] == result['frames'][-1]['t']
     assert result['walker_delay_s'] == [None]
+    interaction_metrics(case, geometry(), .3, data, dict(arrival_s=12., path_length_m=8.), result)
+    assert result['robot_delay_s'] is None and result['recovery_s'] is None
+
+
+def test_interaction_suite_stages_and_reactions_are_causal():
+    assert len(set(pairs('all'))) == 56
+    assert len(pairs('interaction')) == 24
+    for layout, name in pairs('interaction'):
+        case = scenario(layout, name, 42)
+        Crowd(case, .3)
+        assert case == scenario(layout, name, 42)
+    case = scenario('junction', 'pause_short', 42)
+    group = Crowd(case, .3)
+    for i in range(90):
+        group.step(i * .1)
+    pause, restart = group.walkers[0].events
+    assert pause['action'] == 'pause' and restart['action'] == 'resume'
+    assert np.isclose(restart['t'] - pause['t'], case.actors[0].pause_s)
+    # A return to the starting point cannot complete the walk before the stop.
+    through, back = [unimpeded(scenario('junction', name, 42), .3, 15.)[0][:, 0, 1]
+                     for name in ('pause_resume', 'pause_return')]
+    np.testing.assert_array_equal(through[:91], back[:91])
+    assert abs(back[90] - 4.) < .1 and (through[-1] - 4.) * (back[-1] - 4.) < 0.
+    assert scenario('tight_junction', 'pause_narrow', 42).actors == scenario('junction', 'pause_long', 42).actors
+    case = scenario('junction', 'cross_yield', 42)
+    free, with_chair = Crowd(case, .3), Crowd(case, .3)
+    for i in range(60):
+        free.step(i * .1)
+        with_chair.step(i * .1, (np.array([2. + .5*i*.1, 4.]), np.array([.5, 0.]), .6))
+    assert not free.walkers[0].events
+    assert with_chair.walkers[0].events[0]['action'] == 'yield'
+
+
+def test_crossing_controls_isolate_timing_and_gap():
+    def times(name):
+        case = scenario('junction', name, 42)
+        xy, _ = unimpeded(case, .3, 15.)
+        return np.argmin(abs(xy[:, :, 1] - 4.), axis=0) * .1
+    early, sync, late, fast = [times('cross_' + name)[0] for name in ('early','sync','late','fast')]
+    assert early + 1.5 < sync < late - 1.5 and abs(sync - fast) < .2
+    short, opened = times('cross_gap_short'), times('cross_gap_open')
+    assert short[0] == opened[0] and short[1] - short[0] < 3. and opened[1] - opened[0] > 7.
+    assert scenario('narrow', 'follow_narrow', 42).actors == scenario('hall', 'follow_open', 42).actors
 
 
 def capture(observations, seconds, pose, people=None):

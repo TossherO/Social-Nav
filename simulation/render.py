@@ -244,6 +244,7 @@ def html(path, folders, methods, speed):
                                    f=[w['forecasts'] for w in row['people']],
                                    n=data['no_chair_xy'][i].round(3).tolist(),
                                    g=round(float(data['person_gap_m'][i].min()), 4),
+                                   policy=(f.get('conflict') or {}).get('strategy'),
                                    safety=f['safety_reason'], reason=f['reason']))
             compact.append(dict(method=report['algorithm'], frames=frames, outcome=report['outcome'],
                                 path=report['path_length_m'], stops=report['stopped_s'],
@@ -266,8 +267,8 @@ def render(root, fmt, output, methods, speed, jobs):
             raise ValueError(f'{root} 下没有场景记录。请指定包含 scene.json 的场景目录或完整批次目录，汇总表无法渲染。')
         if (root / 'manifest.json').is_file():
             params = read(root / 'manifest.json')['parameters']
-            folders = [root / f'{m}-{c}-{s}' for s in params['seeds']
-                       for m in params['maps'] for c in params['scenarios']]
+            pairs = params.get('pairs') or [(m, c) for m in params['maps'] for c in params['scenarios']]
+            folders = [root / f'{m}-{c}-{s}' for s in params['seeds'] for m,c in pairs]
             for folder in folders:
                 if not (folder / 'scene.json').is_file():
                     raise ValueError(f'批次不完整，缺少 {folder / "scene.json"}。可用 --input 指定单个完整场景。')

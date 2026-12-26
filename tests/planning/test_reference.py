@@ -510,6 +510,49 @@ class RollingReferenceTests(unittest.TestCase):
             clock_domain=self.scene.record['clock_domain'],stamp_s=self.stamp,feedback=dict(status='valid'),
             proposal=dict(reference_binding=reference['binding'],**proposal)))
 
+    def test_crossing_wait_delays_search_but_cannot_retain_an_occupied_path(self):
+        self.update(velocity=(.25,0.))
+        initial,_=self.solve()
+        self.tick()
+        self.reference.set_policy_epoch(1)
+        conflict=dict(blocking=True,allow_detour=False,section=0,strategy='wait',yield_until_s=11.)
+        self.note_control(initial,status='candidate',velocity=[0.,0.],pedestrian_policy='interaction',
+                          policy_epoch=1,pedestrian_conflict=conflict)
+        hit=self.cells.copy()
+        hit[24:36,25]=100
+        self.stamp+=.1
+        self.update(cells=hit,velocity=(.65,0.))
+        self.reference.last_sent=-np.inf
+        self.assertIsNone(self.tick()['result'])
+        self.assertIsNone(self.reference.worker.job)
+        self.stamp=11.5
+        self.update(cells=hit)
+        self.tick()
+        self.assertIsNotNone(self.reference.worker.job)
+
+    def test_crossing_requires_new_clear_geometry_to_resume_the_same_route(self):
+        self.update()
+        initial,_=self.solve()
+        self.tick()
+        self.reference.set_policy_epoch(1)
+        self.note_control(initial,status='candidate',velocity=[0.,0.],pedestrian_policy='interaction',
+                          policy_epoch=1,pedestrian_conflict=dict(blocking=True,allow_detour=False,
+                          section=0,strategy='wait',yield_until_s=10.5))
+        hit=self.cells.copy()
+        hit[24:36,30]=100
+        self.stamp=10.1
+        self.update(cells=hit)
+        self.assertIsNone(self.tick()['result'])
+        self.stamp=10.5
+        self.update(cells=hit)
+        self.assertIsNone(self.tick()['result'])
+        self.stamp=10.6
+        self.update()
+        restored=self.tick()['result']
+        self.assertEqual(restored['result']['result_binding'],initial['result']['result_binding'])
+        self.assertEqual(restored['as_of'],initial['as_of'])
+        self.assertEqual(restored['revalidation']['as_of'],self.stamp)
+
     def test_creeping_during_persistent_blockage_counts_only_distinct_observations(self):
         runtime=self.reference
         key=(('goal','waiting_for_person'),'reference',0)

@@ -57,6 +57,20 @@ class PredictionTests(unittest.TestCase):
         self.assertLess(gaps[0],0.)
         self.assertGreater(gaps[1],0.)
 
+    def test_blocking_circle_requires_fresh_and_persistent_overlap_in_the_path_frame(self):
+        people=PeopleModel(tracked_scene([track(3.,2.),track(4.,2.,(0.,2.,0.),id='leaving'),
+                                          track(5.,2.,id='old',stamp=9.3)]),self.cfg)
+        path=np.array([[2.,2.,0.],[6.,2.,0.]])
+        transform=np.array([[0.,-1.,5.],[1.,0.,1.],[0.,0.,1.]])
+        mapped=np.array([[3.,3.,np.pi/2],[3.,7.,np.pi/2]])
+        local=people.blocking_circles(path,self.geometry,.0,10.)
+        circles=people.blocking_circles(mapped,self.geometry,.0,10.,map_from_local=transform)
+        self.assertEqual(len(local),1)
+        self.assertEqual(len(circles),1)
+        np.testing.assert_allclose(local[0]['xy'],[3.,2.])
+        np.testing.assert_allclose(circles[0]['xy'],[3.,4.])
+        self.assertEqual(people.blocking_circles(path,self.geometry,.0,10.6),[])
+
     def test_detour_compares_predicted_passage_to_the_same_route_station(self):
         model = PeopleModel(tracked_scene([track(3.,2.,(0.,1.,0.))]), self.cfg)
         path = np.array([[2.,2.,0.],[4.,2.,0.]])

@@ -508,34 +508,17 @@ class Planner:
             (measured_grid,grid,overlay),reused=self._mapped_reference(
                 scene,asset,contact_grid,local_from_map,keepout_cells,follow_last_position,background)
             if people_detour is not None:
-                if not people.tracks:
-                    out.update(status='unavailable',reason='waiting_for_person')
-                    return
                 from perception.environment.person_objects import circle_view
-                positions,radii=people.positions([now])
                 map_from_local=np.linalg.inv(local_from_map)
-                centres=positions[0]@map_from_local[:2,:2].T+map_from_local[:2,2]
                 old_path=np.asarray(people_detour['path'])
                 if people_detour['frame_id']==scene.record['frame_id']:
                     old_path=transform_poses(old_path,map_from_local)
-                projection=project_progress(centres,old_path)
-                widths=np.max(np.abs(self.geometry.footprint[:,1]))+radii[0]
-                clearance=self.config['safety_margin_m']
-                close=(projection[1]<widths+clearance if projection is not None
-                       else np.zeros(len(centres),bool))
-                # Add only persistent blockers. Crossing tracks still participate
-                # in the timed comparison and every local safety check.
-                fresh=np.array([0 <= now-track['last_observed'] <= people.config['max_observation_age_s']
-                                for track in people.tracks])
-                if projection is not None:
-                    future=centres+people.config['hard_horizon_s']*(people.velocity@map_from_local[:2,:2].T)
-                    close &= project_progress(future, old_path)[1] < widths+clearance
-                close &= fresh
-                if not close.any():
+                circles=people.blocking_circles(old_path,self.geometry,self.config['safety_margin_m'],
+                                                now,map_from_local=map_from_local)
+                if not circles:
                     out.update(status='unavailable',reason='waiting_for_person')
                     return
-                grid=circle_view(grid,[dict(xy=centres[i],radius_m=radii[0,i])
-                                       for i in np.flatnonzero(close)])
+                grid=circle_view(grid,circles)
             out['prior_revision']=copy.deepcopy(measured_grid.metadata['prior_revision'])
             out['reference_overlay']=copy.deepcopy(overlay)
             out['reference_work_reused']=reused

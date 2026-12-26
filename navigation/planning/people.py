@@ -127,6 +127,28 @@ class PeopleModel:
         radius=np.broadcast_to(self.radii,centre.shape[:2])
         return centre,radius
 
+    def blocking_circles(self,path,geometry,margin,now,*,map_from_local=None):
+        """Fresh tracks overlapping the route now and at the short prediction horizon."""
+        from .rollout import project_progress
+        fresh=np.array([0 <= now-t['last_observed'] <= self.config['max_observation_age_s']
+                        for t in self.tracks],dtype=bool)
+        if not fresh.any():
+            return []
+        positions,_=self.positions([now])
+        centres=positions[0,fresh]
+        velocity=self.velocity[fresh]
+        radii=self.radii[fresh]
+        if map_from_local is not None:
+            centres=centres@map_from_local[:2,:2].T+map_from_local[:2,2]
+            velocity=velocity@map_from_local[:2,:2].T
+        future=centres+self.config['hard_horizon_s']*velocity
+        projection=project_progress(np.vstack((centres,future)),path)
+        if projection is None:
+            return []
+        widths=np.max(np.abs(geometry.footprint[:,1]))+radii+margin
+        blocking=(projection[1].reshape(2,-1)<widths).all(axis=0)
+        return [dict(xy=centres[i],radius_m=radii[i]) for i in np.flatnonzero(blocking)]
+
     def near_path(self,xy,start_time,end_time,padding):
         """Restrict optional ranking to tracks whose swept bounds can reach a corridor."""
         if not self.tracks:

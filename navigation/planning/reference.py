@@ -142,6 +142,8 @@ class ReferenceRuntime:
         self.motion=motion;self.geometry=geometry.motion_frame;self.settings=copy.deepcopy(settings) if settings is not None else load_config()
         self._base_geometry=self.geometry
         self.policy_epoch=0
+        self.interaction=False
+        self._clear_yield()
         self.planning=planning_config(planning,self.settings)
         self.worker=worker_factory(self.planning,geometry)
         self.events=deque(maxlen=512);self.sequence=0;self.epoch=0;self.context=None
@@ -180,9 +182,16 @@ class ReferenceRuntime:
         self.rolling_cost_attempt=None
         self.safety_settings=load_safety_config(navigation_execution=True)
 
+    def _clear_yield(self):
+        """Discard the wait deadline together with its non-executable route."""
+        self.yield_until = -np.inf
+        self.yield_reference = None
+
     def set_policy_epoch(self, epoch):
         if epoch != self.policy_epoch:
             self.policy_epoch = epoch
+            self.interaction=False
+            self._clear_yield()
             self.person_progress.clear()
             self.person_search_due = False
             if self.blockage_key and self.blockage_key[1]=='waiting_for_person':
@@ -240,6 +249,8 @@ class ReferenceRuntime:
         if reason=='localization_reset' and self.latest is not None:
             req=self.latest['request'];self.cancelled[req['task_id']]=req['goal_revision']
         self.epoch+=1;self.latest=self.current=self.reference=None;self.context=None
+        self.interaction=False
+        self._clear_yield()
         self.follow_key=None;self.follow_revision=-1
         self.reason=reason;self.blocked=False;self.need_replan=False;self.last_sent=self.next_retry=-np.inf
         self.failure=None
@@ -797,6 +808,7 @@ class ReferenceRuntime:
             new_scene=self.latest is None or self.latest['scene'] is not scene
             previous_scene=self.latest['scene'] if self.latest is not None else None
             if rolling and self.latest is not None and route_index!=self.latest['route_index']:
+                self._clear_yield()
                 if route_index<self.latest['route_index']:raise ValueError('route_progress_regressed')
                 self.planning_observation=None
                 self.failure=None
@@ -863,18 +875,38 @@ class ReferenceRuntime:
             elif self.reason not in ('reference_obstructed_by_new_observation',
                                      'reference_unconfirmed_by_new_observation'):
                 self.reason=None
-            if new_scene and self.reference is not None:
-                previous_validation=reference_validation_stamp(self.reference)
+            # An interrupted crossing keeps only a non-executable candidate.
+            # Recheck the entire remaining route on a fresh scan before reuse.
+            if self.blocked or now>=self.yield_until+self.planning['max_geometry_age_s']:
+                self.yield_reference=None
+            candidate=self.reference or self.yield_reference
+            if new_scene and candidate is not None:
+                previous_validation=reference_validation_stamp(candidate)
                 validation_gap=scene.record['as_of']-previous_validation
                 issue=('reference_future_or_stale' if rolling and validation_gap>self.settings['max_age_s']
-                       else self._new_geometry_issue(self.reference,scene,asset,now,grid=grid))
-                if issue is None and not self._reference_inside_work_extent(self.reference,scene,asset):
+                       else self._new_geometry_issue(candidate,scene,asset,now,grid=grid))
+                if issue is None and not self._reference_inside_work_extent(candidate,scene,asset):
                     issue='reference_outside_work_extent'
-                if issue is not None:
+                if self.yield_reference is not None:
+                    if issue is not None and issue!='reference_obstructed_by_new_observation':
+                        self.yield_reference=None
+                    if issue is None and start_status=='free' and now>=self.yield_until:
+                        self.yield_reference=None
+                        check_reference(candidate,request,scene,asset,self.settings['max_age_s'])
+                        self.reference=self.current=self._update_envelope(candidate,
+                            revalidation=dict(as_of=scene.record['as_of'],scene=scene.record['input_fingerprint']))
+                        self.need_replan=False
+                        self.reason=None
+                        self._event('reference_resumed',as_of=scene.record['as_of'])
+                elif issue is not None:
                     if self.blocked or not rolling or validation_gap>self.settings['max_age_s']:
                         kept=None
                         trim_reason=('start_footprint_not_free' if self.blocked else
                                      'reference_future_or_stale' if rolling else 'not_rolling')
+                    elif (issue=='reference_obstructed_by_new_observation' and now<self.yield_until
+                            and self.worker.job is None and not self.need_replan):
+                        self.yield_reference=candidate
+                        kept,trim_reason=None,'yielding_at_crossing'
                     else:
                         kept,trim_reason=self._trim_rolling(self.reference,scene,asset,now,grid,contact)
                     self._event('reference_withdrawn' if kept is None else 'rolling_prefix_retained',
@@ -924,6 +956,17 @@ class ReferenceRuntime:
         if reference_binding and (self.reference is None or self.reference['binding']!=reference_binding):
             return None
         if self.reference and proposal.get('reference_binding')==self.reference['binding']:
+            if (self.latest['rolling'] and proposal.get('status')=='candidate'
+                    and proposal.get('policy_epoch')==self.policy_epoch):
+                self.interaction=(proposal.get('pedestrian_policy')=='interaction' and
+                                  self.planning['people']['comfort']>0.)
+                conflict=proposal.get('pedestrian_conflict') or {}
+                until=conflict.get('yield_until_s')
+                if (self.interaction and conflict.get('strategy') in ('yield','wait') and
+                        type(until) in (float,int) and np.isfinite(until)):
+                    self.yield_until=min(until,packet['stamp_s']+self.planning['people']['horizon_s'])
+                elif conflict.get('strategy'):
+                    self.yield_until=-np.inf
             index=proposal.get('verified_path_index')
             if type(index) is int and 0<=index<len(self.reference['result']['path']):
                 if proposal.get('reference_join')=='timed_people_detour':
@@ -1121,6 +1164,16 @@ class ReferenceRuntime:
                         reselection_length_gain_m=reselect['old_length_m']-new_length)
                     if gain<minimum:
                         raise ValueError('rolling_reselection_insufficient_gain')
+                    if self.interaction and active['result'].get('people_detour'):
+                        # Static shortcut scores omit tracked pedestrians. Do
+                        # not undo a bypass while its shortcut is still blocked.
+                        from .people import PeopleModel
+                        latest=self.latest['scene']
+                        people=PeopleModel.for_scene(latest,self.planning['people'])
+                        path=self._path_in_frame(result,latest,latest.record['frame_id'])
+                        if people.blocking_circles(path,self.geometry,self.planning['safety_margin_m'],now):
+                            self.rolling_cost_attempt=None
+                            raise ValueError('rolling_reselection_person_blocked')
                 snapshot=reply.get('display_map') if self.display_enabled and job.get('display_enabled') else None
                 if snapshot is not None and (not isinstance(snapshot,dict) or
                         snapshot.get('job_id')!=job['job_id'] or snapshot.get('reference_binding')!=envelope['binding'] or
@@ -1209,6 +1262,7 @@ class ReferenceRuntime:
                         raise ValueError('pending_follow_goal_changed')
                     self.follow_revision=requested['goal_revision']
                 self.reference=self.current=reply['result'];self.need_replan=False;self.failure=None;self.retry_after_observation=None
+                self._clear_yield()
                 self.missed_overlap=None
                 self.failed_blockage_search=None
                 if job.get('people_detour'):
@@ -1323,7 +1377,9 @@ class ReferenceRuntime:
         if self.failed_blockage_search is not None and (mono>=self.next_retry or self._blockage_search_changed(item)):
             self.failed_blockage_search=None
             self.next_retry=-np.inf
-        ready=(not self.blocked and self.worker.ready and self.worker.job is None and
+        if now>=self.yield_until+self.planning['max_geometry_age_s']:
+            self.yield_reference=None
+        ready=(self.yield_reference is None and not self.blocked and self.worker.ready and self.worker.job is None and
                mono-self.last_sent>=self._retry_period() and mono>=self.next_retry and
                (self.retry_after_observation is None or r['as_of']>self.retry_after_observation))
         if item['rolling']:
