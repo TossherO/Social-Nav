@@ -112,16 +112,17 @@ class NavigationConsumerTests(unittest.TestCase):
         self.assertEqual(rows[-1], newest)
         self.assertEqual(received, 1.1)
         with self.assertRaisesRegex(ValueError, 'navigation_prior_future_or_stale'):
-            navigation_geometry(current, now=10.41, asset=self.prior, check_asset=True)
+            navigation_geometry(current, now=10.51, asset=self.prior, check_asset=True)
 
     def test_association_ages_at_consumption_and_safety_rechecks_its_asset(self):
         from navigation.safety.shadow import _association_remaining
         current = scene(self.apply(observation(self.unknown()), self.prior))
-        self.assertIsNone(scene_status(current, 10.35, 'synthetic', dict(max_geometry_age_s=.5)))
-        self.assertAlmostEqual(_association_remaining(current, 10.35), .05)
+        consumer = load_config()['consumer']
+        self.assertIsNone(scene_status(current, 10.45, 'synthetic', consumer))
+        self.assertAlmostEqual(_association_remaining(current, 10.45), .05)
         with self.assertRaisesRegex(ValueError, 'association_expired_during_gate'):
-            _association_remaining(current, 10.41)
-        self.assertEqual(scene_status(current, 10.41, 'synthetic', dict(max_geometry_age_s=.5)),
+            _association_remaining(current, 10.51)
+        self.assertEqual(scene_status(current, 10.51, 'synthetic', consumer),
                          'navigation_prior_future_or_stale')
         other = prior_asset(); other.manifest['layers_sha256'] = 'different'
         with self.assertRaisesRegex(ValueError, 'asset mismatch'):

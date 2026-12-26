@@ -97,7 +97,7 @@ class MotionSafetyTests(unittest.TestCase):
     def test_environment_map_and_trajectory_use_distinct_age_limits(self):
         from navigation.planning.inputs import load_config
         scene=bundle()
-        planning=dict(load_config(),max_geometry_age_s=.6)
+        planning=load_config()
         guard=LocalSafety(self.geometry,self.motion,.05,execution=True,planning=planning)
         for now,trajectory_stamp,expected in (
                 (10.55,10.55,None),

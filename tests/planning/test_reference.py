@@ -525,7 +525,7 @@ class RollingReferenceTests(unittest.TestCase):
         self.reference.last_sent=-np.inf
         self.assertIsNone(self.tick()['result'])
         self.assertIsNone(self.reference.worker.job)
-        self.stamp=11.5
+        self.stamp = conflict['yield_until_s'] + self.reference.planning['max_geometry_age_s']
         self.update(cells=hit)
         self.tick()
         self.assertIsNotNone(self.reference.worker.job)

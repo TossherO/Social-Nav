@@ -154,7 +154,7 @@ class PlanningTests(unittest.TestCase):
         self.assertIn(result['status'],('no_path','unavailable'),result)
         self.assertFalse(result['path'])
         with self.assertRaisesRegex(ValueError,'association_future_or_stale'):
-            local_segments(req,scene,source,self.geometry,self.config,now=10.41)
+            local_segments(req,scene,source,self.geometry,self.config,now=10.51)
         unavailable=self.query(req,scene=bundle(associated=False),asset=source,
                                now=10.,clock_domain='synthetic')
         self.assertEqual(unavailable['reason'],'association_unavailable')
