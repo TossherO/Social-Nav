@@ -243,11 +243,13 @@ class MappedCommissioningTests(unittest.TestCase):
         valid = safety.tick(10.01, clock_now=lambda: 10.01)
         self.assertEqual(valid['state'], 'allowed', valid)
         self.assertTrue(valid['completion_freshness_checked'])
-        self.assertAlmostEqual(valid['remaining_association_validity_s'], .39)
-        with self.assertRaisesRegex(ValueError, 'association_expired'):
-            _association_remaining(scene, 10.51)
-        with self.assertRaisesRegex(ValueError, 'association_expired'):
-            _association_remaining(scene, 10.51, required=True)
+        # The map association was measured at 9.9, before the scan and gate.
+        deadline = 9.9 + scene.geometry.metadata['navigation_fusion']['max_association_age_s']
+        self.assertAlmostEqual(valid['remaining_association_validity_s'], deadline - 10.01)
+        for required in (False, True):
+            self.assertAlmostEqual(_association_remaining(scene, deadline - .01, required=required), .01)
+            with self.assertRaisesRegex(ValueError, 'association_expired'):
+                _association_remaining(scene, deadline + .01, required=required)
 
         loss = dict(self.rows[-1], stamp_s=10.01, status='LOCAL_ONLY', has_map_pose=False)
         safety.push_state(loss)

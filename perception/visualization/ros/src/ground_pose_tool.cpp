@@ -440,6 +440,7 @@ class SessionPanel : public rviz::Panel {
     else if (playback=="running") playback_->setText(QString::fromUtf8("正在回放"));
     else playback_->clear();
     updateShadow(object.value("shadow_navigation").toObject());
+    updateRoutes(object.value("routes").toArray());
     updateGoalBag(object.value("goal_bag").toObject());
     if (!object.value("hardware_enabled").toBool()) chassis_->clear();
     else {
@@ -450,6 +451,29 @@ class SessionPanel : public rviz::Panel {
     updateButtons();
   }
   void addGoalBagControls(QVBoxLayout* layout) {
+    route_box_=new QWidget();
+    auto* routes=new QGridLayout(route_box_);
+    routes->setContentsMargins(0,0,0,0);
+    route_list_=new QComboBox();
+    route_list_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    routes->addWidget(route_list_,0,0,1,3);
+    int column=0;
+    for (const auto* command : {"preview_start","drive_start","drive_end"}) {
+      auto* button=new QPushButton(QString::fromUtf8(
+          column==0 ? "预览起点" : column==1 ? "导航至起点" : "导航至终点"));
+      routes->addWidget(button,1,column++);
+      route_buttons_.append({button,QString::fromLatin1(command)});
+      connect(button,&QPushButton::clicked,this,[this,command]() {
+        const auto id=route_list_->currentData().toString();
+        if (id.isEmpty()) return;
+        QJsonObject request;
+        request.insert("segment_id",id);
+        request.insert("stamp_s",ros::Time::now().toSec());
+        send(command,request,true);
+      });
+    }
+    layout->addWidget(route_box_);
+    updateRoutes({});
     bag_enable_=new QCheckBox(QString::fromUtf8("按目标录包"));
     bag_rgb_=new QCheckBox(QString::fromUtf8("包含 RGB"));
     bag_rgb_->setToolTip(QString::fromUtf8("对下一个选点录包生效。共用 Agent 录包时以 Agent 设置为准。"));
@@ -527,8 +551,23 @@ class SessionPanel : public rviz::Panel {
       bag_delete_id_.clear();
       updateGoalBagControls();
     });
+    connect(route_list_,QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this,[this](int){updateGoalBagControls();});
     updateGoalBag({});
     updateGoalBagControls();
+  }
+  void updateRoutes(const QJsonArray& items) {
+    route_box_->setVisible(!items.isEmpty());
+    if (routes_==items) return;
+    routes_=items;
+    const auto selected=route_list_->currentData().toString();
+    route_list_->clear();
+    route_list_->addItem(QString::fromUtf8("选择历史起终点"));
+    for (const auto& value : items) {
+      const auto item=value.toObject();
+      route_list_->addItem(item.value("label").toString(),item.value("id").toString());
+    }
+    route_list_->setCurrentIndex(qMax(0,route_list_->findData(selected)));
   }
   static QString goalBagLabel(const QString& id, const QString& name) {
     // Each stored segment ID starts with its UTC creation time, then a UUID.
@@ -581,6 +620,10 @@ class SessionPanel : public rviz::Panel {
   }
   void updateGoalBagControls() {
     const bool enabled=connected_ && goal_bag_.value("available").toBool() && pending_bag_request_.isEmpty();
+    route_list_->setEnabled(enabled);
+    route_list_->setToolTip(route_list_->currentText());
+    for (const auto& entry : route_buttons_)
+      entry.first->setEnabled(enabled && route_list_->currentData().isValid() && controls_.value(entry.second).toBool());
     bag_enable_->setEnabled(enabled);
     bag_enable_->setChecked(goal_bag_.value("enabled").toBool());
     bag_rgb_->setEnabled(enabled && bag_enable_->isChecked() && goal_bag_.contains("include_rgb"));
@@ -743,6 +786,10 @@ class SessionPanel : public rviz::Panel {
   bool follow_paused_=false;
   QCheckBox *bag_enable_, *bag_rgb_;
   QComboBox* bag_segments_;
+  QWidget* route_box_;
+  QComboBox* route_list_;
+  QJsonArray routes_;
+  QList<QPair<QPushButton*,QString>> route_buttons_;
   QLineEdit* bag_name_;
   QPushButton *bag_rename_,*bag_delete_;
   QWidget* bag_confirmation_;

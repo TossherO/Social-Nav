@@ -250,6 +250,48 @@ class Store:
 
 
 class GoalRecordingTest(unittest.TestCase):
+    def test_recorded_route_uses_segment_lidar_and_fresh_manual_requests(self):
+        from runtime.goal_history import RouteHistory, load_routes
+        from navigation.control.vehicle import load_observation_geometry
+        from tests.fixtures import VEHICLE_CONFIG
+
+        geometry = load_observation_geometry(VEHICLE_CONFIG)
+        manifest = dict(snapshot_id='map-id', frame_id='map', source=dict(map_fingerprint={'map': 'a'}))
+        lidar = dict(map_frame='map', child_frame_id='rslidar', map_position=[1.67, 2.33, 0.],
+                     map_quaternion_xyzw=[0., 0., 0., 1.])
+        old = ManualGoals(None, task_id='old', frame='map', map_snapshot_id='map-id')
+        meta = dict(initial_mapped_lidar_pose=lidar, map_frame='map', map_snapshot_id='map-id',
+                    map_fingerprint={'map': 'a'}, goal_accepted=True)
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)/'session'
+            history = RouteHistory(output, manifest, geometry)
+            path = output/'goal_bags'/'segment'/'index.json'
+            path.parent.mkdir(parents=True)
+            for goal in (old.prepare_point(frame='map', position=[4., 5., 0.], stamp_s=1.),
+                         old.prepare_goal(frame='map', position=[4., 5., 0.], quaternion=[0., 0., 1., 0.], stamp_s=2.)):
+                _write(path, dict(id='segment', status='saved', created_at='2026-12-29T10:00:00+08:00',
+                                  metadata=dict(meta, goal=goal)))
+                self.assertFalse(load_routes([path], dict(manifest, snapshot_id='other'), geometry))
+                route = load_routes([path], manifest, geometry)['segment']
+                start = route.prepare(self.bridge, 'drive_start', 11.)
+                self.assertAlmostEqual(start['goal'][0], 1.)
+                self.assertAlmostEqual(start['goal'][1], 2.)
+                end = route.prepare(self.bridge, 'drive_end', 12.)
+                self.assertEqual(end['goal'], goal['goal'])
+                self.assertEqual(end['source_intent_stamp_s'], 12.)
+                self.assertNotEqual(end['request_id'], goal['request_id'])
+            saved = dict(id='segment', status='saved')
+            items = history.panel_items([saved])
+            self.assertEqual(items[0]['id'], 'segment')
+            self.assertEqual(RouteHistory(output.parent/'next', manifest, geometry).panel_items([]), items)
+            self.assertEqual(history.panel_items([dict(saved, status='deleted')]), [])
+            self.assertNotIn('segment', history.routes)
+            self.assertFalse(self.sent)
+            pending = self.choose()
+            with self.assertRaises(ValueError):
+                self.flow.select(lambda: route.prepare(self.bridge, 'drive_end', 13.), stamp_s=13., require_idle=True)
+            self.assertEqual(self.flow.pending.request, pending)
+
     def setUp(self):
         self.now = 10.
         self.enabled = False

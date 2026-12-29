@@ -42,7 +42,7 @@ class FollowContinuityTests(unittest.TestCase):
         self.assertEqual(policy.last_visual,9.98)
         self.assertEqual(policy.response_stamp,10.)
         self.assertEqual(result['request']['completion_policy'],'continuous')
-        self.assertLessEqual(result['request']['valid_until_s'],15.5)
+        self.assertAlmostEqual(result['request']['valid_until_s'], 15. + self.config['max_geometry_age_s'])
         ticket=policy.observe(current,pid_to_track={0:['tracker_session',7,'a']})
         with self.assertRaisesRegex(ValueError,'structured_t2'):
             policy.respond(ticket,dict(id=0,state='visible'),scene=current,now=15.)
@@ -106,7 +106,9 @@ class FollowContinuityTests(unittest.TestCase):
         initial=scene(10.);self.history.add(initial);policy=TaskPolicy('f','follow',self.config,self.geometry)
         result=policy.start_continuous_follow(reference(initial),initial,self.history,now=10.)
         self.assertIsNone(request_status(result['request'],initial,10.,'synthetic'))
-        self.assertEqual(request_status(result['request'],initial,10.51,'synthetic'),'request_expired')
+        deadline = 10. + self.config['max_geometry_age_s']
+        self.assertIsNone(request_status(result['request'], initial, deadline - .01, 'synthetic'))
+        self.assertEqual(request_status(result['request'], initial, deadline + .01, 'synthetic'), 'request_expired')
         turning=scene(10.1,velocity=(0.,.5,0.));self.history.add(turning)
         unchanged=policy.update(turning,now=10.1,history=self.history)['request']
         self.assertEqual(unchanged['goal'],result['request']['goal'])

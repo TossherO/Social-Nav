@@ -107,9 +107,9 @@ bash "perception/scripts/run_ros_diagnostic.sh" --mode localization --bag "$BAG"
 
 同一次回放并行运行定位、三维检测跟踪与 YOLO 关联，分别保存定位记录、`people.jsonl` 和 `rgb_associations.jsonl`。结束后将二维结果导入工程的 `rgb_association/` 并登记默认来源，不再运行 YOLO。
 
-人工标签留在 `DECISION_PROJECT`，不复制 bag、全量图像或点云。命令成功后按[决策标注手册](../decision/技术实现-VLM局部决策.md#决策任务标注)打开或服务该工程。
+人工标签留在 `DECISION_PROJECT`，不复制 bag、全量图像或点云。命令成功后按[决策标注手册](../decision/局部决策数据与评测.md#决策任务标注)打开或服务该工程。
 
-只有整条命令成功，才表示标注准备完成。`run.json` 保存联合状态、二维摘要、模型和标定，工程建立来源后不改写。未处理观察仍是 `not_processed`，不会自动补跑或换图。若仅导入失败，保留感知结果，按[恢复说明](../decision/技术实现-VLM局部决策.md#rgb框来源)处理。
+只有整条命令成功，才表示标注准备完成。`run.json` 保存联合状态、二维摘要、模型和标定，工程建立来源后不改写。未处理观察仍是 `not_processed`，不会自动补跑或换图。若仅导入失败，保留感知结果，按[恢复说明](../decision/局部决策数据与评测.md#rgb-框来源)处理。
 
 </details>
 
@@ -374,7 +374,7 @@ RGB_ASSOCIATIONS=outputs/perception/SESSION/rgb_association
   --project "$DECISION_PROJECT" --output "$RGB_ASSOCIATIONS"
 ```
 
-统一入口和标注`prepare-rgb`会登记工程默认来源，本机／远程标注及导出都从工程读取；切帧不推理，不复制全量图像或点云。来源切换与重审见[标注手册](../decision/技术实现-VLM局部决策.md#rgb框来源)。
+统一入口和标注`prepare-rgb`会登记工程默认来源，本机／远程标注及导出都从工程读取；切帧不推理，不复制全量图像或点云。来源切换与重审见[标注手册](../decision/局部决策数据与评测.md#rgb-框来源)。
 
 以下独立节点仅用于专项联调。旧ROS入口`run_ros_diagnostic.sh`显式加`--image-association`或请求`--decision-project`时才管理该节点，不要重复启动；默认直接运行时不启动此ROS支路。使用同一master／时钟，保留CameraInfo；原检测节点的`/perception/people/rgb`必须可达：
 

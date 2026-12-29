@@ -455,7 +455,7 @@ def main(argv=None):
                                                 vehicle_profile=args.vehicle_profile)
         goal_geometry_profile, _, _ = load_vehicle_profile(resolve(args.vehicle_profile), load_motion_config(motion_path,profile=profile,live=args.live),
                              require_execution=args.execute, commissioning=commissioning)
-    elif asset.ramp_polygons:
+    elif asset.ramp_polygons or args.live:
         from navigation.control.vehicle import load_observation_geometry
         profile_path = runtime_settings(resolve(args.runtime_config or 'configs/runtime.yaml')).get('observation_vehicle_profile')
         if profile_path:
@@ -618,6 +618,11 @@ def main(argv=None):
                                        shutdown_requested=stopped.is_set,
                                        external_capture=lambda: current_task_bag(output, master_uri))
 
+    history = None
+    if goal_recording is not None and not args.agent_execution and goal_geometry_profile is not None:
+        from .goal_history import RouteHistory
+        history = RouteHistory(output, asset.manifest, goal_geometry_profile)
+
     def report(action):
         try:
             result = action()
@@ -712,6 +717,12 @@ def main(argv=None):
             message['follow_search']=label+(' · '+search_error if search_error else '')
         message['goal_bag'] = (goal_recording.panel() if goal_recording is not None else
                                dict(available=False, enabled=False, status='unavailable', message='', items=[]))
+        if history is not None:
+            message['routes'] = history.panel_items(message['goal_bag']['items'])
+            controls['preview_start'] = not selection and runtime is None
+            idle = (runtime_ready and bool(status) and status.get('goal_intent') is None
+                    and (not args.execute or chassis.get('state') == 'armed'))
+            controls['drive_start'] = controls['drive_end'] = idle
         if message != last_panel_state:
             last_panel_state = message
             panel_state_pub.publish(String(data=json.dumps(message, ensure_ascii=False, allow_nan=False)))
@@ -734,32 +745,32 @@ def main(argv=None):
                     'UNVERIFIED INITIAL GUESS\n'+height+'\nCyan: raw scan preview; confirm to start')
         initial_marker_pub.publish(MarkerArray(markers=[marker,label]))
 
+    def choose_initial(frame, position, quaternion_xyzw, stamp):
+        with lock:
+            if runtime is not None or selection:
+                raise ValueError('This session is already initialized; stop and restart to change the initial pose')
+            height_seed=(selected_initial_height(asset.snapshot,hint,position[:2],initial_z=args.initial_z,
+                observed_height=None if initial_ground is None else initial_ground.current(time.monotonic()),
+                height_range=(ground_config['ground_min_below_sensor_m'],ground_config['ground_max_below_sensor_m']))
+                         if args.live else None)
+            value = selected_initial_pose(frame, position, quaternion_xyzw, hint,
+                initial_z=height_seed['lidar_z_m'] if height_seed is not None else args.initial_z)
+            if args.live:
+                initial_preview.select(value, stamp, height_seed=height_seed)
+                show_initial_candidate(value)
+                print('[initial_height] '+json.dumps(height_seed,ensure_ascii=False,allow_nan=False),flush=True)
+                return dict(accepted=True, state='initial_pose_preview', executable=False,
+                            preview_revision=initial_preview.revision)
+            selection.append(value)
+            (output/'initial_pose.json').write_text(json.dumps(dict(source='rviz_initialpose',
+                reference='rslidar', map=config['map'], pose_rpy_xyz=value,
+                intent_stamp_s=stamp, registration_verified=False), indent=2))
+            return dict(accepted=True, state='initializing', executable=False)
+
     def initial(message):
-        def choose():
-            with lock:
-                if runtime is not None or selection:
-                    raise ValueError('This session is already initialized; stop and restart to change the initial pose')
-                pose = message.pose.pose
-                height_seed=(selected_initial_height(asset.snapshot,hint,[pose.position.x,pose.position.y],initial_z=args.initial_z,
-                    observed_height=None if initial_ground is None else initial_ground.current(time.monotonic()),
-                    height_range=(ground_config['ground_min_below_sensor_m'],ground_config['ground_max_below_sensor_m']))
-                             if args.live else None)
-                value = selected_initial_pose(message.header.frame_id,
-                    [pose.position.x, pose.position.y, pose.position.z],
-                    [pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w], hint,
-                    initial_z=height_seed['lidar_z_m'] if height_seed is not None else args.initial_z)
-                if args.live:
-                    initial_preview.select(value, message.header.stamp.to_sec(),height_seed=height_seed)
-                    show_initial_candidate(value)
-                    print('[initial_height] '+json.dumps(height_seed,ensure_ascii=False,allow_nan=False),flush=True)
-                    return dict(accepted=True, state='initial_pose_preview', executable=False,
-                                preview_revision=initial_preview.revision)
-                selection.append(value)
-                (output/'initial_pose.json').write_text(json.dumps(dict(source='rviz_initialpose',
-                    reference='rslidar', map=config['map'], pose_rpy_xyz=value,
-                    intent_stamp_s=message.header.stamp.to_sec(), registration_verified=False), indent=2))
-                return dict(accepted=True, state='initializing', executable=False)
-        report(choose)
+        p, q = message.pose.pose.position, message.pose.pose.orientation
+        report(lambda: choose_initial(message.header.frame_id, [p.x,p.y,p.z],
+                                      [q.x,q.y,q.z,q.w], message.header.stamp.to_sec()))
 
     def scan_for_initial_preview(message):
         if not args.live or message.header.frame_id.lstrip('/') != sensor_settings['localization_child_frame'].lstrip('/'):
@@ -1001,6 +1012,24 @@ def main(argv=None):
             raise ValueError('Unknown operator command')
         return report(act)
 
+    def route_command(command, request):
+        route = history.routes.get(request.get('segment_id')) if history is not None else None
+        stamp = request.get('stamp_s')
+        if route is None or stopped.is_set():
+            raise ValueError('当前会话没有这条历史路线。')
+        if type(stamp) not in (int, float) or not 0 <= rospy.Time.now().to_sec() - stamp <= 2.:
+            raise ValueError('历史路线操作已过期，请重新点击。')
+        if command == 'preview_start':
+            return choose_initial(bridge.frame, stamp=stamp, **route.lidar)
+        status = send('session_status', {}, timeout=.35)
+        if status.get('accepted') is False or status.get('goal_intent') is not None:
+            raise ValueError('请先确认会话空闲。')
+        if args.execute and (status.get('chassis') or {}).get('state') != 'armed':
+            raise ValueError('请先确认定位并手动使能。')
+        values = dict(bridge=bridge, endpoint=command, stamp_s=stamp)
+        return goal_recording.select(lambda: prepare_live_selection(route.prepare, values),
+                                     stamp_s=stamp, require_idle=True)
+
     def panel_command(message):
         if not message.data.startswith('{'):
             run_operator_command(message.data)
@@ -1021,6 +1050,9 @@ def main(argv=None):
                 response['message'] = result['message']
             panel_reply_pub.publish(String(data=json.dumps(response, ensure_ascii=False)))
 
+        if command in ('preview_start', 'drive_start', 'drive_end'):
+            reply(report(lambda: route_command(command, request)))
+            return
         if command in PEDESTRIAN_POLICIES:
             reply(report(lambda:send('pedestrian_policy',dict(mode=command,
                 session=request.get('session'),epoch=request.get('epoch')))))
