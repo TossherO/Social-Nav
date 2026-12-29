@@ -209,6 +209,7 @@ class ManualWindow(QtWidgets.QMainWindow):
         self.replay=replay
         self.execute=execute
         self.worker_python=worker_python or sys.executable
+        self.menuBar().addAction('论文实验', self.show_experiments)
         self.mode='bag 影子回放' if replay else '自主执行' if execute else '人工驾驶'
         self.setWindowTitle('Social-Nav · Agent '+self.mode);self.resize(1380,900)
         self.auto_follow=auto_follow
@@ -567,6 +568,14 @@ class ManualWindow(QtWidgets.QMainWindow):
         self.reuse_label.setText(Path(path).parent.name+' / '+Path(path).name)
         self.instruction.setText(plan['instruction']);self.instruction.setReadOnly(True)
         self.planning_thinking.setEnabled(False)
+
+    def show_experiments(self):
+        if self.process.state()!=QtCore.QProcess.NotRunning:
+            self.notice.setText('请等待当前任务结束后再进入实验窗口。')
+            return
+        from .experiments.ui import ExperimentDialog
+        dialog=ExperimentDialog(ROOT/'outputs/decision/experiments',self.worker_python,self.socket.text(),self)
+        dialog.exec_()
 
     def start_task(self):
         if self.process.state()!=QtCore.QProcess.NotRunning:return
