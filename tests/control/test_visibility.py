@@ -73,6 +73,41 @@ def test_scan_support_is_independent_of_detection_and_bound_to_capture_pose():
     assert scene.record['people']['data']['tracks'] == []
 
 
+def test_seeded_gaps_are_paired_without_hiding_scan_returns():
+    case = Scenario('gaps', 'gaps', (Target(4.1, 4.),), timing_seed=26, missed_detection_rate=.15)
+    def replay():
+        obs = sim.Observations(case, geometry(), .30)
+        history = []
+        for step in range(32):
+            scene = obs.scene(step * .1, case.start)
+            if scene is None:
+                continue
+            assert obs.audit['echo_count'] == 1
+            stamp = obs.audit['detections']['capture_s']
+            track = scene.record['people']['data']['tracks']
+            if not obs.audit['measured'] and track:
+                assert track[0]['last_observed_stamp_s'] < sim.CLOCK_OFFSET + stamp
+            history.append((stamp, bool(obs.audit['measured'])))
+        return history
+    trace = replay()
+    assert trace == replay()
+    assert {seen for _, seen in trace} == {False, True}
+
+
+def test_unmatched_scan_keeps_tracks_and_enters_map_at_capture_time():
+    case = Scenario('unmatched', 'unmatched', (Target(4.1, 4.),), association_outage_s=(.1, .2))
+    observations = sim.Observations(case, geometry(), .30)
+    observations.scene(0., case.start)
+    for t in (.1, .2, .3):
+        scene = observations.scene(t, case.start)
+        assert observations.audit['measured'] == {'1': '1'}
+        assert observations.audit['echo_count'] == 1
+        assert observations.audit['matched_echo_count'] == (t != .2)
+        if t == .2:
+            cells = circle_indices(scene.geometry, case.actors[0].at(.1), .3)
+            assert np.any(scene.geometry.layers['navigation_source'].flat[cells] == CURRENT_HIT)
+
+
 def test_measured_envelopes_use_sensor_bearing_and_detector_crop():
     transform = np.eye(4)
     def point(radius, degrees):
@@ -229,6 +264,13 @@ def test_paired_matrix_and_counterfactual():
         walker.at(6.1)
 
 
+def test_short_window_controls_also_commit_a_command():
+    case = scenario('junction', 'pause_hold', 211)
+    for policy in ('baseline', 'prediction'):
+        result = engine.run(case, *engine.settings(), .5, algorithm=policy)
+        assert result['control_reasons'].get('candidate', 0) > 0
+
+
 def test_contact_trace_ends_at_first_overlap_and_retains_censored_delays():
     case = replace(scenario('hall', 'head_on', 42), start=(10.1, 4., 0.))
     result = engine.run(case, *engine.settings(), .3)
@@ -241,8 +283,8 @@ def test_contact_trace_ends_at_first_overlap_and_retains_censored_delays():
 
 
 def test_interaction_suite_stages_and_reactions_are_causal():
-    assert len(set(pairs('all'))) == 56
-    assert len(pairs('interaction')) == 24
+    assert len(set(pairs('all'))) == 57
+    assert len(pairs('interaction')) == 25
     for layout, name in pairs('interaction'):
         case = scenario(layout, name, 42)
         Crowd(case, .3)
@@ -260,6 +302,7 @@ def test_interaction_suite_stages_and_reactions_are_causal():
     np.testing.assert_array_equal(through[:91], back[:91])
     assert abs(back[90] - 4.) < .1 and (through[-1] - 4.) * (back[-1] - 4.) < 0.
     assert scenario('tight_junction', 'pause_narrow', 42).actors == scenario('junction', 'pause_long', 42).actors
+    assert scenario('junction', 'pause_unmatched', 42).actors == scenario('junction', 'pause_hold', 42).actors
     case = scenario('junction', 'cross_yield', 42)
     free, with_chair = Crowd(case, .3), Crowd(case, .3)
     for i in range(60):

@@ -953,6 +953,11 @@ class Planner:
         out['search_attempts']=attempts
         out['footprint_check'] = check
         if check['status'] != 'free':
+            if (rolling is not None and check['status']=='no_curvature_route' and
+                    attempts[-1].get('reason')=='disconnected_search_region'):
+                # This proof applies only to this crop of the current map.
+                out.update(status='unavailable',reason='rolling_search_region_disconnected')
+                return
             uncertain=check['status'] in ('unknown','uncertified_clearance','budget_exceeded','search_budget_exceeded')
             out.update(status='unavailable' if uncertain else 'no_path',
                        reason='returned_path_'+check['status']); return

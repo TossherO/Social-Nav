@@ -111,11 +111,21 @@ def interaction_metrics(case, geometry, radius, data, empty, result):
     active = (p[:, 0] < case.goal[0] - 1.) & (np.maximum.accumulate(v[:, 0]) > .1)
     stopped = (np.abs(v) <= .03).all(axis=1) & active
     result['stop_count'] = int(np.sum(stopped[1:] & ~stopped[:-1]))
+    edges = np.flatnonzero(np.diff(np.r_[False, stopped[:-1], False]))
+    result['longest_stop_s'] = float(np.max(t[edges[1::2]] - t[edges[::2]], initial=0.))
+    slow = active & ~stopped & (abs(v[:, 0]) < .2)
+    result['low_speed_s'] = float(np.diff(t)[slow[:-1]].sum())
     turns = np.sign(v[active & (abs(v[:, 1]) > .1), 1])
     result['turn_reversals'] = int(np.count_nonzero(np.diff(turns)))
     braking = np.flatnonzero(active & (np.maximum.accumulate(v[:, 0]) - v[:, 0] >= .1))
     result['first_slow_s'] = float(t[braking[0]]) if len(braking) else None
     result['detour_queries'] = sum(q['people_detour'] for q in result['ref_queries'])
+    result['search_expansions'] = sum(q['expanded'] for q in result['ref_queries'])
+    result['disconnected_queries'] = sum(q['disconnected'] for q in result['ref_queries'])
+    frames = result['frames']
+    first = next((i for i,f in enumerate(frames) if f['result']['reference']), len(frames))
+    result['reference_gap_s'] = sum(frames[i+1]['t'] - frames[i]['t'] for i in range(first, len(frames)-1)
+                                    if not frames[i]['result']['reference'])
     refs = [r['result']['reference'] for r in result['frames'] if r['result']['reference']]
     result['reference_changes'] = sum(a != b for a, b in zip(refs, refs[1:]))
     # The specialist routes are straight. Exclude the final approach and all
@@ -202,6 +212,7 @@ def simulate(job):
                 'near_s', 'peak_deceleration_mps2', 'total_turn_rad', 'mean_walker_shift_m',
                 'walker_holds', 'safety_veto_ticks', 'control_budget_overruns', 'robot_delay_s',
                 'extra_path_m', 'max_lateral_m', 'stop_count', 'turn_reversals', 'first_slow_s',
+                'longest_stop_s', 'low_speed_s', 'reference_gap_s', 'search_expansions', 'disconnected_queries',
                 'reference_changes', 'detour_queries', 'walker_peak_decel_mps2', 'cross_interval_s', 'recovery_s',
                 'approach_yaw_deg', 'approach_lateral_m', 'pause_offset_s', 'pause_pass_s', 'restart_gap_m')
         delays = [d for d in result['walker_delay_s'] if d is not None]
@@ -236,6 +247,8 @@ def summarize(root, rows):
                                   paired_mean={k: float(np.mean([r[k] for r in common])) if common else None
                                                for k in ('arrival_s', 'stopped_s', 'path_length_m',
                                                          'min_person_gap_m', 'near_s', 'mean_walker_shift_m',
-                                                         'stop_count', 'turn_reversals', 'reference_changes')})
+                                                         'stop_count', 'turn_reversals', 'reference_changes',
+                                                         'longest_stop_s', 'low_speed_s', 'reference_gap_s',
+                                                         'search_expansions')})
     save(root / 'summary.json', summary)
     print(json.dumps(summary, indent=2))

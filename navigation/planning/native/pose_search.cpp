@@ -532,6 +532,40 @@ struct Search {
     if(wavefront_complete&&cache_enabled&&cache)cache->remember(cells,costs,clearance,w,h,g,res,ox,oy,guide);
     heuristic_ms=std::chrono::duration<double,std::milli>(Clock::now()-t).count();
   }
+  // The motion centre can be close to the rear axle. Test the larger disk
+  // about the vertex mean without changing the pose used by the heuristic.
+  bool diskDisconnected()const {
+    XY centre{};
+    for(auto a:footprint){centre[0]+=a[0]/vertices;centre[1]+=a[1]/vertices;}
+    double disk=std::numeric_limits<double>::infinity();
+    for(int i=0;i<vertices;++i) {
+      const auto a=footprint[i],b=footprint[(i+1)%vertices];
+      const double dx=b[0]-a[0],dy=b[1]-a[1],len=std::hypot(dx,dy);
+      if(len>0.)disk=std::min(disk,std::abs(dx*(centre[1]-a[1])-dy*(centre[0]-a[0]))/len);
+    }
+    const double limit=disk+margin-1e-6;
+    if(limit<=res)return false;
+    const double c=std::cos(start[2]),s=std::sin(start[2]);
+    const int seed=cell({start[0]+c*centre[0]-s*centre[1],start[1]+s*centre[0]+c*centre[1],0.});
+    if(seed<0)return false;
+    // Any terminal yaw is allowed in this necessary condition.
+    const int g=cell(goal),reach=int(std::ceil(std::hypot(centre[0],centre[1])/res));
+    std::vector<uint8_t> seen(w*h);
+    std::vector<int> queue{seed};seen[seed]=1;
+    for(size_t n=0;n<queue.size();++n) {
+      if((n&1023)==0&&expired())return false;
+      const int i=queue[n],x=i%w,y=i/w;
+      if(std::abs(x-g%w)<=reach&&std::abs(y-g/w)<=reach)return false;
+      // Within a cell the same subcell offset in the nearest obstacle
+      // square is at most the EDT distance away. A corner crossing also
+      // touches both adjacent cells, so axial connectivity is necessary.
+      for(int j:{x?i-1:-1,x+1<w?i+1:-1,y?i-w:-1,y+1<h?i+w:-1}) {
+        if(j<0||seen[j]||cells[j]!=0||(clearance[j]>0.&&clearance[j]<limit))continue;
+        seen[j]=1;queue.push_back(j);
+      }
+    }
+    return true;
+  }
   double heuristic(const Pose& p)const {
     const int i=cell(p);const double d=distanceScale()*std::hypot(p[0]-goal[0],p[1]-goal[1]);
     double estimate=std::max(lowerBound(p),i>=0&&std::isfinite(potential[i])?double(potential[i]):d);
@@ -582,9 +616,11 @@ struct Search {
     // An occupied/unknown barrier separating the base centre is a proof only
     // after a complete wavefront, and only when that centre lies inside the
     // footprint. A partial distance field must never become a no-path verdict.
-    if(wavefront_complete&&centre_inside&&!std::isfinite(potential[cell(start)])&&incumbent.empty()) {
+    if(wavefront_complete&&centre_inside&&incumbent.empty()&&
+       (!std::isfinite(potential[cell(start)])||diskDisconnected())) {
       code=5;return {};
     }
+    if(expired()){code=incumbent.empty()?1:0;return incumbent;}
     ScopeTime loop_timer(profile?&search_loop_ms:nullptr);
     const double step=primitiveStep();
     std::vector<double> curvatures;

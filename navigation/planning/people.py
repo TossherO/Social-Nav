@@ -8,6 +8,17 @@ from navigation.kinematics import sample_trajectory
 from .footprint import wrap
 
 
+# Shared by local interaction scoring and the reference scheduler during a crossing.
+STOP_SPEED_MPS = .25
+STOP_CONFIRM_S = 1.
+
+
+def observed_slow(track, now, max_age):
+    velocity = track['velocity']
+    return (velocity is not None and 0. <= now - track['last_observed'] <= max_age
+            and np.hypot(*velocity) <= STOP_SPEED_MPS)
+
+
 def stable_identity(data,track):
     return (data['session_id'],data['generation'],str(track['track_id']))
 

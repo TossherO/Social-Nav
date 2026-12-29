@@ -15,13 +15,14 @@ from navigation.planning.rollout import reference_actions
 from navigation.planning.runtime import ReferenceQuery
 from perception.environment.context import fingerprint
 from perception.environment.layers import load_config as environment_config
-from perception.environment.scene import assemble_scene
+from perception.environment.scene import assemble_scene, people_observation
 
 from tests.fixtures.navigation import FakeWorker, asset, grid, request
 from tests.fixtures.reference import reference_fixture
+from tests.fixtures.tracking import track, tracked_scene
 
 
-def observation(pose, stamp, cells, generation=0):
+def observation(pose, stamp, cells, generation=0, tracks=None):
     snapshot=grid(cells,generation=generation)
     matrix=np.eye(4)
     x,y,yaw=pose
@@ -32,7 +33,10 @@ def observation(pose, stamp, cells, generation=0):
             local_session_id='test',local_generation=generation,stamp_s=stamp,
             measurement_stamp_s=stamp-.05,map_from_local=np.eye(4).tolist(),
             association_session='association',association_generation=0))
-    return assemble_scene(snapshot,clock_domain='simulation',settings=environment_config()['scene'])
+    people=None
+    if tracks is not None:
+        people=dict(people_observation(tracked_scene(tracks,stamp=stamp,generation=generation)),clock_domain='simulation')
+    return assemble_scene(snapshot,clock_domain='simulation',settings=environment_config()['scene'],people=people)
 
 
 class MotionCenterTests(unittest.TestCase):
@@ -69,8 +73,8 @@ class RollingReferenceTests(unittest.TestCase):
         self.query=ReferenceQuery(self.reference.planning,self.fixture.geometry)
         self.stamp=10.
 
-    def update(self,pose=(2.,3.,0.),*,cells=None,index=0,velocity=(0.,0.),generation=0):
-        self.scene=observation(pose,self.stamp,self.cells if cells is None else cells,generation)
+    def update(self,pose=(2.,3.,0.),*,cells=None,index=0,velocity=(0.,0.),generation=0,tracks=None):
+        self.scene=observation(pose,self.stamp,self.cells if cells is None else cells,generation,tracks)
         state=dict(status='valid',source='synthetic_actual_plant',velocity=list(velocity),
                    local_identity=['test',generation,'odom'],stamp_s=self.stamp,clock_domain='simulation')
         self.assertTrue(self.reference.update(self.route,self.scene,state,self.asset,now=self.stamp,
@@ -343,6 +347,43 @@ class RollingReferenceTests(unittest.TestCase):
         self.assertEqual(shortcut,self.tick()['result'])
         self.assertIsNone(self.reference.worker.job)
 
+    def test_fresh_route_consumes_only_releases_visible_at_submission(self):
+        blocked = self.cells.copy()
+        blocked[12, 45] = 100
+        self.update(cells=blocked)
+        # First cell had already cleared when the planner took its snapshot.
+        self.reference.rolling_release = np.array([[3.05, 1.25, self.stamp]])
+        result, _ = self.solve()
+        self.stamp += .1
+        self.update()
+        self.assertEqual(len(self.reference.rolling_release), 2)
+        self.reference.last_sent = float('inf')
+        self.assertEqual(self.tick()['result'], result)
+        np.testing.assert_allclose(self.reference.rolling_release, [[4.55, 1.25, self.stamp]])
+
+    def test_transit_rechecks_people_on_optional_shortcuts(self):
+        self.check_blocked_shortcut('transit')
+
+    def test_interaction_rechecks_people_on_optional_shortcuts(self):
+        self.check_blocked_shortcut('interaction')
+
+    def check_blocked_shortcut(self,policy):
+        self.route['goal']=[6.3,3.,0.]
+        _,detour=self.prepare_detour()
+        pose=self.advance_to_reselection(detour)
+        self.note_control(detour,status='candidate',velocity=[.2,0.],pedestrian_policy=policy,
+                          policy_epoch=0,verified_path_index=0)
+        self.solve()
+        self.stamp+=.1
+        self.update(pose,tracks=[track(4.4,3.,stamp=self.stamp)])
+        self.assertEqual(detour,self.tick()['result'])
+        self.assertIn('rolling_reselection_person_blocked',[e.get('reason') for e in self.reference.drain_events()])
+        self.reference.last_reselection=-np.inf
+        self.stamp+=self.reference.settings['rolling_reselect_interval_s']
+        self.update(pose,tracks=[track(4.4,1.,stamp=self.stamp)])
+        shortcut,_=self.solve()
+        self.assertEqual(shortcut,self.tick()['result'])
+
     def test_costly_detour_reconsidered_without_a_release_but_not_after_moving_away(self):
         self.route['goal']=[6.3,3.,0.]
         _,detour=self.prepare_detour()
@@ -505,6 +546,52 @@ class RollingReferenceTests(unittest.TestCase):
         withdrawn=next(event for event in self.reference.drain_events() if event['event']=='reference_withdrawn')
         self.assertEqual(withdrawn['prefix_rejection'],'prefix_shorter_than_stopping_travel')
 
+    def test_stopping_prefix_backs_off_after_three_failed_searches_until_release(self):
+        clock=SimpleNamespace(now=0.)
+        with (patch('navigation.planning.reference.time',SimpleNamespace(monotonic=lambda:clock.now)),
+              patch('navigation.planning.runtime.query_time',lambda job:job['now'])):
+            self.update()
+            self.solve()
+            self.tick()
+            blocked=self.cells.copy()
+            blocked[24:36,56]=100
+            for attempt in range(3):
+                self.stamp+=.25
+                clock.now+=.25
+                self.update(cells=blocked)
+                envelope,job=self.solve()
+                self.assertEqual(job['rolling']['detour'],attempt==2)
+                self.replace_worker_result(envelope,status='unavailable',
+                    reason='returned_path_search_budget_exceeded',path=[])
+                prefix=self.tick()['result']
+                self.assertEqual(prefix['result']['rolling_stage'],'stopping_prefix')
+            for cells,retry in ((blocked,False),(self.cells,True)):
+                self.stamp+=.25
+                clock.now+=.25
+                self.update(cells=cells)
+                self.tick()
+                self.assertEqual(self.reference.worker.job is not None,retry)
+
+    def test_disconnected_rolling_crop_retries_on_a_nearby_release(self):
+        blocked=self.cells.copy()
+        blocked[:,43]=100
+        blocked[29:31,43]=0
+        blocked[65,3]=100
+        self.update(cells=blocked)
+        reply,_=self.solve()
+        self.assertEqual(reply['result']['reason'],'rolling_search_region_disconnected')
+        self.assertEqual(reply['result']['status'],'unavailable')
+        self.tick()
+        self.reference.next_retry=float('inf')
+        self.reference.last_sent=-np.inf
+        distant_release=blocked.copy()
+        distant_release[65,3]=0
+        for cells,retry in ((distant_release,False),(self.cells,True)):
+            self.stamp+=.1
+            self.update(cells=cells)
+            self.assertIsNone(self.tick()['result'])
+            self.assertEqual(self.reference.worker.job is not None,retry)
+
     def note_control(self,reference,**proposal):
         return self.reference.note_control(dict(request=self.route,scene_binding=self.scene.record['input_fingerprint'],
             clock_domain=self.scene.record['clock_domain'],stamp_s=self.stamp,feedback=dict(status='valid'),
@@ -530,6 +617,24 @@ class RollingReferenceTests(unittest.TestCase):
         self.tick()
         self.assertIsNotNone(self.reference.worker.job)
 
+    def test_crossing_stop_during_withdrawal_starts_search_only_on_new_measurements(self):
+        self.update()
+        initial,_=self.solve()
+        self.tick()
+        self.note_control(initial,status='candidate',velocity=[0.,0.],pedestrian_policy='interaction',
+                          policy_epoch=0,pedestrian_conflict=dict(blocking=True,allow_detour=False,
+                          section=0,strategy='wait',yield_until_s=12.2,
+                          interaction_identity=['tracker_session',7,'a']))
+        hit=self.cells.copy()
+        hit[24:36,30]=100
+        self.reference.last_sent=-np.inf
+        for stamp,measured,identity in [(10.1,10.1,'b'),(10.5,10.5,'a'),(10.9,10.9,'a'),
+                                        (11.3,11.3,'a'),(11.5,11.3,'a'),(11.6,11.6,'a')]:
+            self.stamp=stamp
+            self.update(cells=hit,tracks=[track(3.,3.,stamp=measured,id=identity)])
+            self.assertIsNone(self.tick()['result'])
+            self.assertEqual(self.reference.worker.job is not None,stamp==11.6)
+
     def test_crossing_requires_new_clear_geometry_to_resume_the_same_route(self):
         self.update()
         initial,_=self.solve()
@@ -552,6 +657,23 @@ class RollingReferenceTests(unittest.TestCase):
         self.assertEqual(restored['result']['result_binding'],initial['result']['result_binding'])
         self.assertEqual(restored['as_of'],initial['as_of'])
         self.assertEqual(restored['revalidation']['as_of'],self.stamp)
+
+    def test_departing_crosser_needs_fresh_support_and_an_open_route(self):
+        self.update()
+        initial,_=self.solve()
+        self.tick()
+        conflict=dict(blocking=True,allow_detour=False,section=0,strategy='yield',yield_until_s=12.,
+                      interaction_identity=['tracker_session',7,'a'],yield_observed_s=10.)
+        self.note_control(initial,status='candidate',velocity=[.1,0.],pedestrian_policy='interaction',
+                          policy_epoch=0,pedestrian_conflict=conflict)
+        hit=self.cells.copy()
+        hit[24:36,30]=100
+        for stamp,measured,cells in [(10.1,10.1,hit),(10.2,10.1,None),(10.3,10.3,None)]:
+            self.stamp=stamp
+            self.update(cells=cells,tracks=[track(3.,3.8,(0.,1.,0.),stamp=measured)])
+            restored=self.tick()['result']
+            self.assertEqual(restored is not None,stamp==10.3)
+        self.assertEqual(restored['result']['result_binding'],initial['result']['result_binding'])
 
     def test_creeping_during_persistent_blockage_counts_only_distinct_observations(self):
         runtime=self.reference

@@ -46,6 +46,10 @@ class Scenario:
     planning_s: float = .098
     slow_ticks: tuple = ()
     dropped_ticks: tuple = ()
+    association_outage_s: tuple = ()
+    # Same clock trace for all policies and the empty run on a map.
+    timing_seed: int | None = None
+    missed_detection_rate: float = 0.
     detection_noise_m: float = 0.
     feedback_noise: float = 0.
     acceleration_scale: float = 1.
@@ -59,8 +63,17 @@ class Scenario:
                 self.control_phase_s, self.decision_s, self.write_s, self.planning_s,
                 self.feedback_noise, self.detection_noise_m)):
             raise ValueError('Invalid delay or noise')
-        if self.control_phase_s + self.decision_s + self.write_s > DT:
+        if self.timing_seed is not None and (type(self.timing_seed) is not int or self.timing_seed < 0):
+            raise ValueError('Expected a non-negative clock seed')
+        if not 0. <= self.missed_detection_rate <= 1.:
+            raise ValueError('Missed detection rate must be in [0, 1]')
+        jitter = self.phase_jitter_s
+        if self.control_phase_s < jitter or self.control_phase_s + jitter + self.decision_s + self.write_s > DT:
             raise ValueError('The control pipeline must fit within one tick')
+
+    @property
+    def phase_jitter_s(self):
+        return .006 if self.timing_seed is not None else 0.
 
 
 # Bounds in metres, with wall blocks (xmin, ymin, xmax, ymax). Grid resolution 10 cm.
@@ -80,7 +93,7 @@ SPECIAL_MAPS = {
     'tight_junction': ((.5, 7.5), ((.2, .5, 5.8, 3.2), (.2, 4.8, 5.8, 7.5),
                                     (6.8, .5, 13.8, 3.2), (6.8, 4.8, 13.8, 7.5))),
 }
-PAUSES = {'pause_short': .7, 'pause_restart': 2.5, 'pause_long': 7., 'pause_hold': 60.,
+PAUSES = {'pause_short': .7, 'pause_restart': 2.5, 'pause_long': 7., 'pause_hold': 60., 'pause_unmatched': 60.,
           'pause_resume': 4., 'pause_return': 4., 'pause_offset': 7.,
           'pause_narrow': 7., 'pause_narrow_early': 7.}
 SPECIAL = {
@@ -150,7 +163,8 @@ def special(case, seed):
         offset = sign * .55 if case == 'meet_offset' else 0.
         response = {'meet_yield': 'step_aside', 'meet_same_side': 'mirror'}.get(case, '')
         actors = walker((11., 4. + offset), (1., 4. + offset), cooperation=.3, response=response),
-    return Scenario(f'{layout}-{case}-{seed}', case, actors, walls, blocks, seed=seed, detection_noise_m=.01)
+    return Scenario(f'{layout}-{case}-{seed}', case, actors, walls, blocks, seed=seed, detection_noise_m=.01,
+                    association_outage_s=(4.5, 7.) if case == 'pause_unmatched' else ())
 
 
 def scenario(layout, case, seed):

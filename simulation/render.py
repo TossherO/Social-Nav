@@ -236,6 +236,7 @@ def html(path, folders, methods, speed):
                 f = row['result']
                 i = min(len(data['time_s'])-1, np.searchsorted(data['time_s'], row['t'] - 1e-7))
                 ref = f['reference']
+                conflict = f.get('conflict') or {}
                 frames.append(dict(t=round(row['t'], 4), p=f['pose'], v=f['velocity'],
                                    r=ref[::max(1, len(ref)//36)] + ref[-1:],
                                    b=f['footprint_world'], e=f.get('endpoint'), a=f['proposal'],
@@ -244,7 +245,10 @@ def html(path, folders, methods, speed):
                                    f=[w['forecasts'] for w in row['people']],
                                    n=data['no_chair_xy'][i].round(3).tolist(),
                                    g=round(float(data['person_gap_m'][i].min()), 4),
-                                   policy=(f.get('conflict') or {}).get('strategy'),
+                                   policy=conflict.get('strategy'), reference_state=f.get('reference_state'),
+                                   costs={key: round(conflict[key], 3) for key in
+                                          ('clearance_risk_cost', 'blind_approach_cost',
+                                           'closing_corridor_cost', 'interaction_cost') if key in conflict},
                                    safety=f['safety_reason'], reason=f['reason']))
             compact.append(dict(method=report['algorithm'], frames=frames, outcome=report['outcome'],
                                 path=report['path_length_m'], stops=report['stopped_s'],

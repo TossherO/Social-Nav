@@ -213,6 +213,9 @@ class Observations:
         self.mapper = SyntheticFlatEnvironment(
             self.static_asset, dict(config, dynamic={**config['dynamic'], 'enabled': False}))
         self.noise = np.random.default_rng([scenario.seed, 843])
+        self.misses = np.random.default_rng([scenario.seed, 844])
+        self.missing = np.zeros(len(scenario.actors), dtype=bool)
+        self.delays = None if scenario.timing_seed is None else np.random.default_rng([scenario.timing_seed, 845])
         self.previous = {}
         self.births = Counter()
         self.pending_people, self.pending_scans = deque(), deque()
@@ -237,7 +240,9 @@ class Observations:
     def scene(self, time, pose):
         scenario = self.scenario
         step = round(time / DT)
-        delay = DT if step in scenario.slow_ticks else 0.
+        # A late pair may reach the FIFO together with the next pair.
+        late = self.delays is not None and self.delays.random() < .01
+        delay = DT if late or step in scenario.slow_ticks else 0.
         capture = step not in scenario.dropped_ticks
         if capture and step % round(scenario.observation_period_s / DT) == 0:
             packet = self.capture_people(time, self.world_from_lidar(pose))
@@ -294,6 +299,11 @@ class Observations:
         tracks, measured = [], {}
         positions = [actor.at(time) for actor in scenario.actors]
         errors = self.noise.normal(0., scenario.detection_noise_m, (len(positions), 2))
+        # Draw for every actor before visibility tests, including hidden ones.
+        # A missing observation has a 40% chance of lasting another scan.
+        if scenario.missed_detection_rate:
+            self.missing = self.misses.random(len(positions)) < np.where(
+                self.missing, .4, scenario.missed_detection_rate)
         for i, xy in enumerate(positions):
             previous = self.previous.get(i)
             if previous and stamp - previous[1] > TRACK_TIMEOUT_S + 1e-9:
@@ -312,7 +322,7 @@ class Observations:
                             break
             else:
                 occluded = True
-            if not occluded:
+            if not occluded and not self.missing[i]:
                 xy = xy + errors[i]
                 if previous is None:
                     self.births[i] += 1
@@ -367,6 +377,10 @@ class Observations:
             predictions += (stamp - people['stamp_s']) * velocity
         offsets = np.asarray([xy for xy, _ in echoes]).reshape(-1, 1, 2) - predictions
         matches = np.linalg.norm(offsets, axis=2) <= SCAN_ASSOCIATION_DISTANCE_M
+        # Keep both sensor streams. Unassigned returns enter the ordinary map.
+        outage = self.scenario.association_outage_s
+        if outage and outage[0] <= round(stamp - CLOCK_OFFSET, 10) < outage[1]:
+            matches.fill(False)
         unique_tracks = matches.sum(axis=0) == 1
         owners = np.full(len(points), -1, dtype=np.int32)
         for echo, (_, indices) in enumerate(echoes):

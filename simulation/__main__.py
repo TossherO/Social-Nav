@@ -25,7 +25,7 @@ def execute(args):
     conditions = params['conditions']
     allowed = {'observation_latency_s', 'observation_period_s', 'background_latency_s', 'background_period_s',
                'control_phase_s', 'decision_s', 'write_s', 'actuation_latency_s', 'planning_s',
-               'detection_noise_m', 'slow_ticks', 'dropped_ticks'}
+               'detection_noise_m', 'slow_ticks', 'dropped_ticks', 'timing_seed', 'missed_detection_rate'}
     if not isinstance(conditions, dict) or set(conditions) - allowed:
         raise ValueError(f'Unknown condition. Choose from {sorted(allowed)}')
     for name, choices in (('maps', (*MAPS, *SPECIAL_MAPS)), ('scenarios', (*CASES, *SPECIAL)),

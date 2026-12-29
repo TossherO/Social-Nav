@@ -7,7 +7,7 @@ from numba import njit
 from navigation.kinematics import (advance, advance_pose, bound_target, integration_rates,
                                    minimum_turning_radius, next_velocity)
 from navigation.planning.footprint import wrap
-from navigation.planning.people import footprint_distances
+from navigation.planning.people import STOP_SPEED_MPS, footprint_distances
 from navigation.planning.rollout import project_point, segments
 from .interaction import anticipate
 
@@ -98,7 +98,8 @@ def _roll(path, heading, prepared, start, initial, targets, offsets, speed, hold
 
 
 @njit(cache=True, nogil=True)
-def _clearances(poses, centres, radii, velocity, polygon_gaps, box, visibility, lidar_x, width, wait):
+def _clearances(poses, centres, radii, velocity, polygon_gaps, box, visibility, lidar_x, width, wait,
+                near_steps, tail_weight, scale):
     """Minimum per time step, keeping expected clearance separate from timing uncertainty."""
     primary = np.empty((len(poses), poses.shape[1]))
     worst = np.empty_like(primary)
@@ -108,7 +109,7 @@ def _clearances(poses, centres, radii, velocity, polygon_gaps, box, visibility, 
         for i in range(poses.shape[1]):
             px, py, yaw = poses[j, i]
             c, s = np.cos(yaw), np.sin(yaw)
-            gap, blind = np.inf, -np.inf
+            gap, blind = np.inf, 0.
             for h in range(len(centres)):
                 for k in range(centres.shape[2]):
                     dx = centres[h, i, k, 0] - px
@@ -123,8 +124,10 @@ def _clearances(poses, centres, radii, velocity, polygon_gaps, box, visibility, 
                     if h == 0 and visibility > 0.:
                         closing = max(0., -(c * velocity[k, 0] + s * velocity[k, 1]))
                         forward = x - lidar_x
-                        blind = max(blind, min(visibility + closing * wait - forward,
-                                                width + radii[i, k] - abs(y), forward))
+                        depth = min(visibility + closing * wait - forward,
+                                    width + radii[i, k] - abs(y), forward)
+                        weight = 1. if i <= near_steps else tail_weight[k]
+                        blind = max(blind, min(1., depth / scale) * weight)
                 if h == 0:
                     primary[j, i] = gap
             worst[j, i], overlap[j, i] = gap, blind
@@ -136,7 +139,7 @@ def warm_transit(motion, settings):
     transit = Transit(path, 0., path[0], np.zeros(2), 1, .5, False, motion, settings, .1, .1, 1.)
     transit.roll([Course(0., .5)], np.zeros((1, 2)))
     _clearances(np.zeros((1, 1, 3)), np.zeros((1, 1, 1, 2)), np.zeros((1, 1)), np.zeros((1, 2)),
-                np.empty((0, 0, 0, 0)), (0., 0., 1., 1.), 0., 0., 0., 0.)
+                np.empty((0, 0, 0, 0)), (0., 0., 1., 1.), 0., 0., 0., 0., 1, np.ones(1), .1)
 
 
 class Transit:
@@ -161,6 +164,28 @@ class Transit:
         return np.stack((np.interp(s, self.arc, self.path[:, 0]), np.interp(s, self.arc, self.path[:, 1]),
                          np.interp(s, self.arc, self.heading)), axis=-1)
 
+    def _closing_corridor(self, anchor, ahead, preview, centres, radii, fresh):
+        """Tracks that can reach our lane even if we stop advancing."""
+        tangent = np.array([np.cos(anchor[2]), np.sin(anchor[2])])
+        normal = np.array([-tangent[1], tangent[0]])
+        closing = -(self.velocity @ tangent)
+        delta = centres - self.start[:2]
+        x = delta @ tangent
+        y = (delta + self.response * self.velocity) @ normal
+        half = np.max(abs(self.geometry.footprint[:, 1])) + radii + self.margin
+        reach = closing * preview + (ahead[:2] - self.start[:2]) @ tangent
+        weight = np.clip((reach + self.geometry.radius + radii - x) / self.lookahead, 0., 1.)
+        # A traveller already leaving the corridor needs no extra lateral room.
+        later = (delta + self.risk_time[-1] * self.velocity) @ normal
+        use = (fresh & (closing > STOP_SPEED_MPS) & (x > 0.) & (weight > 0.)
+               & (abs(y) < half) & (abs(later) < half + self.radius))
+        if not use.any():
+            return None
+        # Do not flip the preferred side for sub-scale lateral fluctuations.
+        y = y[use]
+        y = np.sign(y) * np.maximum(0., abs(y) - self.settings['transit_scale_m'])
+        return normal, y, half[use], weight[use]
+
     def prepare(self, model, geometry, margin, now, allow_offset, previous, *, interaction=False, encounter=None):
         """Use a prefix of the motion samples for pedestrian ranking and conflict reporting."""
         self.geometry, self.margin, self.previous = geometry, margin, previous
@@ -169,7 +194,9 @@ class Transit:
         self.conflict = None
         self.centres = None
         self.encounter = None
+        self.closing = None
         self.interaction_costs = None
+        self.person_costs = None
         stop = np.searchsorted(self.time, self.settings['people_risk_horizon_s'] + 1e-9, side='right')
         self.risk_time = self.time[:stop]
         anchor = self._route(self.progress)
@@ -178,13 +205,10 @@ class Transit:
             return
         route = self._route(self.progress + self.risk_time * self.speed)
         self.remaining = model.origin + model.config['horizon_s'] - now
-        end = min(self.remaining, self.risk_time[-1] + 2 * self.response)
-        enabled = interaction and model.comfort > 0. and allow_offset and self.gear == 1
-        corridor = (self.start[:2], route[:, :2])
-        if enabled:
-            preview = min(self.remaining, self.time[-1] + self.settings['prediction_s'] + self.response)
-            corridor += (self._route(self.progress + preview * self.speed)[:2],)
-            end = max(end, preview)
+        preview = min(self.remaining, self.time[-1] + self.settings['prediction_s'] + self.response)
+        ahead = self._route(self.progress + preview * self.speed)
+        end = min(self.remaining, max(preview, self.risk_time[-1] + 2 * self.response))
+        corridor = (self.start[:2], route[:, :2], ahead[:2])
         nearby = model.near_path(np.vstack(corridor), now, now + end, geometry.radius + self.max_offset_m)
         if not nearby.tracks:
             return
@@ -192,22 +216,32 @@ class Transit:
         self.velocity = nearby.velocity
         self.radius = float(model.config['body_radius_m'])
         self.visibility = self.motion.get('person_detection_typical_near_m', 0.)
-        if enabled:
-            self.encounter = anticipate(self, nearby, now, encounter, preview)
+        age = model.config['max_observation_age_s']
+        fresh = np.array([t['velocity'] is not None and 0. <= now - t['last_observed'] <= age
+                          for t in nearby.tracks])
+        if allow_offset and self.gear == 1:
+            self.closing = self._closing_corridor(anchor, ahead, preview, centres[0], radii[0], fresh)
+            if interaction and model.comfort > 0.:
+                self.encounter = anticipate(self, nearby, now, encounter, preview)
         # Include travellers who may cross the path of a braking vehicle.
         gap = np.minimum(footprint_distances(route, centres, geometry),
                          footprint_distances(self.start, centres, geometry)) - radii - margin
         closest = gap.min(axis=1)
         within = np.flatnonzero(closest < max(.5, self.visibility / 2) + abs(self.lateral))
-        if not len(within) and self.encounter is None:
+        if not len(within) and self.encounter is None and self.closing is None:
             return
         self.centres, self.radii = centres, radii
-        first = np.flatnonzero(closest <= self.settings['transit_scale_m'])
+        scale = self.settings['transit_scale_m']
+        first = np.flatnonzero(closest <= scale)
+        # Only discount the speculative blind approach for fresh, slow tracks.
+        motion = np.linalg.norm(self.velocity, axis=1) / STOP_SPEED_MPS
+        motion[~fresh] = 1.
+        self.blind_tail = np.clip(np.maximum(motion, 2. - gap.min(axis=0) / scale), 0., 1.)
         if len(within):
             index = first[0] if len(first) else within[0]
             position, first_s = route[index, :2], float(self.risk_time[index])
         else:
-            first_s = self.encounter.arrival
+            first_s = self.encounter.arrival if self.encounter else preview
             position = self._route(self.progress + first_s * self.speed)[:2]
         self.conflict = dict(position=position.tolist(), first_s=first_s,
                              blocking=bool(len(first)), allow_detour=bool(allow_offset and len(first)),
@@ -225,7 +259,8 @@ class Transit:
         speeds = np.unique(np.linspace(minimum or limit / 3, limit, self.settings['linear_samples']))
         turns = self.settings['angular_samples'] // 2
         centre_budget = maximum - 2 * turns
-        distances = np.linspace(0., 1.5 * self.lookahead, turns + 1)[1:]
+        outer_offset = 1.5 * self.lookahead
+        distances = np.linspace(0., outer_offset, turns + 1)[1:]
         # Centre speeds first, then adjacent left/right pairs at equal speed.
         cruise = np.concatenate((speeds, np.tile(np.repeat(speeds, 2), turns)))
         sides = np.outer(np.repeat(distances, len(speeds)), [-1., 1.])
@@ -236,8 +271,12 @@ class Transit:
         # Aim at every offset over the same lookahead time. Leave room
         # for turning when forward speed cannot yet point at the target.
         w = error * self.speed / self.lookahead
-        v = np.minimum(cruise, np.maximum(minimum, limit * np.maximum(0., np.cos(error))**2))
         w = np.where(abs(w) < self.min_w / 2, 0., np.sign(w) * np.maximum(self.min_w, abs(w)))
+        v = np.minimum(cruise, np.maximum(minimum, limit * np.maximum(0., np.cos(error))**2))
+        # Only the fastest outer pair may keep speed at a large aim angle.
+        # Preserve the slower bend-entry commands throughout the grid.
+        outer = (abs(y) == outer_offset) & (cruise == limit)
+        v[outer] = np.maximum(v[outer], min(limit, self.gear * self.initial[0]))
         commands = bound_target(np.c_[self.gear * v, w], self.motion)
         commands[abs(commands[:, 1]) < self.min_w - 1e-9, 1] = 0.
         seen = set(map(tuple, np.round(ordinary, 8)))
@@ -250,9 +289,7 @@ class Transit:
                 targets.append(command)
                 courses.append(Course(0., pace))
                 seen.add(key)
-        elif plan and len(targets) + 2 <= maximum:
-            # Start steering at travel speed before the short risk window
-            # would rank braking above every late lateral manoeuvre.
+        elif plan and not plan.oncoming and len(targets) + 2 <= maximum:
             for side in (-1, 1):
                 offset = float(np.clip(plan.lateral + side * plan.spacing, -self.max_offset_m, self.max_offset_m))
                 turn = np.arctan2(offset - self.lateral, self.lookahead) * limit / self.lookahead
@@ -344,8 +381,19 @@ class Transit:
                 + wall + group)
         if self.centres is None:
             return cost, None
-        risk, gap = self._risk(poses)
-        cost += self.settings['transit_risk_weight'] * risk
+        risk, blind, gap = self._risk(poses)
+        weight = self.settings['transit_risk_weight']
+        self.person_costs = np.zeros((len(self.travelled), 3))
+        self.person_costs[indices, 0] = risk
+        self.person_costs[indices, 1] = blind
+        if self.closing is not None:
+            normal, y, half, gain = self.closing
+            # A blocked continuation cannot earn a lateral escape beyond the prefix.
+            lateral = (poses[np.arange(count), end, :2] - self.start[:2]) @ normal
+            overlap = np.maximum(0., half - abs(lateral[:, None] - y))
+            self.person_costs[indices, 2] = (gain * overlap).max(axis=1)
+        self.person_costs *= weight
+        cost += self.person_costs[indices].sum(axis=1)
         if self.encounter:
             extra = self.encounter.score(self, poses, station, end, commands, self.target_offsets[indices])
             cost += extra
@@ -357,6 +405,10 @@ class Transit:
     def score_details(self, index, score):
         extra = 0. if self.interaction_costs is None else float(self.interaction_costs[index])
         details = dict(base_cost=float(score - extra), interaction_cost=extra)
+        if self.person_costs is not None:
+            clearance, blind, closing = self.person_costs[index]
+            details.update(clearance_risk_cost=float(clearance), blind_approach_cost=float(blind),
+                           closing_corridor_cost=float(closing))
         if self.encounter:
             plan = self.encounter
             details.update(interaction_identity=list(plan.identity), interaction_time_s=plan.arrival,
@@ -387,15 +439,17 @@ class Transit:
             polygon_gaps = footprint_distances(poses[None], centres[:, None], self.geometry) - self.radii
             box = (0., 0., 0., 0.)
         discount = np.exp(-times / self.settings['transit_decay_s'])
+        scale = self.settings['transit_scale_m']
         gaps, timed, overlap = _clearances(
             np.ascontiguousarray(poses), centres, self.radii.copy(), self.velocity.copy(),
             polygon_gaps, tuple(map(float, box)), float(self.visibility) if blind else 0.,
             float(self.geometry.base_from_lidar[0, 3]) if blind else 0.,
-            float(np.max(abs(self.geometry.footprint[:, 1]))) if blind else 0., float(wait))
-        scale = self.settings['transit_scale_m']
+            float(np.max(abs(self.geometry.footprint[:, 1]))) if blind else 0., float(wait),
+            self.near_steps, self.blind_tail, float(scale))
         risk = np.logaddexp(0., -(timed - self.margin) / scale) * discount
         peak = risk[:, 1:].max(axis=1) + 2 * risk[:, 1:].mean(axis=1)
+        approach = np.zeros_like(peak)
         if blind:
             ds = np.linalg.norm(np.diff(poses[..., :2], axis=1), axis=-1)
-            peak += (np.clip(overlap[:, 1:] / scale, 0., 1.) * ds).sum(axis=1)
-        return peak, gaps.min(axis=1) - self.margin
+            approach = (overlap[:, 1:] * ds).sum(axis=1)
+        return peak, approach, gaps.min(axis=1) - self.margin

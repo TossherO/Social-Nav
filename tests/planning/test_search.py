@@ -5,6 +5,7 @@ import unittest
 import numpy as np
 
 from navigation.planning.backend import FootprintSearch
+from navigation.planning.costmap import build_costmap
 from navigation.planning.footprint import VehicleGeometry, swept_check, wrap
 from navigation.planning.inputs import load_config
 from navigation.planning.motion import twists
@@ -86,6 +87,23 @@ class SearchCacheTests(unittest.TestCase):
         self.assertFalse(self.search(goal=(5.,3.2))[1]['heuristic_cache_reused'])
         self.grid.metadata['origin_xy']=[.1,0.]
         self.assertFalse(self.search(goal=(5.,3.2))[1]['heuristic_cache_reused'])
+
+    def test_wavefront_excludes_only_provably_too_narrow_openings(self):
+        self.config.update(safety_margin_m=.06)
+        self.config['pose_search']['comfort_clearance_weight']=0.
+        # A point can pass through either doorway. A 30 cm body with
+        # 6 cm margins fits the second, despite its inflated grid cost.
+        self.cells[31:33,32]=0
+        self.costs,self.clearance=build_costmap(self.grid,.15,self.config,return_clearance=True)
+        path,detail=self.search()
+        self.assertIsNone(path)
+        self.assertEqual((detail['reason'],detail['expanded']),('disconnected_search_region',0))
+        self.clearance.fill(0.)
+        self.assertNotEqual(self.search()[1]['reason'],'disconnected_search_region')
+        self.cells[29:35,32]=0
+        self.costs,self.clearance=build_costmap(self.grid,.15,self.config,return_clearance=True)
+        self.assertGreaterEqual(self.costs[32,32],253)
+        self.assertIsNotNone(self.search()[0])
 
     def test_partial_wavefront_is_neither_cached_nor_a_disconnection_certificate(self):
         self.config['pose_search']['max_search_s']=1e-9

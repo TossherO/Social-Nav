@@ -97,8 +97,11 @@ class InProcessWorker:
         envelope = self.query.query(job, job['scene'], job['asset'])
         compute_s = perf_counter() - start
         result = envelope['result']
+        attempts = result.get('search_attempts', ())
         self.calls.append(dict(source_s=job['now'] - CLOCK_OFFSET, reason=result['reason'], available_s=self.available,
                                people_detour=bool(job.get('people_detour')),
+                               expanded=sum(a.get('expanded', 0) for a in attempts),
+                               disconnected=any(a.get('reason') == 'disconnected_search_region' for a in attempts),
                                consumed_s=self.clock.now,
                                compute_ms=compute_s * 1000.))
         self.query.release_scene()
@@ -211,6 +214,7 @@ def run(scenario, planning, motion, geometry, duration, *, algorithm='transit', 
         if key in plant:
             plant[key] *= scenario.acceleration_scale
     rng = np.random.default_rng([scenario.seed, 124])
+    phases = None if scenario.timing_seed is None else np.random.default_rng([scenario.timing_seed, 124])
     asset = observations.static_asset
     request = dict(request_id=scenario.name, task_id=scenario.name, goal_revision=1, mode='mapped',
                    frame_id=MAP, target_reference='base_link', goal=scenario.goal,
@@ -284,8 +288,11 @@ def run(scenario, planning, motion, geometry, duration, *, algorithm='transit', 
             step_start = perf_counter()
             # Sample once per tick. The control phase is the age of the latest
             # localization feedback. The world continues moving until application.
-            now += scenario.control_phase_s
-            clock.now = elapsed + scenario.control_phase_s
+            phase = scenario.control_phase_s
+            if phases is not None:
+                phase += phases.uniform(-scenario.phase_jitter_s, scenario.phase_jitter_s)
+            now += phase
+            clock.now = elapsed + phase
             if not owner.update(request, scene, plant_feedback[scene.record['as_of']], asset, now=now):
                 raise AssertionError(owner.reason)
             status = owner.tick(now=now, clock_domain=CLOCK)

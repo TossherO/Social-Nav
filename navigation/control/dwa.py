@@ -421,6 +421,14 @@ class DwaController:
             elif context!=old_context:
                 self.previous=None
                 self._terminal_yaw=False
+        # A verified splice may discard completed sections and renumber
+        # the current one. Carry only memory for that same action.
+        if adoption=='retained_route' and section!=self._section:
+            key=(context,self._section)
+            if self._encounter and self._encounter[0]==key:
+                self._encounter=((context,section),self._encounter[1])
+            if self._people_plan and self._people_plan[0]==key:
+                self._people_plan=((context,section),*self._people_plan[1:])
         self._section=section;self._progress=progress;self._section_prefix=prefix
         if adoption=='new_route':self._cusp_yaw=False
         self._route=(context,source,origin,reference['as_of'],path,direction,cuts)
@@ -656,6 +664,7 @@ class _ControlStep:
         self.request, self.scene, self.feedback, self.reference = request, scene, feedback, reference
         self.now, self.clock_domain, self.dt, self.pending = now, clock_domain, dt, pending
         self.budget = None
+        self.pending_encounter = None
         self.join_budget_failed = False
         self.results = []
         self.certification = dict(cpu_fallbacks=0, reused_segments=0, gpu_refinement_batches=0, gpu_refinement_enclosures=0)
@@ -1729,6 +1738,7 @@ class _ControlStep:
 
     def allows_offset(self):
         if (self.gear != 1 or self.cusp_stop or self.ramp_active or self.terminal_section
+                or self.reference['result'].get('rolling_stage') == 'stopping_prefix'
                 or self.distance_left <= self.settings['lookahead_m']
                 or self.request.get('completion_policy', 'goal') != 'goal'
                 or self.request.get('use_local_approach', False)
@@ -1822,7 +1832,6 @@ class _ControlStep:
             self.gear
             and not (self.direction_blocked or self.approach_brake or self.at_goal)
             and abs(self.action) != 2
-            and self.reference['result'].get('rolling_stage') != 'stopping_prefix'
             and self.speed > 0.
             and np.any(self.choices[:, 0] * self.gear > 0.0)
         ):
@@ -1843,16 +1852,27 @@ class _ControlStep:
                     yaw_limited = len(self.choices)
                 if self.transition is not None:
                     profile.cruise_limit = max(self.minimum_speed, self.transition[1])
-                prior = self.controller._encounter
+                memory = self.controller._encounter
+                prior = (memory[1] if memory and memory[0] == self.people_key
+                         and self.adoption != 'new_route' and not self.advanced else None)
                 profile.prepare(self.pedestrians, self.geometry, self.join_margin, self.now,
                                 self.can_offset, self.controller.previous, interaction=policy == 'interaction',
-                                encounter=prior[1] if prior and prior[0] == self.people_key
-                                and self.adoption != 'new_route' and not self.advanced else None)
+                                encounter=prior)
                 plan = profile.encounter
                 if plan and plan.stop_confirmed:
                     profile.encounter = self._stopped_crossing(profile, plan)
                 elif plan and plan.oncoming and self._passing_side_narrows(profile, plan):
                     profile.encounter = None
+                    profile.closing = None
+                # An isolated measurement may lack velocity. Remember the
+                # passing side, never issue an old pace or count a gap as
+                # evidence that a moving person has stopped.
+                if (prior and not plan and self.can_offset and self.gear == 1
+                        and policy == 'interaction' and self.model.comfort > 0.
+                        and 0. <= self.now - prior.observed <= self.model.config['max_observation_age_s']
+                        and any(t['velocity'] is None and t['identity'] == prior.identity
+                                for t in self.model.tracks)):
+                    self.pending_encounter = replace(prior, stopped_since=None)
                 self.timed = profile
                 self.paces, self.choices = profile.candidates(
                     self.minimum_speed, self.choices, self.settings['max_candidates'])
@@ -2478,6 +2498,8 @@ class _ControlStep:
                     # a grid obstruction. Never extend this on coasting alone.
                     conflict['yield_until_s'] = float(min(self.now + plan.clear,
                                                            plan.observed + self.timed.time[-1] + self.timed.response))
+                    conflict['yield_observed_s'] = plan.observed
+                    conflict['stopped_since_s'] = plan.stopped_since
             self.out['pedestrian_conflict'].update(
                 action=('offset' if pace.offset_m else 'adjust_speed' if self.desired[0]
                         else 'realign' if self.desired[1] else 'wait'),
@@ -2499,8 +2521,9 @@ class _ControlStep:
         # Keep the route tangent through a verified realignment. Dropping
         # it here would turn the next local join into a new approach heading.
         previous = self.controller._people_plan
-        self.controller._encounter = ((self.people_key, self.timed.encounter)
-                                      if self.timed is not None and self.timed.encounter else None)
+        memory = self.timed.encounter if self.timed is not None else None
+        memory = memory or self.pending_encounter
+        self.controller._encounter = (self.people_key, memory) if memory else None
         self.controller._people_plan = None
         if self.timed is not None and self.paces[j].offset_m:
             self.controller._people_plan = (self.people_key, self.timed.max_offset_m, self.now)

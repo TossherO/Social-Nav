@@ -496,6 +496,23 @@ class DwaTests(unittest.TestCase):
                     self.assertEqual(result['velocity'],[0.,0.])
                     self.assertTrue(result['yielding_to_person'])
 
+    def test_truncated_reference_keeps_person_ranking_without_lateral_extensions(self):
+        path = [[2., 2., 0.], [3.4, 2., 0.]]
+        scene = tracked_scene([track(3.35, 1., (0., 1., 0.))])
+        request = dict(self.req, goal=[6., 2., 0.], goal_behavior='stop')
+        result = dict(status='path_found', request=request, path=path, frame_id=request['frame_id'],
+                      rolling_stage='stopping_prefix', rolling_final=False, rolling_reaches_waypoint=False,
+                      input_binding=dict(as_of=scene.record['as_of'], clock_domain=scene.record['clock_domain']))
+        result['result_binding'] = fingerprint(result)
+        reference = reference_envelope(result, request, scene, None)
+        feedback = dict(self.feedback, pose=path[0], velocity=[.45, 0.])
+        proposal = self.controller.command(request, scene, feedback, reference, now=10., clock_domain='synthetic')
+        self.assertEqual(proposal['status'], 'candidate', proposal)
+        conflict = proposal['pedestrian_conflict']
+        self.assertIn('clearance_risk_cost', conflict)
+        self.assertFalse(conflict['allow_detour'])
+        self.assertEqual(conflict['offset_m'], 0.)
+
     def test_far_person_does_not_change_velocity_or_candidate_ranking(self):
         from perception.environment.layers import load_config as environment_config
         from perception.environment.scene import assemble_scene,people_observation
@@ -597,11 +614,37 @@ class DwaTests(unittest.TestCase):
         poses = np.tile(path[0], (3, len(profile.time), 1))
         poses[1, len(profile.risk_time):, 0] = 3.35
         poses[2, len(profile.risk_time)-1:, 0] = 3.35
-        risk, gap = profile._risk(poses)
+        risk, _, gap = profile._risk(poses)
         self.assertEqual(risk[0], risk[1])
         self.assertEqual(gap[0], gap[1])
         self.assertGreater(risk[2], risk[1])
         self.assertLess(gap[2], gap[1])
+
+    def test_blind_approach_penalty_on_a_clear_bypass(self):
+        path = np.array([[2., 2., 0.], [8., 2., 0.]])
+        motion = dict(self.motion, person_detection_typical_near_m=2.)
+        profile = Transit(path, 0., path[0], np.zeros(2), 1, .8, False, motion,
+                          self.controller.settings, .08, .2, 2.)
+        # A turn brings the pedestrian into the projected blind strip only in the tail.
+        poses = np.tile(path[0], (1, len(profile.time), 1))
+        poses[0, :, 0] += .25 * profile.time
+        poses[0, :, 2] = np.maximum(0., profile.time - profile.time[profile.near_steps]) * .75
+        for velocity, weight in (((0., 0., 0.), 0.), (None, 1.), ((.125, 0., 0.), .5), ((.4, 0., 0.), 1.)):
+            model = PeopleModel(tracked_scene([track(3.2, 2.9, velocity)]), self.cfg['people'])
+            for interaction in (False, True):
+                profile.prepare(model, self.geometry, .05, 10., True, None, interaction=interaction)
+                self.assertFalse(profile.conflict['blocking'])
+                risk, blind, gap = profile._risk(poses)
+                self.assertAlmostEqual(profile.blind_tail[0], weight)
+                profile.visibility = 0.
+                ordinary, disabled, same_gap = profile._risk(poses)
+                self.assertEqual(gap[0], same_gap[0])
+                self.assertEqual(risk[0], ordinary[0])
+                self.assertEqual(disabled[0], 0.)
+                if weight:
+                    self.assertGreater(blind[0], 0.)
+                else:
+                    self.assertEqual(blind[0], 0.)
 
     def test_interaction_timed_crossing_and_passing_memory(self):
         path = np.array([[2., 2., 0.], [8., 2., 0.]])
@@ -673,6 +716,44 @@ class DwaTests(unittest.TestCase):
             model = PeopleModel(tracked_scene([same, track(x, 2.6, id='second')]), self.cfg['people'])
             profile.prepare(model, self.geometry, .05, 10., True, None, interaction=True)
             self.assertEqual(profile.encounter.oncoming, single)
+
+    def test_splice_preserves_the_ongoing_forward_pass_when_sections_are_renumbered(self):
+        old = [[2.5, 2., 0.], [2., 2., 0.], [3., 2., 0.], [4., 2., 0.]]
+        controller = DwaController(self.cfg, dict(self.motion, allow_reverse=True), self.geometry)
+        controller._adopt_route(dict(context_binding='task', as_of=10.,
+                                     result=dict(result_binding='a', path=old)))
+        controller._section = 1
+        intent = object()
+        controller._encounter = (('task', 1), intent)
+        controller._people_plan = (('task', 1), 1., 10.)
+        splice = dict(source_result='a', source_path_start_index=1, shared_pose_count=3)
+        action = controller._adopt_route(dict(context_binding='task', as_of=10.1,
+            result=dict(result_binding='b', path=old[1:]+[[5., 2., 0.]], rolling_splice=splice)))
+        self.assertEqual(action, 'retained_route')
+        self.assertEqual(controller._encounter, (('task', 0), intent))
+        self.assertEqual(controller._people_plan, (('task', 0), 1., 10.))
+
+    def test_missing_velocity_preserves_only_a_fresh_crossing_direction(self):
+        request = dict(self.req, goal=[6., 2., 0.], goal_behavior='pass_through')
+        self.controller.set_pedestrian_policy('interaction')
+        def step(stamp, velocity):
+            scene = tracked_scene([track(3.4, 2., velocity, stamp=stamp)], stamp=stamp)
+            result = dict(status='path_found', request=request, path=[[2., 2., 0.], request['goal']],
+                          frame_id=request['frame_id'], input_binding=dict(as_of=stamp, clock_domain='synthetic'))
+            result['result_binding'] = fingerprint(result)
+            ref = reference_envelope(result, request, scene, None)
+            packet = self.controller.command(request, scene, dict(self.feedback, stamp_s=stamp), ref,
+                                             now=stamp, clock_domain='synthetic')
+            self.assertEqual(packet['status'], 'candidate', packet)
+            return packet.get('pedestrian_conflict') or {}
+        self.assertIn('interaction_identity', step(10., (0., 1., 0.)))
+        self.assertNotIn('interaction_identity', step(10.1, None))
+        self.assertEqual(self.controller._encounter[1].observed, 10.)
+        self.assertGreater(step(10.2, (0., 0., 0.))['clear_s'], 0.)
+        self.assertNotIn('interaction_identity', step(10.3, None))
+        self.assertIsNone(self.controller._encounter[1].stopped_since)
+        step(10.8, None)
+        self.assertIsNone(self.controller._encounter)
 
     def test_interaction_can_be_disabled_and_ignores_distant_tracks(self):
         scene = tracked_scene([track(19., 10., None, id='far'), track(3.35, 1., (0., 1., 0.), id='near')])
@@ -758,6 +839,38 @@ class DwaTests(unittest.TestCase):
         offsets={(c.offset_m,c.speed_mps) for c in courses if c.offset_m}
         self.assertTrue(offsets)
         self.assertEqual(offsets,{(-offset,speed) for offset,speed in offsets})
+        # The outer turn can maintain measured speed without forcing
+        # acceleration. The slower left/right samples remain independent.
+        outer = max(abs(c.offset_m) for c in courses)
+        fast_turns = [v for c, (v, _) in zip(courses, targets)
+                      if abs(c.offset_m) == outer and c.speed_mps == .8]
+        np.testing.assert_allclose(fast_turns, [.72, .72])
+        self.assertTrue(any(v < .72 for c, (v, _) in zip(courses, targets)
+                            if 0. < abs(c.offset_m) < outer and c.speed_mps == .8))
+
+    def test_stopping_in_a_closing_corridor_is_not_an_escape(self):
+        path = np.array([[2., 2., 0.], [9., 2., 0.]])
+        profile = Transit(path, 0., path[0], np.array([.7, 0.]), 1, .8, False, self.motion,
+                          self.controller.settings, .08, .28, 2.)
+        def score(velocity, *, stamp=10., clear=True):
+            person = track(7., 2., velocity, stamp=stamp)
+            model = PeopleModel(tracked_scene([person]), self.cfg['people'])
+            profile.prepare(model, self.geometry, .05, 10., True, None)
+            courses, commands = profile.candidates(.1, np.array([[0., 0.], [.8, 0.]]), 32)
+            indices = np.arange(len(commands))
+            _, poses, _ = profile.roll(courses, commands)
+            costs, _ = profile.scores(poses, indices, commands, np.full(len(commands), clear),
+                                      np.zeros(len(commands)), np.zeros(len(commands)))
+            return np.array([profile.score_details(j, costs[j]).get('closing_corridor_cost', 0.)
+                             for j in indices])
+        close = score((-1., 0., 0.))
+        self.assertFalse(profile.conflict['blocking'])
+        self.assertGreater(close[0], close.min())
+        self.assertAlmostEqual(close[0], close[1])
+        self.assertGreater(score((-1., 0., 0.), clear=False).min(), close.min())
+        for velocity in (None, (1., 0., 0.), (-1., 1., 0.)):
+            self.assertFalse(score(velocity).any())
+        self.assertFalse(score((-1., 0., 0.), stamp=9.3).any())
 
     def test_policy_switch_preserves_motion_and_protection(self):
         c = self.controller

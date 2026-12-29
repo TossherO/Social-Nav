@@ -5,9 +5,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-
-STOP_SPEED_MPS = .25
-STOP_CONFIRM_S = 1.
+from navigation.planning.people import STOP_CONFIRM_S, STOP_SPEED_MPS
 
 
 @dataclass(frozen=True)
@@ -54,14 +52,16 @@ class Encounter:
             cost = (5. * np.maximum(0., speed - target) + 2. * abs(speed - target)
                     + abs(y) + abs(offsets) + 2. * abs(commands[:, 1]) * profile.lookahead)
         elif self.oncoming or self.stop_confirmed:
-            # The front reaches the pedestrian before the axle.
             angle = poses[row, i, 2] - route[:, 2]
             nose = y + profile.geometry.footprint[:, 0].max() * np.sin(angle)
-            separation = self.side * (y - self.lateral)
-            front = self.side * (nose - self.lateral)
-            cost = 2. * (np.maximum(0., self.spacing - separation) + np.maximum(0., self.spacing - front))
             if self.stop_confirmed:
+                separation = self.side * (y - self.lateral)
+                front = self.side * (nose - self.lateral)
+                cost = 2. * (np.maximum(0., self.spacing - separation) + np.maximum(0., self.spacing - front))
                 cost += 5. * np.maximum(0., speed - self.pace)
+            else:
+                # Transit already prices overlap. Only discourage a reversal.
+                cost = np.clip(-self.side * (y + nose + offsets), 0., self.spacing)
         else:
             # Both sides remain available. Prefer commitment over reversing a
             # small lateral lead because of frame-to-frame velocity noise.
@@ -173,12 +173,11 @@ def anticipate(profile, model, now, previous, window):
         projected_y = across + vy * min(times[j], 1.)
         if not clearance_time and abs(projected_y) > half + profile.radius:
             continue
-        # Keep the strong head-on preference for isolated encounters.
-        oncoming = len(model.tracks) == 1 and vx < -.25 and abs(vx) >= abs(vy)
+        oncoming = len(model.tracks) == 1 and vx < -STOP_SPEED_MPS and abs(vx) >= abs(vy)
         if crossing:
             side = -crossing
         else:
-            lead = projected_y - profile.lateral
+            lead = (across + vy * profile.response if oncoming else projected_y) - profile.lateral
             if last and (abs(lead) <= .15 or last.side * lead < profile.radius):
                 side = last.side
             else:
