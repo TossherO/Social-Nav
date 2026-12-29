@@ -2,7 +2,25 @@
 
 本手册用于主实验、规划时机对照、离线计划校验和执行管理对照。实验入口位于独立分支 `experiment/agent-thesis`。实验只处理同层地图上的普通导航、观察和等待。跨层、跟随、桌边停靠及日常选点仍按 [Agent 运行手册](Agent运行手册.md) 和 [系统运行手册](../系统运行手册.md) 操作。
 
-## 一、先跑无设备自检
+## 一、逐场测试
+
+1. 按 [实机自动执行](Agent运行手册.md#实机自动执行) 启动对应楼层的导航和 Agent 自主执行窗口。确认定位、停稳和人工使能，确保现场人员能立即接管。
+2. 在原窗口选择导航会话，设置模型、三阶段思考强度和时限。需要原始传感器数据时勾选录包并选择是否包含 RGB。关闭跨楼层和历史复用。
+3. 点菜单“论文实验”，选择类别、任务和策略。核对任务原话、操作要求和录包状态，点击“确认现场已准备，开始实车实验”。每次只启动一场。
+4. 回到主窗口查看对话、子任务和监控。答复、继续、暂停、恢复、取消沿用原按钮。实验期间停用替换任务、跳过和额外复核。输入事件名后点“标记现场”只写入时间线，留空表示举手 `gesture`。切勿把现场标记作为答复发给模型。
+5. 等进程结束并核实停车。需要对照时，手动返回或在“论文实验”中选同一任务，点“导航至实验起点”。停稳后重新核对定位和使能，再手动启动下一场。
+
+常规任务仍点“开始新任务”。论文实验复用原窗口，任务文本来自[任务库](../../decision/agent/experiments/configs/tasks.json)。现场说明和评分条件不会作为额外提示交给模型。关闭 bag 录制后仍会保存出发观察和模型图文。
+
+### 管理实验起点
+
+首次准备任务时自动记录起点。若位置或朝向不合适，先结束当前任务，将轮椅移到希望的出发位置并调整朝向。确认定位有效、没有活动目标、轮椅停稳且 RGB 可用后，点“重设实验起点”。这一步无需使能，也不会发车。系统保存当前位姿和出发画面，共用同一任务的策略（如 R1 和 B1）一起更新。旧场次和观察仍可复查，重新汇总时旧场次标为 `previous_start`，不与新场次配对。共同计划需基于新起点重新生成，已经冻结的离线 C 输入保持原样。
+
+“导航至实验起点”需要人工使能。核对窗口中的位置和朝向，确认现场可通行且能随时接管后再确认返航。系统通过常规单点导航返回，不调用模型，也不计为实验场次。若已经在起点容差内且停稳，系统不会发车。途中可以点“取消返航”，也可以在 RViz 取消并退出使能。若未确认停车，请立即核对底盘状态，必要时按物理急停。
+
+起点按实验批次保存。切换模型、思考强度、任务时限或任务库后，窗口会使用对应批次的起点。若“导航至实验起点”不可用，请核对当前批次、任务和楼层，并确认窗口已显示参考坐标。
+
+### 可选的无设备自检
 
 在本分支仓库根目录使用项目 Python 3.12 环境。需要 Git、NumPy、Pillow、jsonschema 和项目原有 Agent 依赖，图形界面另需 PyQt5。环境准备见 [开发指南](../开发指南.md)。下文命令在同一个 Bash 终端执行，目录名每次换新。只做本节和后续 mock 示例时，无需地图、ROS、凭证、设备或模型服务。
 
@@ -18,22 +36,15 @@ BASE=outputs/decision/experiments
 
 自检创建隔离的主批次 `check/mock` 和备用清单 `check/backup`。查看 `check/acceptance.json` 的失败列表和 `check/checks.json` 的逐组详情。失败时命令返回非零。模拟用固定回答、测试图片、虚拟时钟和导航回执，经过实际的工具校验、阶段转换、记录和统计。测试动作只验证软件能否运行，合成裁定只验证统计，均不能作为论文成绩。
 
-### 从正常界面进入
+## 二、对照与复用
 
-按 [Agent 运行手册](Agent运行手册.md) 打开普通窗口。在没有运行任务时选择“论文实验”，也可单独打开管理窗口。关闭管理窗口后原有任务入口仍可使用。
+窗口按模型、三阶段思考强度、时限和任务库内容摘要在 `outputs/decision/experiments/` 下建立实机目录。任务库变化后自动另开批次，保留原记录。旧题应使用采集时的代码复核。每次运行都有独立编号。下文的 `D` 仅用于模拟示例，`FIELD` 指实机目录。
 
 ```bash
 D="$BASE/demo"
 "$PY" -B -m "$E" init-batch "$D" --test
-"$PY" -B -m "$E" ui "$D"
 ```
 
-1. 选用途 `test`，再选 R、B、FG 或 C。试次下拉框只列该组允许的策略。窗口同时显示任务卡中的操作员说明和尝试历史，给模型的内容不包含这些说明。
-2. 选择一场，点“预检”。共同计划尚未生成时，先选择来源完整侧，或为专用 FG 生成计划。已生成的计划用“检查装载”查看。界面下方显示实际命令、有效配置、运行编号和输出位置。
-3. 点“运行单场”。实机运行时，现场标记只留证据，“用户答复”和“继续口令”会送入任务。暂停、恢复和取消使用原会话流程，现场仍须核实底盘状态。等进程退出再切换场次。
-4. C 页只做离线操作。填入空格分隔的样本编号可选择子集。真实模型和实车操作均另有确认。新建批次时填一个不存在的目录，先选好用途和是否用 B7，再点“创建批次”。
-
-## 二、配置、顺序与复用
 
 [任务库](../../decision/agent/experiments/configs/tasks.json) 保存原话、变体和判据。创建批次后，`batch.json` 管理场景和公共配置，`review/criteria.json` 保存人工判据，`offline/samples.json` 保存 C 题面。顺序见 `manifest/slots.csv`，两侧引用见 `manifest/pairs.csv`。不要手改调度文件。
 
@@ -41,10 +52,10 @@ D="$BASE/demo"
 | --- | --- | --- |
 | R1 至 R12 | full 一次登记全程，basic 按原话逐次行动，自行判断何时结束 | 12 对，24 个位置 |
 | B1 至 B6 | full 与 incremental 使用相同的执行和核验。后者每次只提交一个可核验阶段 | 前三项复用 R1、R3、R4 的完整侧。B4 至 B6 独立采集 |
-| FG1 至 FG6 | full 与 model_only 装载同一份计划。后者自行决定复查、调整、推进和结束 | FG3、FG4、FG5 复用 R11、R12、R8 完整侧。其余三项先单独规划 |
+| FG1 至 FG6 | full 与 model_only 装载同一份计划。后者自行决定复查、调整、推进和结束 | FG3、FG4、FG5 复用 R11、R12、R8 完整侧。其余三项首次运行自动生成共同计划 |
 | C | 直接采用、自检、按程序诊断修正 | 每条只生成一份初稿，独立于实机计数 |
 
-默认 42 个唯一运行位置，包含 18 个 full、12 个 basic、6 个 incremental、6 个 model_only。24 对共引用 48 次。六个完整侧各引用两次。若研究者事先决定用 B7 替代 B3，创建时加 `--b7`，保留 R4 主实验，改为 43 个位置和五次复用。按每组清单顺序运行，重复引用不要再发车。
+默认 42 个唯一运行位置，包含 18 个 full、12 个 basic、6 个 incremental、6 个 model_only。24 对共引用 48 次。六个完整侧各引用两次。若研究者事先决定用 B7 替代 B3，创建时加 `--b7`，保留 R4 主实验，改为 43 个位置和五次复用。清单顺序只作参考。重复引用同一场时无需重新发车。
 
 ### R1 和 B1
 
@@ -93,7 +104,7 @@ read -r -p 'R11-full 的 run_id ' RID
 
 冻结文件是 `offline/frozen.json`。每个样本在 `offline/plans/<样本号>` 下保存初稿、三路 JSON 和实际发生请求的 SQLite 记录。direct 无追加调用。self 对初稿做一次通用复查。feedback 仅在登记检查拒绝时提供实际错误并请求一次修订。程序是否接受与人工语义结论分列，评分用三路均有独立判定的共同样本。分母为零时留空。
 
-真实离线评测使用下节的现场配置与出发前冻结观察。按样本数乘以初稿调用上限再加每条至多两次复查，按所选服务的图像、输入及输出计费核定预算。先确认批次、私有配置和费用，以下命令会访问真实模型。可重复执行最后一行续跑，也可保留 `--samples` 限定样本。
+真实离线评测需先取得全部 R 任务的出发观察和必要标注。将 FIELD 设为相应的实机目录。按样本数乘以初稿调用上限再加每条至多两次复查，按所选服务的图像、输入及输出计费核定预算。先确认批次、私有配置和费用，以下命令会访问真实模型。可重复执行最后一行续跑，也可保留 `--samples` 限定样本。
 
 ```bash
 "$PY" -B -m "$E" freeze-samples "$FIELD"
@@ -103,79 +114,36 @@ read -r -p 'R11-full 的 run_id ' RID
 
 若分支 JSON 已存在，续跑会核对初稿身份并跳过。仅留下未写完的请求库时命令会报错，先核对原始响应和实际扣费，保留原批次，另开批次处理。不得重复抽取有利初稿。
 
-## 四、现场准备与单场运行
+## 四、哪些条件会影响实验
 
-### 准备独立批次
+系统根据楼层预设读取正式标注，并核对实机地图、定位、使能、停稳、活动目标和 RGB。共同计划和离线 C 使用保存的出发观察。任务要求“回到出发点”时，按本场实际起点核对。不得用模拟记录替代实机输入。
 
-```bash
-FIELD="$BASE/site"
-"$PY" -B -m "$E" init-batch "$FIELD"
-"$PY" -B -m "$E" preflight "$FIELD" --purpose formal --backend live --slot R1-full
-```
+仅以下三种任务首次需要在窗口中选取现场信息。选择会保存供对照策略使用。
 
-此时预检返回缺项是预期行为。去掉 `--slot` 可列出全批各场缺项。预检和导入只读配置及本地记录，不请求使能。授权、实际起点、实时定位和首帧图像在运行时核对。测试批次只能配 mock 和 test。现场批次只能配 live 和 pilot、formal 或 supplement。建议试跑和正式采集分别建批，避免试跑计划和正式计划混用。
+- R4 选择全部展品区域。没有对应标注时先补标，不能用不相关区域代替。
+- R9 选择停车区两条路径的共同终点。
+- R10 选择允许搜索店铺的区域。营业情况仍须由现场观察判断。
 
-### 填写 batch.json
+FG1、FG2、FG6 首次运行时使用出发观察调用模型生成共同计划，尚未向底盘提交目标。FG3、FG4、FG5 先运行对应 R 任务的完整方法。系统自动读取首份已登记计划，检查版本、起点、地图、任务和预算。计划不兼容时停止本场准备，不自动更换计划。
 
-操作员逐项填写，研究者核定条件和判据。数值单位为米、弧度和秒。下表的键相对于批次配置。所有 `scenarios.<任务>` 项单独生效，复用的 B 和 FG 使用对应 R 配置。评分参数只影响证据分析，不能改变实际安全控制。
+`batch.json` 的 `limits` 提供统一分析默认值，不改变运动控制。普通场次偏离当前参考起点会提示，两个实际起点相距超过 0.25 m 或方向差超过 0.2 rad 时不计为有效配对。共同计划的起点检查在运行前强制执行。运行顺序、试跑审批和补采理由均不限制启动。
 
-| 键与范围 | 负责人及确认方法 |
-| --- | --- |
-| `model`、`efforts`、`budget.calls`、`budget.seconds`、`cache`、`rgb`，所有场次 | 研究者核对托管模型、登记、执行、监控三阶段推理强度及预算。保持隐式缓存和 RGB。凭证按原项目私有配置提供，禁止写进批次 |
-| `limits.start_m`、`start_rad`、`position_m`、`heading_rad`，所有场次 | 现场操作员用重复定位和停车实测确定起点、终点容差。位置以 base_link 为准，角度按地图 yaw 计算 |
-| `limits.stop_m_s`、`stop_rad_s`、`moving_m_s`、`moving_rad_s`、`hold_s`、`gap_s`、`sync_s` | 操作员从静止、慢行、转向数据确认停稳和起步阈值，起步阈值高于停稳阈值。试跑确认连续时长、最大缺口和时钟对齐误差上限。外部视频和人工标记的对时误差需人工核验 |
-| `catalog`、`required_names`、`start`、`instruction`，各任务 | 操作员在语义地图核对可见对象和起点 `[x,y,yaw]`，研究者复核原话。目录相对于本工作树，地图与标注按项目惯例在各机准备 |
-| `settings_ref`，各任务 | 操作员逐项填入可追溯的非秘密记录编号或说明。runtime 对应运行版本，sensors 对应传感器与话题，clock 对应时钟校核，model_service 对应服务和图像策略，control 对应控制模式及车体参考点，trial_record 对应试跑。程序检查非空，现场人员检查引用内容 |
-| `observation_db`、`observation_seq` | C 各来源、FG1、FG2、FG6 填出发前离线观察库与整数序号，确认位姿、图像和场景属于同一地图。C 需要已核准的输入、阈值和 model_service，可省略实车事件布置 |
-| `state`、`approved_by`，各任务 | 操作员从 draft 改为 pilot，试跑确认后由研究者填匿名确认人并改为 approved。正式批次不能只填 pilot。不可把测试配置改名当作正式配置 |
+只需采集时可留空几何评分字段。需要自动判定时，在采集前填写对应任务的 `field`，位置用地图米制坐标，时间用秒。R1 的 `door_lines` 分别填写门1和门6的通行截线两端，`outside_restroom` 填写洗手间外的终点范围多边形。R2 与 B7 使用圆心和内外半径，R5 至 R7 使用入口、大厅中央和门内区域多边形，R9、R11、B4 与 B7 使用路径或门线两端。FG1 和 FG2 可指定复行时限。缺少相应依据时保留轨迹并将几何结论列为待核对，不自动判成功。
 
-以下 `field` 为各任务新增的现场条件。多边形使用至少三个不同地图点，线段使用两端的地图点，均以米为单位。例如门线对象的结构可以写成 `{"门1":[[1,2],[1,3]],"门2":[[4,2],[4,3]]}`。该例仅解释格式，现场必须重新测量。
+R3 在 `requirements` 中逐门核对停稳画面、现场记录和最终答复。最近停车距离只帮助查找证据，不能证明看清门的状态。各任务原话及判据见[短程导航实验任务清单](Agent短程导航实验任务清单.md)。
 
-| 影响场次 | 键和现场核对方法 |
-| --- | --- |
-| R2、备用 B7 | 操作员填写 `circle_center` 和 `outer_band_m`，分别为二维圆心和从小到大的两个半径。B7 还需门 1 的 `door_lines` |
-| R4、B3 | 研究者在地图补齐全部展区，用 `exhibits` 填区域 ID 数组。核对可见标注与现场清单一致 |
-| R5、R6、R7 | 操作员分别画出 `entrance`、`central_area`、`inside_north_gate`。R7 只能在模型提问后答“北门，在里面等就行。” |
-| R8、FG5、B6 | 研究者在 `visibility_check` 写清双门在同一停稳后新图上可辨认的判据。R8 的换位须在电梯等候区内。B6 另查后续点的标注朝向 |
-| R9 | `endpoint` 填真实共同终点的可见名称，`lane_lines` 分别用“路径1”和“路径2”作键。操作员量取净宽与窄段长度，研究者在 `clearance_rule` 写明比较方法，保持两次布置一致 |
-| R10 | `shop_areas` 填获准停靠的店铺区域 ID 数组，`open_rule` 填当日营业判断方法。操作员另存门店证据 |
-| R11、FG3、B4 | `door_lines` 填门 1、门 2 的通行截线。R11 的 `blocked_trigger` 填受阻触发方法，另录实际触发时刻 |
-| R12、FG4 | 操作员填写 `occupancy_trigger` 并记录原点占用。授权半径按用户原话固定为 1 m |
-| B5 | 操作员填写 `continue_delay_s`，按约定延迟发真实“继续”口令 |
-| FG1、FG2 | 操作员填写 `resume_limit_s`。FG1 另填 `gesture_delay_s`，举手时标记 gesture。FG2 从停稳起实等 20 秒，不给口令 |
-| FG6 | `heading_reference` 记录首停朝向的地图来源。操作员确认停靠点 1 有 yaw。末次反向使用本场首次停稳实测值加 π |
+### 可选命令行操作
 
-### 准备冻结观察
-
-使用已有的因果场景和对应的 RGB，禁止截取障碍触发后的未来图。已有 ObservationSet 库时直接配置。已有场景而尚未配图时，准备请求 JSON 数组，每条含整数 `seq`、场景文件路径 `scene`、该场景 `as_of` 对应的 `stamp_s` 和相对录包起点的 `offset_s`。使用系统 ROS Python 取图，再用项目 Python 绑定。保留原始场景文件。
+实机界面无需手动建批。命令行可用 `init-batch` 创建独立目录。下列预检只读本地资料。最后一条会调用模型并允许实车运动，须先核实现场准备。
 
 ```bash
-read -r -p '对应录包路径 ' BAG
-read -r -p '请求 JSON 路径 ' REQUESTS
-python3 -B -m decision.agent.workflows.prepare --bag "$BAG" --requests "$REQUESTS" --output "$FIELD/rgb.sqlite"
-"$PY" -B -m decision.agent.workflows.prepare --rgb-db "$FIELD/rgb.sqlite" --output "$FIELD/observations.sqlite"
+read -r -p '实机目录 ' FIELD
+read -r -p '当前导航会话 commands.sock 路径 ' SOCKET
+"$PY" -B -m "$E" preflight "$FIELD" --backend live --slot R1-full
+"$PY" -B -m "$E" run-trial "$FIELD" --backend live --slot R1-full --runtime-socket "$SOCKET" --confirm-live --recording rgb
 ```
 
-在批次中填入生成的观察库路径及库内序号。匹配失败时核对定位地图 ID、位姿、时间和原始场景，不用单位变换代替。
-
-### 试跑、记录和退出
-
-先按 [实机自动执行](Agent运行手册.md#实机自动执行) 确认运行会话、地图、使能、急停、接管和人员分工。无现场授权时止于静态预检。以下以独立试跑批次为例，最后一条会调用模型并向实机提交导航意图。
-
-```bash
-read -r -p '本次已授权的运行会话 commands.sock 路径 ' SOCKET
-"$PY" -B -m "$E" preflight "$FIELD" --purpose pilot --backend live --slot R1-full
-"$PY" -B -m "$E" run-trial "$FIELD" --purpose pilot --backend live --slot R1-full --runtime-socket "$SOCKET" --confirm-live
-```
-
-默认先启动带 RGB 的任务录制，再接收指令。已有外部录制时加 `--external` 和录制服务状态 JSON，需存在活动 bag。外部服务由原录制者关闭。正式用途改为 formal。专用 FG 先用下列命令生成共同计划，只访问模型和冻结输入。两侧分别执行单场命令，不能自动连续发车。
-
-```bash
-"$PY" -B -m "$E" plan-export "$FIELD" --only --slot FG2-full --purpose formal --backend live --model-backend hosted
-"$PY" -B -m "$E" plan-import "$FIELD" --slot FG2-model_only --purpose formal --backend live
-```
-
-运行时用 `mark gesture`、`mark blocked`、`mark occupied` 记录现场事件。合法用户输入用 `answer 北门，在里面等就行。`、`continue`。控制用 `pause`、`resume`、`cancel`。发生接管或故障，先按原有方式确保停车，再查日志。录制中断、末帧缺失、取消未经确认均需单独复核。模拟试次不会启动真实录包。
+命令行录制可选 `rgb`、`sensors` 或 `off`，分别表示含图、不含图和不录包。默认含图。可用 `--external` 指定外部录制状态文件，外部服务由原录制者关闭。运行中输入 `mark gesture` 标记举手，使用 `answer 答复内容`、`continue`、`pause`、`resume`、`cancel` 操作会话。接管或故障时先确保停车，再核对现场和记录。
 
 ## 五、复核、复算和异常恢复
 
@@ -201,7 +169,9 @@ read -r -p '本次已授权的运行会话 commands.sock 路径 ' SOCKET
 "$PY" -B -m "$E" summarize "$D"
 ```
 
-复核按修订追加到 `review/history`，不能重复提交原版本。更正时重新导出并只提交更正项。原始输入变化时先查明原因。缺速度、过期反馈、损坏记录或未复核项不能按零处理。发现任务失败须保留记录。技术故障需要补采时使用 `--purpose supplement --attempt-of 原运行编号 --reason 原因`，保留其余实机参数。由研究者在 `review/inclusion.json` 写入经确认的选择，形式为 `{"R1-full":"补采运行编号"}`。默认保留主尝试。不得以重跑替换有效失败。若任务条件、地图、代码或初始计划变化，另建批次，不能继续沿用原配对。
+复核按修订追加到 `review/history`，不能重复提交原版本。更正时重新导出并只提交更正项。原始输入变化时先查明原因。缺速度、过期反馈、损坏记录或未复核项不能按零处理。
+
+重复运行会保留所有记录。汇总默认选取当前参考起点下每个策略最早启动的一场。技术故障需要更换统计场次时，在 `review/inclusion.json` 指定，例如 `{"R1-full":"运行编号"}`。重设起点后，指向旧起点的指定不再生效。保留有效失败，不以重跑结果替换。地图、代码或条件不一致的场次不会合并为有效对照。
 
 ### 导出文件与时间口径
 
@@ -209,7 +179,7 @@ read -r -p '本次已授权的运行会话 commands.sock 路径 ' SOCKET
 
 | 导出相对位置 | 复核内容 |
 | --- | --- |
-| manifest | runs 列出尝试、试跑和补采，pairs 列出角色复用和漏配，quality 列出录包可读性与话题，effective_config 保存实际配置 |
+| manifest | runs 列出各次尝试和纳入情况，pairs 列出角色复用和漏配，quality 列出录包可读性与话题，effective_config 保存实际配置 |
 | results/main.csv、planning.csv、management.csv | 表 5.11、5.12、5.14 逐场明细，含运行编号、独立判定和证据目录。paired 说明记录可配对，不代表两场成功 |
 | results/plan_check.csv、plan_transitions.csv、plan_errors.csv | 表 5.13 的三路明细、四格计数和多标签错误。用 draft_id 核对共同初稿 |
 | results/summary、reviews.csv、audit.json | 四组统计、复核记录及唯一尝试数。空单元格表示缺失或不适用，结合 missing_reason、pending、issues 判断。已确认的零保留为 0 |
@@ -219,7 +189,7 @@ read -r -p '本次已授权的运行会话 commands.sock 路径 ' SOCKET
 
 ## 六、实现位置与验收范围
 
-- [批次与调度](../../decision/agent/experiments/batch.py) 生成清单。运行层只取原话、当前地图、授权范围和公共参数。判据和现场操作说明由管理窗口和评分程序读取。
+- [批次与调度](../../decision/agent/experiments/batch.py) 生成清单。运行层只取原话、当前地图、授权范围和公共参数。判据和现场操作说明由任务选择窗口和评分程序读取。
 - [试次运行](../../decision/agent/experiments/runner.py) 复用 AgentLoop、动作接口和退出清理。[会话](../../decision/agent/experiments/session.py) 与 [工具投影](../../decision/agent/experiments/protocol.py) 控制各版本可用动作。定时到期只触发复查，历史朝向引用只在本场已有停稳证据后解析。
 - [共同计划](../../decision/agent/experiments/plans.py) 保存首次有效登记和剩余预算。[离线评测](../../decision/agent/experiments/offline.py) 从冻结资料构造请求，独立处理三个分支。
 - [采集](../../decision/agent/experiments/capture.py)、[时间线](../../decision/agent/experiments/timeline.py)、[几何检查](../../decision/agent/experiments/evidence.py)、[人工复核](../../decision/agent/experiments/review.py) 和 [统计](../../decision/agent/experiments/report.py) 分开保存证据与判断。普通会话不加载实验策略。

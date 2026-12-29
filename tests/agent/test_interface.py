@@ -41,6 +41,39 @@ class ManualUiTests(unittest.TestCase):
         value.update(changes)
         return json.dumps(value,ensure_ascii=False)
 
+    def test_delete_last_experiment_bag(self):
+        from PyQt5.QtWidgets import QMessageBox
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp).resolve()/'runs'/'trial'
+            bag=folder/'bags'/'navigation_test'/'navigation.bag'
+            bag.parent.mkdir(parents=True)
+            bag.write_bytes(b'sample')
+            report=bag.with_name('capture.json')
+            state=folder/'bag_recording_1.json'
+            (folder/'run.json').write_text(json.dumps(dict(slot_id='R1-full')))
+            report.write_text(json.dumps(dict(status='saved',bag=str(bag),size_bytes=6,
+                                              note='Agent session: '+str(folder))))
+            def status(value):
+                state.write_text(json.dumps(dict(status=value,bag=str(bag),capture_report=str(report))))
+            status('validating')
+            with patch('decision.agent.manual_ui.latest_test_directory',return_value=folder):
+                window=self.create_window(execute=True)
+            try:
+                self.assertFalse(window.delete_bag.isEnabled())
+                status('saved')
+                window.refresh_recording()
+                self.assertTrue(window.delete_bag.isEnabled())
+                with patch.object(QMessageBox,'question',return_value=QMessageBox.No):
+                    window.delete_bag.click()
+                self.assertTrue(bag.exists())
+                with patch.object(QMessageBox,'question',return_value=QMessageBox.Yes):
+                    window.delete_bag.click()
+                self.assertFalse(bag.exists())
+                self.assertTrue(report.exists() and state.exists())
+                self.assertFalse(window.delete_bag.isEnabled())
+            finally:
+                window.close();self.application.processEvents()
+
     def test_replay_uses_guarded_shadow_and_disables_manual_confirmation(self):
         with tempfile.TemporaryDirectory() as root:
             socket=Path(root)/'commands.sock';socket.touch()

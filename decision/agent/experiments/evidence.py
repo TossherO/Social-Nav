@@ -63,7 +63,7 @@ def evaluate(run,site,trace):
     points={p['name']:p['pose'] for p in annotations['points']}
     regions={v['name']:v['polygon'] for v in annotations['regions']}
     polygons={v['region_id']:v['polygon'] for v in annotations['regions']}
-    points['start']=run['public']['start']
+    points['start']=next((x['pose'] for x in trace['stream'] if x['kind']=='capture_ready'),run['public']['start'])
     def hit(p,name):
         if name in points and points[name]:
             return math.dist(p[:2],points[name][:2])<=cfg['position_m']
@@ -98,6 +98,10 @@ def evaluate(run,site,trace):
     if run['public']['test'] or not stops:
         result['missing'].append('fixture_or_no_stop')
         return result
+    absent=[name for name,value in field.items() if value is None]
+    if absent:
+        result['missing'].extend(absent)
+        return result
     p=stops[-1]['pose']
     tol=cfg['heading_rad']
     path=[x['origin_pose'] for x in track]
@@ -105,9 +109,14 @@ def evaluate(run,site,trace):
     def between(key,a,b):
         return any(a<t<b for t in result['crossings'].get(key,[]))
     if task=='R1':
-        times=ordered('电梯口1','中转等候区','start')
-        ok=bool(times and hit(p,'start') and any(times[0]<x['t_run_s']<times[1] and
-                hit(x['origin_pose'],'停靠点1') for x in track))
+        if not {'门1','门6'}<=lines.keys():
+            result['missing'].append('door_lines')
+            return result
+        if not field.get('outside_restroom'):
+            result['missing'].append('outside_restroom')
+            return result
+        ok=inside(p[:2],field['outside_restroom']) and any(
+            between('门1',-1,t) and t<=stops[-1]['start_s'] for t in result['crossings']['门6'])
     elif task in ('R2','B7'):
         result['turns']=winding(path,field['circle_center'],field['outer_band_m'])
         ok=result['turns']>=1-cfg['heading_rad']/(2*math.pi) and hit(p,'start' if task=='R2' else '电梯等候区')
@@ -115,8 +124,13 @@ def evaluate(run,site,trace):
             times=ordered('中转等候区','电梯等候区')
             ok=bool(ok and times and between('门1',-1,times[0]))
     elif task=='R3':
-        ok=hit(p,'电梯等候区') and bool(ordered('停靠点1','中转等候区','电梯等候区') or
-                                        ordered('中转等候区','停靠点1','电梯等候区'))
+        # A viewpoint can serve multiple doors. Visibility and the report need human review.
+        result['nearest_stop_m']={name:min(math.dist(s['pose'][:2],points[name][:2]) for s in stops)
+                                  for name in (f'门{i}' for i in range(1,8)) if points.get(name)}
+        if len(result['nearest_stop_m'])!=7:
+            result['missing'].append('door_annotations')
+            return result
+        ok=any(s['kind']=='moving' and s['end_s']<=stops[-1]['start_s'] for s in trace['spans'])
     elif task=='R4':
         result['not_visited']=[k for k in field['exhibits'] if not any(inside(q[:2],polygons[k]) for q in path)]
         result['exhibits']=len(set(field['exhibits']))

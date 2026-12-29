@@ -202,6 +202,43 @@ class DetailDialog(QtWidgets.QDialog):
             choices.currentRowChanged.connect(show);choices.setCurrentRow(min(max(image_index,0),len(images)-1));split.addWidget(panel)
 
 
+def latest_test_directory(execute):
+    base=ROOT/'outputs/decision'
+    candidates=list((base/'agent').glob(('live_ui_' if execute else 'manual_ui_')+'*/session.sqlite'))
+    if execute:
+        candidates.extend((base/'experiments').glob('*/runs/*/run.json'))
+    try:
+        return max(candidates,key=lambda p:p.stat().st_mtime_ns).parent if candidates else None
+    except OSError:
+        return None
+
+
+def saved_recording(folder):
+    """Only the last revision of this run can be removed, even after deletion."""
+    if folder is None:return None
+    files=folder.glob('bag_recording_*.json')
+    path=max((p for p in files if p.stem.split('_')[-1].isdigit()),
+             key=lambda p:int(p.stem.split('_')[-1]),default=None)
+    if not path:return None
+    state=json.loads(path.read_text())
+    if not isinstance(state,dict):raise ValueError('录包状态文件无效')
+    if state.get('status') not in ('saved','needs_review'):return state,None
+    bag=Path(state['bag'])
+    report=bag.with_name('capture.json')
+    root=folder/'bags' if folder.parent.name=='runs' else Path.home()/'rosbag'
+    if (bag.name!='navigation.bag' or '..' in bag.parts or bag.parent.parent!=root or not bag.parent.name.startswith('navigation_')
+            or str(report)!=state.get('capture_report') or any(p.resolve()!=p for p in (path,bag,report))):
+        raise ValueError('录包路径与当前会话不匹配')
+    if not bag.exists():return dict(state,status='missing'),None
+    info=json.loads(report.read_text())
+    stat=bag.stat()
+    if (not isinstance(info,dict) or info.get('note')!='Agent session: '+str(folder)
+            or info.get('bag')!=str(bag) or info.get('size_bytes')!=stat.st_size
+            or info.get('status')!=state['status'] or not bag.is_file() or bag.with_suffix('.bag.active').exists()):
+        raise ValueError('录包文件与采集报告不一致')
+    return state,(bag,stat.st_size,stat.st_dev,stat.st_ino,stat.st_mtime_ns)
+
+
 class ManualWindow(QtWidgets.QMainWindow):
     def __init__(self, socket='', catalog='', duration=1200, floor='', replay=False, auto_follow=False,
                  auto_follow_single_person=False, execute=False, worker_python=None):
@@ -209,7 +246,9 @@ class ManualWindow(QtWidgets.QMainWindow):
         self.replay=replay
         self.execute=execute
         self.worker_python=worker_python or sys.executable
-        self.menuBar().addAction('论文实验', self.show_experiments)
+        self.experiment=False
+        self.recording_dir=None if replay else latest_test_directory(execute)
+        if execute:self.menuBar().addAction('论文实验', self.show_experiments)
         self.mode='bag 影子回放' if replay else '自主执行' if execute else '人工驾驶'
         self.setWindowTitle('Social-Nav · Agent '+self.mode);self.resize(1380,900)
         self.auto_follow=auto_follow
@@ -330,7 +369,13 @@ class ManualWindow(QtWidgets.QMainWindow):
         self.status_label.setFixedHeight(self.status_label.fontMetrics().lineSpacing()*2+14)
         self.status_label.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAsNeeded);outer.addWidget(self.status_label)
         self.recording_label=QtWidgets.QLineEdit('自动录包：未启用');self.recording_label.setReadOnly(True)
-        self.recording_label.setVisible(not self.replay);outer.addWidget(self.recording_label)
+        self.delete_bag=QtWidgets.QPushButton('删除上次录包')
+        self.delete_bag.setToolTip('只删除上次测试的 navigation.bag，保留对话、日志和采集报告。')
+        self.delete_bag.clicked.connect(self.remove_recording)
+        row=QtWidgets.QHBoxLayout()
+        for widget in (self.recording_label,self.delete_bag):
+            widget.setVisible(not self.replay);row.addWidget(widget)
+        outer.addLayout(row)
         split=QtWidgets.QSplitter();outer.addWidget(split,1)
         left=QtWidgets.QWidget();left.setMinimumWidth(380);left_layout=QtWidgets.QVBoxLayout(left)
         left_layout.addWidget(QtWidgets.QLabel('任务与进度'))
@@ -419,6 +464,10 @@ class ManualWindow(QtWidgets.QMainWindow):
             button.clicked.connect(lambda: self.send_command('save_exit'))
             controls.addWidget(button)
             self.buttons['save_exit']=button
+        self.marker=QtWidgets.QPushButton('标记现场')
+        self.marker.setToolTip('仅记录输入框内容，不发送给模型。留空时标记举手 gesture。')
+        self.marker.clicked.connect(self.mark_experiment)
+        controls.addWidget(self.marker)
         self.message=QtWidgets.QLineEdit();self.message.setPlaceholderText('需要澄清时输入答复，或输入用于替换任务的新指令')
         controls.addWidget(self.message,1)
         for name,label in [('answer','发送答复'),('replace','替换任务')]:
@@ -492,6 +541,7 @@ class ManualWindow(QtWidgets.QMainWindow):
             self.reader.requestInterruption()
             if not self.reader.wait(2000):
                 self.notice.setText('上一会话仍在读取，请稍后重试。');return False
+        self.recording_dir=None
         self.session_path=Path(path);self.state=None;self.status=None;self.goals.clear();self.annotation_names={}
         self.goal_details.setPlainText('选择子任务查看完整要求')
         self.clear_elevator_transient()
@@ -573,9 +623,25 @@ class ManualWindow(QtWidgets.QMainWindow):
         if self.process.state()!=QtCore.QProcess.NotRunning:
             self.notice.setText('请等待当前任务结束后再进入实验窗口。')
             return
+        if not self.socket.text().strip() or not Path(self.socket.text().strip()).is_socket():
+            self.notice.setText('请先选择有效的自主导航会话。');return
+        if self.reuse_plan is not None or self.cross_floor.isChecked():
+            self.notice.setText('论文实验只运行同层新任务，请先取消跨楼层和历史复用。');return
         from .experiments.ui import ExperimentDialog
-        dialog=ExperimentDialog(ROOT/'outputs/decision/experiments',self.worker_python,self.socket.text(),self)
-        dialog.exec_()
+        try:
+            dialog=ExperimentDialog(ROOT/'outputs/decision/experiments',self)
+            if dialog.exec_()!=QtWidgets.QDialog.Accepted:return
+            args=dialog.arguments()
+        except (OSError,ValueError,KeyError) as exc:
+            self.notice.setText(str(exc));return
+        self.experiment=True
+        self.recording_dir=None
+        self.launch_worker(args)
+
+    def mark_experiment(self):
+        if self.experiment and self.process.state()==QtCore.QProcess.Running:
+            text=self.message.text().strip() or 'gesture'
+            self.process.write(('mark '+text.replace('\n',' ')+'\n').encode())
 
     def start_task(self):
         if self.process.state()!=QtCore.QProcess.NotRunning:return
@@ -588,8 +654,7 @@ class ManualWindow(QtWidgets.QMainWindow):
         prefix='replay_ui' if self.replay else 'live_ui' if self.execute else 'manual_ui'
         output=ROOT/'outputs/decision/agent'/f'{prefix}_{name}'
         if not self.set_reader(output/'session.sqlite'):return
-        self.buffer=b'';self.pending={};self.target=None;self.last_error='';self.task_failure=None
-        self.target_text.setText('等待 Agent 选择目标');self.target_image.clear()
+        self.recording_dir=output
         args=['-B','-m','decision.agent',workflow,'--runtime-socket',socket,'--catalog',catalog,
               '--instruction',instruction,'--interactive','--gui-commands','--duration',str(self.duration.value()),
               '--output',str(output),'--model',self.model.currentData(),'--thinking-mode','planning',
@@ -609,6 +674,12 @@ class ManualWindow(QtWidgets.QMainWindow):
         if self.replay:args.append('--require-bag')
         if self.replay and self.auto_follow:args.append('--auto-follow')
         if self.replay and self.auto_follow_single_person:args.append('--auto-follow-single-person')
+        self.launch_worker(args)
+
+    def launch_worker(self,args):
+        self.buffer=b'';self.pending={};self.target=None;self.last_error='';self.task_failure=None
+        self.status=None
+        self.target_text.setText('等待 Agent 选择目标');self.target_image.clear()
         self.process.start(self.worker_python,args)
         self.settings_toggle.setChecked(False)
         self.notice.setText(f'正在启动 Agent（{self.mode}），等待会话初始化。')
@@ -622,6 +693,17 @@ class ManualWindow(QtWidgets.QMainWindow):
             except (ValueError,UnicodeDecodeError):continue
             if not isinstance(value,dict):continue
             event=value.get('event')
+            if self.experiment:
+                if event=='effective_config':
+                    if self.set_reader(Path(value['output'])/'session.sqlite'):
+                        self.recording_dir=Path(value['output']).resolve()
+                    self.notice.setText('实验记录目录 '+value['output'])
+                elif event=='planning_shared':
+                    self.notice.setText('正在用出发前观察生成共同计划，尚未发车。')
+                elif event=='start_mismatch':
+                    self.notice.setText('本次起点超出配对容差，仍记录本场，汇总时单列。')
+                elif 'field_marker' in value:
+                    self.notice.setText('已标记现场 '+value['field_marker'])
             if event=='progress_saved_stop_unconfirmed':
                 self.task_failure='导航连接已断开，进度已保存，但停车未确认。请核对现场状态，必要时按物理急停。'
                 self.notice.setText(self.task_failure)
@@ -662,6 +744,7 @@ class ManualWindow(QtWidgets.QMainWindow):
             self.notice.setText('Agent 进程提示：'+text[-1000:])
 
     def process_finished(self,code,_status):
+        self.experiment=False
         self.clear_elevator_transient()
         self.status=None;self.pending.clear()
         detail='；'+self.last_error if code and self.last_error else '；会话记录可继续查看。'
@@ -669,6 +752,7 @@ class ManualWindow(QtWidgets.QMainWindow):
         self.refresh_status()
 
     def process_error(self,error):
+        if error==QtCore.QProcess.FailedToStart:self.experiment=False
         self.notice.setText('Agent 进程不可用：'+self.process.errorString());self.refresh_status()
 
     def show_goal_requirements(self):
@@ -1140,6 +1224,8 @@ class ManualWindow(QtWidgets.QMainWindow):
         busy=bool(self.pending);status=self.status.get('status') if fresh else None
         nav=self.status.get('navigation_status') if fresh else None
         passage=fresh and (status=='waiting_passage' or self.status.get('reason')=='assisted_passage_paused')
+        self.marker.setVisible(self.experiment)
+        self.marker.setEnabled(fresh)
         for name,button in self.buttons.items():
             enabled=fresh and not busy
             if name=='arrived':enabled=enabled and (self.status.get('manual_confirmation_available') or
@@ -1173,6 +1259,7 @@ class ManualWindow(QtWidgets.QMainWindow):
             if name=='enter_t3':
                 button.setVisible(bool(fresh and self.status.get('can_enter_t3')))
                 enabled=fresh and not busy and self.status.get('can_enter_t3')
+            if self.experiment and name not in ('pause','resume','continue','answer','cancel'):enabled=False
             button.setEnabled(bool(enabled))
         self.start_button.setEnabled(self.process.state()==QtCore.QProcess.NotRunning)
         self.history_button.setEnabled(self.process.state()==QtCore.QProcess.NotRunning)
@@ -1184,14 +1271,44 @@ class ManualWindow(QtWidgets.QMainWindow):
             field.setEnabled(editable)
         self.planning_thinking.setEnabled(editable and self.reuse_plan is None)
 
+    def remove_recording(self):
+        if self.replay or self.process.state()!=QtCore.QProcess.NotRunning:return
+        folder=self.recording_dir
+        try:
+            current=saved_recording(folder)
+            if not current or not current[1]:return
+            bag,size,*_=current[1]
+            title=folder.name
+            if folder.parent.name=='runs':
+                title=json.loads((folder/'run.json').read_text())['slot_id']
+            prompt=f'{title}　{size/1024**2:.1f} MiB\n{bag}\n\n永久删除这个 bag？对话、日志和采集报告会保留。'
+            box=QtWidgets.QMessageBox
+            if box.question(self,'删除上次录包',prompt,box.Yes|box.No,box.No)!=box.Yes:return
+            if (self.process.state()!=QtCore.QProcess.NotRunning or self.recording_dir!=folder
+                    or saved_recording(folder)!=current):
+                raise ValueError('会话或录包已变化，请重新核对')
+            bag.unlink()
+            self.notice.setText('已删除录包，保留其他记录。')
+        except (OSError,ValueError,KeyError,TypeError,RuntimeError) as error:
+            QtWidgets.QMessageBox.warning(self,'未删除录包',str(error))
+        finally:
+            self.refresh_recording()
+
     def refresh_recording(self):
         if self.replay:return
-        files=[] if self.session_path is None else list(self.session_path.parent.glob('bag_recording_*.json'))
-        if files:
-            path=max(files,key=lambda p:int(p.stem.rsplit('_',1)[-1]) if p.stem.rsplit('_',1)[-1].isdigit() else -1)
-            try:value=json.loads(path.read_text(encoding='utf-8'))
-            except (OSError,ValueError):value={}
+        self.delete_bag.setEnabled(False)
+        folder=self.recording_dir
+        if folder is None and self.session_path and self.process.state()==QtCore.QProcess.NotRunning:
+            folder=self.session_path.parent
+        try:
+            recording=saved_recording(folder)
+        except (OSError,ValueError,KeyError,TypeError,RuntimeError) as error:
+            recording=({'status':'failed','error':str(error)},None)
+        if recording:
+            value,target=recording
+            self.delete_bag.setEnabled(bool(target and self.recording_dir and self.process.state()==QtCore.QProcess.NotRunning))
             labels={'preparing':'检查传感器','starting':'正在启动','recording':'录制中',
+                    'validating':'正在校验','missing':'文件已移除',
                     'finalizing':'正在关闭与校验','saved':'已保存','needs_review':'已保存，需检查','failed':'失败'}
             label=labels.get(value.get('status'),'准备中')
             detail=value.get('bag') or value.get('error') or ''

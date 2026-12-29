@@ -178,7 +178,7 @@ def evaluate(root,model_backend,api_config,samples=None):
         return _evaluate(root,cfg,api_config,samples)
 
 
-def _evaluate(root,cfg,api_config,samples):
+def _evaluate(root,batch_config,api_config,samples):
     frozen=load(root/'offline/frozen.json')
     require(frozen['digest']==digest(frozen['samples']) and frozen['inputs']==digest(load(root/'offline/samples.json')),
             '冻结输入已改变')
@@ -192,6 +192,14 @@ def _evaluate(root,cfg,api_config,samples):
         item=frozen['samples'][key]
         require(digest(cards[key])==item['review_rev'],'冻结后评分卡已改变')
         k=item['base']
+        # A later field reset must not replace the observation used by frozen C samples.
+        cfg=batch_config
+        scene=cfg['scenarios'][k]
+        revision=item['public'].get('start_revision')
+        if revision!=scene.get('start_revision'):
+            previous=next((v for v in scene.get('previous_starts',[]) if v.get('start_revision')==revision),None)
+            require(previous is not None,'找不到离线冻结时的起点记录')
+            cfg=dict(cfg,scenarios={**cfg['scenarios'],k:{**scene,**previous}})
         cat=catalog_for(cfg,k)
         public=public_input(cfg,k,cat,source=current,planning=True)
         require(all(item['public'][n]==v for n,v in public.items() if n!='instruction'),'冻结版本或配置不一致')
@@ -228,6 +236,11 @@ def _evaluate(root,cfg,api_config,samples):
     return dict(selected=len(selected),written=written,errors=errors)
 
 
+def shared_plans(base,public):
+    return [p for p in sorted(base.glob('*/plan.json'))
+            if load(p).get('start_revision')==public.get('start_revision')]
+
+
 def plan_only(root,slot,public,cat,model_backend,api_config):
     from uuid import uuid4
     cfg,_,_=batch(root)
@@ -238,7 +251,7 @@ def plan_only(root,slot,public,cat,model_backend,api_config):
     base.mkdir(parents=True,exist_ok=True)
     with (base/'.lock').open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        require(not any(base.glob('*/plan.json')),'已冻结首份合法计划，请直接导入。更换条件需新建批次')
+        require(not shared_plans(base,public),'已冻结首份合法计划，请直接导入。更换条件需新建批次')
         folder=base/uuid4().hex
         folder.mkdir()
         return _generate_plan(cfg,k,public,cat,folder,api_config)

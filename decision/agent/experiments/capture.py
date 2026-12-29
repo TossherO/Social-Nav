@@ -1,4 +1,5 @@
 """Trial lifetime, operator-only markers and motion sampling. Never waits in a control callback."""
+import json
 import os
 import platform
 import queue
@@ -6,7 +7,7 @@ import threading
 import time
 from pathlib import Path
 
-from ..workflows.interaction import Console, dispatch
+from ..workflows.interaction import Console, dispatch, dispatch_structured
 from ..core.store import Store
 from .data import compact,load,require
 
@@ -94,6 +95,18 @@ class TrialConsole(Console):
                 self.stream.put('field_marker',text=line[5:])
                 emit(dict(field_marker=line[5:]))
                 return
+            if line.startswith('{'):
+                command=json.loads(line)
+                require(isinstance(command,dict) and command.get('name') in
+                        ('continue','cancel','pause','resume','answer'),'实验不支持此操作')
+                result=dispatch_structured(line,actor,self.consumed)
+                actor.session.store.event('operator_command',result)
+                emit(result)
+                if not result['accepted']:
+                    return
+                line=command['name']+(' '+command['text'] if command.get('text') else '')
+                self.stream.put('operator',command=line)
+                return
             require(line in ('continue','cancel','pause','resume') or line.startswith('answer '),'仅允许口令、答复、暂停、恢复、取消或 mark')
             dispatch(line,actor)
             self.stream.put('operator',command=line)
@@ -101,8 +114,20 @@ class TrialConsole(Console):
             emit(dict(rejected=str(exc)))
 
 
+def initial_observation(nav):
+    deadline=time.monotonic()+6
+    while time.monotonic()<deadline:
+        nav.tick()
+        observation=nav.observe()
+        if observation and observation.verify().record['rgb']['status']=='valid':
+            return observation
+        time.sleep(.05)
+    raise ValueError('缺少首帧有效 RGB，不启动任务')
+
+
 class Capture:
-    def __init__(self,folder,session,emit,external=None):
+    def __init__(self,folder,session,emit,external=None,recording="rgb"):
+        self.recording=recording
         self.folder=folder
         self.session=session
         self.emit=emit
@@ -115,29 +140,23 @@ class Capture:
             self.state='fixture'
             return
         from ..workflows.task_bag import TaskBagRecorder
-        nav=self.session.navigation
         if self.external:
             state=load(self.external)
             require(state['status']=='recording' and state.get('capture_report') and state.get('bag') and
                     Path(state['bag']+'.active').is_file(),'外部录制服务未就绪或没有活动文件')
             self.state='external'
+        elif self.recording=='off':
+            self.state='disabled'
         else:
-            self.bag=TaskBagRecorder(self.folder,self.session,self.emit,output_root=self.folder/'bags',include_rgb=True)
+            self.bag=TaskBagRecorder(self.folder,self.session,self.emit,output_root=self.folder/'bags',include_rgb=self.recording=='rgb')
             self.bag.start()
             while not self.bag.ready:
                 self.bag.update()
-                nav.tick()
+                self.session.navigation.tick()
                 require(not self.bag.failed,'录制失败，未下发指令')
                 time.sleep(.05)
             self.state='recording'
-        deadline=time.monotonic()+6
-        while time.monotonic()<deadline:
-            nav.tick()
-            observation=nav.observe()
-            if observation and observation.verify().record['rgb']['status']=='valid':
-                return
-            time.sleep(.05)
-        raise ValueError('缺少首帧有效 RGB，不启动任务')
+        return initial_observation(self.session.navigation)
 
     def update(self):
         if self.external:
@@ -157,7 +176,7 @@ class Capture:
                 self.bag.close()
             except (OSError,ValueError,RuntimeError):
                 self.state='failed'
-        return dict(state=self.state,status_file=str(self.external.resolve() if self.external else
+        return dict(state=self.state,recording=self.recording,status_file=str(self.external.resolve() if self.external else
                     self.bag.status_file.name if self.bag and self.bag.status_file else ''))
 
 
@@ -167,6 +186,8 @@ def quality(folder):
     rec=load(folder/'summary.json')
     if rec['backend']=='mock':
         return dict(state='fixture')
+    if rec.get('capture',{}).get('state')=='disabled':
+        return dict(state='disabled')
     try:
         status=load(folder/rec['capture']['status_file'])
         path=Path(status['capture_report'])
@@ -177,7 +198,7 @@ def quality(folder):
         counts=info['topic_counts']
         rgb=sum(v for k,v in counts.items() if 'image' in k.lower() or 'rgb' in k.lower())
         ready=(rec['capture']['state']!='failed' and status['status']=='saved' and raw.get('bag_closed_and_index_readable') and
-               all(counts.get(k,0)>0 for k in raw['topics']) and bool(rgb) and raw.get('sha256'))
+               all(counts.get(k,0)>0 for k in raw['topics']) and (rgb or rec['capture'].get('recording')=='sensors') and raw.get('sha256'))
         return dict(state='saved' if ready else 'needs_review',bag=status.get('bag'),rgb_frames=rgb,
                     sha256=raw.get('sha256'),**info)
     except (OSError,ValueError,TypeError,KeyError):

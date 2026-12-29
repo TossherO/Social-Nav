@@ -17,11 +17,11 @@ from .common import emit, make_loop, model_options
 from .interaction import Console
 
 
-def cleanup_goal(navigation, skill, *, timeout_s=2.):
+def cleanup_goal(navigation, skill=None, *, timeout_s=2.):
     result = dict(requested=False, stop_observed=False)
     # A held arrival already cleared the motion goal, but still owns the
     # arming revision. Explicitly cancel it on exit to disarm the chassis.
-    held = (skill.record['status'] == 'held' or
+    held = skill is not None and (skill.record['status'] == 'held' or
             skill.record['status']=='failed' and getattr(navigation,'follow_active',False))
     if navigation.handle is not None and (not navigation.cancel_requested or held):
         try:
@@ -37,6 +37,44 @@ def cleanup_goal(navigation, skill, *, timeout_s=2.):
         except (OSError, EOFError, ValueError) as error:
             result['error_type'] = type(error).__name__
     return result
+
+
+def live_status(current_actor, equipment=None):
+    session = current_actor.session
+    feedback = session.navigation.snapshot()
+    current = next_unfinished_goal(session.task_goals.goals)
+    requirement = {} if current is None else current['requirement']
+    record = session.skill.record
+    recovery = session.state.get('recovery') or {}
+    if session.state.get('elevator_active'):
+        return dict(event='live_status',task_id=session.state['task_id'],revision=session.state['revision'],
+            goal_id=requirement.get('goal_id'),goal_description=requirement.get('description'),
+            floor_id=requirement.get('floor_id'),call_id=None,status=session.state['status'],
+            reason=session.state.get('reason'),navigation_status='elevator',localization_status='unavailable',
+            input_stale=True,model_busy=current_actor.model.busy,**equipment.gui_status())
+    route_count = feedback.get('route_count')
+    visited = feedback.get('route_visited_count')
+    if record['status'] == 'held':
+        completed = next((item for item in reversed(record['completed'])
+            if item.get('handle') == record.get('handle') and item.get('goal_id') == requirement.get('goal_id')), {})
+        if completed.get('route_visits'):
+            visited = route_count = len(completed['route_visits'])
+    return dict(event='live_status', task_id=session.state['task_id'], revision=session.state['revision'],
+        status=session.state['status'], reason=session.state.get('reason'),
+        goal_id=requirement.get('goal_id'), goal_description=requirement.get('description'),
+        can_enter_t3=session.can_enter_t3(), entering_t3=bool(recovery.get('enter_t3')),
+        assisted_passage_for=None if current is None else current.get('assisted_passage_for'),
+        floor_id=session.catalog.value.get('floor_id'), call_id=(record.get('handle') or {}).get('call_id'),
+        navigation_status=record['status'], blockage=record.get('blockage'), stage_type=record.get('stage_type'),
+        follow_motion_paused=feedback.get('follow_motion_paused',False),
+        model_busy=current_actor.model.busy, monitor=session.monitor.snapshot(),
+        localization_status=feedback.get('localization_status'), input_stale=feedback.get('input_stale'),
+        origin_pose=feedback.get('origin_pose'), source_stamp_s=feedback.get('origin_stamp_s'),
+        stopped=feedback.get('stopped'), chassis_state=feedback.get('chassis_state'),
+        planning_status=feedback.get('planning_status'), planning_reason=feedback.get('planning_reason'),
+        recovery_auto=recovery.get('auto'),
+        waiting_rearm_ready=bool(recovery.get('auto') and recovery['arm_revision'] is None),
+        route_count=route_count, route_visited_count=visited, **operator_status(session, feedback))
 
 
 def run(args):
@@ -141,41 +179,7 @@ def run(args):
             if now - last_status < .5:
                 return
             last_status = now
-            feedback = navigation.snapshot()
-            current = next_unfinished_goal(session.task_goals.goals)
-            requirement = {} if current is None else current['requirement']
-            record = session.skill.record
-            recovery = session.state.get('recovery') or {}
-            if session.state.get('elevator_active'):
-                emit(dict(event='live_status',task_id=session.state['task_id'],revision=session.state['revision'],
-                    goal_id=requirement.get('goal_id'),goal_description=requirement.get('description'),
-                    floor_id=requirement.get('floor_id'),call_id=None,status=session.state['status'],
-                    reason=session.state.get('reason'),navigation_status='elevator',localization_status='unavailable',
-                    input_stale=True,model_busy=current_actor.model.busy,**equipment.gui_status()))
-                return
-            route_count = feedback.get('route_count')
-            visited = feedback.get('route_visited_count')
-            if record['status'] == 'held':
-                completed = next((item for item in reversed(record['completed'])
-                    if item.get('handle') == record.get('handle') and item.get('goal_id') == requirement.get('goal_id')), {})
-                if completed.get('route_visits'):
-                    visited = route_count = len(completed['route_visits'])
-            emit(dict(event='live_status', task_id=session.state['task_id'], revision=session.state['revision'],
-                status=session.state['status'], reason=session.state.get('reason'),
-                goal_id=requirement.get('goal_id'), goal_description=requirement.get('description'),
-                can_enter_t3=session.can_enter_t3(), entering_t3=bool(recovery.get('enter_t3')),
-                assisted_passage_for=None if current is None else current.get('assisted_passage_for'),
-                floor_id=session.catalog.value.get('floor_id'), call_id=(record.get('handle') or {}).get('call_id'),
-                navigation_status=record['status'], blockage=record.get('blockage'), stage_type=record.get('stage_type'),
-                follow_motion_paused=feedback.get('follow_motion_paused',False),
-                model_busy=current_actor.model.busy, monitor=session.monitor.snapshot(),
-                localization_status=feedback.get('localization_status'), input_stale=feedback.get('input_stale'),
-                origin_pose=feedback.get('origin_pose'), source_stamp_s=feedback.get('origin_stamp_s'),
-                stopped=feedback.get('stopped'), chassis_state=feedback.get('chassis_state'),
-                planning_status=feedback.get('planning_status'), planning_reason=feedback.get('planning_reason'),
-                recovery_auto=recovery.get('auto'),
-                waiting_rearm_ready=bool(recovery.get('auto') and recovery['arm_revision'] is None),
-                route_count=route_count, route_visited_count=visited, **operator_status(session, feedback)))
+            emit(live_status(current_actor, equipment))
 
         actor.run(console=Console(structured=gui) if args.interactive else None,
                   on_tick=report if gui or equipment or recorder else None, timeout_s=args.duration, emit=emit)

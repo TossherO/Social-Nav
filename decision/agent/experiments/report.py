@@ -3,6 +3,7 @@ from collections import Counter
 from statistics import mean
 
 from .batch import batch
+from .plans import compatible_pose
 from .capture import quality
 from .data import digest,load,require,save,table,version
 from .evidence import evaluate
@@ -203,22 +204,27 @@ def summarize(root):
     selected={}
     inclusion=root/'review/inclusion.json'
     overrides=load(inclusion) if inclusion.is_file() else {}
+    previous={rid for rid,run in all_runs.items()
+              if run['public'].get('start_revision')!=cfg['scenarios'][run['task']].get('start_revision')}
+    for slot,rid in list(overrides.items()):
+        require(rid in all_runs and all_runs[rid]['slot_id']==slot,'无效场次引用')
+        if rid in previous:
+            del overrides[slot]
     output={name:[] for name in ('trajectory','requests','decisions','intervals','markers','evidence')}
     attempts=[]
     for rid,r in all_runs.items():
         require(rid==r['run_id'] and r['slot_id'] in slots,'场次身份错误')
         require(all(r[k]==v for k,v in slots[r['slot_id']].items()) and r['public']['test']==cfg['test'],
                 '运行记录的策略、顺序或批次类型已改变')
-        eligible=(cfg['test'] and r['purpose']=='test' and r['backend']=='mock' or
-                  not cfg['test'] and r['purpose'] in ('formal','supplement') and r['backend']=='live')
+        eligible=r['backend']==('mock' if cfg['test'] else 'live') and rid not in previous
         include=eligible and (overrides.get(r['slot_id'])==rid if r['slot_id'] in overrides else
-                              r['purpose']!='supplement' and r['slot_id'] not in selected)
+                              r['slot_id'] not in selected)
         if include:
             selected[r['slot_id']]=rid
-        attempts.append(dict(run_id=rid,slot_id=r['slot_id'],purpose=r['purpose'],included=include,
-                             attempt_of=r['attempt_of'],reason=r['reason'],started=r['started_wall_s'],
-                             exclusion=None if include else 'pilot_or_other_attempt'))
-    require(all(selected.get(k)==v for k,v in overrides.items()),'非法补采引用')
+        attempts.append(dict(run_id=rid,slot_id=r['slot_id'],backend=r['backend'],included=include,
+                             started=r['started_wall_s'],
+                             exclusion=None if include else 'previous_start' if rid in previous else 'other_attempt'))
+    require(all(selected.get(k)==v for k,v in overrides.items()),'无效场次引用')
     rows={rid:run_row(root,all_runs[rid],reviews,output) for rid in selected.values()}
     files={'R':'main','B':'planning','FG':'management'}
     groups={v:[] for v in files.values()}
@@ -234,6 +240,10 @@ def summarize(root):
             reason='config_mismatch'
         elif any(rows[r]['status']=='incomplete' for r in (left,right)):
             reason='unfinished_attempt'
+        elif not compatible_pose(load(root/'runs'/left/'summary.json').get('actual_start'),
+                                 load(root/'runs'/right/'summary.json').get('actual_start'),
+                                 all_runs[left]['public']['tolerances']):
+            reason='start_mismatch'
         elif pair['comparison']=='FG' and (not rows[left].get('plan_digest') or
                 rows[left]['plan_digest']!=rows[right].get('plan_digest')):
             reason='plan_mismatch'

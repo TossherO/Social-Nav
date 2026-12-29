@@ -21,7 +21,7 @@ class Contracts(unittest.TestCase):
         self.addCleanup(out.cleanup)
         self.root=Path(out.name)/'batch'
         batch.init(self.root,True)
-        _,self.public,self.cat=batch.resolve(self.root,'R1-full','test','mock',source='unit')
+        _,self.public,self.cat=batch.resolve(self.root,'R1-full','mock',source='unit')
         self.store=Store(self.root/'test.sqlite')
         self.addCleanup(self.store.close)
         self.nav=TestNavigation()
@@ -30,11 +30,11 @@ class Contracts(unittest.TestCase):
         return TrialSession(instruction,self.cat,self.nav,self.store,profile=profile,authority={},clock=lambda:self.nav.t)
 
     def test_mixing_and_schedule(self):
-        for purpose,backend in [('formal','mock'),('test','live'),('test','unknown')]:
+        for backend in ('live','unknown'):
             with self.assertRaises(ValueError):
-                batch.resolve(self.root,'R1-full',purpose,backend)
+                batch.resolve(self.root,'R1-full',backend)
         with self.assertRaises(ValueError):
-            batch.resolve(self.root,'R1-full','test','mock','basic')
+            batch.resolve(self.root,'R1-full','mock','basic')
         for b in (False,True):
             slots,pairs=batch.schedule(b)
             self.assertEqual((len(slots),len(pairs)),(42+b,24))
@@ -95,6 +95,8 @@ class Contracts(unittest.TestCase):
         plan=plans.snapshot('source',self.public,proposal,stages,conditions,dict(calls=1,seconds=1),[4,4,0],[])
         remaining=plans.check(plan,self.public,self.cat,[4,4,0])
         self.assertEqual(remaining['calls'],self.public['budget']['calls']-1)
+        with self.assertRaises(ValueError):
+            plans.check(plan,dict(self.public,start_revision='new'),self.cat,[4,4,0])
         for change in (dict(plan_digest='edited'),dict(map_id='old'),dict(progress=[]),dict(handle={}),
                        dict(budget_used=dict(calls=999,seconds=0)),dict(initial_pose_ref=[4,9,0])):
             with self.assertRaises(ValueError):
@@ -218,15 +220,139 @@ class Contracts(unittest.TestCase):
         with self.assertRaises(ValueError):
             recorder.start()
 
+    def test_single_trial_defaults(self):
+        root=self.root/'field'
+        batch.init(root)
+        cfg,_,_=batch.batch(root)
+        self.assertEqual(cfg['limits'],batch.LIMITS)
+        self.assertIsNone(cfg['scenarios']['R1']['start'])
+        self.assertEqual({k for k in cfg['scenarios'] if batch.missing(cfg,k)}, {'R4','R9','R10'})
+        self.assertNotIn('approved_by',cfg['scenarios']['R1'])
+
+    def test_departure_observation_is_not_replaced(self):
+        from types import SimpleNamespace
+        from decision.agent.experiments.runner import remember_start
+        from decision.agent.tools.observations import ObservationSet
+        from perception.environment.context import fingerprint
+        root=self.root/'live'
+        batch.init(root)
+        cat=SimpleNamespace(value=dict(localization_map_id='fixture',frame_id='map'))
+        obs=self.nav.observe()
+        binding=dict(valid=True,map_id='fixture',map_frame='map')
+        pose=[1.,2.,0.]
+        obs.record.update(map_binding=binding,map_base_pose=pose)
+        obs.record.pop('input_fingerprint')
+        obs.record['input_fingerprint']=fingerprint(obs.record)
+        state=dict(map_binding=binding,origin_pose=pose,origin_frame_id='map',stamp_s=10.,
+                   origin_stamp_s=10.,stop_measurement_stamp_s=10.,chassis_state='armed',
+                   chassis_status_fresh=True,goal_idle=True,stopped=True,localization_status='valid')
+        nav=SimpleNamespace(tick=lambda:state,observe=lambda:obs)
+        self.assertEqual(remember_start(root,'R1',nav,cat),pose)
+        self.assertEqual(remember_start(root,'R1',None,cat),pose)
+        scene=load(root/'batch.json')['scenarios']['R1']
+        db=ObservationSet(scene['observation_db'])
+        try:
+            self.assertEqual(db.read(scene['observation_seq']).image,obs.image)
+        finally:
+            db.close()
+
+        state.update(chassis_state='disarmed',stopped=False)
+        with self.assertRaises(ValueError):
+            remember_start(root,'R1',nav,cat,reset=True)
+        self.assertEqual(load(root/'batch.json')['scenarios']['R1'],scene)
+        state.update(stopped=True,origin_pose=[3.,4.,1.])
+        obs.record.update(map_base_pose=state['origin_pose'])
+        obs.record.pop('input_fingerprint')
+        obs.record['input_fingerprint']=fingerprint(obs.record)
+        remember_start(root,'R1',nav,cat,reset=True)
+        cfg,_,pairs=batch.batch(root)
+        key=next(p['task'] for p in pairs if p['pair_id']=='B1')
+        updated=cfg['scenarios'][key]
+        self.assertEqual(updated['start'],state['origin_pose'])
+        self.assertNotEqual(updated['observation_db'],scene['observation_db'])
+        self.assertEqual(updated['previous_starts'][0]['observation_db'],scene['observation_db'])
+        self.assertIsNone(cfg['scenarios']['R2']['start'])
+
+    def test_reset_excludes_old_selection_even_at_same_pose(self):
+        from decision.agent.experiments.runner import histories,trial
+        def collect():
+            trial(self.root,'R1-full',backend='mock',report=lambda _:None)
+        collect()
+        first=next(iter(histories(self.root)))
+        save(self.root/'review/inclusion.json',{'R1-full':first})
+        cfg,_,_=batch.batch(self.root)
+        cfg['scenarios']['R1']['start_revision']='new'
+        save(self.root/'batch.json',cfg,replace=True)
+        self.assertEqual(report.summarize(self.root)['included'],0)
+        collect()
+        summary=report.summarize(self.root)
+        self.assertEqual((summary['attempts'],summary['included']),(2,1))
+
+    def test_return_to_start(self):
+        from decision.agent.experiments.departure import return_to_start
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        cat=SimpleNamespace(value=dict(localization_map_id='floor',frame_id='map'))
+        target=[2.,3.,1.]
+        idle=dict(map_binding=dict(valid=True,map_id='floor'),origin_frame_id='map',origin_pose=[0,0,0],
+                  stamp_s=2.,origin_stamp_s=2.,stop_measurement_stamp_s=2.,chassis_state='armed',
+                  chassis_status_fresh=True,chassis_arm_revision=4,goal_idle=True,stopped=True,localization_status='valid')
+        for mode in ('arrival','cancel','takeover','wrong_pose'):
+            nav=Mock(handle=None,cancel_requested=False)
+            nav.check_route.return_value={'proposal_allowed':True}
+            def submit(place,handle):
+                self.assertEqual(place['pose'],target)
+                nav.handle=handle
+                return dict(handle=handle,accepted=True)
+            nav.start.side_effect=submit
+            final=dict(idle,origin_pose=target if mode!='wrong_pose' else [0,0,0],stop_observation=True)
+            nav.snapshot.return_value=final
+            nav.tick.side_effect=lambda: (idle if not nav.handle else final if nav.cancel.called else
+                dict(idle,goal_idle=False,handle=nav.handle,origin_pose=target,arrival_observation=True,
+                     chassis_state='disarmed' if mode=='takeover' else 'armed'))
+            def run():
+                return return_to_start(nav,cat,target,batch.LIMITS,lambda:mode=='cancel' and nav.start.called,1)
+            if mode=='wrong_pose':
+                with self.assertRaises(ValueError):run()
+            else:
+                self.assertEqual('已回到' in run(),mode=='arrival')
+            nav.cancel.assert_called_once_with(nav.handle)
+
     def test_site_geometry(self):
+        batch.validate_field('R1',dict(door_lines={'门1':[[0,0],[1,0]],'门6':[[0,1],[1,1]]}),{}, {})
         batch.validate_field('R2',dict(circle_center=[1,2],outer_band_m=[1,2]),{}, {})
         for task,invalid in [('R2',dict(circle_center=[1,2],outer_band_m=[2,1])),
+                             ('R1',dict(door_lines={'门1':[[0,0],[1,0]],'门2':[[0,1],[1,1]]})),
                              ('R9',dict(endpoint='no',lane_lines={})),
                              ('R11',dict(door_lines={'门1':[[0,0],[1,0]]})),
                              ('R7',dict(inside_north_gate=[[0,0],[1,1],[2,2]])),
-                             ('FG1',dict(gesture_delay_s=-1))]:
+                             ('FG1',dict(resume_limit_s=-1))]:
             with self.assertRaises(ValueError):
                 batch.validate_field(task,invalid,{}, {})
+
+    def test_door_route_and_inspection(self):
+        from decision.agent.experiments.evidence import evaluate
+        run=dict(task='R1',public=dict(tolerances=batch.LIMITS,test=False,start=[0,0,0]))
+        points=[dict(name=f'门{i}',pose=[i,0]) for i in range(1,8)]
+        points.append(dict(name='洗手间门口',pose=[3,1]))
+        lines={'门1':[[.5,-1],[.5,1]],'门6':[[1.5,-1],[1.5,1]]}
+        field=dict(door_lines=lines,outside_restroom=[[2,-.5],[4,-.5],[4,.5],[2,.5]])
+        site=dict(field=field,annotations=dict(points=points,regions=[]))
+        trace=dict(stream=[],complete=True,spans=[dict(kind='moving',start_s=0,end_s=.6),
+                  dict(kind='stop',start_s=.6,end_s=1)],rows=[
+                  dict(origin_pose=[i,0,0],t_run_s=i*.2,origin_stamp_s=i*.2,stamp_s=i*.2,
+                       localization_status='valid') for i in range(4)])
+        self.assertTrue(evaluate(run,site,trace)['geometry_ok'])
+        trace['rows'][-1]['origin_pose'][1]=1
+        self.assertFalse(evaluate(run,site,trace)['geometry_ok'])
+        trace['rows'][-1]['origin_pose'][1]=0
+        lines['门1'],lines['门6']=lines['门6'],lines['门1']
+        self.assertFalse(evaluate(run,site,trace)['geometry_ok'])
+        run['task']='R3'
+        site['field']={}
+        self.assertEqual(evaluate(run,site,trace)['nearest_stop_m']['门7'],4)
+        points.pop(6)
+        self.assertIsNone(evaluate(run,site,trace)['geometry_ok'])
 
     def test_review_evidence_version(self):
         folder=self.root/'offline/plans/C-R1-V0'
@@ -243,7 +369,7 @@ class Contracts(unittest.TestCase):
             review.checked_reviews(self.root)
 
     def test_first_dedicated_plan_only(self):
-        spec=batch.resolve(self.root,'FG2-full','test','mock',source='tests')
+        spec=batch.resolve(self.root,'FG2-full','mock',source='tests')
         offline.plan_only(self.root,*spec,'mock',None)
         with self.assertRaises(ValueError):
             offline.plan_only(self.root,*spec,'mock',None)

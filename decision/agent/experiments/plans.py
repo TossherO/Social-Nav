@@ -50,6 +50,8 @@ def snapshot(source, public, proposal, stages, conditions, budget, pose, dialogu
               monitor_specs=[s['requirement'].get('monitor') for s in stages],
               planner_rev=public['planner_rev'],budget_used=budget,limits=public['budget'],
               scenario_rev=public['scenario_rev'],test=public['test'])
+    if public.get('start_revision'):
+        body['start_revision']=public['start_revision']
     return dict(plan_id=uuid.uuid4().hex,source_run_or_planning_id=source,plan_digest=digest(body),**body)
 
 

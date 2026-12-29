@@ -52,7 +52,7 @@ def check_pairing(root,backup):
 
 
 def perform(root,slot,actions=None,blocked=False,expect='succeeded'):
-    result=runner.trial(root,slot,backend='mock',purpose='test',fixture=actions,report=lambda value:None,
+    result=runner.trial(root,slot,backend='mock',fixture=actions,report=lambda value:None,
                         obstruction='route_blocked' if blocked else None)
     folder=root/'runs'/result['run_id']
     require(result['status']==expect,f'{slot} {result["status"]} {folder}')
@@ -105,7 +105,7 @@ def run(base):
         return 'same pre-execution plan, separate sessions'
 
     def shared():
-        spec=batch.resolve(root,'FG2-full','test','mock')
+        spec=batch.resolve(root,'FG2-full','mock')
         path=offline.plan_only(root,*spec,'mock',None)
         for profile in ('model_only','full'):
             perform(root,'FG2-'+profile)
@@ -150,7 +150,7 @@ def run(base):
             if ident in used or ident=='R2-basic':
                 continue
             if slot['task'].startswith('FG') and not list((root/'planning'/slot['task']).glob('*/plan.json')):
-                spec=batch.resolve(root,ident,'test','mock')
+                spec=batch.resolve(root,ident,'mock')
                 offline.plan_only(root,*spec,'mock',None)
             perform(root,ident)
         return len(runner.histories(root))

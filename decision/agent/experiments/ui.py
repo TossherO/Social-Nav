@@ -1,194 +1,219 @@
-"""Qt operator front end. All business operations go through the same CLI worker."""
+"""Select one experiment. The normal Agent window owns the worker and live controls."""
 import json
 from pathlib import Path
-import sys
+from PyQt5.QtCore import Qt,QProcess
+from PyQt5 import QtWidgets as W
 
-from PyQt5 import QtCore, QtWidgets as W
-from .data import ROOT,load,require
+from .batch import batch,init,missing,catalog_for
+from .data import load,require,ROOT,save,HERE,digest
 
-
-def worker_args(op,root,purpose,slot='',socket='',plan='',file='',attempt='',reason='',samples='',backup=False):
-    test=purpose=='test'
-    args=['-B','-m','decision.agent.experiments',op,str(root)]
-    if op=='init-batch':
-        return args+(['--test'] if test else [])+(['--b7'] if backup else [])
-    if op in ('preflight','plan-import','run-trial') or op=='plan-export' and not attempt:
-        args+=['--purpose',purpose,'--backend','mock' if test else 'live','--slot',slot]
-        if plan and op!='plan-export':
-            args+=['--plan',plan]
-    if op=='plan-export':
-        args+=['--run-id',attempt] if attempt else ['--only']
-    if op=='run-trial' and not test:
-        require(socket,'请选择实机控制 socket')
-        args+=['--runtime-socket',socket,'--confirm-live']
-        if purpose=='supplement':
-            args+=['--attempt-of',attempt,'--reason',reason]
-    if op=='evaluate-plans' or op=='plan-export' and not attempt:
-        args+=['--model-backend','mock' if test else 'hosted']
-        if samples and op=='evaluate-plans':
-            args+=['--samples',*samples.split()]
-    if op.startswith('review-'):
-        require(file,'请填写复核文件路径')
-        args+=[file]
-    return args
+STRATEGIES={'full':'完整方法','basic':'直接执行','incremental':'分阶段规划','model_only':'模型自行管理'}
 
 
 class ExperimentDialog(W.QDialog):
-    def __init__(self,root,python,socket='',parent=None):
+    def __init__(self,root,parent):
         super().__init__(parent)
-        self.setWindowTitle('导航实验与证据复核')
-        self.resize(1030,810)
-        self.python=python
-        self.job=QtCore.QProcess(self)
-        self.job.setWorkingDirectory(str(ROOT))
-        self.job.setProcessChannelMode(QtCore.QProcess.MergedChannels)
-        self.job.readyReadStandardOutput.connect(self.receive)
-        self.job.finished.connect(self.done)
-        self.job.errorOccurred.connect(lambda _: self.log.appendPlainText(self.job.errorString()))
-        box=W.QVBoxLayout(self)
-        form=W.QFormLayout()
-        box.addLayout(form)
-        def field(label,text=''):
-            edit=W.QLineEdit(text)
-            form.addRow(label,edit)
-            return edit
-        def choices(label,items):
-            combo=W.QComboBox()
-            combo.addItems(items)
-            form.addRow(label,combo)
-            return combo
-        self.root=field('新建或已有批次的目录',str(root))
-        self.purpose=choices('用途',['test','pilot','formal','supplement'])
-        self.group=choices('实验',['R 主实验','B 规划时机','FG 执行管理','C 离线校验'])
-        self.slot=choices('试次与策略',[])
-        self.socket=field('实机 socket',socket)
-        self.plan=field('共同计划文件（留空时自动查找）')
-        self.attempt=field('来源场次号（计划导出或补采）')
-        self.reason=field('补采原因')
-        self.file=field('复核表 JSON 路径')
-        self.samples=field('C 样本编号，空格隔开，默认全部')
-        self.backup=W.QCheckBox('新批次用 B7 替代 B3')
-        box.addWidget(self.backup)
-        self.details=W.QPlainTextEdit()
-        self.details.setReadOnly(True)
-        box.addWidget(self.details)
-        grid=W.QGridLayout()
-        box.addLayout(grid)
-        self.buttons={}
-        for i,(label,op) in enumerate([('创建批次','init-batch'),('刷新列表','refresh'),('预检','preflight'),
-              ('导出或仅生成计划','plan-export'),('检查装载','plan-import'),('运行单场','run-trial'),
-              ('冻结 C 候选','freeze-samples'),('评测或续跑 C','evaluate-plans'),('导出待审','review-export'),
-              ('导入复核','review-import'),('重新汇总','summarize')]):
-            btn=W.QPushButton(label)
-            btn.clicked.connect(lambda checked=False,name=op:self.launch(name))
-            grid.addWidget(btn,i//4,i%4)
-            self.buttons[op]=btn
-        self.text=W.QLineEdit()
-        self.text.setPlaceholderText('事实标记与用户答复使用不同按钮。标记不会交给模型。')
-        box.addWidget(self.text)
-        self.controls=W.QWidget()
-        row=W.QHBoxLayout(self.controls)
-        for label,cmd in [('标记现场','mark'),('用户答复','answer'),('继续口令','continue'),
-                          ('暂停','pause'),('恢复','resume'),('取消任务','cancel')]:
-            b=W.QPushButton(label)
-            b.clicked.connect(lambda checked=False,c=cmd:self.send(c))
-            row.addWidget(b)
-        box.addWidget(self.controls)
-        self.log=W.QPlainTextEdit()
-        self.log.setReadOnly(True)
-        self.log.setMaximumBlockCount(1000)
-        box.addWidget(self.log,2)
-        self.slot.currentIndexChanged.connect(self.describe)
-        self.group.currentIndexChanged.connect(self.refresh)
-        self.root.editingFinished.connect(self.refresh)
-        self.refresh()
+        self.setWindowTitle('论文实验 · 单场自主执行')
+        self.resize(590,350)
+        model=parent.model.currentData()
+        efforts=[c.currentData() for c in (parent.planning_thinking,parent.execution_thinking,parent.monitor_thinking)]
+        seconds=parent.duration.value()
+        task_set=digest(load(HERE/'configs/tasks.json'))[:12]
+        self.root=root/'-'.join([model,*efforts,str(seconds),task_set])
+        if not self.root.exists():
+            init(self.root,model=model,efforts=efforts,seconds=seconds)
+        self.cfg,self.slots,self.pairs=batch(self.root)
+        require(not self.cfg['test'] and self.cfg['model']==model and self.cfg['efforts']==efforts and
+                self.cfg['budget']['seconds']==seconds,'实验目录与当前模型或时限不匹配')
+        self.cards=load(self.root/'review/criteria.json')
+        form=W.QFormLayout(self)
+        self.group=W.QComboBox()
+        self.group.addItems(['R 主实验','B 规划时机','FG 执行管理'])
+        self.task=W.QComboBox()
+        self.strategy=W.QComboBox()
+        for label,widget in [('类别',self.group),('任务',self.task),('策略',self.strategy)]:
+            form.addRow(label,widget)
+        self.details=W.QLabel()
+        self.details.setWordWrap(True)
+        form.addRow(self.details)
+        self.worker=QProcess(self)
+        self.worker.setWorkingDirectory(str(ROOT))
+        self.worker.finished.connect(self.departure_finished)
+        self.worker.errorOccurred.connect(self.departure_error)
+        self.action=None
+        self.reset_start=W.QPushButton('重设实验起点')
+        self.go_start=W.QPushButton('导航至实验起点')
+        self.cancel_return=W.QPushButton('取消返航')
+        self.cancel_return.hide()
+        self.reset_start.clicked.connect(lambda:self.departure('reset'))
+        self.go_start.clicked.connect(lambda:self.departure('return'))
+        self.cancel_return.clicked.connect(self.stop_return)
+        actions=W.QHBoxLayout()
+        for button in (self.reset_start,self.go_start,self.cancel_return):
+            button.setAutoDefault(False)
+            actions.addWidget(button)
+        form.addRow(actions)
+        self.departure_status=W.QLabel()
+        self.departure_status.setWordWrap(True)
+        form.addRow(self.departure_status)
+        self.options=W.QListWidget()
+        self.options.setMaximumHeight(130)
+        self.options.itemSelectionChanged.connect(self.ready)
+        form.addRow(self.options)
+        self.recording=('rgb' if parent.bag_rgb.isChecked() else 'sensors') if parent.record_bag.isChecked() else 'off'
+        form.addRow(W.QLabel(model+' · '+ ' / '.join(efforts)+' · '+str(seconds)+' 秒 · '+
+                             dict(rgb='录包含 RGB',sensors='录包不含 RGB',off='不录包')[self.recording]))
+        buttons=self.buttons=W.QDialogButtonBox(W.QDialogButtonBox.Cancel)
+        self.start=buttons.addButton('确认现场已准备，开始实车实验',W.QDialogButtonBox.AcceptRole)
+        self.start.setAutoDefault(False)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        form.addRow(buttons)
+        self.group.currentIndexChanged.connect(self.tasks)
+        self.task.currentIndexChanged.connect(self.strategies)
+        self.strategy.currentIndexChanged.connect(self.describe)
+        self.task.currentIndexChanged.connect(self.departure_status.clear)
+        self.tasks()
+        for index in range(self.task.count()):
+            scene=self.cfg['scenarios'][self.task.itemData(index)['task']]
+            if (ROOT/scene['catalog']).resolve()==Path(parent.catalog.text()).resolve():
+                self.task.setCurrentIndex(index)
+                break
 
-    def refresh(self,*_):
-        self.slot.clear()
-        offline=self.group.currentIndex()==3
-        self.controls.setVisible(not offline)
-        for name in ('run-trial','preflight','plan-export','plan-import'):
-            self.buttons[name].setVisible(not offline)
-        for name in ('freeze-samples','evaluate-plans'):
-            self.buttons[name].setVisible(offline)
-        self.socket.setEnabled(not offline)
-        try:
-            p=Path(self.root.text())
-            schedule=load(p/'manifest/schedule.json')
-            group=self.group.currentText().split()[0]
-            self.settings=load(p/'batch.json')
-            self.cards=load(p/'review/criteria.json')
-            allowed={pair[role] for pair in schedule['pairs'] if pair['comparison']==group for role in ('full','control')}
-            self.runs={}
-            for path in sorted((p/'runs').glob('*/run.json')):
-                info=load(path)
-                summary=path.with_name('summary.json')
-                status=load(summary)['status'] if summary.exists() else '未结束或缺失'
-                self.runs.setdefault(info['slot_id'],[]).append([path.parent.name,status,info['purpose']])
-            for item in schedule['slots']:
-                if item['slot_id'] in allowed:
-                    self.slot.addItem(item['slot_id'],item)
-            if offline:
-                self.details.setPlainText('仅离线评测。核对候选后冻结。\n'+str(p/'offline/samples.json'))
-        except (OSError,ValueError,KeyError) as exc:
-            self.details.setPlainText('请创建或选择有效批次。'+str(exc))
+    def tasks(self):
+        self.task.clear()
+        for pair in self.pairs:
+            if pair['comparison']==self.group.currentText().split()[0]:
+                self.task.addItem(pair['pair_id']+' · '+self.cards[pair['task']]['title'].split()[-1],pair)
 
-    def describe(self,*_):
-        item=self.slot.currentData()
-        if item:
-            k=item['task']
-            self.details.setPlainText(json.dumps(dict(slot=item,scene=self.settings['scenarios'][k],
-                 operator=self.cards[k]['operation'],attempts=self.runs.get(item['slot_id'],[])),
-                 ensure_ascii=False,indent=2))
+    def strategies(self):
+        self.strategy.clear()
+        pair=self.task.currentData()
+        if pair:
+            for role in ('full','control'):
+                item=self.slots[pair[role]]
+                self.strategy.addItem(STRATEGIES[item['profile']]+'  ('+item['slot_id']+')',item)
 
-    def launch(self,op):
-        if op=='refresh':
-            self.refresh()
+    def describe(self):
+        item=self.strategy.currentData()
+        if not item:
             return
-        if self.job.state()!=QtCore.QProcess.NotRunning:
-            return
-        try:
-            root=Path(self.root.text()).expanduser().resolve()
-            args=worker_args(op,root,self.purpose.currentText(),self.slot.currentText(),self.socket.text(),
-                               self.plan.text(),self.file.text(),self.attempt.text(),self.reason.text(),
-                               self.samples.text(),self.backup.isChecked())
-            if '--confirm-live' in args or 'hosted' in args:
-                warning=('本场将使用实车，请确认预检、控制权和现场准备。' if '--confirm-live' in args
-                         else '将调用真实模型，可能产生费用。')
-                if W.QMessageBox.question(self,'确认执行',warning+'\n'+' '.join(args),W.QMessageBox.Yes|W.QMessageBox.No,
-                                          W.QMessageBox.No)!=W.QMessageBox.Yes:
-                    return
-            self.log.appendPlainText(' '.join(args))
-            self.active=op
-            self.group.setEnabled(False)
-            self.job.start(self.python,['-u',*args])
-        except ValueError as exc:
-            self.log.appendPlainText(str(exc))
+        k=item['task']
+        sc=self.cfg['scenarios'][k]
+        start=sc['start']
+        lines=[sc['instruction'].replace('〔共同终点〕',sc['field'].get('endpoint') or '〔共同终点〕'),
+               self.cards[k]['operation'],
+               '参考起点 x={:.2f} m，y={:.2f} m，朝向 {:.2f} rad'.format(*start) if start else '首次运行自动记录起点']
+        self.options.clear()
+        self.key=None
+        self.valid=False
+        self.options.hide()
+        if (ROOT/sc['catalog']).resolve()!=Path(self.parent().catalog.text()).resolve():
+            lines.append('请在主窗口选择对应楼层及会话。需要 '+sc['catalog'])
+        elif missing(self.cfg,k):
+            self.key={'R4':'exhibits','R9':'endpoint','R10':'shop_areas'}[k]
+            lines.append({'R4':'请选择全部展品区域。缺少展品标注时请先补标。',
+                          'R9':'请选择停车区两条路线的共同终点。',
+                          'R10':'请选择允许搜索店铺的区域。'}[k])
+            try:
+                cat=catalog_for(self.cfg,k)
+                single=k=='R9'
+                self.options.setSelectionMode(W.QAbstractItemView.SingleSelection if single
+                                              else W.QAbstractItemView.MultiSelection)
+                choices=list(cat.regions.values())
+                if single:
+                    choices.extend(v for i,v in cat.places.items() if i!='mission_start' and v.get('pose'))
+                for v in choices:
+                    row=W.QListWidgetItem(v['name'],self.options)
+                    row.setData(Qt.UserRole,v['name'] if single else v['region_id'])
+                self.options.show()
+                self.valid=True
+            except (OSError,KeyError,ValueError) as exc:
+                lines.append(str(exc))
+        else:
+            self.valid=True
+        if k in ('R4','R10') and not self.key:
+            lines.append('已选区域 ID '+', '.join(sc['field'].get('exhibits') or sc['field'].get('shop_areas') or []))
+        if item['plan_source']=='shared':
+            lines.append('使用共同计划。'+('首次自动规划。' if k.startswith('FG') else '需先完成 '+k+' 完整方法的任务登记。'))
+        lines.append('将调用托管模型并允许轮椅自主运动。请确认已定位、停稳、使能并可随时接管。')
+        self.details.setText('\n\n'.join(lines))
+        self.ready()
 
-    def send(self,cmd):
-        if self.job.state()!=QtCore.QProcess.Running or self.active!='run-trial':
-            return
-        if cmd in ('mark','answer'):
-            cmd+=' '+self.text.text().strip().replace('\n',' ')
-        self.job.write((cmd+'\n').encode())
+    def ready(self):
+        idle=self.action is None
+        for widget in (self.group,self.task,self.strategy,self.options,self.buttons):
+            widget.setEnabled(idle)
+        self.start.setEnabled(idle and self.valid and (not self.key or bool(self.options.selectedItems())))
+        self.reset_start.setEnabled(idle and self.valid)
+        self.go_start.setEnabled(idle and self.valid and self.cfg['scenarios'][self.strategy.currentData()['task']]['start'] is not None)
+        self.cancel_return.setVisible(self.action=='return')
 
-    def receive(self):
-        self.log.appendPlainText(bytes(self.job.readAllStandardOutput()).decode(errors='replace').strip())
+    def departure(self,action):
+        if self.action:return
+        task=self.strategy.currentData()['task']
+        scene=self.cfg['scenarios'][task]
+        if action=='reset':
+            prompt=f'将当前位置、朝向和最新观测保存为 {task} 的实验起点？共享此题的对照同步更新。原记录保留，但不再参与新起点的配对。此操作不会发车。'
+        else:
+            prompt=('将自动驶向 '+task+' 的起点并调整朝向（x={:.2f} m，y={:.2f} m，朝向 {:.2f} rad）。'
+                    '请确认已定位、停稳、使能并可随时接管。到达后不会自动开始实验。').format(*scene['start'])
+        box=W.QMessageBox
+        if box.question(self,'实验起点',prompt,box.Yes|box.No,box.No)!=box.Yes:return
+        self.action=action
+        self.cancel_return.setEnabled(True)
+        self.departure_status.setText('正在记录当前位姿与观测…' if action=='reset' else '正在返航，请观察 RViz。必要时在 RViz 取消并退出使能。')
+        self.ready()
+        self.worker.start(self.parent().worker_python,['-B','-m','decision.agent.experiments','departure',
+            str(self.root),'--action',action,'--task',task,'--scene',digest(scene),
+            '--runtime-socket',self.parent().socket.text().strip(),'--confirm-live'])
 
-    def done(self,code,*_):
-        self.log.appendPlainText('退出码 '+str(code))
-        self.group.setEnabled(True)
-        self.refresh()
+    def stop_return(self):
+        if self.action=='return':
+            self.worker.closeWriteChannel()
+            self.cancel_return.setEnabled(False)
+            self.departure_status.setText('正在取消返航，请核对轮椅停稳。')
 
     def reject(self):
-        if self.job.state()==QtCore.QProcess.NotRunning:
-            super().reject()
-        else:
-            self.log.appendPlainText('工作进程运行中，请先取消任务或等待结束。')
+        if self.action:
+            self.stop_return()
+            return
+        super().reject()
 
+    def departure_error(self,error):
+        if error==QProcess.FailedToStart:
+            self.action=None
+            self.departure_status.setText(self.worker.errorString())
+            self.ready()
 
-def open_window(root):
-    app=W.QApplication.instance() or W.QApplication(sys.argv[:1])
-    dialog=ExperimentDialog(root,sys.executable)
-    dialog.exec_()
-    return dict(closed=True)
+    def departure_finished(self,code,status):
+        output=bytes(self.worker.readAllStandardOutput()).decode(errors='replace')
+        error=bytes(self.worker.readAllStandardError()).decode(errors='replace')
+        self.action=None
+        try:
+            self.cfg,_,_=batch(self.root)
+            self.describe()
+            if status!=QProcess.NormalExit:raise ValueError('进程异常退出，请在 RViz 核对目标并确认停车')
+            if code:raise ValueError(error.strip()[-500:] or '操作失败')
+            self.departure_status.setText(json.loads(output.strip().splitlines()[-1])['message'])
+        except (OSError,ValueError,IndexError,KeyError) as exc:
+            self.departure_status.setText(str(exc))
+            self.ready()
+
+    def arguments(self):
+        if self.key:
+            import fcntl
+            selected=[i.data(Qt.UserRole) for i in self.options.selectedItems()]
+            task=self.strategy.currentData()['task']
+            runs=self.root/'runs'
+            runs.mkdir(exist_ok=True)
+            with (runs/'.lock').open('a') as lock:
+                fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                cfg,_,_=batch(self.root)
+                field=cfg['scenarios'][task]['field']
+                require(not field.get(self.key),'现场选项已更新，请重新打开实验窗口')
+                field[self.key]=selected[0] if self.key=='endpoint' else selected
+                save(self.root/'batch.json',cfg,replace=True)
+        return ['-u','-B','-m','decision.agent.experiments','run-trial',str(self.root),
+                '--slot',self.strategy.currentData()['slot_id'],'--backend','live',
+                '--runtime-socket',self.parent().socket.text().strip(),'--recording',self.recording,'--confirm-live']
