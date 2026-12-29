@@ -133,7 +133,7 @@ def submit_point(session, goal, feedback, view_id, orientation_source, pose, poi
                 return dict(status='refused',reason='candidate_points_outside_horizontal_fov',
                             outside_point_ids=outside,candidate=candidate,
                             guidance='这些标注点超出所选位姿的水平视野。请在许可范围内换位置或朝向再提交。')
-    selected = session.task_goals.select(goal_id,pose,orientation_source,view_id,
+    selected = session.select_destination(goal_id,pose,orientation_source,view_id,
                                       nearby_stop=nearby_reason,visual_adjustment=visual_adjustment)
     if selected['status'] != 'selected':
         return selected
@@ -271,7 +271,7 @@ def submit_route(session, current, state, inputs, view_id, orientation_source, w
             explanation=guidance,
             diagnostics=waypoint_check)
     selected_yaw=float(session.spatial_view.record['pose'][2] if final_yaw is None else final_yaw)
-    selected=session.task_goals.select(goal_id,[*points[-1].tolist(),selected_yaw],orientation_source,view_id)
+    selected=session.select_destination(goal_id,[*points[-1].tolist(),selected_yaw],orientation_source,view_id)
     if selected['status']!='selected':return selected
     route=dict(waypoints=points.tolist(),final_yaw=None if final_yaw is None else float(final_yaw),
                yaw_required=final_yaw is not None,waypoint_reason=None if waypoint_reason is None else waypoint_reason.strip())

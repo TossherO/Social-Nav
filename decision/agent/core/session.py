@@ -310,6 +310,12 @@ class AgentSession:
         return (rgb.get('status') == 'valid' and observation.record['clock_domain'] == state.get('clock_domain') and
                 type(stamp) in (int, float) and type(now) in (int, float) and 0 <= now-stamp)
 
+    def action_goal(self, goal_id, tool):
+        return self.task_goals.current(goal_id)
+
+    def select_destination(self, goal_id, *args, **kwargs):
+        return self.task_goals.select(goal_id, *args, **kwargs)
+
     def revalidate_spatial(self, call, context, *, _timing=None):
         """Apply geometry tools to a fresh view, retaining the model's original view ID."""
         import numpy as np
@@ -317,7 +323,7 @@ class AgentSession:
         goal = None
         if tool != 'check_candidate':
             try:
-                goal = self.task_goals.current(args['goal_id'])['requirement']
+                goal = self.action_goal(args['goal_id'], tool)['requirement']
             except ValueError:
                 return dict(status='refused',reason='goal_is_not_current')
             if goal.get('stage_type','navigation') != 'navigation':
@@ -377,8 +383,10 @@ class AgentSession:
             if timing is not None:
                 timing['tool_returned_s'] = perf_counter()
 
+    validate_tool = staticmethod(validate_call)
+
     def call(self, tool_name, *, _context=None, _timing=None, **arguments):
-        call = validate_call(dict(tool=tool_name, arguments=arguments))
+        call = self.validate_tool(dict(tool=tool_name, arguments=arguments))
         if self.state['status'] != 'ready':
             raise ValueError('Task is not ready for another model action')
         if self.skill.record['association_waiting']:
@@ -1163,7 +1171,7 @@ class AgentSession:
     def navigate(self, goal_id, view_id, orientation_source=None, pose=None, point_id=None, yaw=None,
                  point_ids=None):
         self.catalog.require_complete()
-        goal = self.task_goals.current(goal_id)
+        goal = self.action_goal(goal_id, 'navigate')
         requirement = goal['requirement']
         stage_type = requirement.get('stage_type', 'navigation')
         if stage_type != 'navigation':
@@ -1208,7 +1216,7 @@ class AgentSession:
                     any(proof['handle']==handle for proof in self.skill.record['completed']))
 
     def navigate_route(self, goal_id, view_id, orientation_source, waypoints, final_yaw=None, waypoint_reason=None):
-        current=self.task_goals.current(goal_id)
+        current=self.action_goal(goal_id, 'navigate_route')
         requirement=current['requirement']
         stage_type=requirement.get('stage_type', 'navigation')
         if stage_type != 'navigation':
@@ -2167,6 +2175,9 @@ class AgentSession:
         stage = next_unfinished_goal(self.task_goals.goals)
         if stage is not None:
             self._pending_model_review = self._model_review_binding(stage)
+
+    def request_is_registration(self):
+        return not self.task_goals.goals
 
     def take_model_phase(self, payload):
         """Choose an effort using current task state and newly triggered reviews."""

@@ -490,7 +490,10 @@ class Model:
                 except ValueError as error:
                     return Reply(reply.message,None,dict(status='refused',reason='invalid_tool_reference',
                                 tool=reply.action['tool'],detail=str(error)))
-                validate_call(action,model_schema=True)
+                if hasattr(projection, 'validate_resolved'):
+                    projection.validate_resolved(action)
+                else:
+                    validate_call(action,model_schema=True)
                 reply=Reply(reply.message,action)
             return reply
         except (httpx.HTTPError,ValueError,KeyError,TypeError,jsonschema.ValidationError,ApiError) as error:
@@ -607,7 +610,8 @@ class Model:
                 dict(type='text',text=encode(dict(source='static_reference_map',reference=reference.record))),
                 historical_image(reference.image,None,'PNG'),dict(type='text',text='固定地图和全部固定标注；动态起点、实测轨迹与当前自车在本轮状态中。')]))
         messages.append(dict(role='user',content=content))
-        projection=ModelProjection(payload.get('model_reference_names'))
+        projection_type=payload.get('projection_type', ModelProjection)
+        projection=projection_type(payload.get('model_reference_names'))
         projection.allow(state)
         messages=projection.messages(messages,protected_indices=(1 if reference is not None else 0,))
         execution_tools=EXECUTION_TOOLS
@@ -616,9 +620,11 @@ class Model:
             execution_tools=tuple(name for name in execution_tools if name not in FOLLOW_RESTART_TOOLS)
         if not (ride_inputs or registration):
             execution_tools=projection.available_tools(execution_tools)
+        names = ELEVATOR_TOOLS[phase] if ride_inputs else REGISTRATION_TOOLS if registration else execution_tools
+        if 'request_policy' in payload:
+            system,names=payload['request_policy'](system,names,projection)
         return self.request(system,messages,observation_id=None if observation is None else observation.record['observation_id'],
-                            tool_names=(ELEVATOR_TOOLS[phase] if ride_inputs else
-                                        REGISTRATION_TOOLS if registration else execution_tools),
+                            tool_names=names,
                             tool_choice='required' if self.thinking_mode=='off' else 'auto',projection=projection,
                             transient=bool(payload.get('ride_inputs')),supervised_follow=supervised_follow,
                             prepare_started_s=prepare_started_s,decision_phase=self.decision_phase or (

@@ -75,7 +75,7 @@ class AgentLoop:
         stage = self._decision_stage()
         repeated = self.missing_action_for == stage
         self.missing_action_for = stage
-        registration = not self.session.task_goals.goals
+        registration = self.session.request_is_registration()
         record = dict(phase='registration' if registration else 'execution', correction_requested=not repeated)
         if transient:
             self.session.elevator.feedback = dict(status='refused', reason='native_tool_required',
@@ -311,7 +311,7 @@ class AgentLoop:
                         self.session.conversation.commit(reply,reply.argument_error)
                         if result['purpose']=='monitor':
                             self.session.request_model_review()
-                        self.session._save('tool_arguments_rejected',reply.argument_error)
+                        self.session._save('tool_arguments_rejected',dict(reply.argument_error,request_index=result['request_index']))
                         return s
                     if reply.action is None:
                         self._handle_text_reply(reply, transient)
@@ -355,7 +355,7 @@ class AgentLoop:
                     current_stamp=self.session.navigation.snapshot().get('stamp_s')
                     age=(current_stamp-source_stamp if type(current_stamp) in (int,float) and
                          type(source_stamp) in (int,float) and 0<=current_stamp-source_stamp else None)
-                    self.session._save('model_action_applied', dict(call=value,result=output,context=result['context'],
+                    self.session._save('model_action_applied', dict(call=value,result=output,context=result['context'],request_index=result['request_index'],
                                                                   source_age_s=age))
                     if result['purpose']=='monitor' and (
                             value['tool'] in REVIEW_EVIDENCE_TOOLS or
@@ -399,7 +399,9 @@ class AgentLoop:
         payload = self.session.prompt()
         if self.missing_action_for is not None and self.missing_action_for == self._decision_stage():
             current = payload['current_state']
-            if current['requirements_registered']:
+            if payload.get('tool_reminder'):
+                current['decision_feedback'] = payload['tool_reminder']
+            elif current['requirements_registered']:
                 current['decision_feedback'] = '上一轮只返回了文字。请依据本轮证据选择并调用一个原生工具。'
             else:
                 current['registration_instruction'] = s['instruction']
