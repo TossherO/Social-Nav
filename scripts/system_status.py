@@ -7,8 +7,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG_PATH = ROOT / "configs/system.json"
-STATUSES = {"source_available", "offline_ready", "partial_online", "planning_only_ready", "simulation_prototype",
-            "simulation_and_causal_shadow_ready", "planned", "not_implemented"}
+PENDING = {"planned", "not_implemented", "partial_online"}
+STATUSES = PENDING | {"source_available", "offline_ready", "live_integrated"}
 
 
 def inspect_layout(root=ROOT):
@@ -21,17 +21,17 @@ def inspect_layout(root=ROOT):
     for domain, entries in config["modules"].items():
         for name, entry in entries.items():
             path = (root / entry["path"]).resolve()
-            if not path.is_relative_to(root) or entry["status"] not in STATUSES:
+            if root not in path.parents or entry["status"] not in STATUSES:
                 raise ValueError("Invalid component path/status")
             present = path.is_dir() and (path / "__init__.py").is_file()
             key = f"{domain}.{name}"
             components.append({"component": key, "path": entry["path"], "status": entry["status"], "directory_present": present})
             if not present:
                 absent.append(key)
-            if entry["status"] in {"planned", "not_implemented", "partial_online", "simulation_prototype", "simulation_and_causal_shadow_ready"}:
+            if entry["status"] in PENDING:
                 pending.append(key)
     contracts = (root / config["interfaces"]["path"]).resolve()
-    if not contracts.is_relative_to(root) or not contracts.is_file():
+    if root not in contracts.parents or not contracts.is_file():
         absent.append("interfaces")
     return {"system": config["name"], "layout_valid": not absent,
             "online_system_ready": False, "status": config["runtime_status"],
@@ -43,7 +43,7 @@ def inspect_layout(root=ROOT):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--require-online", action="store_true", help="Fail until an actual integrated runtime is implemented")
+    parser.add_argument("--require-online", action="store_true", help="Always fail: a static layout check cannot verify live readiness")
     args = parser.parse_args(argv)
     report = inspect_layout()
     print(json.dumps(report, ensure_ascii=False, indent=2))

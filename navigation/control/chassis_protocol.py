@@ -1,8 +1,8 @@
-"""Offline candidate codec from the inspected legacy navigation serial driver.
+"""Shared serial codec for chassis execution and offline capture inspection.
 
-No device is opened. The spreadsheet and drivers disagree on wire layouts;
-feedback checksum, mode semantics and firmware watchdog remain unconfirmed.
-Decoded records must not be used as valid execution feedback.
+This module performs no device I/O. Decoding alone cannot authorize motion.
+The driver checks candidate checksums and drive state separately. The wire
+layout follows the recorded driver source, not a verified firmware contract.
 """
 import argparse
 import json
@@ -56,7 +56,7 @@ def decode_feedback(frame):
 
 
 class FeedbackFrames:
-    """Bounded offline framing with explicit absence of checksum validation."""
+    """Extract frames from a byte stream and report checksum matches to callers."""
     def __init__(self):self.pending=bytearray();self.discarded=0
     def feed(self,data):
         self.pending.extend(data);rows=[]

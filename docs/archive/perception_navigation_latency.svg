@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1880" viewBox="0 0 1200 1880" role="img" aria-labelledby="title description" data-results-sha256="83d840cb5bc9dfab97bb381f9b9008b6898d1c63f9ae89edacbd85ac8b113d49" data-age-unit="ms">
 <title id="title">感知导航：计算依赖、阶段耗时与输入年龄</title>
-<desc id="description">2026年11月4日当前代码完整影子回放。单张RTX3090，CPU0至3，人物期限0.2秒，CPU批量地面拟合及GPU二维静态支持。上半部分为计算依赖与阶段P95，下半部分为各自原观察到端点的P95，不能相加。真实底盘未接通。</desc>
+<desc id="description">2026年11月4日历史版本完整影子回放。单张RTX3090，CPU0至3，人物期限0.2秒，CPU批量地面拟合及GPU二维静态支持。上半部分为计算依赖与阶段P95，下半部分为各自原观察到端点的P95，不能相加。真实底盘未接通。</desc>
 <defs>
 <style>
 text { font-family:"Noto Sans CJK SC","Microsoft YaHei",sans-serif; fill:#20334a; }
@@ -198,5 +198,5 @@ text { font-family:"Noto Sans CJK SC","Microsoft YaHei",sans-serif; fill:#20334a
 <text x="30" y="1767" class="body muted" font-size="20" fill="#475b70">各行独立统计；P95 不能相加，也不能相减来分解阶段耗时。</text>
 <text x="30" y="1800" class="body muted" font-size="20" fill="#475b70">不包含扫描形成、传感器上行与真实底盘响应。更细的阶段累计时间尚未记录。</text>
 <rect x="30" y="1822" width="1140" height="42" rx="9" class="warning" />
-<text x="50" y="1851" class="body red-text" font-size="20" fill="#9c302c">真实底盘尚未接通，整机执行闭环的总时延未测量。</text>
+<text x="50" y="1851" class="body red-text" font-size="20" fill="#9c302c">本次影子回放未接入底盘，整机执行闭环的总时延未测量。</text>
 </svg>

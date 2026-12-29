@@ -75,10 +75,12 @@ class GoalRecording:
             return self.store.delete(segment_id)
         raise ValueError('该操作不适用于录包片段。')
 
-    def select(self, prepare, *, stamp_s=None):
+    def select(self, prepare, *, stamp_s=None, require_idle=False):
         with self.lock:
             if self.closed or self.shutdown_requested():
                 raise ValueError('交互会话正在退出。')
+            if require_idle and (self.pending is not None or self.active is not None or self.bridge.last_submitted is not None):
+                raise ValueError('请先结束当前导航并等待录包收尾。')
             if not self.enabled and self.pending is None and self.active is None:
                 request = prepare()
                 self._remember_intent(request)

@@ -3,7 +3,6 @@ import math
 import numpy as np
 
 from navigation.planning.footprint import swept_check
-from perception.environment.context import fingerprint
 
 
 def _se2(pose):
