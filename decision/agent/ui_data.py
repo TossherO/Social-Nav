@@ -355,6 +355,8 @@ def format_event_detail(kind,value):
 def blockage_text(blockage):
     label={'destination_occupied':'终点足迹被占据','route_blocked':'当前路段持续受阻',
            'local_control_blocked':'持续无可用控制速度'}.get(blockage.get('kind'),'规划受阻')
+    if blockage.get('reason') in ('goal_unknown','goal_footprint_unknown'):
+        label='目标位置缺少通行证据，等待重新观测'
     if blockage.get('reason')=='detour_preview_crosses_prior_blockage':
         label='替代路线的参考路径仍经过上一次的阻点'
     index=blockage.get('route_index')

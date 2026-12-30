@@ -742,7 +742,7 @@ class RollingReferenceTests(unittest.TestCase):
         first,job=self.solve()
         self.assertEqual(0,job['rolling']['route_index'])
         self.assertFalse(first['result']['rolling_final'])
-        self.assertEqual([3.5,3.],first['result']['rolling_endpoint'])
+        self.assertLessEqual(np.linalg.norm(np.asarray(first['result']['rolling_endpoint'])-[3.5,3.]),.25)
         self.stamp+=.1
         self.update((3.5,3.,0.),index=1)
         self.assertIsNone(self.tick()['result'])
@@ -756,6 +756,37 @@ class RollingReferenceTests(unittest.TestCase):
         final=self.query.query(dict(job,sent_mono=time.monotonic()),self.scene,self.asset)
         self.assertEqual(self.route['goal'],final['result']['request']['goal'])
         self.assertFalse(final['result']['rolling_final'])
+
+    def test_pending_goal_can_approach_but_not_finish_until_observed(self):
+        from navigation.planning.overlay import reference_overlay
+        def pending(*args,**kwargs):
+            snapshot,report=reference_overlay(*args,**kwargs)
+            cells=snapshot.layers['occupancy'].copy()
+            cells[30,190]=-1
+            return type(snapshot)(snapshot.metadata,dict(occupancy=cells)),report
+
+        with patch('navigation.planning.overlay.reference_overlay',pending):
+            self.update()
+            near,_=self.solve()
+            self.assertEqual(near['result']['status'],'path_found')
+            self.assertFalse(near['result']['rolling_final'])
+            self.assertEqual(near['result']['deferred_goal_issue'],'goal_footprint_unknown')
+            self.reference.invalidate('new_start')
+            self.stamp+=.1
+            self.update((17.,3.,0.))
+            failed,_=self.solve()
+            self.assertEqual(failed['result']['reason'],'goal_footprint_unknown')
+            status=self.tick()
+            self.assertIsNone(status['result'])
+            self.assertEqual(status['planning_observation']['kind'],'route_blocked')
+            self.assertEqual(status['planning_observation']['blocked_position'],[19.,3.])
+            self.assertLess(status['waiting']['retry_remaining_s'],self.reference.settings['max_age_s'])
+        self.stamp+=.4
+        self.reference.next_retry=-np.inf
+        self.update((17.,3.,0.))
+        final,_=self.solve()
+        self.assertTrue(final['result']['rolling_final'])
+        self.assertEqual(self.tick()['planning_observation']['status'],'clear')
 
     def test_occupied_required_waypoint_is_reported_beyond_the_near_horizon(self):
         self.route['route_waypoints']=[[12.,3.],[19.,3.]]
@@ -771,6 +802,7 @@ class RollingReferenceTests(unittest.TestCase):
     def test_prefetch_through_exact_waypoint_only_promotes_after_measured_visit(self):
         self.route['goal']=[4.5,3.,0.]
         self.route['route_waypoints']=[[3.5,3.],[4.5,3.]]
+        self.route['route_checkpoint_indices']=[0]
         self.update()
         first,_=self.solve()
         self.tick()

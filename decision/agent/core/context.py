@@ -2,7 +2,7 @@
 import copy
 import json
 from .store import encode
-from .tasks import goal_requires_heading
+from .tasks import goal_requires_heading, review_allows_adjustment
 from .route import visited_checkpoints
 from ..tools.navigation import spatial_context
 
@@ -15,7 +15,7 @@ def selected_goal_context(goals, stage, feedback, *, requires_review):
     review = adjustment['review']
     after_initial = bool((selected and selected.get('initial_yaw_released')) or
                          (adjustment['remaining'] > 0 and review and
-                          review['result'] in ('not_satisfied', 'partly_satisfied')))
+                          review_allows_adjustment(requirement, review['result'])))
     selection = None
     if selected is not None:
         selection = {key: selected[key] for key in ('pose', 'orientation_source', 'view_id')}
@@ -174,6 +174,7 @@ def visual_inputs(state, observation, spatial_view, reference, keyframes, status
         maps['local_source'] = spatial_view.record['local_source']
     legend=dict(coordinates='地图坐标单位为米；横轴向右为正，纵轴向上为正，车体 yaw 从 +x 逆时针为正。',
         occupancy='附近放大图有当前导航栅格时，青色表示融合后空闲，蓝黑色表示当前导航占据，蓝灰色表示当前导航未知。未覆盖区域及静态图沿用浅色为空闲、深灰为占据、灰色为未知，均属于静态先验。',
+        doorway='判断门的开关时，先用标注和视角确认门洞，再看停稳后 RGB 中的门框、门扇和通道，结合雷达点云融合后的导航栅格辅助判断。门扇可能完全打开靠墙。空闲格、未扫到回波或临时占据都不能单独证明开关状态。',
         annotations='红色 P 为标注点，绿色 R 及边界为标注区域；名称和正式身份在标注目录中。',
         robot='橙色空心圆的圆心为 base_link，箭头指向车头，轮廓按地图比例绘制。蓝色为实测定位轨迹。',
         camera='局部图中的紫色标记和两条线表示相机位置及近似水平视野，不证明实际可见或没有遮挡。',

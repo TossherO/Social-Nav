@@ -122,13 +122,15 @@ class VisualContextTests(VisualContextCase):
         self.assertEqual(rejected['status'],'refused')
         context = self.session.context()
         self.nav.state['stamp_s'] = 14.
-        rejected = self.session.call('save_keyframe',_context=context,observation_id=identity,reason='过期观察')
+        rejected = self.session.call('save_keyframe',_context=context,observation_id='other',reason='其他观察')
         self.assertEqual(rejected['status'],'refused')
-        saved = self.save()
+        result = self.session.call('save_keyframe',_context=context,observation_id=identity,reason='模型延迟后保存')
+        self.assertEqual(result['status'],'saved')
+        saved = result['keyframe']
         self.nav.state['stamp_s'] = 15.
         result = self.session.call('read_keyframe',keyframe_id=saved['keyframe_id'])
         self.assertEqual(result['keyframe'],saved)
-        self.assertEqual(saved['source_stamp_s'],14.)
+        self.assertEqual(saved['source_stamp_s'],10.)
         self.assertTrue(saved['historical_only'])
         self.assertFalse(saved['proves_arrival'])
         self.assertIsNone(self.session.skill.record['handle'])

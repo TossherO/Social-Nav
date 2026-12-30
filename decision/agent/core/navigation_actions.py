@@ -11,7 +11,7 @@ from ..tools.navigation import spatial_context
 from .completion import same_pose, stage_evidence
 from .route import (repeated_route_segment, route_replacement_evidence, visited_checkpoints,
                     waypoint_occupancy_diagnostics)
-from .tasks import EXACT_POINT_TOLERANCE_M, goal_requires_heading, inside
+from .tasks import EXACT_POINT_TOLERANCE_M, goal_requires_heading, inside, review_allows_adjustment
 
 
 def _reject_ramp_stop(session, pose):
@@ -163,7 +163,7 @@ def _check_visual_adjustment(session,goal,pose,state):
         return dict(status='refused',reason='visual_adjustment_limit_reached',remaining=0,
                     allowed_next_actions=actions)
     review = state['review']
-    if not review or review['result'] not in ('not_satisfied','partly_satisfied'):
+    if not review or not review_allows_adjustment(goal['requirement'],review['result']):
         return dict(status='refused',reason='post_arrival_visual_review_required',remaining=state['remaining'],
                     allowed_next_actions=['record_monitor_review','wait_for_event'])
     now = session.navigation.snapshot()

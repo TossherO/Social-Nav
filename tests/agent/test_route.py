@@ -115,19 +115,22 @@ class AgentRouteTests(AgentCase):
         state=dict(origin_pose=[4.,4.,0.],origin_frame_id='sim_odom',stamp_s=10.,origin_stamp_s=10.,
                    clock_domain='simulation',session_id='unit',generation=0,frame_id='sim_odom',
                    source='synthetic_differential_drive_plant')
-        self.assertFalse(record_route_visit(route,visits,handle,state,1,.5))
+        self.assertFalse(record_route_visit(route,visits,handle,state,1))
         without_measurement_time = {key:value for key,value in state.items() if key != 'origin_stamp_s'}
-        self.assertFalse(record_route_visit(route,visits,handle,without_measurement_time,0,.2))
-        self.assertTrue(record_route_visit(route,visits,handle,state,0,.2))
+        self.assertFalse(record_route_visit(route,visits,handle,without_measurement_time,0))
+        state['origin_pose']=[4.,4.3,0.]
+        self.assertTrue(record_route_visit(route,visits,handle,state,0))
         state.update(origin_pose=[5.,4.,0.],stamp_s=12.,origin_stamp_s=10.)
-        self.assertFalse(record_route_visit(route,visits,handle,state,1,.5))
+        self.assertFalse(record_route_visit(route,visits,handle,state,1))
         state['origin_stamp_s']=12.
-        self.assertTrue(record_route_visit(route,visits,handle,state,1,.5))
+        self.assertTrue(record_route_visit(route,visits,handle,state,1))
         state.update(origin_pose=[4.,4.,0.],stamp_s=13.,origin_stamp_s=13.)
-        self.assertTrue(record_route_visit(route,visits,handle,state,2,.2))
+        self.assertTrue(record_route_visit(route,visits,handle,state,2))
         proof=dict(route_visits=visits,handle=handle,frame_id='sim_odom',stamp_s=13.,source=state['source'],
                    context=dict(clock_domain='simulation',local_identity=['unit',0,'sim_odom'],map_binding=None))
         self.assertEqual(validate_route_progress(route,proof)['status'],'met')
+        strict=dict(route,checkpoint_waypoint_indices=[0])
+        self.assertEqual(validate_route_progress(strict,proof)['status'],'unproven')
         altered=copy.deepcopy(proof);altered['route_visits'][1]['local_identity'][1]=1
         self.assertEqual(validate_route_progress(route,altered)['status'],'unproven')
         altered=copy.deepcopy(proof);altered['route_visits'].pop(1)

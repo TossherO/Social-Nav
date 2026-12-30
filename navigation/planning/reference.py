@@ -47,6 +47,9 @@ def planning_observation(request, record, *, source, status, reason, max_age_s, 
             'association_session','association_generation')},**details)
 
 
+UNKNOWN_GOAL_REASONS=('goal_unknown','goal_footprint_unknown')
+
+
 def blockage_kind(result, request):
     """Recognize completed negative searches and explicit occupied footprints."""
     if result['status']!='no_path':
@@ -1285,9 +1288,14 @@ class ReferenceRuntime:
                             'returned_path_search_budget_exceeded','returned_path_no_curvature_route'):
                         if not retained or self.reference['result'].get('rolling_stage')=='stopping_prefix':
                             self.corridor_retry_stamp=job['scene'].record['as_of']
-                    current_goal_occupied=(rolling is not None and 'target_index' not in rolling and
-                        result['reason'] in ('goal_occupied','goal_footprint_occupied'))
-                    if retained and not current_goal_occupied:
+                    current_target=rolling is not None and 'target_index' not in rolling
+                    current_goal_occupied=current_target and result['reason'] in ('goal_occupied','goal_footprint_occupied')
+                    # A failed lookahead is not a stall while a usable leg remains.
+                    unconfirmed=(current_target and result['reason'] in UNKNOWN_GOAL_REASONS and
+                        (not retained or (not self.reference['result'].get('rolling_final') and
+                         path_distance(self._remaining_path(self.reference,self.latest['scene'],
+                            self.reference['result']['frame_id']))<=self.settings['rolling_overlap_m'])))
+                    if retained and not (current_goal_occupied or unconfirmed):
                         self.planning_observation=previous_observation
                         self.rolling_attempt+=1
                         self.need_replan=True
@@ -1313,7 +1321,7 @@ class ReferenceRuntime:
                             endpoint_free=job.get('endpoint_free'),
                             goal_binding=goal_binding(job['request']),
                             as_of=job['scene'].record['as_of'],job_id=job['job_id'])
-                    kind=blockage_kind(result,requested)
+                    kind='route_blocked' if unconfirmed else blockage_kind(result,requested)
                     details={}
                     if rolling is not None:
                         target,terminal=next_target(requested,rolling['route_index'])
@@ -1325,7 +1333,7 @@ class ReferenceRuntime:
                         source='reference',status='blocked' if kind else 'unknown',reason=result['reason'],
                         max_age_s=self.settings['max_age_s'],kind=kind,result_binding=result['result_binding'],**details)
                     position=blocked_position(result,requested) if kind else None
-                    if rolling is not None and kind and result['reason'] in ('goal_occupied','goal_footprint_occupied'):
+                    if rolling is not None and kind and (current_goal_occupied or unconfirmed):
                         position=target[:2].tolist()
                     if position is not None:
                         self.planning_observation['blocked_position']=position

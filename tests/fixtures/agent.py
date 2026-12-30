@@ -155,7 +155,7 @@ class RouteFeedback(ScriptedFeedback):
                 self.state['pose']=[*point,self.final_yaw or 0.]
                 measured=dict(self.state,origin_pose=self.state['pose'],origin_frame_id='sim_odom',
                               origin_stamp_s=self.state['stamp_s'])
-                record_route_visit(self.route,self.visits,self.handle,measured,len(self.visits),.2)
+                record_route_visit(self.route,self.visits,self.handle,measured,len(self.visits))
                 self.state['route_visits']=copy.deepcopy(self.visits)
                 self.state['route_index']=min(len(self.visits),len(self.route['waypoints'])-1)
                 if self.start_stamp is None:self.start_stamp=self.state['stamp_s']

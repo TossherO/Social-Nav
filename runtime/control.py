@@ -134,7 +134,7 @@ class RouteProgress:
             origin_frame_id=mapped['map_binding']['map_frame'],clock_domain=mapped['clock_domain'],
             session_id=session_id,generation=generation,frame_id=frame_id,map_binding=mapped['map_binding'],
             source='runtime_live_observer')
-        record_route_visit(self.route,self.visits,None,state,self.index,.2 if self.index==0 or self.final_leg else .5)
+        record_route_visit(self.route,self.visits,None,state,self.index)
 
     def resume(self, context):
         self.context = context

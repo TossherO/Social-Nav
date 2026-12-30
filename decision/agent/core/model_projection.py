@@ -7,6 +7,7 @@ from threading import Lock
 
 from ..tools.framework import follow_supervision_active, unique_fields, validate_call
 from .store import encode
+from .tasks import review_allows_adjustment
 
 
 ACTION_REFERENCES = {
@@ -108,7 +109,8 @@ class ModelProjection:
         self.navigation_visual_goal = None
         self.default_visual_review = False
         self.visual_priority = None
-        self.waiting_post_stop_rgb = False
+        self.waiting_post_stop_evidence = False
+        self.navigation_held = False
         self.table_handoff = False
         self.target_seated = False
         self.registered_seating_table = False
@@ -124,6 +126,7 @@ class ModelProjection:
         return token
 
     def allow(self, state):
+        self.navigation_held = (state.get('navigation') or {}).get('status') == 'held'
         inputs = state['visual_inputs']
         self.view = self.current_reference(inputs.get('maps'), 'view_id')
         self.rgb = self.current_reference(inputs.get('rgb'), 'observation_id')
@@ -169,9 +172,11 @@ class ModelProjection:
             self.target_seated = bool(requirement.get('target_seated'))
             self.configure_stage_tools(state, requirement, conditional, adjustment)
         arrived = completion.get('arrival_stamp_s') is not None
-        if arrived and not conditional and any(key in completion.get('missing', ()) for key in
-                ('current_rgb', 'new_rgb_after_unsatisfied_visual_review')):
-            self.waiting_post_stop_rgb = True
+        missing = completion.get('missing', ())
+        stop_pending = self.navigation_held and 'matching_task_navigation_and_stop_not_proven' in missing
+        rgb_pending = arrived and any(key in missing for key in ('current_rgb', 'new_rgb_after_unsatisfied_visual_review'))
+        if not conditional and (stop_pending or rgb_pending):
+            self.waiting_post_stop_evidence = True
             self.hidden_tools['complete_subtask'] = 'current_post_stop_rgb_required'
             self.hidden_tools['record_monitor_review'] = 'current_post_stop_rgb_required'
         if adjustment is None:
@@ -193,7 +198,7 @@ class ModelProjection:
                 self.hidden_tools['navigate'] = 'visual_adjustment_limit_reached'
             elif not arrived:
                 self.hidden_tools['navigate'] = 'visual_adjustment_requires_current_stop'
-            elif review.get('result') not in ('not_satisfied', 'partly_satisfied'):
+            elif not review_allows_adjustment(requirement, review.get('result')):
                 self.hidden_tools['navigate'] = 'post_arrival_visual_review_required'
 
     def configure_stage_tools(self, state, requirement, conditional, adjustment):
@@ -254,8 +259,13 @@ class ModelProjection:
             name = function['name']
             schema = function['parameters']
             hidden = set()
-            if self.waiting_post_stop_rgb and name == 'wait_for_event':
-                function['description'] = '停稳后的图像还不能用于判断。用 event="observation" 等待新一帧 RGB。'
+            if name == 'wait_for_event':
+                if self.navigation_held:
+                    event = schema['properties']['event']
+                    event['enum'] = [v for v in event['enum'] if v != 'navigation']
+                    event['description'] = '导航已到达。observation 等新图，monitor 等监控，user_continue 仅限明确口令。'
+                if self.waiting_post_stop_evidence:
+                    function['description'] = '本轮停稳证据或图像尚未就绪。用 event="observation" 等待新一帧观测再复核。'
             if self.goal_id and name in CURRENT_GOAL_TOOLS:
                 hidden.add('goal_id')
             if self.view and name in CURRENT_VIEW_TOOLS:

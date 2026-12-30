@@ -232,11 +232,9 @@ class SimulationNavigation:
         self.t = round(self.t+self.dt, 8)
         if self.collision:
             self.stopping, self.status = True, 'stopping'
-        if (active and self.route is not None and self.route_index<len(self.route['waypoints'])-1 and
-                packet['goal'].get('reached_xy') is True):
+        if active and self.route is not None and self.route_index<len(self.route['waypoints'])-1:
             measured=dict(self.snapshot(),origin_pose=feedback['pose'],origin_stamp_s=now)
-            tolerance=.2 if self.route_index==0 else .5
-            if record_route_visit(self.route,self.route_visits,self.handle,measured,self.route_index,tolerance):
+            if record_route_visit(self.route,self.route_visits,self.handle,measured,self.route_index):
                 if self.route_index==0:self.route_start_stamp_s=now
                 self.route_index+=1
                 self.best_distance,self.no_progress_s=None,0.
@@ -244,7 +242,7 @@ class SimulationNavigation:
                 self._route_request()
         elif active and packet['goal'].get('task_completed') and self.snapshot()['stopped']:
             if self.route is None or record_route_visit(self.route,self.route_visits,self.handle,self.snapshot(),
-                                                        self.route_index,.2):
+                                                        self.route_index):
                 self.status = 'arrived'
         if self.stopping and self.snapshot()['stopped']:
             self.status = 'failed' if self.collision else 'stopped'
