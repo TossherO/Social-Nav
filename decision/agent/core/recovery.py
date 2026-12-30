@@ -52,6 +52,11 @@ def reset_stage(session, reason):
         notice.update(stamp_s=feedback['stamp_s'], chassis_state='armed', stopped=True,
                       localization_status='valid', goal_idle=True,
                       guidance='中断原因是历史记录。恢复检查已通过，请根据当前观测重新决策，无需仅因上次中断再询问使能状态。')
+    if session.direct and stage is None:
+        session._reset_stage_context()
+        session._enter_current_stage()
+        session.conversation.notice('execution_resumed', **notice)
+        return
     if stage is None:
         raise ValueError('没有待恢复的子任务')
     count = stage.get('verified_checkpoint_count', 0)
@@ -80,9 +85,9 @@ def reset_stage(session, reason):
     session._enter_current_stage()
 
 
-def pause(session, reason, feedback):
+def pause(session, reason, feedback, *, cancelling_action=False):
     s = session.state
-    if (session.navigation.scope != 'live' or not next_unfinished_goal(session.task_goals.goals)
+    if (session.navigation.scope != 'live' or not (session.direct or next_unfinished_goal(session.task_goals.goals))
             or s.get('assisted_passage') or s.get('elevator_active') or s.get('waiting_floor_arm')
             or s['status'] in ('stopping','waiting_user','replacing','skipping')
             or s.get('pending_instruction') or s.get('pending_continue')):
@@ -108,7 +113,12 @@ def pause(session, reason, feedback):
                    and (session.skill.context.get('map_binding') or {}).get('valid') is True
                    and not (feedback.get('map_binding') or {}).get('valid')
                    and _same_local(session, feedback))
-    s['recovery'] = dict(reason=reason, auto=joystick or association, arm_revision=None,
+    # Cancelling a direct movement retires that movement, not the user's instruction.
+    cancelled_move = (session.direct and cancelling_action and s['status']=='waiting_navigation'
+                      and reason=='chassis_disarmed_or_status_unavailable'
+                      and feedback.get('chassis_reason')=='operator_disarmed'
+                      and feedback.get('chassis_state')=='disarmed' and feedback.get('chassis_status_fresh') is True)
+    s['recovery'] = dict(reason=reason, auto=joystick or association or cancelled_move, arm_revision=None,
                          interrupted_revision=feedback.get('chassis_arm_revision'),
                          serial_link_epoch=feedback.get('serial_link_epoch'),
                          context=copy.deepcopy(session.skill.context), stamp_s=feedback.get('stamp_s'))

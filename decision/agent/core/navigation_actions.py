@@ -107,7 +107,7 @@ def submit_point(session, goal, feedback, view_id, orientation_source, pose, poi
     # candidate earlier. A current local free observation can supersede a
     # static occupied cell; unknown evidence is left to the planner.
     camera_view = None
-    if point_ids and not (requirement.get('semantic_conditions') or requirement.get('visual_preferences')):
+    if point_ids and not (session.direct or requirement.get('semantic_conditions') or requirement.get('visual_preferences')):
         return dict(status='refused',reason='camera_targets_require_a_visual_navigation_goal')
     if point_ids or getattr(session.navigation,'geometry',None) is not None:
         candidate = (session.check_candidate(pose,view_id,point_ids) if point_ids
@@ -125,7 +125,7 @@ def submit_point(session, goal, feedback, view_id, orientation_source, pose, poi
             camera_view = candidate['camera_view']
             # A specified first stop must be observed even when its view is poor.
             # Mixed priorities do not identify which landmarks are mandatory.
-            check_all = (requirement.get('semantic_conditions') and not requirement.get('visual_preferences')
+            check_all = session.direct or (requirement.get('semantic_conditions') and not requirement.get('visual_preferences')
                          and (original is None or visual_adjustment))
             outside = [p['point_id'] for p in camera_view['points'] if p['in_horizontal_fov'] is False]
             if check_all and outside:

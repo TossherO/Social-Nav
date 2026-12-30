@@ -228,6 +228,7 @@ def execute(folder,config,nav,cat,plan,api_config,external,fixture,report):
                 planning_thinking_mode=public['efforts'][0],execution_thinking_mode=public['efforts'][1],
                 monitor_thinking_mode=public['efforts'][2],max_requests=remaining['calls'])
             actor=make_loop(opts,session,store.path)
+            actor.before_request=session.ready_for_request
             from ..workflows.live import live_status
             console=TrialConsole(stream)
             driver=None

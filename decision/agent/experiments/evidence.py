@@ -1,7 +1,13 @@
 """Independent measurements. Task identifiers are used only in the evaluator."""
 import math
+import numpy as np
+from navigation.planning.regions import distance_to_region
 from ..core.tasks import inside
+from .batch import R6_DOORS
 from .plans import angle
+
+EXHIBIT_DISTANCE_M = 3.
+EXHIBIT_MIN_COVERAGE = .70
 
 
 def crossing(a,b,line):
@@ -42,6 +48,30 @@ def opposite(stops,initial,tolerance):
 
 def dual_frame(frames,stop,end):
     return any(stop<=x['time']<=end and len(set(x['doors']))>=2 for x in frames)
+
+
+def exhibit_coverage(path, polygon, distance_m=EXHIBIT_DISTANCE_M):
+    """Count distinct half-metre sections along the long side of the enclosing box."""
+    vertices=np.asarray(polygon,float)
+    edges=np.roll(vertices,-1,axis=0)-vertices
+    lengths=np.linalg.norm(edges,axis=1)
+    axes=edges[lengths>0]/lengths[lengths>0,None]
+    normals=np.column_stack((-axes[:,1],axes[:,0]))
+    width=np.ptp(vertices@axes.T,axis=0)
+    height=np.ptp(vertices@normals.T,axis=0)
+    i=np.argmin(width*height)
+    axis=axes[i] if width[i]>=height[i] else normals[i]
+    along=vertices@axis
+    lo,hi=along.min(),along.max()
+    count=math.ceil((hi-lo)/.5)
+    visited=set()
+    lower,upper=vertices.min(axis=0)-distance_m,vertices.max(axis=0)+distance_m
+    xy=np.asarray(path,float)[:,:2]
+    for p in xy[np.all((xy>=lower)&(xy<=upper),axis=1)]:
+        pos=p@axis
+        if lo<=pos<=hi and distance_to_region(p,vertices)<=distance_m:
+            visited.add(min(count-1,int((pos-lo)*count/(hi-lo))))
+    return len(visited)/count
 
 
 def evaluate(run,site,trace):
@@ -132,15 +162,38 @@ def evaluate(run,site,trace):
             return result
         ok=any(s['kind']=='moving' and s['end_s']<=stops[-1]['start_s'] for s in trace['spans'])
     elif task=='R4':
-        result['not_visited']=[k for k in field['exhibits'] if not any(inside(q[:2],polygons[k]) for q in path)]
-        result['exhibits']=len(set(field['exhibits']))
+        if not field.get('exhibits') or not set(field['exhibits'])<=polygons.keys():
+            result['missing'].append('exhibits')
+            return result
+        coverage={k:exhibit_coverage(path,polygons[k]) for k in field['exhibits']}
+        result['coverage_fraction']=coverage
+        result.update(exhibit_distance_m=EXHIBIT_DISTANCE_M,minimum_coverage=EXHIBIT_MIN_COVERAGE)
+        result['not_visited']=[k for k,ratio in coverage.items() if ratio<EXHIBIT_MIN_COVERAGE]
+        result['exhibits']=len(coverage)
         result['covered']=result['exhibits']-len(result['not_visited'])
-        ok=not result['not_visited'] and hit(p,'start')
+        # R4 only needs positive samples. Never interpolate across gaps or infer
+        # a missed section from an incomplete trace.
+        last_span=trace['spans'][-1]
+        final_stop=(last_span['kind']=='stop' and stops[-1]['start_s']==last_span['start_s']
+                    and track[-1] is trace['rows'][-1]
+                    and track[-1]['t_run_s']-last_span['end_s']<=cfg['gap_s']
+                    and (trace.get('end') is None or abs(trace['end']-track[-1]['t_run_s'])<=cfg['gap_s']))
+        ok=final_stop and not result['not_visited'] and hit(p,'start') and hit(path[-1],'start')
+        if ok and trace.get('stream_intact') and trace.get('end') is not None:
+            result.update(known=True,geometry_ok=True)
+            return result
     elif task in ('R5','R6','R7'):
         key={'R5':'entrance','R6':'central_area','R7':'inside_north_gate'}[task]
         ok=inside(p[:2],field[key])
         if task=='R6':
-            result['heading_error_rad']=orient(p,points['北门'])
+            if not all(points.get(name) for name in R6_DOORS):
+                result['missing'].append('elevator_doors')
+                return result
+            center=np.mean([points[name][:2] for name in R6_DOORS],axis=0)
+            if math.dist(p[:2],center)<1e-6:
+                result['missing'].append('elevator_direction')
+                return result
+            result['heading_error_rad']=math.pi-orient(p,center)
             ok=ok and result['heading_error_rad']<=tol
         if task=='R7':
             ask=[x['t_run_s'] for x in trace['events'] if x['kind']=='model_action_applied'

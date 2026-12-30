@@ -117,6 +117,19 @@ class Contracts(unittest.TestCase):
         out=s.call('complete_subtask',goal_id='g2',evidence='尝试',_context=s.context())
         self.assertEqual(out['reason'],'prior_stop_heading_unavailable')
 
+    def test_direct_held_allows_next_move_without_cancel(self):
+        from decision.agent.experiments.protocol import Projection,RequestPolicy
+        for profile in ('basic','model_only'):
+            policy=RequestPolicy(profile,'direct','move_2')
+            for status in ('held','running','blocked'):
+                projection=Projection()
+                projection.allow(dict(navigation=dict(status=status),visual_inputs={}))
+                _,names=policy('',(),projection)
+                self.assertEqual('cancel_navigation' in names,status!='held')
+                self.assertEqual('cancel_navigation' in projection.hidden_tools,status=='held')
+                self.assertIn('navigate',names)
+                self.assertIn('navigate_route',names)
+
     def test_direct_query_and_expiry(self):
         s=self.session('basic')
         s.wait_for_event('timer',seconds=2.)
@@ -129,6 +142,35 @@ class Contracts(unittest.TestCase):
         self.assertIsNone(s.monitor.settings)
         self.assertFalse(s.task_goals.goals)
         self.assertEqual(s.call('finish_task',_context={'stale':True},status='succeeded',evidence='假设')['status'],'unavailable')
+
+    def test_direct_camera_targets_checked_without_registration(self):
+        s=self.session('basic')
+        s.prepare_current_images()
+        point=dict(point_id='elevator',in_horizontal_fov=False)
+        args=dict(goal_id=s.action_id(),pose=[5.,4.,0.],orientation_source='autonomous',
+                  view_id=s.spatial_view.record['view_id'],point_ids=['elevator'])
+        candidate=dict(args,status='available',static_footprint=dict(status='free'),local_footprint=dict(status='free'),
+                       camera_view=dict(status='available',points=[point]))
+        with patch.object(s,'check_candidate',return_value=candidate):
+            self.assertEqual(s.call('navigate',**args)['reason'],'candidate_points_outside_horizontal_fov')
+            point['in_horizontal_fov']=True
+            self.assertEqual(s.call('navigate',**args)['status'],'accepted')
+        self.assertFalse(s.task_goals.goals)
+
+    def test_live_stop_waits_for_camera_source_time(self):
+        for profile in ('full','basic'):
+            s=self.session(profile)
+            with patch.object(self.nav,'scope','live'), patch.object(self.nav,'observation_record',create=True) as frame:
+                now=self.nav.snapshot()['stamp_s']
+                proof=dict(handle={'goal_revision':1},stop_stamp_s=now-.1)
+                s.skill.record.update(status='held',handle=proof['handle'],completed=[proof])
+                frame.return_value=dict(stamp_s=now,rgb=dict(status='valid',stamp_s=now-.2))
+                self.assertFalse(s.ready_for_request(None))
+                frame.return_value['rgb']['stamp_s']=now
+                self.assertTrue(s.ready_for_request(None))
+                frame.return_value={}
+                proof['stop_stamp_s']=now-3.
+                self.assertTrue(s.ready_for_request(None))
 
     def test_missing_input_and_authority(self):
         s=self.session('basic')
@@ -329,6 +371,43 @@ class Contracts(unittest.TestCase):
                              ('FG1',dict(resume_limit_s=-1))]:
             with self.assertRaises(ValueError):
                 batch.validate_field(task,invalid,{}, {})
+
+    def test_r6_back_to_elevators(self):
+        from decision.agent.experiments.evidence import evaluate
+        run=dict(task='R6',public=dict(tolerances=batch.LIMITS,test=False,start=[0,0,0]))
+        doors=[dict(name=f'电梯口{i}',pose=[0,y]) for i,y in enumerate([-3,-1,1,3],1)]
+        site=dict(field=dict(central_area=[[3,-1],[5,-1],[5,1],[3,1]]),
+                  annotations=dict(points=doors,regions=[]))
+        def score(x,yaw):
+            row=dict(origin_pose=[x,0,yaw],t_run_s=1.,origin_stamp_s=1.,stamp_s=1.,localization_status='valid')
+            trace=dict(stream=[],complete=True,rows=[row],spans=[dict(kind='stop',start_s=1.,end_s=2.)])
+            return evaluate(run,site,trace)['geometry_ok']
+        self.assertTrue(score(4,-.2))
+        self.assertFalse(score(4,math.pi))
+        self.assertFalse(score(6,0))
+        doors.pop()
+        self.assertIsNone(score(4,0))
+
+    def test_exhibit_passage_needs_length_and_return(self):
+        from decision.agent.experiments.evidence import evaluate
+        run=dict(task='R4',public=dict(tolerances=batch.LIMITS,test=False,start=[0,0,0]))
+        region=dict(name='展板区',region_id='a',polygon=[[2,0],[3,0],[3,10],[2,10]])
+        site=dict(field=dict(exhibits=['a']),annotations=dict(points=[],regions=[region]))
+        def score(ys,x=0,gap=False,intact=True):
+            rows=[dict(origin_pose=[x,y,0],t_run_s=i*.1,origin_stamp_s=i*.1,stamp_s=i*.1,
+                       localization_status='valid') for i,y in enumerate(ys)]
+            trace=dict(stream=[],complete=not gap,stream_intact=intact,end=rows[-1]['t_run_s'],rows=rows,
+                       spans=[dict(kind='stop',start_s=rows[-1]['t_run_s'],end_s=len(rows)*.1)])
+            return evaluate(run,site,trace)
+        path=[i/4 for i in range(41)]
+        self.assertTrue(score(path+path[::-1])['geometry_ok'])
+        self.assertFalse(score(path)['geometry_ok'])
+        self.assertEqual(score(path,-1.)['coverage_fraction']['a'],1.)
+        self.assertEqual(score(path,-1.1)['coverage_fraction']['a'],0.)
+        self.assertTrue(score(path+path[::-1],gap=True)['geometry_ok'])
+        self.assertIsNone(score(path+path[::-1],gap=True,intact=False)['geometry_ok'])
+        self.assertIsNone(score([0,1,10,9,0],gap=True)['geometry_ok'])
+        self.assertFalse(score([0,1,0,1,10,9,10,0])['geometry_ok'])
 
     def test_door_route_and_inspection(self):
         from decision.agent.experiments.evidence import evaluate

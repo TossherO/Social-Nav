@@ -53,6 +53,32 @@ class TrialSession(AgentSession):
     def current(self):
         return next_unfinished_goal(self.task_goals.goals)
 
+    def _held_stop(self):
+        record=self.skill.record
+        if self.navigation.scope=='live' and record['status']=='held' and record['completed']:
+            proof=record['completed'][-1]
+            if proof['handle']==record['handle']:
+                return proof.get('stop_stamp_s')
+
+    def ready_for_request(self, _actor):
+        """All live profiles see the same post-stop camera evidence."""
+        stop=self._held_stop()
+        if stop is None:
+            return True
+        rgb=self.navigation.observation_record().get('rgb') or {}
+        stamp=rgb.get('stamp_s')
+        now=self.navigation.snapshot()['stamp_s']
+        # Keep the trial responsive if the camera stops publishing.
+        return now-stop>=3. or (rgb.get('status')=='valid' and type(stamp) in (int,float) and stop<stamp<=now)
+
+    def observe_scene(self, with_follow_candidates=False):
+        result=super().observe_scene(with_follow_candidates)
+        stop=self._held_stop()
+        if stop is not None and result['status']=='available' and self.observation.record['rgb']['stamp_s']<=stop:
+            self.observation=None
+            return dict(status='unavailable',reason='awaiting_post_stop_rgb')
+        return result
+
     def mode(self):
         if self.direct:
             return 'direct'

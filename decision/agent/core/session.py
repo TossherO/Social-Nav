@@ -42,6 +42,8 @@ def can_plan_follow_passage(navigation, catalogs):
 
 
 class AgentSession:
+    direct = False
+
     def __init__(self, instruction, catalog, navigation, store, *, use_memory=True, floor_catalogs=None, progress=None):
         self.store, self.navigation = store, navigation
         self.model_reference_names = ModelReferenceNames()
@@ -1958,6 +1960,7 @@ class AgentSession:
                 takeover = lambda feedback: assisted_passage.take_over_approach(self, stage, feedback)
             elif stage['requirement'].get('follow_passage'):
                 takeover = lambda feedback: assisted_passage.maybe_start_follow(self, stage, feedback, takeover=True)
+        cancelling_action = self.skill.record['reason'] == 'cancel_requested'
         changed = self.skill.tick(allow_disarmed_idle=self._final_passage_proof() is not None,
                                   on_joystick_takeover=takeover)
         if s.get('assisted_passage'):
@@ -1970,7 +1973,7 @@ class AgentSession:
             record = self.skill.record
             if not record['connected'] or record['context_lost']:
                 reason = (record.get('reason') or 'spatial_context_changed') if record['connected'] else 'navigation_connection_lost'
-                if recovery.pause(self, reason, feedback):
+                if recovery.pause(self, reason, feedback, cancelling_action=cancelling_action):
                     return s
             else:
                 recovery.checkpoint(self, stage, feedback)

@@ -179,13 +179,14 @@ def analyse(folder,run):
     total=None if start is None or end is None or final is None else max(end,final)-start
     summary=load(folder/'summary.json') if (folder/'summary.json').is_file() else {}
     audit=summary.get('stream',{})
-    complete=bool(rows and spans and not any(s['kind']=='unknown' for s in spans)
+    intact=bool(rows and spans
                   and not any(r['kind']=='truncated' for r in stream)
                   and not audit.get('drops') and not audit.get('failure') and audit.get('closed',True)
                   and len(stream)==audit.get('samples',len(stream)))
+    complete=intact and not any(s['kind']=='unknown' for s in spans)
     for c in calls:
         for key,out in [('sent_s','send_side'),('received_s','proposal_side')]:
             c[out]=('unknown' if c.get(key) is None or first is None and not complete else
                     'before' if first is None or c[key]<first else 'after')
-    return dict(stream=stream,rows=rows,calls=calls,events=events,spans=spans,start=start,end=end,ready=ready,
+    return dict(stream=stream,stream_intact=intact,rows=rows,calls=calls,events=events,spans=spans,start=start,end=end,ready=ready,
                 first=first,last=last,final=final,total=total,complete=complete)

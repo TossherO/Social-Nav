@@ -112,7 +112,7 @@ class ExperimentDialog(W.QDialog):
             lines.append('请在主窗口选择对应楼层及会话。需要 '+sc['catalog'])
         elif missing(self.cfg,k):
             self.key={'R4':'exhibits','R9':'endpoint','R10':'shop_areas'}[k]
-            lines.append({'R4':'请选择全部展品区域。缺少展品标注时请先补标。',
+            lines.append({'R4':'请选择全部展品区、展板区和混合展区。',
                           'R9':'请选择停车区两条路线的共同终点。',
                           'R10':'请选择允许搜索店铺的区域。'}[k])
             try:

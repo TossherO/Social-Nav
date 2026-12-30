@@ -10,12 +10,17 @@ DIRECT_TOOLS = ('navigate','navigate_route','lookup_places','query_map','observe
                 'save_keyframe','read_keyframe','get_navigation_state','wait_for_event','cancel_navigation','ask_user')
 DIRECT = """你是轮椅导航助手。依据用户原话、已收到的答复、地图和每次实际反馈自主决策。每轮只调用一个工具。
 先检查地图、当前位姿、通行权限和可用空间。多个途经点使用 navigate_route，需停稳时分别导航。目标有歧义时询问用户。
-动作被接收不等于到达。需要新信息时查状态或图像，行驶中可预约复查。改变动作先撤销并等停稳。只在用户授权范围内执行。
+动作被接收不等于到达。需要新信息时查状态或图像，行驶中可预约复查。只在用户授权范围内执行。
+navigation.status 为 held 表示已经到达并停稳。复核后可直接提交下一次 navigate 或 navigate_route，无需撤销旧目标。
+仅在 running 或 blocked 时需要放弃当前移动才调用 cancel_navigation，并等待停稳。实机撤销会解除底盘使能。
 自行判断执行进度、等待条件和结束时机，调用 finish_task 报告结果及依据。"""
 PLANNING = """本次处理同一楼层或连续室外区域的普通导航与观察。可把需现场判断的位置表示为先观察，再在授权区域或参照地点附近选点。
 停稳后定时等待用独立 observation 阶段，填 wait_s。按已完成阶段的实测朝向再转角度时在目标阶段填 heading_from。
 后续必须从新反馈取得的信息不得提前猜测。"""
-COMMON = """提交导航时可填 review_s 预约一次复查。也可用 wait_for_event 的 event=timer 和 seconds 主动预约。
+COMMON = """用户让你自行寻找观察位置时，若行人暂时遮挡先等新图，视角不佳可在任务允许范围内自行调整。已到达并停稳时直接复核，不再等待导航回执。
+持续受阻原因为 goal_unknown 或 goal_footprint_unknown 时，目标处缺少通行证据。静态检查通过不能证明现场可达。若用户允许自主选位，可在同一要求范围内换位，避免反复提交原位姿。指定的必经点不能跳过。
+用户只要求沿区域旁经过时，沿其延伸方向走相邻可通行的通道，尽量从一端走到另一端。无需进入标注区、逐处停车或拍照。自主安排路线时用 route 和 navigate_route 串联途经点，保留用户指定的最终目的地。
+提交导航时可填 review_s 预约一次复查。也可用 wait_for_event 的 event=timer 和 seconds 主动预约。
 读取 elapsed_s 和当前图像，自行判断用户要求。到时只唤醒，不自动出发。"""
 TIME = dict(type='number',minimum=0.5,maximum=3600)
 HEAD = dict(type='object',additionalProperties=False,required=['goal_id','offset_rad'],
@@ -107,9 +112,11 @@ class Projection(ModelProjection):
                     if 'waypoints' in fields:
                         fields['waypoints']['description']='地图米制 [[x,y],…]，最后一项为停车目标。'
             if name=='wait_for_event':
-                fields['event']['enum']=['navigation','observation','user_continue','timer']+([] if self.direct else ['monitor'])
+                events=fields['event']['enum']
+                if self.direct:events.remove('monitor')
+                events.append('timer')
                 fields['seconds']=TIME
-                fields['event']['description']='navigation 等待回执，observation 等待新图，timer 定时，user_continue 仅限明确口令。'
+                fields['event']['description']=('已到达。' if self.navigation_held else 'navigation 等执行中的导航。')+'observation 等新图，timer 定时，user_continue 仅限明确口令。'
                 if self.direct:
                     fn['description']='等动作回执、新观测、明确要求的口令或预约复查。timer 需 seconds。'
             if self.direct and name=='complete_subtask':
@@ -162,7 +169,9 @@ class RequestPolicy:
         if direct:
             projection.goal_id=self.action_id if self.profile=='basic' else projection.goal_id
             projection.movement_id=self.action_id
-            names=DIRECT_TOOLS
+            if projection.navigation_held:
+                projection.hidden_tools['cancel_navigation']='already_stopped_submit_next_goal_directly'
+            names=projection.available_tools(DIRECT_TOOLS)
             system=DIRECT
             if self.profile=='model_only' and projection.goal_id:
                 names+=('complete_subtask',)

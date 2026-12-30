@@ -1,5 +1,6 @@
 """Live task recovery using local scripted observations."""
 import copy
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -16,6 +17,39 @@ from tests.fixtures.agent import ScriptedFeedback, navigate, point_goal
 
 
 class LiveRecoveryTests(unittest.TestCase):
+    def test_basic_cancel_rearm_replans_without_stages(self):
+        from decision.agent.experiments.session import TrialSession
+        from tests.fixtures.agent import query_map
+        store=Store(self.path.parent/'basic.sqlite')
+        self.addCleanup(store.close)
+        s=TrialSession('inspect doors',self.catalog,self.nav,store,profile='basic',authority={})
+        query_map(s)
+        result=s.call('navigate',goal_id=s.action_id(),pose=[5.,4.,0.],
+                      view_id=s.spatial_view.record['view_id'],orientation_source='autonomous')
+        self.assertEqual(result['status'],'accepted')
+        self.assertEqual(s.call('cancel_navigation')['status'],'stopping')
+        self.nav.state.update(status='stopped',stopped=True,stop_observation=True,
+                              chassis_state='disarmed',chassis_reason='operator_disarmed')
+        s.tick()
+        self.assertEqual(s.state['status'],'paused')
+        self.nav.state.update(handle=None,origin_stamp_s=10.15,stop_measurement_stamp_s=10.15)
+        s.tick()
+        self.assertEqual(s.state['status'],'paused')
+        self.nav.state.update(chassis_state='armed',chassis_arm_revision=2)
+        s.tick()
+        self.assertEqual(s.state['status'],'ready')
+        self.assertFalse(s.skill.record['context_lost'])
+        self.assertIsNone(s.skill.record['handle'])
+        self.assertFalse(s.task_goals.goals)
+        self.assertEqual(s.action_id(),'move_2')
+        notice=json.loads(s.conversation.messages()[-1]['content'])
+        self.assertEqual(notice['source'],'execution_resumed')
+        self.assertEqual(notice['chassis_state'],'armed')
+        self.assertTrue(notice['goal_idle'] and notice['stopped'])
+        feedback=s.navigation_summary()['feedback']
+        self.assertEqual(feedback['chassis_state'],'armed')
+        self.assertTrue(feedback['chassis_status_fresh'])
+
     def setUp(self):
         value=copy.deepcopy(Catalog.load(CONFIG_DIR/'simulation.json').value)
         value.update(scope='development_prior', localization_map_id='lab', floor_id='floor2')
