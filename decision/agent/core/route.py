@@ -16,11 +16,16 @@ def route_replacement_evidence(stage):
     return None
 
 
-def record_route_visit(route, visits, handle, state, index, tolerance):
+def waypoint_tolerance_m(route, index):
+    """Only the destination and explicit checkpoints require precise passage."""
+    if index == len(route['waypoints'])-1 or index in route.get('checkpoint_waypoint_indices', ()):
+        return .2
+    return .5
+
+
+def record_route_visit(route, visits, handle, state, index):
     """Record one ordered waypoint from a fresh, measured pose."""
     points=route['waypoints']
-    if index in route.get('checkpoint_waypoint_indices',()):
-        tolerance=min(tolerance,.2)
     pose=state.get('origin_pose')
     stamp=state.get('origin_stamp_s')
     now=state.get('stamp_s')
@@ -30,7 +35,7 @@ def record_route_visit(route, visits, handle, state, index, tolerance):
             not math.isfinite(stamp) or not math.isfinite(now) or not 0<=now-stamp<=.5 or
             visits and stamp<=visits[-1]['stamp_s'] or
             np.shape(pose)!=(3,) or not np.isfinite(pose).all() or
-            np.linalg.norm(np.asarray(pose[:2])-points[index])>tolerance):
+            np.linalg.norm(np.asarray(pose[:2])-points[index])>waypoint_tolerance_m(route,index)):
         return False
     visits.append(dict(index=index,waypoint=copy.deepcopy(points[index]),pose=copy.deepcopy(pose),
         stamp_s=stamp,frame_id=state.get('origin_frame_id'),clock_domain=state.get('clock_domain'),
@@ -77,7 +82,7 @@ def validate_route_progress(route, proof):
         stamp=visit.get('stamp_s');pose=visit.get('pose')
         while binding_index < len(bindings) and visit.get('map_binding') != bindings[binding_index]:
             binding_index += 1
-        tolerance=.2 if index in (0,len(points)-1) or index in route.get('checkpoint_waypoint_indices',()) else .5
+        tolerance=waypoint_tolerance_m(route,index)
         if (visit.get('index')!=index or visit.get('handle')!=proof.get('handle') or
                 visit.get('waypoint')!=point or visit.get('frame_id')!=proof.get('frame_id') or
                 visit.get('source')!=proof.get('source') or
@@ -111,7 +116,7 @@ def route_attempt_evidence(selected, state, trajectory, blockage):
                 binding_index += 1
             stamp=visit.get('stamp_s')
             pose=visit.get('pose')
-            tolerance=.2 if index in (0,len(route['waypoints'])-1) or index in route.get('checkpoint_waypoint_indices',()) else .5
+            tolerance=waypoint_tolerance_m(route,index)
             if (index>=len(route['waypoints']) or visit.get('index')!=index or
                     visit.get('handle')!=handle or visit.get('waypoint')!=route['waypoints'][index] or
                     visit.get('frame_id')!=selected['frame_id'] or

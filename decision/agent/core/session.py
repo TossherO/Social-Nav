@@ -4,7 +4,7 @@ import math
 from time import perf_counter
 import uuid
 from .memory import EvidenceMemory
-from .tasks import TaskGoals, angle_error, next_unfinished_goal, user_quoted
+from .tasks import TaskGoals, angle_error, next_unfinished_goal, review_allows_adjustment, user_quoted
 from .navigation_actions import submit_point, submit_route
 from .conversation import Conversation
 from .keyframes import Keyframes
@@ -1130,8 +1130,8 @@ class AgentSession:
 
     def save_keyframe(self, observation_id, reason):
         context = self._applying_context
-        if (self.observation is None or context is None or not self.valid_context(context) or
-                not 0 <= self.navigation.snapshot()['stamp_s']-self.observation.record['rgb']['stamp_s'] <= 3 or
+        # Archive the frame consumed by this request even if inference took several seconds.
+        if (not self._current_rgb_context(context,self.observation,self.navigation.snapshot()) or
                 observation_id != self.observation.record['observation_id'] or
                 context.get('observation_binding') != self.observation.record['input_fingerprint'] or
                 context.get('input_view_binding') != fingerprint(self.observation.prompt())):
@@ -1363,7 +1363,7 @@ class AgentSession:
         self.monitor.note_review(req['goal_id'],result,review['evidence'],source_stamp_s=review['source_stamp_s'])
         remaining=self.task_goals.visual_adjustment_state(goal)['remaining']
         actions=['wait_for_event']
-        if result in ('not_satisfied','partly_satisfied') and remaining>0:
+        if review_allows_adjustment(req,result) and remaining>0:
             actions.extend(('check_candidate','navigate'))
         if priority=='preferred' and not facts['missing']:
             actions.append('complete_subtask')
@@ -1512,7 +1512,8 @@ class AgentSession:
             self.state.update(status='waiting_monitor',waiting_binding=None)
             return dict(status='waiting',event='monitor')
         if event == 'navigation':
-            if self.skill.record['handle'] is None:
+            # A live hold retains ownership but has already delivered arrival.
+            if self.skill.record['handle'] is None or self.skill.record['status']=='held':
                 return dict(status='available', navigation=self.skill.snapshot())
             self.state['status'] = 'waiting_navigation'
         elif event == 'observation':
@@ -2221,6 +2222,7 @@ class AgentSession:
             feedback = self.navigation.snapshot()
         fields = ('stamp_s','clock_domain','source','session_id','generation','frame_id','pose','velocity',
                   'origin_pose','origin_frame_id','map_binding','localization_status','input_stale','stopped','execution_feedback',
+                  'chassis_state','chassis_status_fresh','goal_idle',
                   'route_index','route_count','manual_arrival_observation','manual_arrival_invalidation',
                   'planning_status','planning_reason','follow_status','follow_motion_paused','environment_fault')
         return dict({key:copy.deepcopy(record[key]) for key in

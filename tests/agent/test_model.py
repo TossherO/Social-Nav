@@ -169,6 +169,16 @@ class ModelProjectionTests(unittest.TestCase):
         self.assertEqual(reply.action, dict(tool='navigate', arguments=dict(
             goal_id='g1', view_id='original-view', point_id='elevator', yaw=1.2, orientation_source='user')))
 
+    def test_held_navigation_only_offers_future_events(self):
+        projection=ModelProjection()
+        pending=dict(missing=['matching_task_navigation_and_stop_not_proven'])
+        projection.allow(dict(self.state(), navigation=dict(status='held'),completion_evidence=pending))
+        self.assertNotIn('complete_subtask',projection.available_tools(('complete_subtask',)))
+        wait, = projection.tools(native_tools(('wait_for_event',)))
+        events = wait['function']['parameters']['properties']['event']['enum']
+        self.assertNotIn('navigation', events)
+        self.assertIn('observation', events)
+
     def test_navigation_and_visual_review_availability_tracks_the_current_stop(self):
         names = ('navigate', 'record_monitor_review', 'wait_for_event', 'complete_subtask')
         state = self.state(visual_adjustment=dict(review=None))

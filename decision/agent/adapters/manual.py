@@ -36,7 +36,6 @@ class ManualNavigation(RuntimeShadowNavigation):
         self.arrival_events=[]
         self.environment_epoch=0
         self.waiting_for_association=False
-        self.route_progress_tolerance_m=.5
         super().__init__(catalog,client)
         if self.clock_domain != 'runtime_live':
             raise ValueError('Manual navigation requires live observations')
@@ -116,8 +115,7 @@ class ManualNavigation(RuntimeShadowNavigation):
         if self.route is None:return True
         if self.route_index!=len(self.route['waypoints'])-1:return False
         if len(self.route_visits)==self.route_index:
-            return record_route_visit(self.route,self.route_visits,self.handle,state,self.route_index,
-                                      self.settings['goal_position_tolerance_m'])
+            return record_route_visit(self.route,self.route_visits,self.handle,state,self.route_index)
         if len(self.route_visits)!=len(self.route['waypoints']):return False
         context=dict(clock_domain=state.get('clock_domain'),
             local_identity=[state.get(k) for k in ('session_id','generation','frame_id')],
@@ -141,9 +139,7 @@ class ManualNavigation(RuntimeShadowNavigation):
                 not state.get('input_stale') and state.get('localization_status')=='valid' and
                 state.get('origin_frame_id')==self.catalog.value['frame_id'] and
                 state.get('origin_pose') is not None):
-            tolerance=(self.settings['goal_position_tolerance_m'] if self.route_index==0
-                       else self.route_progress_tolerance_m)
-            if record_route_visit(self.route,self.route_visits,self.handle,state,self.route_index,tolerance):
+            if record_route_visit(self.route,self.route_visits,self.handle,state,self.route_index):
                 if self.route_index==0:
                     self.route_start_stamp_s=state['origin_stamp_s']
                 self.route_index+=1

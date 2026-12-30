@@ -46,6 +46,12 @@ def checkpoint(session, stage, feedback):
 
 def reset_stage(session, reason):
     stage = next_unfinished_goal(session.task_goals.goals)
+    feedback = session.navigation.snapshot()
+    notice = dict(interruption_reason=reason, new_evidence_required=True)
+    if session.navigation.scope == 'live' and can_restart(feedback, session.catalog):
+        notice.update(stamp_s=feedback['stamp_s'], chassis_state='armed', stopped=True,
+                      localization_status='valid', goal_idle=True,
+                      guidance='中断原因是历史记录。恢复检查已通过，请根据当前观测重新决策，无需仅因上次中断再询问使能状态。')
     if stage is None:
         raise ValueError('没有待恢复的子任务')
     count = stage.get('verified_checkpoint_count', 0)
@@ -69,8 +75,8 @@ def reset_stage(session, reason):
     session.seating_active = session.seating_pending = None
     if session.memory is not None:
         session.memory.invalidate(**spatial_context(session.navigation.snapshot()))
-    session.conversation.notice('execution_resumed', reason=reason, goal_id=stage['requirement']['goal_id'],
-                                verified_checkpoint_count=count, new_evidence_required=True)
+    session.conversation.notice('execution_resumed', goal_id=stage['requirement']['goal_id'],
+                                verified_checkpoint_count=count, **notice)
     session._enter_current_stage()
 
 

@@ -558,23 +558,32 @@ class Planner:
             if outside(work_grid,goal[:2]):
                 out.update(status='no_path',reason='route_waypoint_outside');return
         face_distance=r.get('follow_face_distance_m')
-        endpoints=[('start',start)]
-        if len(goal)==3 and face_distance is None:endpoints.append(('goal',goal))
-        for label, pose in endpoints:
-            status = footprint_status(grid, self.geometry, pose, self.config['safety_margin_m'])
-            if status != 'free':
-                out.update(status='unavailable' if status=='unknown' else 'no_path',
-                           reason=label+'_footprint_'+status,needs_observation=status=='unknown'); return
+        margin=self.config['safety_margin_m']
+        status=footprint_status(grid,self.geometry,start,margin)
+        if status!='free':
+            out.update(status='unavailable' if status=='unknown' else 'no_path',
+                       reason='start_footprint_'+status,needs_observation=status=='unknown')
+            return
         # A shorter search horizon must not conceal an occupied requested
         # waypoint. Report its evidence even if a prefix towards it is free.
-        issue=goal_cell_issue(grid,self.geometry,goal,self.config['safety_margin_m'])
+        oriented=len(goal)==3 and face_distance is None
+        status=footprint_status(grid,self.geometry,goal,margin) if oriented else 'free'
+        issue='goal_footprint_'+status if status!='free' else goal_cell_issue(grid,self.geometry,goal,margin)
+        # A pending observation at a distant, statically free waypoint need
+        # not invalidate a nearer leg. Never change the live search raster.
+        if (rolling is not None and issue in ('goal_unknown','goal_footprint_unknown')
+                and np.linalg.norm(goal[:2]-start[:2])>rolling_settings['rolling_horizon_m']
+                and (not oriented or goal_obstruction(work_grid,self.geometry,goal,margin) is None)
+                and goal_cell_issue(work_grid,self.geometry,goal,margin) is None):
+            out['deferred_goal_issue']=issue
+            issue=None
         if face_distance is not None and not issue:
             status=footprint_status(grid,self.geometry,goal,self.config['safety_margin_m'])
             if status!='free':issue='goal_footprint_'+status
         alternatives=[]
         if issue:
             if issue.startswith('goal_footprint_'):
-                method='oriented_footprint' if face_distance is not None else 'orientation_invariant_inner_disk'
+                method='oriented_footprint' if len(goal)==3 else 'orientation_invariant_inner_disk'
                 out['goal_evidence']=dict(method=method,status=issue[len('goal_footprint_'):])
             if (algorithm=='hybrid_astar' and self.config['search_geometry']=='footprint' and
                     r.get('completion_policy')=='continuous' and r.get('allow_follow_goal_adjustment', True) and
@@ -703,7 +712,7 @@ class Planner:
             guide_goal=semantic_goal if reselect is None else finish
             guide_grid=apply_map_keepout(work_grid,keepout_cells)
             static_key = (tuple(keepout_cells), cost_parameters, asset.manifest['layers_sha256'])
-            live_guide_requested=rolling.get('detour',False)
+            live_guide_requested=rolling.get('detour',False) and 'deferred_goal_issue' not in out
             guide,arc,reused=self._rolling_guide.target(guide_grid,full_costs,
                 start,guide_goal,key,horizon,source=work_grid,cost_key=static_key,
                 detour=live_guide_requested,reselect=reselect is not None)
@@ -750,7 +759,7 @@ class Planner:
                     next_goal,_=next_target(r,plan_index+1)
                     outgoing=self._rolling_guide.outgoing_heading(grid,full_costs(),goal,next_goal,lookahead)
                     preferred_yaw,shift=through_corner(guide,arc,outgoing,lookahead)
-                    if (shift is not None and plan_index>0 and plan_index not in r.get('route_checkpoint_indices',())
+                    if (shift is not None and plan_index not in r.get('route_checkpoint_indices',())
                             and not rolling.get('expand') and not rolling.get('detour')
                             and np.linalg.norm(next_goal[:2]-goal)>=lookahead):
                         rounded=goal+shift

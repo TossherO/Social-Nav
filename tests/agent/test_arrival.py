@@ -197,6 +197,25 @@ class PositionRecoveryTests(ArrivalCase):
                                       _context=self.session.context())
         self.assertEqual(completed['status'],'completed')
 
+    def test_unknown_view_allows_another_reference_view_but_not_completion(self):
+        from decision.agent.core.model_projection import ModelProjection
+        goal=dict(goal_id='stop',stage='reference',description='在电梯附近找位置观察',
+                  target=dict(id='elevator'),
+                  conditions=dict(visual=[dict(description='看清门的开关状态',priority='required')]))
+        self.assertEqual(self.session.call('record_task',goals=[goal])['status'],'recorded')
+        self.assertEqual(self.move([5,4,0])['status'],'accepted')
+        self.arrive()
+        outcome=self.session.call('record_monitor_review',goal_id='stop',result='unknown',
+                                  evidence='门扇被挡住',_context=self.session.context())
+        self.assertIn('navigate',outcome['allowed_next_actions'])
+        self.assertNotIn('complete_subtask',outcome['allowed_next_actions'])
+        projection=ModelProjection()
+        state=self.session.prompt()['current_state']
+        state['visual_inputs']=dict(rgb=dict(observation_id=self.session.observation.record['observation_id']))
+        projection.allow(state)
+        self.assertIn('navigate',projection.available_tools(('navigate',)))
+        self.assertEqual(self.move([5,4,.4])['status'],'accepted')
+
     def test_refused_visual_move_preserves_arrival_and_attempt_budget(self):
         self.register(visual=('required',))
         first = self.move([5,4,0])

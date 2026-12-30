@@ -18,6 +18,12 @@ ELEVATOR_WAITING_GOAL_ID = 'elevator-waiting-area'
 LEGACY_PASSAGE_WAITING_GOAL_IDS = {NORTH_DOOR_ID: 'north-door-waiting-area'}
 
 
+def review_allows_adjustment(requirement, result):
+    """An inconclusive view can justify another viewpoint for a reference target."""
+    return (result in ('not_satisfied', 'partly_satisfied') or
+            result == 'unknown' and requirement.get('kind') == 'reference')
+
+
 def _system_goal_id_matches(goal_id, base_id):
     return goal_id == base_id or (goal_id.startswith(base_id+'-') and goal_id[len(base_id)+1:].isdigit())
 
