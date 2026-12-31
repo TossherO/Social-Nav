@@ -98,7 +98,7 @@ Agent 把用户指令登记为一组有序要求。每轮最多提交一次工�
 | `navigate` | `goal_id, view_id`（`pose, point_id, point_ids, yaw, orientation_source`） | 单点阶段选坐标或引用标注点，校验朝向、用户许可及停车空间，接受后记录调用 |
 | `navigate_route` | `goal_id, view_id, orientation_source, waypoints`（`final_yaw, waypoint_reason`） | 提交 2 至 32 个有序 XY 点，检查相邻重复、检查点顺序和终点。实际通过判据见[任务与路线](../navigation/技术实现-任务与路线.md#agent-有序地图目标) |
 | `get_navigation_state` | 无 | 返回调用状态与实测进度 |
-| `cancel_navigation` | 无 | 发起撤销并等待对应反馈，撤销请求本身不证明已停 |
+| `cancel_navigation` | 无 | 撤销当前移动并等待停稳反馈。普通实机导航改道时可保留原使能，撤销不计为到达 |
 | `set_navigation_monitor` | `goal_id, focus`（[监控触发字段](#任务监测与异常处理)） | 更新当前阶段监控条件 |
 | `record_monitor_review` | `goal_id, result, evidence`（`observation_id, visual_priority`） | 记录不足或部分满足的依据，决定继续观察或允许重新选位 |
 | `save_keyframe` | `observation_id, reason` | 保存本轮已读图像，返回帧编号 |
@@ -163,6 +163,10 @@ Agent 把用户指令登记为一组有序要求。每轮最多提交一次工�
 | 规划或控制受阻 | 同一路段至少两次独立扫描，首末测量相隔至少 3 s。控制连续 10 s 找不到可用速度单独报告。重复帧、等待计算、车速为零不能代替受阻证据 |
 
 位姿监控先检查地图关系、有限值、测量时间和坐标系。位姿年龄须在 0–0.5 s 内，重复时间戳不累计。对无活动导航且同目标同原因连续三次被拒的情况，`AgentLoop.repeated_refusal` 中止重复尝试。
+
+实机自主执行的 `route` 到达自选末点后，若当前阶段还有路段未走完，Agent 可直接提交剩余路线并另选末点。程序核对上一段的调用身份、实测途经顺序、定位和停稳反馈，再检查新路线和任务要求的朝向。新路线使用独立的导航句柄。`held` 时不向模型提供撤销工具，操作员仍可取消任务或接管。
+
+普通实机导航处于 `running` 或 `blocked` 时，模型可为改道撤销目标。运行时核对当前目标、地图关联和使能周期，清除目标并请求零速。Agent 取得撤销后的新停稳反馈才将本次移动记为 `cancelled`，不生成到达证据。改道请求失败时，Agent 尝试按普通取消流程退出使能。操作员暂停或取消任务、程序正常退出时也会释放改道期间保留的使能。
 
 路段持续受阻且任务允许改道时，先撤销原导航，收到新的停稳测量后再提交替代路线。原终点、终点朝向和已经核实的经过记录都要保留。换地图或重置局部定位后，原检查点记录失效。
 

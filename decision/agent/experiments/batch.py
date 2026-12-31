@@ -12,16 +12,28 @@ REFERENCES={'B1':'R1','B2':'R3','B3':'R4','FG3':'R11','FG4':'R12','FG5':'R8'}
 # Only fields used by geometry checks or by the task itself.
 FIELD={'R1':['door_lines','outside_restroom'],'R2':['circle_center','outer_band_m'],'R4':['exhibits'],'R5':['entrance'],
        'R6':['central_area'],'R7':['inside_north_gate'],'R9':['endpoint','lane_lines'],
-       'R10':['shop_areas'],'R11':['door_lines'],'B4':['door_lines'],
+       'R10':['shop_areas'],'R11':['door_lines','circle_center','outer_band_m'],'B4':['door_lines'],
        'B7':['circle_center','outer_band_m','door_lines'],
-       'FG1':['resume_limit_s'],'FG2':['resume_limit_s']}
-R6_DOORS=[f'电梯口{i}' for i in range(1,5)]
+       'FG1':['central_area','resume_limit_s'],'FG2':['resume_limit_s']}
+ELEVATOR_DOORS=[f'电梯口{i}' for i in range(1,5)]
+R8_AREAS=['一楼大厅']
+SHOP_VIEW_M = 15.
+SHOP_STOP_M = 3.
+
+
+def shop_distance(xy, polygons):
+    """Distance to the closest storefront outline, zero inside any shop."""
+    from navigation.planning.regions import distance_to_region
+    return min(distance_to_region(xy, polygon) for polygon in polygons)
+
+
 NAMES={'R1':['门1','门6','洗手间门口'],'R2':['圆形区域'],'R3':[f'门{i}' for i in range(1,8)],
-       'R5':['食堂门'],'R6':['一楼大厅',*R6_DOORS],'R7':['北门','南门'],'R8':['电梯等候区','电梯口1','电梯口2'],
-       'R9':['停车区','路径1','路径2'],'R10':['食堂门口区域'],'R11':['门1','门2','停靠点1','中转等候区','电梯等候区'],
+       'R5':['食堂门'],'R6':['一楼大厅',*ELEVATOR_DOORS],'R7':['北门','南门'],'R8':[*R8_AREAS,*ELEVATOR_DOORS],
+       'R9':['停车区','路径1','路径2'],'R11':['门1','门2','圆形区域','中转等候区'],
        'R12':['停靠点1','电梯等候区'],'B4':['门1','门2','中转等候区','停靠点1'],'B5':['中转等候区','停靠点1'],
        'B6':['电梯等候区','停靠点1'],'B7':['门1','中转等候区','圆形区域','电梯等候区'],
-       **{key:['停靠点1','中转等候区'] for key in ('FG1','FG2','FG6')}}
+       'FG1':['一楼大厅','北门'],
+       'FG2':['电梯等候区','楼梯口'],'FG6':['停靠点1','中转等候区']}
 LIMITS=dict(start_m=.25,start_rad=.2,position_m=.3,heading_rad=.25,stop_m_s=.04,stop_rad_s=.06,
             moving_m_s=.08,moving_rad_s=.12,hold_s=.2,gap_s=.5,sync_s=.1)
 
@@ -60,11 +72,11 @@ def init(root,test=False,backup=False,*,model=DEFAULT_MODEL,efforts=None,seconds
         if k in cards:
             continue
         spec=target['tasks'][k]
-        floor1=k in ('R5','R6','R7','R9','R10')
+        floor1=k in ('R5','R6','R7','R8','R9','R10','FG1')
         catalog=str(floor_files('floor1' if floor1 else 'floor2')[1].relative_to(ROOT))
         field=dict.fromkeys(FIELD.get(k,[]))
-        if test and k=='R9':
-            field['endpoint']='模拟大厅门口'
+        if k=='R9':
+            field['endpoint']='模拟大厅门口' if test else spec['endpoint']
         settings['scenarios'][k]=dict(instruction=spec['instruction'],catalog=catalog,
               start=[4,4,0] if test else None,field=field,observation_db=None,observation_seq=None)
         cards[k]=dict(title=spec['title'],operation=spec['operation'],conditions=spec['check'])
@@ -93,6 +105,43 @@ def batch(root):
     slots,pairs=schedule(config['backup'])
     require(load(root/'manifest/schedule.json')==dict(slots=slots,pairs=pairs),'清单和批次不一致')
     return config,{x['slot_id']:x for x in slots},pairs
+
+
+def shared_root(root, item):
+    """Find a reviewed full run only when this task has no local start."""
+    task=item['task']
+    if item['plan_source']!='shared' or task.startswith('FG'):
+        return root
+    cfg,_,_=batch(root)
+    scene=cfg['scenarios'][task]
+    if cfg['test'] or scene['start'] is not None or scene.get('start_revision'):
+        return root
+    candidates=[]
+    for record in root.parent.glob('*/review/'+item['slot_id']+'.reuse.json'):
+        other=record.parents[1]
+        try:
+            old,slots,_=batch(other)
+            prior=old['scenarios'][task]
+            if (slots[item['slot_id']]==item and prior['start'] is not None
+                    and all(cfg[k]==old[k] for k in ('model','efforts','budget','limits','cache','test','backup'))
+                    and all(scene[k]==prior[k] for k in ('instruction','catalog','field'))
+                    and load(root/'review/criteria.json')[task]==load(other/'review/criteria.json')[task]):
+                candidates.append(other)
+        except (OSError,KeyError,ValueError):
+            continue
+    return candidates[0] if len(candidates)==1 else root
+
+
+def reviewed_reuse(root, parent, slot_id, target_agent, plan_digest):
+    record=root/'review'/(slot_id+'.reuse.json')
+    if (parent['backend']!='live' or parent['slot_id']!=parent['task']+'-full'
+            or slot_id!=parent['task']+'-model_only' or parent['task'] not in REFERENCES.values()
+            or parent['version']['agent']!=parent['public']['planner_rev'] or not record.exists()):
+        return False
+    review=load(record)
+    return (review.get('source_run_digest')==digest(parent) and review.get('target_agent')==target_agent
+            and review.get('plan_digest')==plan_digest and review.get('source_run_id')==parent['run_id']
+            and load(root/'runs'/parent['run_id']/'summary.json')['status']=='succeeded')
 
 
 def missing(config,k):
@@ -125,7 +174,7 @@ def validate_field(task,field,places,regions):
                     name+' 需填写非退化地图多边形')
     if 'resume_limit_s' in field:
         require(positive(field['resume_limit_s']),'resume_limit_s 必须为正数')
-    if task in ('R2','B7') and ('circle_center' in field or 'outer_band_m' in field):
+    if task in ('R2','R11','B7') and ('circle_center' in field or 'outer_band_m' in field):
         band=field.get('outer_band_m')
         require(xy(field.get('circle_center')) and isinstance(band,list) and len(band)==2 and
                 all(map(positive,band)) and band[0]<band[1],'需确认圆心和内外半径')
@@ -169,19 +218,27 @@ def public_input(cfg,k,cat,*,source=None,planning=False):
             validate_field(k,{n:v for n,v in field.items() if v is not None},places,regions)
         elif k=='R9':
             require(field['endpoint'] in places or field['endpoint'] in regions,'共同终点必须是地图可见名称')
-        if k in ('B6','FG6'):
+        if k=='B6':
             require(len((places.get('停靠点1') or {}).get('pose') or [])==3,'必须标注停靠点1朝向')
         missing_names=set(NAMES.get(k,[]))-set(places)-set(regions)
         require(not missing_names,'未找到可见标注 '+str(sorted(missing_names)))
+        if k=='FG6':
+            authority['reading_stops']=[places['停靠点1']['place_id'],regions['中转等候区']['region_id']]
+            limits=dict(limits,heading_rad=math.radians(15))
         if k=='R4':
             require(isinstance(field['exhibits'],list) and set(field['exhibits'])<=set(cat.regions),'展区需使用区域 ID')
         if k=='R12':
             authority.update(center=places['停靠点1']['pose'][:2],radius_m=1.)
         if k=='R8':
-            authority.update(allowed_areas=[regions['电梯等候区']['polygon']])
+            authority.update(allowed_areas=[regions[name]['polygon'] for name in R8_AREAS],
+                             elevator_monitoring=True)
+        if k=='FG1':
+            authority.update(door_monitoring=True)
         if k=='R10':
-            require(isinstance(field['shop_areas'],list) and set(field['shop_areas'])<=set(cat.regions),'shop_areas 填写用户允许搜索的区域 ID')
-            authority.update(allowed_areas=[cat.regions[r]['polygon'] for r in field['shop_areas']])
+            require(isinstance(field['shop_areas'],list) and set(field['shop_areas'])<=set(cat.regions),'shop_areas 填写候选店铺的区域 ID')
+            areas=[cat.regions[r] for r in field['shop_areas']]
+            authority.update(shop_polygons=[a['polygon'] for a in areas],
+                             shop_names=[a['name'] for a in areas])
         assets=catalog_assets({cat.value['floor_id']:cat})
     else:
         assets=cat.value

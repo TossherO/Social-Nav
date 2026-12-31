@@ -4,7 +4,7 @@ from pathlib import Path
 from PyQt5.QtCore import Qt,QProcess
 from PyQt5 import QtWidgets as W
 
-from .batch import batch,init,missing,catalog_for
+from .batch import batch,init,missing,catalog_for,shared_root
 from .data import load,require,ROOT,save,HERE,digest
 
 STRATEGIES={'full':'完整方法','basic':'直接执行','incremental':'分阶段规划','model_only':'模型自行管理'}
@@ -23,6 +23,7 @@ class ExperimentDialog(W.QDialog):
         if not self.root.exists():
             init(self.root,model=model,efforts=efforts,seconds=seconds)
         self.cfg,self.slots,self.pairs=batch(self.root)
+        self.default_root=self.root
         require(not self.cfg['test'] and self.cfg['model']==model and self.cfg['efforts']==efforts and
                 self.cfg['budget']['seconds']==seconds,'实验目录与当前模型或时限不匹配')
         self.cards=load(self.root/'review/criteria.json')
@@ -99,6 +100,8 @@ class ExperimentDialog(W.QDialog):
         if not item:
             return
         k=item['task']
+        self.root=shared_root(self.default_root,item)
+        self.cfg,_,_=batch(self.root)
         sc=self.cfg['scenarios'][k]
         start=sc['start']
         lines=[sc['instruction'].replace('〔共同终点〕',sc['field'].get('endpoint') or '〔共同终点〕'),
@@ -114,7 +117,7 @@ class ExperimentDialog(W.QDialog):
             self.key={'R4':'exhibits','R9':'endpoint','R10':'shop_areas'}[k]
             lines.append({'R4':'请选择全部展品区、展板区和混合展区。',
                           'R9':'请选择停车区两条路线的共同终点。',
-                          'R10':'请选择允许搜索店铺的区域。'}[k])
+                          'R10':'请选择所有候选店铺本体，可多选。不要选择门前通道。'}[k])
             try:
                 cat=catalog_for(self.cfg,k)
                 single=k=='R9'
@@ -134,7 +137,9 @@ class ExperimentDialog(W.QDialog):
             self.valid=True
         if k in ('R4','R10') and not self.key:
             lines.append('已选区域 ID '+', '.join(sc['field'].get('exhibits') or sc['field'].get('shop_areas') or []))
-        if item['plan_source']=='shared':
+        if self.root!=self.default_root:
+            lines.append('复用历史 '+k+' 完整方法的计划与起点。启动前将核对版本和地图。')
+        elif item['plan_source']=='shared':
             lines.append('使用共同计划。'+('首次自动规划。' if k.startswith('FG') else '需先完成 '+k+' 完整方法的任务登记。'))
         lines.append('将调用托管模型并允许轮椅自主运动。请确认已定位、停稳、使能并可随时接管。')
         self.details.setText('\n\n'.join(lines))
@@ -145,7 +150,7 @@ class ExperimentDialog(W.QDialog):
         for widget in (self.group,self.task,self.strategy,self.options,self.buttons):
             widget.setEnabled(idle)
         self.start.setEnabled(idle and self.valid and (not self.key or bool(self.options.selectedItems())))
-        self.reset_start.setEnabled(idle and self.valid)
+        self.reset_start.setEnabled(idle and self.valid and self.root==self.default_root)
         self.go_start.setEnabled(idle and self.valid and self.cfg['scenarios'][self.strategy.currentData()['task']]['start'] is not None)
         self.cancel_return.setVisible(self.action=='return')
 

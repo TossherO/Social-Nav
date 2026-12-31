@@ -1447,9 +1447,14 @@ class AgentSession:
         from .seating import cancel_selection
         if self._applying_context is not None and not self.valid_context(self._applying_context,tool='cancel_navigation'):
             return dict(status='refused',reason='model_input_context_unavailable')
+        # A delayed tool response may arrive after the stop. Operator cancellation
+        # goes through stop() and must still release the chassis.
+        if self.skill.record['status']=='held' and self._confirmed_live_hold(self.navigation.snapshot()):
+            return dict(status='refused',reason='already_stopped_submit_next_goal_directly',
+                        guidance='已到达并停稳。复核任务后直接完成当前阶段或提交剩余路线。')
         cancel_selection(self)
         self._remember_blockage_at_cancel()
-        result = self.skill.cancel()
+        result = self.skill.cancel(for_replan=True)
         if self.skill.record['handle'] is not None:
             self.state['status'] = 'waiting_navigation'
         return result
@@ -1560,7 +1565,8 @@ class AgentSession:
         if not self.task_goals.goals:
             return None
         goal = self.task_goals.goals[-1]
-        if goal['status'] == 'completed' and goal['requirement'].get('stage_type') == 'assisted_passage':
+        if (goal['status'] == 'completed' and not goal.get('resume_after_passage')
+                and goal['requirement'].get('stage_type') == 'assisted_passage'):
             proof = (goal.get('completion') or {}).get('proof', {})
             if proof.get('source') == 'localized_passage_stop':
                 return proof
@@ -1642,6 +1648,10 @@ class AgentSession:
             return
         if self.skill.record.get('pending_completion') is not None:
             self.skill.record['pending_completion'] = None
+        # A model withdrawal still owns the arm revision, even after stop confirmation.
+        replan_held = getattr(self.navigation,'replan_held',False) is True
+        if replan_held:
+            self.skill.record.update(handle=copy.deepcopy(self.navigation.handle),recovery_cancel_stamp_s=None)
         if (self.skill.record['handle'] is None and self.skill.record['status']=='failed' and
                 self.navigation.scope=='live' and getattr(self.navigation,'handle',None) is not None and
                 (self.navigation.snapshot().get('follow_status') or {}).get('recovery_available') is True):
@@ -1654,7 +1664,7 @@ class AgentSession:
             return
         if self.skill.record['handle'] is not None:
             self.state['status'] = 'stopping'
-            if self.skill.record['status'] != 'stopping':
+            if replan_held or self.skill.record['status'] != 'stopping':
                 self.skill.cancel(reason=reason)
         else:
             self.state['status'] = target

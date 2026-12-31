@@ -79,7 +79,8 @@ def diagnose(cat,public,proposal):
     if not isinstance(proposal,list):
         return dict(accepted=False,error='未提交可解析的登记计划')
     try:
-        _,stages,conditions=normalized(cat,proposal,[public['instruction'],*(x['answer'] for x in public.get('dialogue',[]))])
+        _,stages,conditions=normalized(cat,proposal,[public['instruction'],*(x['answer'] for x in public.get('dialogue',[]))],
+                                       public['authority'].get('reading_stops'))
         return dict(accepted=True,stages=[s['requirement'] for s in stages],conditions=conditions)
     except (ValueError,KeyError,TypeError,jsonschema.ValidationError) as exc:
         return dict(accepted=False,error=str(exc).splitlines()[0][:500])
@@ -264,7 +265,8 @@ def _generate_plan(cfg,k,public,cat,folder,api_config):
     value=propose(cfg,item,cat,folder,api_config=api_config,planning=True)
     save(folder/'proposal.json',value)
     require(value['diagnosis']['accepted'],'此次提案不满足装载条件，详情见 '+str(folder))
-    _,stages,conditions=normalized(cat.bind_start(nav.snapshot(),folder.name),value['proposal'],[public['instruction']])
+    _,stages,conditions=normalized(cat.bind_start(nav.snapshot(),folder.name),value['proposal'],[public['instruction']],
+                                   public['authority'].get('reading_stops'))
     result=snapshot(folder.name,public,value['proposal'],stages,conditions,
                     dict(calls=value['calls'],seconds=value['seconds']),nav.snapshot()['origin_pose'],[])
     save(folder/'plan.json',result)

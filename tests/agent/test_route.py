@@ -245,6 +245,48 @@ class AgentRouteTests(AgentCase):
         self.assertEqual(outcome['status'],'completed')
         self.assertEqual(outcome['checks']['route_progress']['waypoint_count'],3)
 
+    def test_held_route_can_continue_without_cancel(self):
+        from decision.agent.tools.places import Catalog
+        value=copy.deepcopy(self.catalog.value)
+        value['scope']='development_prior'
+        for place in value['places']:
+            place['status']='manual_annotation'
+        nav=self.nav
+        nav.scope='live'
+        nav.state.update(scope='live',origin_pose=[4.,4.,0.],origin_frame_id='sim_odom',origin_stamp_s=10.,
+                         chassis_state='armed',chassis_status_fresh=True,stop_observation=False)
+        tick=nav.tick
+        def live_tick():
+            feedback=tick()
+            nav.state.update(origin_pose=feedback['pose'],origin_stamp_s=feedback['stamp_s'],
+                             arrival_observation=feedback['status']=='arrived')
+            return nav.snapshot()
+        nav.tick=live_tick
+        nav.hold=lambda handle:nav.state.update(status='stopped',stopped=True,stop_observation=True)
+        s=AgentSession('绕一圈',Catalog(value),nav,self.store)
+        s.call('record_task',goals=[dict(goal_id='loop',kind='route',target_id='lobby_area',description='绕一圈')])
+        def submit(points):
+            return s.call('navigate_route',goal_id='loop',view_id=query_map(s),
+                          orientation_source='autonomous',waypoints=points)
+        first=submit([[5.,4.],[6.,4.]])
+        self.assertEqual(first['status'],'accepted',first)
+        for _ in range(4):
+            s.tick()
+        self.assertEqual(s.skill.record['status'],'held')
+        tail=[[6.,5.],[4.,4.]]
+        nav.state['stop_observation']=False
+        self.assertEqual(submit(tail)['status'],'refused')
+        nav.state['stop_observation']=True
+        self.assertEqual(s.call('cancel_navigation')['reason'],'already_stopped_submit_next_goal_directly')
+        self.assertEqual(s.skill.record['status'],'held')
+        second=submit(tail)
+        self.assertEqual(second['status'],'accepted',second)
+        self.assertNotEqual(first['handle'],second['handle'])
+        self.assertEqual(nav.route['waypoints'],tail)
+        self.assertEqual(s.skill.record['completed'][-1]['handle'],first['handle'])
+        s.event('cancel')
+        self.assertEqual(nav.state['status'],'stopping')
+
     def test_route_cancel_never_completes_requirement(self):
         goal=dict(goal_id='visit',kind='sequence',target_id='',description='经过电梯口和大厅门口',
                   checkpoints=['elevator','lobby_entrance'])

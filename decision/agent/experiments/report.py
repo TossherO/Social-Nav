@@ -2,7 +2,7 @@
 from collections import Counter
 from statistics import mean
 
-from .batch import batch
+from .batch import batch,reviewed_reuse
 from .plans import compatible_pose
 from .capture import quality
 from .data import digest,load,require,save,table,version
@@ -233,10 +233,14 @@ def summarize(root):
     for pair in pairs:
         left,right=(selected.get(pair[role]) for role in ('full','control'))
         reason=None
+        reviewed=bool(left and right and pair['comparison']=='FG'
+                      and all_runs[right].get('plan_source_id')==left
+                      and reviewed_reuse(root,all_runs[left],pair['control'],
+                                         all_runs[right]['version']['agent'],rows[left].get('plan_digest')))
         if not (left and right):
             reason='missing_side'
         elif left==right or all_runs[left]['public']!=all_runs[right]['public'] or (
-                all_runs[left]['version']!=all_runs[right]['version']):
+                not reviewed and all_runs[left]['version']!=all_runs[right]['version']):
             reason='config_mismatch'
         elif any(rows[r]['status']=='incomplete' for r in (left,right)):
             reason='unfinished_attempt'
@@ -252,7 +256,7 @@ def summarize(root):
         for role in ('full','control'):
             rid=selected.get(pair[role])
             ref=dict(pair_id=pair['pair_id'],comparison=pair['comparison'],role=role,slot_id=pair[role],
-                     run_id=rid,paired=reason is None,pair_reason=reason)
+                     run_id=rid,paired=reason is None,pair_reason=reason,reviewed_reuse=reviewed)
             pair_index.append(ref)
             groups[files[pair['comparison']]].append(dict(rows.get(rid,dict(status='not_collected')),**ref))
     crows,cstats=offline_rows(root,reviews)

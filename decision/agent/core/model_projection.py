@@ -127,6 +127,8 @@ class ModelProjection:
 
     def allow(self, state):
         self.navigation_held = (state.get('navigation') or {}).get('status') == 'held'
+        if self.navigation_held:
+            self.hidden_tools['cancel_navigation']='already_stopped_submit_next_goal_directly'
         inputs = state['visual_inputs']
         self.view = self.current_reference(inputs.get('maps'), 'view_id')
         self.rgb = self.current_reference(inputs.get('rgb'), 'observation_id')

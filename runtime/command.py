@@ -750,7 +750,8 @@ class CommandInbox:
         """Admit only owned goal/cancel intents into the ordinary safety path."""
         if not self.agent_execution:
             raise ValueError('Agent execution is not enabled')
-        value=validate('cancel' if kind=='hold' else kind,value,agent_parking=True)
+        holding=kind in ('hold','replan_hold')
+        value=validate('cancel' if holding else kind,value,agent_parking=True)
         if kind=='goal':
             value=self._bind_passage_keepouts(value)
         with self.lock:
@@ -805,27 +806,34 @@ class CommandInbox:
                 if (owner is None or value['task_id']!=owner['task_id'] or
                         value['goal_revision']!=owner['goal_revision']):
                     raise ValueError('agent_goal_ownership_lost')
-                if kind=='hold':
+                if holding:
                     chassis=self.session.status().get('chassis') or {}
                     evidence=control.get('goal_observation') or {}
-                    if (owner.get('held') or chassis.get('state')!='armed' or not chassis.get('status_fresh') or
+                    if (owner.get('held') or owner.get('kind')=='follow' or not self._live_chassis_ready(chassis) or
                             chassis.get('arm_revision')!=owner['arm_revision'] or
-                            state.get('received_age_s') is None or state['received_age_s']>.5 or
+                            state.get('received_age_s') is None or not 0<=state['received_age_s']<=.5 or
                             not (control.get('map_binding') or {}).get('valid') or
-                            not isinstance(active,dict) or active.get('request_id')!=owner['request_id'] or
-                            evidence.get('status')!='criteria_held' or evidence.get('task_id')!=owner['task_id'] or
+                            not isinstance(active,dict) or active.get('request_id')!=owner['request_id']):
+                        raise ValueError('agent_goal_not_ready_for_hold')
+                    if kind=='hold' and (evidence.get('status')!='criteria_held' or evidence.get('task_id')!=owner['task_id'] or
                             evidence.get('goal_revision')!=owner['goal_revision']):
                         raise ValueError('agent_goal_not_ready_for_hold')
+                    if kind=='replan_hold':
+                        stamp=control.get('stamp_s')
+                        if ('t3_parking' in active or active.get('goal_revision')!=owner['goal_revision'] or
+                                active.get('task_id')!=owner['task_id'] or type(stamp) not in (int,float) or not math.isfinite(stamp)):
+                            raise ValueError('live_navigation_state_unavailable')
+                        owner['replan_stamp_s']=stamp
                     owner['held']=True
                 else:self.agent_owner=None
             self.route_preempted=True
-            command='cancel' if kind=='hold' else kind
+            command='cancel' if holding else kind
             self.session.note_command(command,value)
             if kind == 'goal':
                 self.initial_goal = None
                 self._forward_goal(value, epoch)
             else:
-                self.safety.command('goal_hold' if kind=='hold' else command,value)
+                self.safety.command('goal_hold' if holding else command,value)
             self.pending.append((command,value))
         reply=dict(accepted=True,scope='live_goal_intent',execution_feedback=False)
         reply.update({key:value[key] for key in SEGMENT_FIELDS if key in value})
@@ -1283,7 +1291,8 @@ class CommandInbox:
         cancelled=control.get('cancelled_request') or {}
         return (cancelled.get('task_id')==owner.get('internal_task_id',owner['task_id']) and
                 cancelled.get('goal_revision')==owner.get('internal_revision',owner['goal_revision']) and
-                CommandInbox._idle_goal_stopped(control))
+                CommandInbox._idle_goal_stopped(control) and
+                control['idle_feedback']['stamp_s']>owner.get('replan_stamp_s',-math.inf))
 
     @staticmethod
     def _idle_goal_stopped(control):
@@ -1535,8 +1544,8 @@ class CommandInbox:
                                        'agent_shadow_follow_cancel','agent_shadow_follow_lost'):
                     parts=request['kind'].split('_')
                     connection.send(self.agent_follow(parts[-1],request['value'],live=parts[1]=='live',manual=parts[1]=='manual'));continue
-                if request['kind'] in ('agent_live_goal','agent_live_cancel','agent_live_hold'):
-                    kind={'agent_live_goal':'goal','agent_live_cancel':'cancel','agent_live_hold':'hold'}[request['kind']]
+                if request['kind'] in ('agent_live_goal','agent_live_cancel','agent_live_hold','agent_live_replan_hold'):
+                    kind=request['kind'][len('agent_live_'):]
                     connection.send(self.agent_live(kind,request['value']));continue
                 if request['kind'] in ('agent_shadow_goal','agent_shadow_cancel'):
                     if self.session is not None and self.session.execute:

@@ -21,6 +21,8 @@ def start(session, stage, *, follow=None, entry_pose=None, approach_id=None, end
         ready_stamp_s=None, entry_pose=copy.deepcopy(entry_pose), ready_arm_revision=None)
     if follow is not None:
         session.state['assisted_passage']['follow'] = copy.deepcopy(follow)
+    if stage.get('resume_after_passage'):
+        session.state['assisted_passage']['resume_after_passage'] = True
     if approach_id is not None:
         session.state['assisted_passage']['approach_id'] = approach_id
     if ending_follow:
@@ -677,7 +679,7 @@ def tick(session):
         ending_id = (passage.get('ending_follow') or {}).get('goal_id')
         has_next = any(goal['requirement']['goal_id'] not in (passage['goal_id'], early, ending_id) and
                        goal['status'] not in ('completed', 'skipped') for goal in session.task_goals.goals)
-        if following or has_next or same_side:
+        if following or has_next or same_side or passage.get('resume_after_passage'):
             passage['ready_arm_revision'] = feedback['chassis_arm_revision']
             passage['ready_arm_stop_stamp_s'] = feedback['stop_measurement_stamp_s']
         else:

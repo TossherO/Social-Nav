@@ -23,7 +23,7 @@ def cleanup_goal(navigation, skill=None, *, timeout_s=2.):
     # arming revision. Explicitly cancel it on exit to disarm the chassis.
     held = skill is not None and (skill.record['status'] == 'held' or
             skill.record['status']=='failed' and getattr(navigation,'follow_active',False))
-    if navigation.handle is not None and (not navigation.cancel_requested or held):
+    if navigation.handle is not None and (not navigation.cancel_requested or held or getattr(navigation,'replan_held',False)):
         try:
             navigation.cancel(navigation.handle)
             result['requested'] = True

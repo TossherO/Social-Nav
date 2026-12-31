@@ -465,7 +465,7 @@ class ManualWindow(QtWidgets.QMainWindow):
             controls.addWidget(button)
             self.buttons['save_exit']=button
         self.marker=QtWidgets.QPushButton('标记现场')
-        self.marker.setToolTip('仅记录输入框内容，不发送给模型。留空时标记举手 gesture。')
+        self.marker.setToolTip('仅记录输入框内容，不发送给模型。留空时标记北门打开 door_open。')
         self.marker.clicked.connect(self.mark_experiment)
         controls.addWidget(self.marker)
         self.message=QtWidgets.QLineEdit();self.message.setPlaceholderText('需要澄清时输入答复，或输入用于替换任务的新指令')
@@ -640,7 +640,7 @@ class ManualWindow(QtWidgets.QMainWindow):
 
     def mark_experiment(self):
         if self.experiment and self.process.state()==QtCore.QProcess.Running:
-            text=self.message.text().strip() or 'gesture'
+            text=self.message.text().strip() or 'door_open'
             self.process.write(('mark '+text.replace('\n',' ')+'\n').encode())
 
     def start_task(self):

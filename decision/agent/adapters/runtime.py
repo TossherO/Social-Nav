@@ -280,7 +280,7 @@ class LiveRuntimeClient(RuntimeClient):
             raise ValueError(result.get('error','Idle execution release was not accepted'))
 
     def exchange(self, kind, value):
-        if kind not in SEATING_COMMANDS and kind not in ('agent_state', 'goal', 'cancel', 'hold','retarget','cancel_owned','follow_start','follow_finish','follow_cancel','follow_lost','follow_takeover','follow_resume'):
+        if kind not in SEATING_COMMANDS and kind not in ('agent_state', 'goal', 'cancel', 'hold','replan_hold','retarget','cancel_owned','follow_start','follow_finish','follow_cancel','follow_lost','follow_takeover','follow_resume'):
             raise ValueError('Live Agent cannot arm or manage safety')
         if kind == 'agent_state':
             wire_kind = 'agent_live_state'

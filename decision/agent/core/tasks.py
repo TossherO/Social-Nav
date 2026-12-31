@@ -11,7 +11,6 @@ from ..passage_site import NORTH_DOOR_ID, RIDGE_ID, RAMP_ID, passage_sites, tran
 from ..tools.framework import GOAL_VALIDATOR, REGISTRATION_GOAL_VALIDATOR
 from .elevator_links import LIVE_ELEVATOR_DEPARTURES
 
-MAX_VISUAL_ADJUSTMENTS = 2
 DEFAULT_NEARBY_STOP_DISTANCE_M = .75
 EXACT_POINT_TOLERANCE_M = 1e-6
 ELEVATOR_WAITING_GOAL_ID = 'elevator-waiting-area'
@@ -144,6 +143,8 @@ def goal_requires_heading(requirement, *, visual_adjustment=False):
 
 
 class TaskGoals:
+    visual_adjustment_limit = 2
+
     @staticmethod
     def monitor_for(requirement):
         if requirement.get('target_seated'):
@@ -478,7 +479,7 @@ class TaskGoals:
         selected = goal.get('selected') or {}
         adjustments = goal.get('visual_adjustments',[])
         current_review = review if review and review['handle']==selected.get('handle') else None
-        return dict(remaining=MAX_VISUAL_ADJUSTMENTS-len(adjustments),
+        return dict(remaining=max(0,self.visual_adjustment_limit-len(adjustments)),
                     tried_poses=copy.deepcopy(goal.get('visual_tried_poses',[])),
                     review=copy.deepcopy(current_review))
 

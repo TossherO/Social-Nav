@@ -4,10 +4,13 @@ import math
 from time import perf_counter
 
 from ..core.session import AgentSession, next_unfinished_goal
-from ..tools.framework import validate_call
+from ..core.store import encode
+from ..core.assisted_passage import reuse_waiting_stop
 from .protocol import Projection, RequestPolicy, validate_extended
-from .plans import normalized, angle
+from .plans import normalized, angle, platform_departure, dining_destination
+from ..passage_site import RIDGE_ID
 from .data import digest, require
+from .batch import SHOP_VIEW_M, shop_distance
 
 
 def measured(state):
@@ -24,6 +27,8 @@ def permitted(authority, destination):
         return False
     if authority.get('allowed_areas') and not any(inside(xy,p) for p in authority['allowed_areas']):
         return False
+    if authority.get('shop_polygons'):
+        return 0 < shop_distance(xy,authority['shop_polygons']) <= SHOP_VIEW_M
     return True
 
 
@@ -41,6 +46,8 @@ class TrialSession(AgentSession):
         self.proposals=[]
         self.specs={}
         self.measured_stops={}
+        self.reading_views={}
+        self.reading_choice=None
         self.stage_clock=None
         self.appointment=None
         self.last_stage=False
@@ -49,9 +56,24 @@ class TrialSession(AgentSession):
         self.revision_text=None
         self.loaded=False
         super().__init__(*args,use_memory=not self.direct,**kwargs)
+        # A single visual stage can cover the preferred shop and all alternatives.
+        shops = self.authority.get('shop_names')
+        if shops:
+            self.task_goals.visual_adjustment_limit += len(set(shops)) - 1
+        self.ridge_pending=(profile in ('full','basic') and self.navigation.scope in ('live','shadow')
+                            and platform_departure(self.catalog))
 
     def current(self):
         return next_unfinished_goal(self.task_goals.goals)
+
+    def reading_phase(self):
+        if self.authority.get('reading_stops'):
+            if not self.proposals:
+                return 'plan'
+            current=self.current()
+            for phase,goal in zip(('first','second','compare','return'),self.task_goals.goals):
+                if goal is current:
+                    return phase
 
     def _held_stop(self):
         record=self.skill.record
@@ -116,7 +138,10 @@ class TrialSession(AgentSession):
         require((self.skill.record['handle'] is None or self.proposals and self.skill.record['status']=='held')
                 and not self.state.get('pending_continue'),'尚未允许规划')
         proposals=self.proposals+copy.deepcopy(goals)
-        clean,stages,conditions=normalized(self.catalog,proposals,self._user_messages())
+        clean,stages,conditions=normalized(self.catalog,proposals,self._user_messages(),
+                                          self.authority.get('reading_stops'))
+        if any(g['stage']=='assisted_passage' for g in clean):
+            require(self.ridge_pending and self.profile=='full','此场次不支持人工通行')
         first=not self.proposals
         if not first:
             require(self.task_goals.finished() and self.mode()=='append' and len(stages)==len(self.proposals)+1,
@@ -160,7 +185,7 @@ class TrialSession(AgentSession):
                 self.relative_yaw=angle(pose[2]+ref['offset_rad'])
                 if not self.direct:
                     req['required_yaw']=self.relative_yaw
-        if not self.direct:
+        if not self.direct or req.get('stage_type')=='assisted_passage':
             super()._enter_current_stage()
         else:
             f=self.navigation.snapshot()
@@ -170,7 +195,8 @@ class TrialSession(AgentSession):
 
     def _update_clock(self,f):
         stage=self.current()
-        if stage is None:
+        # A preplanned next stage remains pending until the operator says continue.
+        if stage is None or not stage.get('entered'):
             return
         stamp=f.get('stamp_s')
         if stamp is None or f.get('input_stale') or f.get('clock_domain')!=stage['entered']['clock_domain']:
@@ -221,13 +247,20 @@ class TrialSession(AgentSession):
         return super().wait_for_event(event,instruction_quote)
 
     def _close_after_decision(self,goal_id,evidence):
+        if self.profile=='basic':
+            return dict(status='completed',goal_id=goal_id,task_status=self.state['status'])
         if self.profile=='incremental' and not self.last_stage:
             return dict(status='completed',goal_id=goal_id,task_status=self.state['status'])
         return super()._close_after_decision(goal_id,evidence)
 
     def _complete_stage(self,goal_id,proof,checks,semantic):
+        crossing=self.task_goals.current(goal_id)['requirement'].get('stage_type')=='assisted_passage'
         self._remember_stop(goal_id)
-        return super()._complete_stage(goal_id,proof,checks,semantic)
+        super()._complete_stage(goal_id,proof,checks,semantic)
+        if crossing:
+            self.ridge_pending=False
+            if self.profile=='basic':
+                self.action_number+=1
 
     def _remember_stop(self,goal_id):
         state=self.navigation.snapshot()
@@ -238,13 +271,43 @@ class TrialSession(AgentSession):
         proof=next((p for p in reversed(self.skill.record['completed']) if handle and p['handle']==handle),None)
         if pose and proof and self.observation_stop(state) and proof.get('stopped') and proof.get('pose'):
             self.measured_stops[goal_id]=list(proof['pose'])
-        self.store.event('stage_advanced',dict(goal_id=goal_id,handle=handle,measured_pose=pose,
+        extra={}
+        phase=self.reading_phase()
+        if phase:
+            extra=dict(reading_phase=phase,reading_view=self.reading_views.get(phase),selected_stop=self.reading_choice)
+            if phase=='compare' and self.reading_choice=='first':
+                target=self.reading_views['first']['pose']
+                ident='reading_return'
+                while any(g['requirement']['goal_id']==ident for g in self.task_goals.goals):
+                    ident+='_1'
+                req=dict(goal_id=ident,kind='point',target_id='',position=target[:2],required_yaw=target[2],
+                         description='回到第一处实测位置并恢复当时的阅读朝向')
+                self.task_goals.goals.append(self.task_goals._pending(req))
+        self.store.event('stage_advanced',dict(goal_id=goal_id,handle=handle,measured_pose=pose,**extra,
                          stamp_s=state['stamp_s'],decision=self.state.get('plan_revision')))
 
-    def complete_subtask(self,goal_id,evidence,table_roi=None):
+    def complete_subtask(self,goal_id,evidence,table_roi=None,selected_stop=None):
         stage=self.task_goals.current(goal_id)
         require(self._applying_context and self.valid_context(self._applying_context),'过期的决策')
         f=self.navigation.snapshot()
+        phase=self.reading_phase()
+        if phase in ('first','second'):
+            pose=measured(f)
+            handle=(stage.get('selected') or {}).get('handle')
+            stop=self._held_stop()
+            rgb=(self.observation.record.get('rgb') or {}) if self.observation else {}
+            if not (pose and handle and handle==self.skill.record['handle'] and self.observation_stop(f)
+                    and stop is not None and rgb.get('stamp_s') is not None and rgb['stamp_s']>stop):
+                return dict(status='refused',reason='awaiting_post_stop_rgb')
+            saved=self.save_keyframe(self.observation.record['observation_id'],phase+' 阅读光照')
+            if saved['status']!='saved':
+                return saved
+            self.reading_views[phase]=dict(pose=pose,keyframe_id=saved['keyframe']['keyframe_id'])
+        if phase=='compare':
+            require(selected_stop in ('first','second') and len(self.reading_views)==2,'请对照两次停车画面选择位姿')
+            self.reading_choice=selected_stop
+        else:
+            require(selected_stop is None,'当前阶段不能选择阅读位置')
         if self.direct:
             self._remember_stop(goal_id)
             stage.update(status='completed',completion=dict(semantic=dict(evidence=evidence),source='model'))
@@ -297,10 +360,33 @@ class TrialSession(AgentSession):
                     view_id=view_id,requirement=req,task_goal_binding=digest([self.state['task_id'],goal_id,req,pose]))
         return dict(status='selected',destination=target)
 
-    def _dispatch_navigation(self,goal,previous,destination):
+    def _area_refusal(self, destination):
+        if self.ridge_pending and dining_destination(self.catalog,destination['pose']):
+            if self.profile=='basic':
+                return dict(status='refused',reason='assisted_passage_required')
+            return dict(status='refused',reason='assisted_passage_required',
+                        guidance='先请求路口1人工通行，再继续原任务。')
+        shops=self.authority.get('shop_polygons')
         if not permitted(self.authority,destination):
+            result=dict(status='refused',reason='outside_user_authority',layer='common')
+            if shops:
+                result.update(shop_names=self.authority['shop_names'],
+                              guidance=f'请选择店铺轮廓外 {SHOP_VIEW_M:g} 米内的可通行位置。')
+            return result
+        route=destination.get('route')
+        if shops and route:
+            for index,xy in enumerate(route['waypoints'][:-1]):
+                if shop_distance(xy,shops)==0:
+                    return dict(status='refused',reason='outside_user_authority',layer='common',
+                                waypoint_index=index,guidance='店铺轮廓不能作为途经点，请改走店外通道。')
+
+    def _dispatch_navigation(self,goal,previous,destination):
+        refusal=self._area_refusal(destination)
+        if self.reading_phase() in ('first','second','return') and len(destination['pose'])!=3:
+            refusal=dict(status='refused',reason='reading_pose_requires_yaw')
+        if refusal:
             goal['selected']=previous
-            return dict(status='refused',reason='outside_user_authority',layer='common')
+            return refusal
         result=super()._dispatch_navigation(goal,previous,destination)
         if self.direct and result['status'] in ('accepted','uncertain'):
             if self.current():
@@ -309,6 +395,21 @@ class TrialSession(AgentSession):
         return result
 
     def _invoke_tool(self,name,args,timing):
+        if name=='request_passage':
+            if not (self.profile=='basic' and self.direct and self.ridge_pending and self.navigation.scope=='live'
+                    and not self.current()
+                    and self._applying_context and self.valid_context(self._applying_context)
+                    and self.skill.record['status']=='held'):
+                return dict(status='refused',reason='passage_not_available')
+            # The direct policy must have reached the entrance on its own.
+            feedback=self.navigation.snapshot()
+            self.task_goals.record([dict(goal_id='ridge',stage='assisted_passage',
+                target=dict(id=RIDGE_ID),exit_side='northwest',description='人工通过路口1地面凸起')])
+            self.task_goals.goals[-1]['resume_after_passage']=True
+            if not reuse_waiting_stop(self,self.current(),feedback):
+                self.task_goals.goals.clear()
+                return dict(status='refused',reason='passage_waiting_stop_not_confirmed')
+            return dict(status='accepted',phase='releasing')
         clean=args.copy()
         review=clean.pop('review_s',None)
         if name in ('navigate','navigate_route'):
@@ -319,8 +420,9 @@ class TrialSession(AgentSession):
                 xy=self.catalog.destination(clean['point_id'],self.navigation.scope)['pose']
             else:
                 xy=clean['pose']
-            if not permitted(self.authority,dict(pose=xy)):
-                return dict(status='refused',reason='outside_user_authority',layer='common')
+            refusal=self._area_refusal(dict(pose=xy))
+            if refusal:
+                return refusal
         result=super()._invoke_tool(name,clean,timing)
         if result['status']=='accepted' and review is not None:
             self.appointment=self.clock()+review
@@ -338,6 +440,10 @@ class TrialSession(AgentSession):
                 state['stages']=[dict(id=s['requirement']['goal_id'],status=s['status']) for s in self.task_goals.goals]
                 state['next_goal_id']=stage['requirement']['goal_id'] if stage else None
             self.presented_completion=None
+        if not self.direct and self.authority.get('shop_names'):
+            state['prior_shop_evidence']=[
+                goal['completion']['semantic']['evidence'] for goal in self.task_goals.goals
+                if goal['status']=='completed' and goal.get('completion',{}).get('semantic',{}).get('evidence')]
         if stage:
             state.update(elapsed_s=self.elapsed,measured_stops=self.measured_stops,
                          relative_yaw_rad=self.relative_yaw,conditions=self.specs.get(stage['requirement']['goal_id'],{}))
@@ -346,7 +452,23 @@ class TrialSession(AgentSession):
         if self.specs.get((stage or {}).get('requirement',{}).get('goal_id'),{}).get('wait_s') and not self.direct:
             state['completion_evidence']=dict(elapsed_s=self.elapsed,stopped=measured(self.navigation.snapshot()) is not None)
             state['selected_goal']=None
+        phase=self.reading_phase()
+        if phase:
+            state['reading_phase']=phase
+        if phase=='compare':
+            state['reading_views']=self.reading_views
+            messages=list(payload['messages'])
+            for view in self.reading_views.values():
+                record,_=self.keyframes.read(view['keyframe_id'],self.state['revision'])
+                messages.append(dict(role='user',content=encode(dict(source='historical_keyframe',keyframe=record))))
+            payload.update(messages=messages,keyframes=self.keyframes.attachments(messages,self.state['revision']))
+            state['visible_keyframe_ids']=list(payload['keyframes'])
+        elif phase=='return':
+            state['reading_target']=self.reading_views['first']['pose']
         payload.update(projection_type=Projection,request_policy=RequestPolicy(
-            self.profile,self.mode(),self.action_id(),
-            self.revision_text),tool_reminder='请根据当前事实调用本轮提供的一个工具。')
+            self.profile,self.mode(),self.action_id(),self.revision_text,
+            shop_names=self.authority.get('shop_names',()),ridge=self.ridge_pending,
+            elevator_monitoring=self.authority.get('elevator_monitoring',False),
+            door_monitoring=self.authority.get('door_monitoring',False),reading_phase=phase),
+            tool_reminder='请根据当前事实调用本轮提供的一个工具。')
         return payload

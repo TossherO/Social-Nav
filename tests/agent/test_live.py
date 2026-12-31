@@ -149,6 +149,25 @@ class LiveIntentTests(unittest.TestCase):
         self.inbox.agent_live('goal',second)
         self.assertEqual(self.sent[-1],('goal',second))
 
+    def test_replan_hold_requires_new_idle_feedback_without_arrival(self):
+        self.inbox.agent_live('goal',self.goal)
+        self.control.update(request=copy.deepcopy(self.goal),stamp_s=10.)
+        target=dict(task_id='task',goal_revision=1)
+        with self.assertRaisesRegex(ValueError,'ownership_lost'):
+            self.inbox.agent_live('replan_hold',dict(target,goal_revision=2))
+        self.inbox.agent_live('replan_hold',target)
+        self.assertEqual(self.sent[-1],('goal_hold',target))
+        self.control.update(request=None,cancelled_request=target,stamp_s=10.05,
+            localization=dict(health=0,session_id='s',generation=0,frame_id='odom'),
+            idle_feedback=dict(status='valid',source='causal_algorithm_poses_not_chassis_feedback',
+                               local_identity=['s',0,'odom'],stamp_s=10.,velocity=[0.,0.]))
+        second=dict(self.goal,request_id='two',goal_revision=2)
+        with self.assertRaisesRegex(ValueError,'previous_agent_goal_not_completed'):
+            self.inbox.agent_live('goal',second)
+        self.control['idle_feedback']['stamp_s']=10.05
+        self.inbox.agent_live('goal',second)
+        self.assertEqual(self.sent[-1],('goal',second))
+
     def test_cancel_during_hold_still_disarms_and_blocks_old_owner(self):
         self.inbox.agent_live('goal',self.goal)
         self.control.update(request=copy.deepcopy(self.goal),
@@ -382,7 +401,7 @@ class LiveCompletionTests(unittest.TestCase):
         self.assertFalse(nav.snapshot()['arrival_observation'])
         self.assertIsNone(nav.snapshot()['route_visited_count'])
 
-    def test_idle_stop_requires_unowned_fresh_localization_feedback(self):
+    def idle_live_navigation(self):
         from decision.agent import CONFIG_DIR
         from decision.agent.adapters.shadow import RuntimeLiveNavigation
         value=copy.deepcopy(Catalog.load(CONFIG_DIR/'simulation.json').value)
@@ -396,7 +415,51 @@ class LiveCompletionTests(unittest.TestCase):
                  map_base_pose=[1.,2.,0.],stamp_s=10.)
         state=dict(control=control,observation=obs,received_age_s=.01,
                    chassis=dict(state='armed',status_fresh=True,arm_revision=3),agent_owner=None)
-        nav=RuntimeLiveNavigation(Catalog(value),SimpleNamespace(snapshot=lambda **_:state))
+        client=SimpleNamespace(snapshot=lambda **_:state,exchange=Mock(return_value=dict(accepted=True)))
+        return RuntimeLiveNavigation(Catalog(value),client),state
+
+    def test_replan_withdrawal_is_not_arrival_and_operator_cancel_still_releases(self):
+        nav,state=self.idle_live_navigation()
+        skill=NavigationSkill(nav,nav.catalog,'task',lambda *_:None)
+        handle=dict(call_id='one',task_id='task',goal_revision=1)
+        nav.start(dict(pose=[1.,2.,0.]),handle)
+        skill.record.update(handle=handle,status='blocked',recovery_cancel_stamp_s=10.)
+        session=SimpleNamespace(navigation=nav,skill=skill,state={},_applying_context=None,
+            seating_active=None,seating_pending=None,_remember_blockage_at_cancel=Mock(),
+            _release_t3_operator=Mock(),_save=Mock())
+        AgentSession.cancel_navigation(session)
+        target=dict(task_id='task',goal_revision=1)
+        nav.client.exchange.assert_called_with('replan_hold',target)
+        state['agent_owner']=dict(request_id='one',held=True,arm_revision=3,replan_stamp_s=10.)
+        control=state['control']
+        control.update(cancelled_request=target,stamp_s=10.05)
+        skill.tick()
+        self.assertEqual(skill.record['status'],'stopping')
+        control['stamp_s']=control['idle_feedback']['stamp_s']=10.1
+        skill.tick()
+        self.assertEqual(skill.record['status'],'cancelled')
+        self.assertEqual(skill.record['completed'],[])
+        self.assertTrue(nav.snapshot()['idle_stop_observation'])
+        self.assertFalse(nav.snapshot()['arrival_observation'])
+        AgentSession.stop(session,'cancelled','cancel')
+        nav.client.exchange.assert_called_with('cancel',target)
+        self.assertFalse(nav.replan_held)
+
+    def test_replan_rejected_falls_back_to_hard_cancel(self):
+        nav,_=self.idle_live_navigation()
+        skill=NavigationSkill(nav,nav.catalog,'task',lambda *_:None)
+        handle=dict(call_id='one',task_id='task',goal_revision=1)
+        nav.start(dict(pose=[1.,2.,0.]),handle)
+        skill.record.update(handle=handle,status='running')
+        nav.client.exchange.side_effect=[IntentRejected('stale'),dict(accepted=True)]
+        skill.cancel(for_replan=True)
+        self.assertEqual([c.args[0] for c in nav.client.exchange.call_args_list],['goal','replan_hold','cancel'])
+        self.assertFalse(nav.replan_held)
+
+    def test_idle_stop_requires_unowned_fresh_localization_feedback(self):
+        nav,state=self.idle_live_navigation()
+        control=state['control']
+        feedback=control['idle_feedback']
         self.assertTrue(nav.snapshot()['idle_stop_observation'])
         self.assertFalse(nav.snapshot()['stop_observation'])
         feedback['velocity']=[.5,0.]

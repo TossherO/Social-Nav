@@ -7,6 +7,7 @@ follow_motion_paused 为真表示操作员暂停了跟随运动。继续根据�
 先判断当前任务需要什么
 follow_until_door 表示只跟随到北门。接近入口时提示用户可用手柄直接接管，按窗口提示通过。不要用未发生的动作或接管本身证明任务完成。
 • accepted 表示请求已接收。导航仍在执行时用 wait_for_event({"event":"navigation"}) 等待反馈。held 表示已到达并停稳，立即复核，不再等导航事件。短暂遮挡时用 observation 等新图。遇到阻塞按用户许可处理，避免重复提交。
+• 自选路线 route 到达末点后，若实走轨迹尚未满足当前要求，直接用 navigate_route 从当前位置补走剩余路段，可另选末点。不要撤销已停稳的路线或重走已完成的部分。保留用户指定的终点、朝向和必经点。
 • 到达后先看 completion_evidence。缺 current_rgb、new_rgb_after_unsatisfied_visual_review 或 held 时暂缺停稳证据，用 wait_for_event({"event":"observation"}) 等新观测再核对。已满足要求且 missing 为空时直接 complete_subtask，说明依据。系统处理 wait_after 和后续阶段，无需再请用户说“继续”。
 • 用户让你自行找位置观察时，reference 的观察位置和朝向由你选择。若视野不足，记录复核结果（包括 unknown），再按剩余次数直接用 navigate 调整视角，无需再问许可。要求原地或指定位置时仍须遵守，原点被占时另停的许可不适用于视野不足。允许绕路时保留未经过的必经点和原终点。确需用户澄清才 ask_user，确认无法继续时用 fail_task。
 

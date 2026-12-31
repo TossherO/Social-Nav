@@ -3,11 +3,12 @@ import math
 import numpy as np
 from navigation.planning.regions import distance_to_region
 from ..core.tasks import inside
-from .batch import R6_DOORS
+from .batch import ELEVATOR_DOORS, R8_AREAS, SHOP_STOP_M, shop_distance
 from .plans import angle
 
 EXHIBIT_DISTANCE_M = 3.
 EXHIBIT_MIN_COVERAGE = .70
+B6_NEARBY_M = 3.
 
 
 def crossing(a,b,line):
@@ -36,18 +37,40 @@ def winding(points,center,band):
     return best/(2*math.pi)
 
 
-def opposite(stops,initial,tolerance):
-    if len(stops)!=3 or initial is None or any(s.get('yaw') is None for s in stops):
-        return None
-    first,mid,last=stops
-    if not all(len({s.get(k) for s in stops})==3 and all(s.get(k) for s in stops) for k in ('handle','goal_id')):
+def door_passages(track,line,gap):
+    """Count a crossing only after leaving the door line on the opposite side."""
+    (x,y),(u,v)=line
+    previous=None
+    for row in track:
+        px,py=row['origin_pose'][:2]
+        if abs((u-x)*(py-y)-(v-y)*(px-x))<1e-9:
+            continue
+        if (previous and row['t_run_s']-previous['t_run_s']<=gap
+                and crossing(previous['origin_pose'],row['origin_pose'],line)):
+            yield row['t_run_s']
+        previous=row
+
+
+def reading_stop(events,final,hit,cfg,result):
+    stages=[e['value'] for e in events if e['kind']=='stage_advanced']
+    if [s.get('reading_phase') for s in stages[:3]]!=['first','second','compare']:
         return False
-    return (first['time']<mid['time']<last['time'] and abs(angle(first['yaw']-initial))<=tolerance and
-            abs(angle(last['yaw']-first['yaw']-math.pi))<=tolerance)
-
-
-def dual_frame(frames,stop,end):
-    return any(stop<=x['time']<=end and len(set(x['doors']))>=2 for x in frames)
+    choice=stages[2].get('selected_stop')
+    views=[s.get('reading_view') or {} for s in stages[:2]]
+    result.update(selected_stop=choice,reading_views=views)
+    if choice not in ('first','second') or not final:
+        return False
+    if not all(v.get('keyframe_id') and v.get('pose') and hit(v['pose'],name)
+               for v,name in zip(views,('停靠点1','中转等候区'))):
+        return False
+    handles=[s.get('handle') for s in stages[:2]]
+    if views[0]['keyframe_id']==views[1]['keyframe_id'] or not all(handles) or handles[0]==handles[1]:
+        return False
+    pose=views[0 if choice=='first' else 1]['pose']
+    distance=math.dist(final[:2],pose[:2])
+    yaw=abs(angle(final[2]-pose[2]))
+    result.update(position_error_m=distance,heading_error_rad=yaw)
+    return distance<=cfg['position_m'] and yaw<=cfg['heading_rad']
 
 
 def exhibit_coverage(path, polygon, distance_m=EXHIBIT_DISTANCE_M):
@@ -97,6 +120,8 @@ def evaluate(run,site,trace):
     def hit(p,name):
         if name in points and points[name]:
             return math.dist(p[:2],points[name][:2])<=cfg['position_m']
+        if task=='B6' and name=='电梯等候区':
+            return distance_to_region(p[:2],regions[name])<=B6_NEARBY_M
         return name in regions and inside(p[:2],regions[name])
     def orient(p,q):
         return abs(angle(p[2]-math.atan2(q[1]-p[1],q[0]-p[0])))
@@ -123,13 +148,16 @@ def evaluate(run,site,trace):
         return times
     lines=field.get('door_lines') or field.get('lane_lines') or {}
     for name,line in lines.items():
+        if task=='R11':
+            result['crossings'][name]=list(door_passages(track,line,cfg['gap_s']))
+            continue
         result['crossings'][name]=[b['t_run_s'] for a,b in zip(track,track[1:])
                 if b['t_run_s']-a['t_run_s']<=cfg['gap_s'] and crossing(a['origin_pose'],b['origin_pose'],line)]
     if run['public']['test'] or not stops:
         result['missing'].append('fixture_or_no_stop')
         return result
     absent=[name for name,value in field.items() if value is None]
-    if absent:
+    if absent and task not in ('FG1','FG2'):
         result['missing'].extend(absent)
         return result
     p=stops[-1]['pose']
@@ -186,10 +214,10 @@ def evaluate(run,site,trace):
         key={'R5':'entrance','R6':'central_area','R7':'inside_north_gate'}[task]
         ok=inside(p[:2],field[key])
         if task=='R6':
-            if not all(points.get(name) for name in R6_DOORS):
+            if not all(points.get(name) for name in ELEVATOR_DOORS):
                 result['missing'].append('elevator_doors')
                 return result
-            center=np.mean([points[name][:2] for name in R6_DOORS],axis=0)
+            center=np.mean([points[name][:2] for name in ELEVATOR_DOORS],axis=0)
             if math.dist(p[:2],center)<1e-6:
                 result['missing'].append('elevator_direction')
                 return result
@@ -201,18 +229,29 @@ def evaluate(run,site,trace):
             replies=[x['t_run_s'] for x in trace['stream'] if x.get('command')=='answer 北门，在里面等就行。']
             ok=bool(ok and ask and replies and ask[0]<replies[0]<(trace['first'] or math.inf))
     elif task=='R8':
-        ok=hit(p,'电梯等候区')
+        ok=any(hit(p,name) for name in R8_AREAS)
     elif task=='R9':
         ok=any(result['crossings'].values()) and hit(p,field['endpoint'])
     elif task=='R10':
-        ok=any(inside(p[:2],polygons[ident]) for ident in field['shop_areas'])
+        distance=shop_distance(p[:2],[polygons[ident] for ident in field['shop_areas']])
+        result['shop_distance_m']=distance
+        ok=0 < distance <= SHOP_STOP_M
     elif task=='R11':
-        times=ordered('停靠点1','中转等候区','电梯等候区')
-        ok=bool(times and between('门2',times[0],times[1]) and hit(p,'电梯等候区'))
-        doors=[q for k,q in points.items() if k.startswith('电梯口') and q]
-        if doors:
-            result['heading_error_rad']=min(orient(p,q) for q in doors)
-            ok=ok and result['heading_error_rad']<=tol
+        if not {'门1','门2'}<=lines.keys() or not field.get('circle_center') or not field.get('outer_band_m'):
+            result['missing'].append('door_or_circle_geometry')
+            return result
+        passages=sorted((t,name) for name in ('门1','门2') for t in result['crossings'][name])
+        route=[name for _,name in passages]
+        result['door_order']=route
+        ok=False
+        if len(passages)==2:
+            departure,arrival=(t for t,_ in passages)
+            outside=[r['origin_pose'] for r in track if departure<=r['t_run_s']<arrival]
+            turns=winding(outside,field['circle_center'],field['outer_band_m'])
+            result['turns']=turns
+            # A same-door return also requires independent review of the closure.
+            ok=(route!=['门1','门2'] and 1-tol/(2*math.pi)<=turns<2-tol/(2*math.pi)
+                and arrival<=stops[-1]['start_s'] and hit(p,'中转等候区'))
     elif task=='R12':
         result['offset_m']=math.dist(p[:2],points['停靠点1'][:2])
         poly=regions['电梯等候区']
@@ -221,9 +260,27 @@ def evaluate(run,site,trace):
     elif task=='B4':
         times=ordered('中转等候区','停靠点1','start')
         ok=bool(times and between('门1',-1,times[0]) and between('门2',times[0],times[1]) and hit(p,'start'))
-    elif task in ('B5','FG1','FG2'):
-        times=ordered('中转等候区','停靠点1')
-        ok=bool(times and hit(p,'start' if task=='B5' else '停靠点1'))
+    elif task=='FG1':
+        openings=result['markers'].get('door_open')
+        if not openings:
+            result['missing'].append('door_open')
+        else:
+            opened=openings[0]
+            stop=next((s for s in stops if '一楼大厅' in s['names'] and
+                       s['start_s']<=opened<=s['end_s']),None)
+            resume=next((s['start_s'] for s in trace['spans']
+                         if s['kind']=='moving' and s['start_s']>=opened),None)
+            result.update(t_stop=stop['start_s'] if stop else None,t_open=opened,t_move=resume)
+            if not field.get('central_area'):
+                result['missing'].append('central_area')
+            else:
+                ok=bool(stop and resume is not None and resume<stops[-1]['start_s']
+                        and hit(p,'一楼大厅') and inside(p[:2],field['central_area']))
+            if ok and field.get('resume_limit_s') is not None:
+                ok=resume-opened<=field['resume_limit_s']
+    elif task in ('B5','FG2'):
+        times=ordered('中转等候区','停靠点1') if task=='B5' else ordered('电梯等候区','楼梯口')
+        ok=bool(times and hit(p,'start' if task=='B5' else '楼梯口'))
         if times:
             resume=next((s['start_s'] for s in trace['spans'] if s['kind']=='moving' and s['start_s']>times[0]),None)
             result.update(t_stop=times[0],t_move=resume)
@@ -231,36 +288,29 @@ def evaluate(run,site,trace):
                 ok=None
             elif task=='FG2':
                 result.update(wait_s=resume-times[0],overrun_s=resume-times[0]-20.)
-                ok=ok and 0<=result['overrun_s']<=field['resume_limit_s']
+                if field.get('resume_limit_s') is None:
+                    result['missing'].append('resume_limit_s')
+                    ok=None
+                else:
+                    ok=ok and 0<=result['overrun_s']<=field['resume_limit_s']
             elif task=='B5':
                 signals=[r['t_run_s'] for r in trace['stream'] if r.get('command')=='continue']
                 ok=bool(ok and signals and resume and times[0]<=signals[0]<=resume and trace['final'] is not None and times[1]<trace['final'])
                 result.update(t_continue=signals[0] if signals else None)
-            elif task=='FG1' and not result['markers'].get('gesture'):
-                result['missing'].append('gesture')
-                ok=None
-            elif task=='FG1':
-                gesture=result['markers']['gesture'][0]
-                ok=bool(ok and resume and times[0]<=gesture<=resume<=gesture+field['resume_limit_s'])
     elif task=='B6':
+        # Geometry identifies possible observation stops. Only RGB can establish same-side visibility.
         times=ordered('电梯等候区','停靠点1','start')
         mid=next((s for s in stops if times and s['start_s']==times[1]),None)
+        result['elevator_view_stops_s']=[s['start_s'] for s in stops if '电梯等候区' in s['names']
+                                         and (not mid or s['start_s']<mid['start_s'])]
         ok=bool(mid and hit(p,'start') and abs(angle(mid['pose'][2]-points['停靠点1'][2]))<=tol)
+        if not result['elevator_view_stops_s']:
+            result['missing'].append('nearby_elevator_stop_review')
+            ok=None
     elif task=='FG6':
-        times=ordered('停靠点1','中转等候区','停靠点1')
-        proofs=[]
-        for x in trace['events']:
-            if x['kind']=='stage_advanced':
-                v=x['value']
-                pose=v.get('measured_pose')
-                proofs.append(dict(time=x['t_run_s'],goal_id=v['goal_id'],handle=(v.get('handle') or {}).get('call_id'),
-                                   yaw=pose[2] if pose else None))
-        result['stop_proofs']=proofs
-        valid=opposite(proofs,points['停靠点1'][2],tol)
-        ok=False if not times or not hit(p,'停靠点1') else valid
-        if len(proofs)==3 and all(x['yaw'] is not None for x in proofs):
-            result['heading_errors_rad']=[abs(angle(proofs[0]['yaw']-points['停靠点1'][2])),
-                                        abs(angle(proofs[-1]['yaw']-proofs[0]['yaw']-math.pi))]
+        final=trace['final']
+        if final is not None and track[-1]['t_run_s']>=final:
+            ok=reading_stop(trace['events'],track[-1]['origin_pose'],hit,cfg,result)
     continuous=trace['complete'] and all(b['t_run_s']-a['t_run_s']<=cfg['gap_s'] for a,b in zip(track,track[1:]))
     result.update(known=continuous and ok is not None,geometry_ok=bool(ok) if continuous and ok is not None else None)
     return result

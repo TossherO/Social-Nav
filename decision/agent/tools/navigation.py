@@ -362,15 +362,25 @@ class NavigationSkill:
             r['pending_completion']=None;self.cancel(reason='follow_finish_unconfirmed_'+type(error).__name__)
         return dict(status='stopping',handle=copy.deepcopy(handle),execution_completed=False)
 
-    def cancel(self, *, reason='cancel_requested'):
+    def cancel(self, *, reason='cancel_requested', for_replan=False):
         r = self.record
         if r['handle'] is None:
             return dict(status='idle', execution_completed=False)
+        retain = (for_replan and self.navigation.scope=='live' and r['stage_type']=='navigation'
+                  and r['status'] in ('running','blocked') and r['connected'] and not r['context_lost']
+                  and not r['association_waiting'] and hasattr(self.navigation,'hold_for_replan'))
         self._clear_blockage()
         r.update(status='stopping', reason=reason)
         self._emit('navigation_stop_intent')
         try:
-            self.navigation.cancel(r['handle'])
+            if retain:
+                try:
+                    self.navigation.hold_for_replan(r['handle'])
+                except (OSError, EOFError, ValueError) as error:
+                    self.emit('navigation_replan_hold_failed',dict(error_type=type(error).__name__))
+                    self.navigation.cancel(r['handle'])
+            else:
+                self.navigation.cancel(r['handle'])
         except (OSError, EOFError, ValueError) as error:
             self.emit('navigation_stop_unconfirmed', dict(error_type=type(error).__name__, automatically_retried=False))
         return dict(status='stopping', handle=copy.deepcopy(r['handle']), execution_completed=False)

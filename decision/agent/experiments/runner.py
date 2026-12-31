@@ -6,7 +6,7 @@ import uuid
 
 from ..core.loop import AgentLoop
 from ..workflows.common import emit,make_loop
-from .batch import resolve,batch
+from .batch import resolve,batch,reviewed_reuse
 from .capture import Stream,AuditStore,Capture,TrialConsole,initial_observation
 from .data import ROOT,digest,load,save,require,version
 from .plans import snapshot,check,compatible_pose
@@ -40,7 +40,6 @@ def with_plan(root,slot,public,cat,backend,plan_path,rev):
             require(files,'请先运行 '+slot['task']+' 的完整策略以取得共同计划')
             plan_path=files[0]
         plan=load(plan_path)
-        remaining=check(plan,public,cat,public['start'])
         src=plan['source_run_or_planning_id']
         require(len(src)==32 and all(c in '0123456789abcdef' for c in src),'计划来源错误')
         if slot['task'].startswith('FG'):
@@ -50,7 +49,13 @@ def with_plan(root,slot,public,cat,backend,plan_path,rev):
             parent=load(original.parent/'run.json')
             require(parent['slot_id']==slot['task']+'-full' and parent['backend']==backend,
                     '共同计划来源场次不符')
+            if plan['planner_rev']!=public['planner_rev']:
+                require(parent['run_id']==src and reviewed_reuse(
+                    root,parent,slot['slot_id'],rev['agent'],plan['plan_digest']),'历史计划尚未针对当前代码版本核对')
+                public=dict(public,planner_rev=plan['planner_rev'])
+                require(public==parent['public'],'历史计划的任务、地图、起点或运行配置已变化')
         require(load(original)==plan,'共同计划并非本批次原始快照')
+        remaining=check(plan,public,cat,public['start'])
     else:
         require(plan_path is None,'此策略不能导入计划')
     return slot,public,cat,plan,remaining,rev
