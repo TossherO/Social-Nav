@@ -206,7 +206,7 @@ TOOL_SPECS = {
                              'orientation_source': dict(type='string',enum=['user','semantic','autonomous'],
                                 description='仅提供 yaw 时填写，从 selected_goal.allowed_orientation_sources 选择。')},
                             ['goal_id', 'view_id'])),
-    'navigate_route': ('为 route 或 sequence 提交有序途经点和终点。中途不停，点间路径由导航器规划。被拒时按 diagnostics.waypoints 修正对应点。撤销停稳后重提时保留原终点和未经过的指定地点。',
+    'navigate_route': ('为 route 或 sequence 提交有序途经点和终点。中途不停，点间路径由导航器规划。被拒时按 diagnostics.waypoints 修正对应点。route 到达停稳后可直接补交剩余路线。受阻撤销后重提时保留原终点和未经过的指定地点。',
                        parameters({'goal_id':dict(TEXT,description='当前next_goal_id。'),
                                    'view_id':dict(TEXT,description='当前地图view_id。'),
                                    'orientation_source':dict(type='string',enum=['user','semantic','autonomous'],description='从 selected_goal.allowed_orientation_sources 选终点朝向来源。'),

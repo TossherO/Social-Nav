@@ -87,7 +87,17 @@ def _frame_key(record):
     return (record.get('observation_id'), record.get('scene_binding'), observation_rgb_key(record))
 
 
-class SavedShadowNavigation:
+class _CatalogMap:
+    """Share one verified static map per navigation adapter."""
+    _asset = None
+
+    def reference_grid(self):
+        if self._asset is None:
+            self._asset = load_catalog_map(self.catalog)
+        return self._asset.snapshot
+
+
+class SavedShadowNavigation(_CatalogMap):
     scope = 'shadow'
 
     def __init__(self, catalog, observation):
@@ -101,7 +111,7 @@ class SavedShadowNavigation:
         self.cancelled = False
         self.t = 0.
         self.first_stamp = observation.record['stamp_s']
-        self._planner = self._asset = None
+        self._planner = None
 
     def update(self, observation):
         observation.verify()
@@ -124,41 +134,36 @@ class SavedShadowNavigation:
     def observe(self):
         return self.current
 
-    def spatial_inputs(self):
+    def _saved_scene(self):
         from perception.environment.scene import SceneInputs
+        source=self.current.record.get('source') or {}
+        if not source.get('scene'):
+            raise ValueError('Saved observation has no local scene reference')
+        scene=SceneInputs.load(ROOT/source['scene'])
+        if scene.record['input_fingerprint'] != self.current.record['scene_binding']:
+            raise ValueError('Saved scene changed after observation binding')
+        return scene
+
+    def spatial_inputs(self):
         r = self.current.record
         origin = mapped_origin(self.catalog, r)
         if (r['localization_status'] != 'valid' or origin['origin_pose'] is None or
                 origin['origin_frame_id'] != self.catalog.value['frame_id']):
             raise ValueError('Current observation is not localized in the annotated map')
-        if self._asset is None:
-            self._asset = load_catalog_map(self.catalog)
-        scene = SceneInputs.load(ROOT/self.current.record['source']['scene'])
-        if scene.record['input_fingerprint'] != self.current.record['scene_binding']:
-            raise ValueError('Saved scene changed after observation binding')
-        return dict(global_grid=self._asset.snapshot,scene=scene,pose=r['map_base_pose'],local_pose=r['base_pose'],
+        scene = self._saved_scene()
+        return dict(global_grid=self.reference_grid(),scene=scene,pose=r['map_base_pose'],local_pose=r['base_pose'],
                     stamp_s=r['stamp_s'],clock_domain=r['clock_domain'],
                     geometry=self.geometry,sensors=copy.deepcopy(r.get('sensors')))
 
-    def reference_grid(self):
-        from perception.environment.storage import StaticEnvironmentMap
-        if self._asset is None:
-            self._asset = load_catalog_map(self.catalog)
-        return self._asset.snapshot
-
     def check_route(self, place):
-        from perception.environment.scene import SceneInputs
         from navigation.planning.inputs import load_config
         from navigation.planning.reference import planning_config
         from navigation.planning.planner import Planner
         if self._planner is None:
-            self._asset = load_catalog_map(self.catalog)
+            self.reference_grid()
             cfg = planning_config(load_config())
             self._planner = Planner(cfg, self.geometry, require_actual_start=True)
-        path = ROOT/self.current.record['source']['scene']
-        scene = SceneInputs.load(path)
-        if scene.record['input_fingerprint'] != self.current.record['scene_binding']:
-            raise ValueError('Saved geometry changed after Agent observation binding')
+        scene = self._saved_scene()
         request = dict(request_id='agent-shadow-preflight', task_id='agent-shadow-preflight', goal_revision=1,
                        mode='mapped', frame_id=self.catalog.value['frame_id'], target_reference='base_link', goal=place['pose'], goal_behavior='stop',
                        map_snapshot_id=self._asset.manifest['snapshot_id'])
@@ -180,7 +185,7 @@ class SavedShadowNavigation:
         self.status, self.cancelled = 'stopped', True
 
 
-class RuntimeShadowNavigation:
+class RuntimeShadowNavigation(_CatalogMap):
     scope = 'shadow'
 
     def __init__(self, catalog, client):
@@ -205,11 +210,8 @@ class RuntimeShadowNavigation:
         self.connected = True
         self.t = 0.
         self.first_stamp = self.value['control']['stamp_s']
-        self._asset = None
 
     def spatial_inputs(self):
-        if self._asset is None:
-            self._asset = load_catalog_map(self.catalog)
         record = self.value.get('observation') or {}
         state = self.snapshot()
         origin = mapped_origin(self.catalog, record)
@@ -220,16 +222,13 @@ class RuntimeShadowNavigation:
                    record.get('map_binding')==state.get('map_binding') and
                    0 <= state['stamp_s']-record.get('stamp_s',-float('inf')) <= 3.)
         grid = self.client.local_grid(self.value) if current else None
-        return dict(global_grid=self._asset.snapshot,scene=None,local_grid=grid,
+        return dict(global_grid=self.reference_grid(),scene=None,local_grid=grid,
                     local_grid_observation_id=record.get('observation_id') if grid is not None else None,
                     local_grid_map_from_local=(record.get('local_grid') or {}).get('map_from_local') if grid is not None else None,
                     pose=record.get('map_base_pose') if current else None,local_pose=record.get('base_pose') if current else None,
                     stamp_s=record.get('stamp_s') if current else None,clock_domain=self.clock_domain,
                     geometry=self.geometry,
                     sensors=copy.deepcopy(record.get('sensors')) if current else None)
-
-    def reference_grid(self):
-        return SavedShadowNavigation.reference_grid(self)
 
     def snapshot(self):
         return self._snapshot(self.value)
@@ -464,6 +463,7 @@ class RuntimeLiveNavigation(RuntimeShadowNavigation):
     def __init__(self, catalog, client):
         from navigation.control.tracking import load_config
         self.tracking = load_config()
+        self._replan_handle = None
         super().__init__(catalog, client)
 
     def start(self, place, handle):
@@ -514,6 +514,23 @@ class RuntimeLiveNavigation(RuntimeShadowNavigation):
         ack = self.client.exchange('follow_cancel', dict(call_id=handle['call_id']))
         if ack.get('accepted') is not True:
             raise ValueError('Follow passage cancellation was not accepted')
+
+    @property
+    def replan_held(self):
+        return self.handle is not None and self.handle == self._replan_handle
+
+    def cancel(self, handle):
+        super().cancel(handle)
+        self._replan_handle = None
+
+    def hold_for_replan(self, handle):
+        if self.handle != handle or self.follow_active or self.cancel_requested:
+            raise ValueError('No active navigation call for replanning')
+        self._replan_handle = copy.deepcopy(handle)
+        self.cancel_requested = True
+        ack = self.client.exchange('replan_hold', {k:handle[k] for k in ('task_id','goal_revision')})
+        if ack.get('accepted') is not True:
+            raise ValueError('Runtime replan hold was not accepted')
 
     def hold(self, handle):
         if self.handle != handle:
@@ -603,6 +620,15 @@ class RuntimeLiveNavigation(RuntimeShadowNavigation):
         passage_observation = follow.get('status') == 'observing_passage'
         passage_observer = self.value.get('follow_passage_observer')
         idle = goal_idle and (self.handle is None or passage_observation)
+        if self.replan_held:
+            # Withdrawal is never arrival. Require a newer idle sample from
+            # the same arming revision before the Agent can choose a new goal.
+            measured = (control.get('idle_feedback') or {}).get('stamp_s')
+            cancelled = bool(cancelled and enabled and owner.get('held') and
+                             owner.get('request_id') == self.handle['call_id'] and
+                             owner.get('arm_revision') == chassis.get('arm_revision') and
+                             type(measured) in (int,float) and measured > owner.get('replan_stamp_s',math.inf))
+            idle = cancelled
         follow_owned=bool(enabled and self.follow_active and self.handle and follow.get('handle')==self.handle and
                           owner.get('kind')=='follow' and not owner.get('held') and (not active or match) and
                           owner.get('request_id')==self.handle['call_id'] and not self.cancel_requested and

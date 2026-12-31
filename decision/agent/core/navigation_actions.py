@@ -8,7 +8,7 @@ from navigation.planning.regions import ramp_stop_conflict
 
 from ..passage_site import passage_sites, passage_waiting_pose, transit_ramp
 from ..tools.navigation import spatial_context
-from .completion import same_pose, stage_evidence
+from .completion import navigation_facts, same_pose, stage_evidence
 from .route import (repeated_route_segment, route_replacement_evidence, visited_checkpoints,
                     waypoint_occupancy_diagnostics)
 from .tasks import EXACT_POINT_TOLERANCE_M, goal_requires_heading, inside, review_allows_adjustment
@@ -202,11 +202,22 @@ def submit_route(session, current, state, inputs, view_id, orientation_source, w
     prior_handle=(previous or {}).get('handle')
     replacing=blockage is not None
     attempts=current.get('route_attempts',[])
+    continuing=False
     if original and prior_handle is not None:
-        end=original['waypoints'][-1]
-        if math.dist(points[-1],end)>1e-6:
-            return dict(status='refused',reason='route_replacement_changed_final_position',final_position=end)
-        points[-1]=end
+        # A completed free route may be only one leg of the same task.
+        record=session.skill.record
+        if (not replacing and requirement['kind']=='route' and record['status']=='held'
+                and record['handle']==prior_handle):
+            if (not session._confirmed_live_hold(state) or state.get('environment_fault')
+                    or navigation_facts(session,current,state,previous,record['completed'])['status']!='available'):
+                return dict(status='refused',reason='route_continuation_requires_confirmed_stop',
+                            guidance='等待新观测，核对上一段的到达和停稳反馈。无需撤销。')
+            continuing=True
+        else:
+            end=original['waypoints'][-1]
+            if math.dist(points[-1],end)>1e-6:
+                return dict(status='refused',reason='route_replacement_changed_final_position',final_position=end)
+            points[-1]=end
         if goal_requires_heading(requirement) and original['final_yaw'] is not None:
             old_yaw=original['final_yaw']
             if final_yaw is not None and abs(math.remainder(final_yaw-old_yaw,2*math.pi))>1e-6:
@@ -224,7 +235,7 @@ def submit_route(session, current, state, inputs, view_id, orientation_source, w
         if obstruction is not None and any(math.dist(point,obstruction)<=tolerance for point in points):
             return dict(status='refused',reason='route_replacement_uses_blocked_position',
                         blocked_position=obstruction)
-    elif original and prior_handle is not None and (original['waypoints']!=points.tolist() or
+    elif original and prior_handle is not None and not continuing and (original['waypoints']!=points.tolist() or
             original['final_yaw']!=final_yaw):
         return dict(status='refused',reason='route_replacement_requires_confirmed_blockage')
     if final_yaw is None and any(requirement.get(key) for key in ('facing','semantic_conditions','visual_preferences')):

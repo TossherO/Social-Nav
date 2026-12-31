@@ -173,6 +173,7 @@ class ModelProjectionTests(unittest.TestCase):
         projection=ModelProjection()
         pending=dict(missing=['matching_task_navigation_and_stop_not_proven'])
         projection.allow(dict(self.state(), navigation=dict(status='held'),completion_evidence=pending))
+        self.assertNotIn('cancel_navigation',projection.available_tools(('cancel_navigation',)))
         self.assertNotIn('complete_subtask',projection.available_tools(('complete_subtask',)))
         wait, = projection.tools(native_tools(('wait_for_event',)))
         events = wait['function']['parameters']['properties']['event']['enum']

@@ -267,10 +267,10 @@ class IndoorGoalTests(AgentCase):
                          chassis_state='disarmed',chassis_reason='joystick_takeover',chassis_status_fresh=True,
                          chassis_arm_revision=4,origin_stamp_s=10.,stopped=False,goal_idle=True,serial_link_epoch=1)
         base=stitched_catalog(self.catalog)
-        entrance=dict(region_id='a-06-1',name='北门口',polygon=[[7.6,15.17],[10.,15.17],[9.5,18.],[8.,18.]])
+        entrance=dict(region_id='a-07',name='北门口',polygon=[[7.6,15.17],[10.,15.17],[9.5,18.],[8.,18.]])
         catalog=Catalog(dict(base.value,regions=[*base.value['regions'],entrance]))
         session=AgentSession('到北门口，人工通过北门出楼后继续导航',catalog,nav,self.store)
-        region=dict(goal_id='near',stage='region',description='到北门口',target=dict(id='a-06-1'))
+        region=dict(goal_id='near',stage='region',description='到北门口',target=dict(id='a-07'))
         session.task_goals.record([region,passage('door',NORTH_DOOR_ID,exit_side='outside'),
                                    point_goal('p-02-3')])
         goals=session.task_goals.goals
